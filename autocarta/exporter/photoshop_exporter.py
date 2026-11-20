@@ -1,0 +1,493 @@
+"""Exportador seguro de TIFF editable con capas (Fase 3, Subtarea 3B).
+
+Conecta ``BlueprintStore.load_blueprint`` + precios de ``CatalogRepository`` +
+``tiff_psd_inspector.inspect_file`` + ``validator.plan_updates`` y ejecuta
+``batch_update.jsx`` en UNA sola apertura de Photoshop (compilacion de fondos
++ edicion quirurgica + reviews + TIFF editable limpio).
+
+Seguridad:
+  * NUNCA sobrescribe el maestro: la salida se rechaza si coincide con el fuente.
+  * Solo ``ready_updates`` validados entran al JOB; ``blocked``/``unconfirmed``
+    se reportan (0 cambios a ciegas).
+  * ``font_map`` determinista via ``photoshop_bridge.build_font_map``.
+  * Re-inspeccion automatica del TIFF editable: precios 2027 en sus capas
+    exactas, 0 caidas a MyriadPro-Regular, CMYK/300 DPI/ICC intactos.
+  * El fuente se cierra con DONOTSAVECHANGES y Photoshop sale con ``quit``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from decimal import Decimal
+
+from autocarta.blueprint import validator
+from autocarta.blueprint.store import BlueprintStore
+from autocarta.blueprint.validator import plan_updates
+from autocarta.db.repository import CatalogRepository
+from autocarta.engines import photoshop_bridge as PB
+from autocarta.engines.text_edit import adjust_ranges
+from autocarta.inspector.tiff_psd_inspector import inspect_file
+
+from . import template_compiler as TC
+
+BATCH_JSX = TC.BATCH_JSX
+MYRIAD = "MyriadPro-Regular"
+
+
+def load_blueprint_readonly(db_path: str, template_id: int) -> dict:
+    """``BlueprintStore.load_blueprint`` sobre una conexion estrictamente ro."""
+    store = BlueprintStore.__new__(BlueprintStore)
+    store.db_path = str(db_path)
+    store.conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+    store.conn.row_factory = sqlite3.Row
+    try:
+        return store.load_blueprint(template_id)
+    finally:
+        store.conn.close()
+
+
+def load_db_prices(db_path: str, variant_id: int) -> dict:
+    """{(product_id, price_label): Decimal} de precios 2027 activos (solo lectura)."""
+    repo = CatalogRepository.open_readonly(db_path)
+    try:
+        rows = repo.conn.execute(
+            "SELECT product_id, price_label, final_price, current_price "
+            "FROM product_prices WHERE variant_id=? AND active_in_variant=1",
+            (variant_id,)).fetchall()
+    finally:
+        repo.conn.close()
+    prices = {}
+    for r in rows:
+        value = r["final_price"] or r["current_price"]
+        if value is not None:
+            prices[(r["product_id"], r["price_label"])] = Decimal(value)
+    return prices
+
+
+def check_output_safety(source_tif: str, *out_paths: str) -> None:
+    """Rechaza cualquier salida que coincida con el archivo fuente original."""
+    src = os.path.normcase(os.path.abspath(source_tif))
+    for out in out_paths:
+        if not out:
+            continue
+        dst = os.path.normcase(os.path.abspath(out))
+        if dst == src or (os.path.exists(dst) and os.path.exists(src)
+                          and os.path.samefile(dst, src)):
+            raise ValueError(
+                "salida rechazada: coincidiria con el maestro original %r (NUNCA se sobrescribe)"
+                % source_tif)
+
+
+def _norm_cr(text: str) -> str:
+    text = (text or "").replace("\r\n", "\r").replace("\n", "\r")
+    return text[:-1] if text.endswith("\r") else text
+
+
+def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
+                   out_dir: str, compiled_dir: str, actions: dict | None = None,
+                   installed_fonts: dict | None = None) -> dict:
+    """JOB combinado: solo ``ready_updates`` validados entran como capas a editar."""
+    acts = {
+        "compile_backgrounds": True,
+        "export_originals": False,
+        "apply_edits": True,
+        "export_review_jpg": True,
+        "export_print_pdf": False,
+        "save_editable_tiff": True,
+        "clean_legacy_groups": True,
+    }
+    acts.update(actions or {})
+    layers = []
+    edit_paths = set()
+    for upd in plan.get("ready_updates") or []:
+        path = upd["layer_path"]
+        edit_paths.add(path)
+        layers.append({
+            "id": "layer_%d" % upd["layer_index"],
+            "page_name": path.split(" / ")[0],
+            "layer_path": path,
+            "layer_name": upd.get("layer_name"),
+            "match_text": upd["match_text"],
+            "new_text": upd["new_text"],
+            "replacements": [{"start": r["start"], "end": r["end"],
+                              "old": r["old"], "new": r["new"]}
+                             for r in upd["replacements"]],
+        })
+    pages = []
+    price_paths = set()
+    for name in TC.identify_pages(inspect_result):
+        specs = TC.price_layer_specs(inspect_result, blueprint, name)
+        price_paths.update(s["layer_path"] for s in specs)
+        pages.append({"name": name, "slug": TC.page_slug(name), "price_layer_specs": specs})
+    font_names = TC._collect_font_names(inspect_result, edit_paths | price_paths)
+    return {
+        "source": PB.fwd(inspect_result["file"]),
+        "out_dir": PB.fwd(out_dir),
+        "compiled_dir": PB.fwd(compiled_dir),
+        "pages": pages,
+        "font_map": PB.build_font_map(font_names, installed_fonts=installed_fonts),
+        "layers": layers,
+        "actions": acts,
+    }
+
+
+def _find_unique(layers: list, path: str):
+    hits = [l for l in layers if l.get("path") == path]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _parent_path(path: str) -> str:
+    return path.rsplit(" / ", 1)[0] if " / " in path else ""
+
+
+def _occurrence_rank(layers: list, path: str, layer_index):
+    """Posicion de la capa entre las de su misma ruta (el orden relativo se conserva)."""
+    rank = 0
+    for l in layers:
+        if l.get("path") == path:
+            if l.get("index") == layer_index:
+                return rank
+            rank += 1
+    return None
+
+
+_RUN_POS = {"index", "start", "end", "substring"}
+
+
+def _merge_style_runs(runs: list) -> list:
+    """Fusiona runs adyacentes con estilo identico. PS re-segmenta los espacios
+    al editar texto (p. ej. 17->19 runs) sin cambiar el formato real; conservar
+    font_name permite seguir validando fuentes sobre los runs fusionados."""
+    merged = []
+    for r in runs:
+        sig = {k: v for k, v in r.items() if k not in _RUN_POS}
+        if merged and merged[-1][0] == sig:
+            merged[-1][1]["end"] = r.get("end")
+            continue
+        merged.append((sig, dict(r)))
+    return [m[1] for m in merged]
+
+
+def _fmt_sig(run: dict) -> dict:
+    """Firma de formato sin identidad de fuente (la fuente se valida aparte)."""
+    return {k: v for k, v in run.items()
+            if k not in _RUN_POS and k not in ("font_name", "font_index")}
+
+
+def _resolve_layer(new_layers: list, path: str, layer_index=None, expected_text=None,
+                   source_layers: list | None = None):
+    """Localiza una capa en el TIFF guardado.
+
+    PS renombra las capas de texto con nombre por defecto al nuevo contenido y
+    ``clean_legacy_groups`` recorre los indices: si la ruta original ya no
+    existe, se resuelve por (grupo padre, texto nuevo exacto). Con rutas
+    duplicadas (p. ej. 4 capas "$125") se desempata por el orden de aparicion
+    de la capa original entre las de su misma ruta.
+
+    La ruta original puede seguir existiendo pero pertenecer a OTRA capa que PS
+    renombro a ese nombre (p. ej. "$173"->"$159" ocupa la ruta de "$159"->"$142"):
+    solo se acepta el hit por ruta exacta si su texto coincide con el esperado;
+    si no, se cae a la resolucion por (padre, texto).
+    """
+    hit = _find_unique(new_layers, path)
+    if hit is not None and (
+            expected_text is None
+            or _norm_cr(((hit.get("text") or {}).get("text")) or "") == _norm_cr(expected_text)):
+        return hit
+    if expected_text is None:
+        return None
+    parent = _parent_path(path)
+    want = _norm_cr(expected_text)
+    cands = [l for l in new_layers
+             if _parent_path(l.get("path") or "") == parent
+             and _norm_cr(((l.get("text") or {}).get("text")) or "") == want]
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1 and layer_index is not None and source_layers:
+        rank = _occurrence_rank(source_layers, path, layer_index)
+        if rank is not None and rank < len(cands):
+            return cands[rank]
+    return None
+
+
+def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
+                    plan: dict, db_prices: dict, font_map: dict | None = None) -> dict:
+    """Re-inspeccion del TIFF editable: precios, fuentes e integridad CMYK/DPI/ICC."""
+    font_map = font_map or {}
+    new = inspect_file(editable_path)
+    problems = []
+    if new.get("errors"):
+        problems.append("inspect: %s" % "; ".join(new["errors"]))
+
+    integrity = {
+        "color_mode": new.get("color_mode"),
+        "dpi": new.get("dpi"),
+        "icc_profile_name": new.get("icc_profile_name"),
+        "icc_profile_bytes": new.get("icc_profile_bytes"),
+        "width": new.get("width"),
+        "height": new.get("height"),
+    }
+    for key in ("color_mode", "dpi", "icc_profile_name", "width", "height"):
+        if integrity[key] != source_inspect.get(key):
+            problems.append("integridad %s: %r != fuente %r"
+                            % (key, integrity[key], source_inspect.get(key)))
+    if not integrity["icc_profile_bytes"]:
+        problems.append("ICC embebido perdido")
+
+    ready_by_index = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
+    source_by_index = {l["index"]: l for l in source_inspect.get("layers") or []}
+
+    # 1) capas editadas: texto exacto + runs de fuente sin fallback
+    font_violations = []
+    myriad_fallbacks = []
+    futura75_runs = 0
+    layers_checked = []
+    renamed_layers = []
+    resolved_by_index = {}
+    for li, upd in sorted(ready_by_index.items()):
+        old_layer = source_by_index.get(li)
+        new_layer = _resolve_layer(new.get("layers") or [], upd["layer_path"],
+                                   layer_index=li, expected_text=upd["new_text"],
+                                   source_layers=source_inspect.get("layers") or [])
+        if new_layer is None:
+            problems.append("capa editada ausente: %s" % upd["layer_path"])
+            continue
+        resolved_by_index[li] = new_layer
+        if new_layer.get("path") != upd["layer_path"]:
+            renamed_layers.append({"layer_index": li, "old_path": upd["layer_path"],
+                                   "new_path": new_layer.get("path")})
+        new_text = ((new_layer.get("text") or {}).get("text")) or ""
+        if _norm_cr(new_text) != _norm_cr(upd["new_text"]):
+            problems.append("texto no coincide en %s" % upd["layer_path"])
+        raw_old = (((old_layer or {}).get("text") or {}).get("engine") or {}).get("style_runs") or []
+        raw_new = ((new_layer.get("text") or {}).get("engine") or {}).get("style_runs") or []
+        old_runs = _merge_style_runs(raw_old)
+        new_runs = _merge_style_runs(raw_new)
+        if [_fmt_sig(r) for r in old_runs] != [_fmt_sig(r) for r in new_runs]:
+            problems.append("style_runs (formato) distinto en %s" % upd["layer_path"])
+        for i in range(max(len(old_runs), len(new_runs))):
+            of = old_runs[i].get("font_name") if i < len(old_runs) else None
+            nf = new_runs[i].get("font_name") if i < len(new_runs) else None
+            if nf == "Futura-75Bold":
+                futura75_runs += 1
+            if nf == MYRIAD and of not in (None, "", MYRIAD):
+                myriad_fallbacks.append({"layer_index": li, "run": i, "old": of, "new": nf})
+                continue
+            expected = font_map.get(of, {}).get("postscript") if of else None
+            if expected and nf != expected:
+                font_violations.append({"layer_index": li, "run": i,
+                                        "old": of, "expected": expected, "new": nf})
+        layers_checked.append({"layer_index": li, "layer_path": upd["layer_path"],
+                               "saved_path": new_layer.get("path"),
+                               "runs_before": len(raw_old), "runs_after": len(raw_new),
+                               "text_ok": _norm_cr(new_text) == _norm_cr(upd["new_text"])})
+    problems.extend("fuente: %r" % v for v in font_violations)
+    problems.extend("fallback MyriadPro-Regular: %r" % v for v in myriad_fallbacks)
+
+    # 2) TODOS los slots vinculados elegibles: precio 2027 en su capa exacta.
+    # Un slot bloqueado (p. ej. STYLERUN_BOUNDARY_CROSS) NO se aplica: se verifica
+    # que conserve su monto original, no el precio 2027 (0 cambios a ciegas).
+    applied_ids = set()
+    for u in plan.get("ready_updates") or []:
+        for r in u.get("replacements") or []:
+            if r.get("slot_id") is not None:
+                applied_ids.add(r["slot_id"])
+    price_details = []
+    verified = 0
+    for slot in blueprint.get("slots") or []:
+        if slot.get("status") not in validator.ELIGIBLE or not slot.get("product_id"):
+            continue
+        price = db_prices.get((slot["product_id"], slot.get("price_label", "default")))
+        if price is None:
+            price = db_prices.get(slot["product_id"])
+        if price is None:
+            continue
+        if slot.get("id") in applied_ids:
+            expected = validator._format_amount(price, slot["original_amount"])
+        else:
+            expected = slot["original_amount"]
+        li = slot["layer_index"]
+        upd = ready_by_index.get(li)
+        if upd is not None:
+            text = upd["new_text"]
+            adj = adjust_ranges([{"from": slot["amount_start"], "to": slot["amount_end"]}],
+                                upd["replacements"])[0]
+            as_, ae = adj["from"], adj["to"]
+        else:
+            text = ((source_by_index.get(li) or {}).get("text") or {}).get("text") or ""
+            as_, ae = slot["amount_start"], slot["amount_end"]
+        ok = text[as_:ae] == expected
+        new_layer = resolved_by_index.get(li)
+        if new_layer is None:
+            new_layer = _resolve_layer(new.get("layers") or [], slot["layer_path"],
+                                       layer_index=li, expected_text=text,
+                                       source_layers=source_inspect.get("layers") or [])
+        if new_layer is not None:
+            real = ((new_layer.get("text") or {}).get("text")) or ""
+            ok = ok and _norm_cr(real) == _norm_cr(text)
+        else:
+            ok = False
+        verified += 1 if ok else 0
+        if not ok:
+            problems.append("precio no verificado slot %s (%s): esperado %r"
+                            % (slot.get("id"), slot["layer_path"], expected))
+        price_details.append({
+            "slot_id": slot.get("id"), "page_name": slot.get("page_name"),
+            "layer_index": li, "product_id": slot["product_id"],
+            "original_amount": slot["original_amount"], "expected_amount": expected,
+            "changed": expected != slot["original_amount"], "verified": ok,
+        })
+
+    bound = len(price_details)
+    changed = sum(1 for d in price_details if d["changed"])
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "editable_tiff": os.path.abspath(editable_path),
+        "integrity": integrity,
+        "prices": {"bound": bound, "verified": verified,
+                   "changed": changed, "unchanged": bound - changed,
+                   "details": price_details},
+        "fonts": {"myriad_fallbacks": myriad_fallbacks,
+                  "violations": font_violations,
+                  "futura_75_bold_runs": futura75_runs,
+                  "edited_layers_checked": layers_checked},
+        "renamed_layers": renamed_layers,
+        "inspect_stats": new.get("stats"),
+    }
+
+
+def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir: str,
+                        compiled_dir: str | None = None, variant_id: int | None = None,
+                        actions: dict | None = None, editable_name: str | None = None,
+                        timeout_s: float = 900.0, inspect_result: dict | None = None) -> dict:
+    """Corrida combinada real: compila + edita + reviews + TIFF editable + certifica."""
+    source_tif = os.path.abspath(source_tif)
+    out_dir = os.path.abspath(out_dir)
+    stem = os.path.splitext(os.path.basename(source_tif))[0]
+    editable_path = os.path.join(out_dir, editable_name or (stem + "_editable.tif"))
+    check_output_safety(source_tif, editable_path)
+
+    blueprint = load_blueprint_readonly(db_path, template_id)
+    tpl = blueprint["template"]
+    variant_id = variant_id if variant_id is not None else tpl.get("variant_id")
+    if inspect_result is None:
+        inspect_result = inspect_file(source_tif)
+    db_prices = load_db_prices(db_path, variant_id)
+    plan = plan_updates(blueprint, db_prices, inspect_result)
+
+    if compiled_dir is None:
+        compiled_dir = os.path.join(out_dir, "compiled")
+    compiled_dir = os.path.abspath(compiled_dir)
+    acts = dict(actions or {})
+    acts.setdefault("save_editable_tiff", True)
+    job = build_edit_job(inspect_result, blueprint, plan, out_dir, compiled_dir, actions=acts)
+    job["editable_tiff_path"] = PB.fwd(editable_path)
+    for page in job["pages"]:
+        check_output_safety(source_tif,
+                            os.path.join(compiled_dir, page["slug"] + "_bg_cmyk.tif"),
+                            os.path.join(compiled_dir, page["slug"] + "_orig_cmyk.tif"))
+
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(compiled_dir, exist_ok=True)
+    sentinel = os.path.join(out_dir, "ps_batch_result.json")
+    res = PB.run_photoshop_job(job, out_dir, timeout_s=timeout_s,
+                               script_path=BATCH_JSX, sentinel_path=sentinel)
+    runner = res.get("runner") or {}
+    report = {
+        "ok": False,
+        "source": source_tif,
+        "editable_tiff": editable_path if job["actions"].get("save_editable_tiff") else None,
+        "out_dir": out_dir,
+        "compiled_dir": compiled_dir,
+        "template_id": template_id,
+        "variant_id": variant_id,
+        "job_layers": len(job["layers"]),
+        "ready_updates": len(plan["ready_updates"]),
+        "blocked": plan["blocked"],
+        "unconfirmed": plan["unconfirmed"],
+        "stages": res.get("stages"),
+        "compiled_pages": res.get("compiled_pages"),
+        "edited_layers": res.get("edited_layers"),
+        "font_resolutions": res.get("font_resolutions"),
+        "removed_groups": res.get("removed_groups"),
+        "runner": runner,
+        "ps_error": res.get("error"),
+    }
+    if not res.get("ok") or runner.get("status") != "ok":
+        report["error"] = "Photoshop fallido: %s (runner=%s)" % (res.get("error"), runner.get("status"))
+        _write_report(report, out_dir)
+        raise RuntimeError(report["error"])
+
+    if job["actions"].get("compile_backgrounds"):
+        for entry in res.get("compiled_pages") or []:
+            if not os.path.exists(entry["background"]):
+                report["error"] = "fondo no generado: %s" % entry["background"]
+                _write_report(report, out_dir)
+                raise RuntimeError(report["error"])
+        manifest = TC.build_manifest_from_existing_backgrounds(
+            inspect_result, blueprint, compiled_dir, font_map=job.get("font_map"))
+        report["manifest_path"] = TC.write_manifest(manifest, compiled_dir)
+
+    if job["actions"].get("save_editable_tiff"):
+        verification = verify_editable(editable_path, inspect_result, blueprint,
+                                       plan, db_prices, font_map=job.get("font_map"))
+        report["verification"] = verification
+        report["ok"] = bool(verification["ok"])
+        if not verification["ok"]:
+            report["error"] = "verificacion post-guardado fallida: %s" % verification["problems"]
+    else:
+        report["ok"] = True
+    _write_report(report, out_dir)
+    return report
+
+
+def _write_report(report: dict, out_dir: str) -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "export_report.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1, default=str)
+    return path
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="Exportador TIFF editable (Fase 3B)")
+    ap.add_argument("--source", required=True)
+    ap.add_argument("--db", required=True)
+    ap.add_argument("--template-id", type=int, required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--compiled-dir", default=None)
+    ap.add_argument("--variant-id", type=int, default=None)
+    ap.add_argument("--editable-name", default=None)
+    ap.add_argument("--timeout", type=float, default=900.0)
+    ap.add_argument("--originals", action="store_true")
+    ap.add_argument("--print-pdf", action="store_true")
+    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--no-review", action="store_true")
+    args = ap.parse_args(argv)
+    actions = {"export_originals": args.originals, "export_print_pdf": args.print_pdf,
+               "compile_backgrounds": not args.no_compile,
+               "export_review_jpg": not args.no_review}
+    report = export_updated_tiff(args.source, args.db, args.template_id, args.out_dir,
+                                 compiled_dir=args.compiled_dir, variant_id=args.variant_id,
+                                 actions=actions, editable_name=args.editable_name,
+                                 timeout_s=args.timeout)
+    summary = {k: report.get(k) for k in
+               ("ok", "error", "job_layers", "stages", "compiled_pages", "edited_layers",
+                "removed_groups", "runner")}
+    if report.get("verification"):
+        v = report["verification"]
+        summary["prices"] = {k: v["prices"][k] for k in ("bound", "verified", "changed", "unchanged")}
+        summary["fonts"] = {"myriad_fallbacks": len(v["fonts"]["myriad_fallbacks"]),
+                            "futura_75_bold_runs": v["fonts"]["futura_75_bold_runs"]}
+        summary["integrity"] = v["integrity"]
+        summary["problems"] = v["problems"]
+    print(json.dumps(summary, ensure_ascii=False, indent=1, default=str))
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

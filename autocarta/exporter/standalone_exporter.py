@@ -1,0 +1,839 @@
+"""Exportador rapido 0% Photoshop, generico para plantillas de 1..N paginas.
+
+Lee un ``manifest.json`` con fondos congelados CMYK por pagina, los metadatos
+del inspector (style_runs / paragraph_runs / transform / bbox / effects lfx2)
+y el plan de cambios de ``autocarta.blueprint.validator.plan_updates``.
+Renderiza las capas de precio (columna o inline, multiples StyleRuns por
+linea, DropShadow Normal/Multiply) sobre el fondo CMYK uint8 y exporta:
+
+  * JPGs de revision sRGB fieles (``<slug>_Pag_NN.jpg``) y, con
+    ``highlight_changes``, ``<slug>_Pag_NN_cambios.jpg`` con recuadros
+    semitransparentes y etiquetas ``$old -> $new``.
+  * PDF CMYK multi-pagina ``<slug>_imprenta_CMYK.pdf`` (/ICCBased /N 4,
+    perfil ICC compartido como unico objeto stream, FlateDecode, MediaBox
+    en puntos exactos). Nunca convierte a RGB.
+  * TIFF CMYK 8-bit por canal, 300 DPI, LZW, ICC incrustado (original o
+    convertido al perfil destino via LittleCMS2).
+
+Seguridad: jamas escribe fuera de ``out_dir``; bloquea si ``out_dir`` apunta
+a un archivo maestro o vive dentro del directorio de los originales.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import sqlite3
+import time
+import zlib
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+import numpy as np
+import cv2
+from PIL import Image, ImageDraw, ImageFont
+
+from autocarta.engines import standalone_renderer as SR
+from autocarta.engines.text_edit import apply_replacements, adjust_ranges
+from autocarta.inspector import fonts_check
+from autocarta.blueprint.store import BlueprintStore
+from autocarta.blueprint.validator import plan_updates
+from . import icc_profiles
+
+Image.MAX_IMAGE_PIXELS = None
+
+_FONT_CACHE: dict = {}
+_INSTALLED_FONTS: dict | None = None
+_JUST_BY_CODE = {0: "left", 1: "right", 2: "center"}
+
+
+def _installed() -> dict:
+    global _INSTALLED_FONTS
+    if _INSTALLED_FONTS is None:
+        _INSTALLED_FONTS = fonts_check.scan_installed_fonts()
+    return _INSTALLED_FONTS
+
+
+def resolve_font_path(font_name: str) -> str:
+    return SR.resolve_font_path(font_name, _installed())
+
+
+def _font(path: str, size: float) -> ImageFont.FreeTypeFont:
+    key = (path, round(float(size), 2))
+    f = _FONT_CACHE.get(key)
+    if f is None:
+        f = ImageFont.truetype(path, key[1])
+        _FONT_CACHE[key] = f
+    return f
+
+
+def _slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "carta"
+
+
+def _page_number(page: dict, fallback: int) -> int:
+    m = re.search(r"(\d+)", str(page.get("page") or page.get("name") or ""))
+    return int(m.group(1)) if m else fallback
+
+
+def _norm_layer(layer: dict) -> dict:
+    """Acepta formato job.json (plano) o del inspector (text.engine anidado)."""
+    eng = (layer.get("text") or {}).get("engine") or {}
+    out = dict(layer)
+    out["style_runs"] = layer.get("style_runs") or eng.get("style_runs") or []
+    out["paragraph_runs"] = layer.get("paragraph_runs") or eng.get("paragraph_runs") or []
+    out["transform"] = layer.get("transform") or (layer.get("text") or {}).get("transform") \
+        or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    out["original_text"] = layer.get("match_text") or (layer.get("text") or {}).get("text") or ""
+    return out
+
+
+def _run_at(runs: list, i: int) -> dict:
+    for r in runs:
+        if r["from"] <= i < r["to"]:
+            return r
+    return runs[-1]
+
+
+def _any_installed_font_path(sr: list) -> str:
+    for r in sr:
+        try:
+            return resolve_font_path(r["font_name"])
+        except FileNotFoundError:
+            continue
+    raise FileNotFoundError("ninguna fuente de la capa esta instalada")
+
+
+def _line_layout(line: str, ls: int, sr: list, pr: list,
+                 scale: float, size_ratio: float):
+    chars = []
+    x = 0.0
+    max_size = 0.0
+    for k, ch in enumerate(line):
+        run = _run_at(sr, ls + k)
+        size = float(run["font_size"]) * size_ratio * scale
+        try:
+            fpath = resolve_font_path(run["font_name"])
+        except FileNotFoundError:
+            # runs de solo whitespace (p. ej. MyriadPro en "\r \r") sin fuente
+            # instalada: el avance del espacio no dibuja glifos visibles.
+            if ch not in " \t":
+                raise
+            fpath = _any_installed_font_path(sr)
+        font = _font(fpath, size)
+        tracking = float(run.get("tracking", 0)) / 1000.0 * size
+        adv = font.getlength(ch) + tracking
+        fill = np.array([int(round(v * 255)) for v in run["fill_color"]["Values"][1:5]],
+                        dtype=np.float64)
+        chars.append({"ch": ch, "font": font, "adv": adv, "fill": fill,
+                      "run": run.get("index", 0), "gi": ls + k})
+        x += adv
+        max_size = max(max_size, size)
+    just = "left"
+    for p in pr:
+        if p["from"] <= ls < p["to"]:
+            just = p.get("justification") or _JUST_BY_CODE.get(p.get("justification_code", 0), "left")
+            break
+    return chars, x, max_size, just
+
+
+def _line_masks(chars: list, max_size: float):
+    """Mascara union + mascaras por StyleRun (multi-color en la misma linea)."""
+    pad_x = 30
+    baseline_y = int(max_size * 1.3) + 5
+    w = int(sum(c["adv"] for c in chars)) + 2 * pad_x
+    h = int(max_size * 2.4) + 20
+    full = Image.new("L", (w, h), 0)
+    seg_ims: dict = {}
+    boxes = []
+    x = 0.0
+    for c in chars:
+        core, off = c["font"].getmask2(c["ch"], mode="L", anchor="ls")
+        m = Image.frombytes("L", core.size, bytes(core))
+        px = int(round(x)) + pad_x
+        py = baseline_y + off[1]
+        full.paste(m, (px, py))
+        seg = seg_ims.get(c["run"])
+        if seg is None:
+            seg = seg_ims[c["run"]] = Image.new("L", (w, h), 0)
+        seg.paste(m, (px, py))
+        boxes.append((x + off[0], py, x + off[0] + core.size[0], py + core.size[1]))
+        x += c["adv"]
+    segments = []
+    seen = []
+    for c in chars:
+        if c["run"] not in seen:
+            seen.append(c["run"])
+            segments.append((c["fill"], np.asarray(seg_ims[c["run"]]).astype(np.float64) / 255.0))
+    return (np.asarray(full).astype(np.float64) / 255.0, segments, x,
+            baseline_y, pad_x, boxes)
+
+
+def _shadow_params(layer: dict, cal: dict) -> dict | None:
+    fx = layer.get("effects") or {}
+    if fx.get("masterFXSwitch") is False:
+        return None
+    dr = next((e for e in fx.get("effects", [])
+               if e.get("key") == "DrSh" and e.get("enabled")), None)
+    if dr is None:
+        return None
+    p = dr.get("params") or {}
+    sc = cal.get("drop_shadow") or {}
+    blur = float((p.get("blur") or {}).get("value", 0.0))
+    md = p.get("Md")
+    if isinstance(md, dict):
+        md = md.get("value")
+    clr = (p.get("Clr") or {}).get("Values")
+    color = sc.get("color_cmyk")
+    if color is None:
+        color = [int(round(v * 255)) for v in clr[1:5]] if clr else [59, 60, 83, 0]
+    return {
+        "opacity": float(sc.get("opacity", float((p.get("Opct") or {}).get("value", 75.0)) / 100.0)),
+        "spread_px": float(sc.get("spread_px", blur * 0.52)),
+        "sigma_px": float(sc.get("sigma_px", max(1.0, blur * 0.19))),
+        "color_cmyk": np.array(color, dtype=np.float64),
+        "blend": sc.get("blend") or ("multiply" if md in ("Mltp", "Multiply") else "normal"),
+    }
+
+
+def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
+                 ascii_arrow: bool = False) -> list:
+    """Pinta una capa de precio (columna o inline) sobre arr CMYK uint8.
+
+    Devuelve las regiones de cambio [{box, label, slot_key}] para el
+    resaltado de cambios. Soporta multiples StyleRuns por linea, alineacion
+    left/center/right desde paragraph_runs y DropShadow Normal/Multiply.
+    Con ``ascii_arrow`` la etiqueta usa ``$old -> $new`` (ASCII, sin glifo
+    faltante en Futura); el recuadro cubre el token completo (prefijo ``$``
+    y sufijo incluidos).
+    """
+    layer = _norm_layer(layer)
+    reps = layer.get("replacements") or []
+    text = layer.get("new_text") or apply_replacements(layer["original_text"], reps)
+    sr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
+                        for r in layer["style_runs"]], reps)
+    pr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
+                        for r in layer["paragraph_runs"]], reps)
+    tr = layer["transform"]
+    scale = float(np.hypot(tr[0], tr[1])) or 1.0
+    tx, ty = float(tr[4]), float(tr[5])
+    bb = layer["bbox"]
+    cal = layer.get("calibration") or {}
+
+    lines = text.split("\r")
+    offsets, ls = [], 0
+    for ln in lines:
+        offsets.append(ls)
+        ls += len(ln) + 1
+    non_empty = [i for i, ln in enumerate(lines) if ln != ""]
+    if not non_empty:
+        return []
+    first_run = _run_at(sr, offsets[non_empty[0]])
+    first_size = float(first_run["font_size"]) * size_ratio * scale
+    y0 = ty + float(cal.get("first_baseline_dy", 0.7325 * first_size))
+
+    deltas = cal.get("baseline_deltas")
+    baselines = {}
+    if deltas and len(non_empty) == len(deltas) + 1:
+        acc = y0
+        for k, i in enumerate(non_empty):
+            baselines[i] = acc
+            if k < len(deltas):
+                acc += float(deltas[k])
+    else:
+        y = y0
+        for i, ln in enumerate(lines):
+            baselines[i] = y
+            probe = offsets[i] + max(0, len(ln) - 1)
+            run = _run_at(sr, probe)
+            lead = float(run.get("leading") or 0.0)
+            if run.get("auto_leading") or lead <= 0:
+                lead = 1.2 * float(run["font_size"])
+            y += lead * size_ratio * scale
+
+    rendered = []
+    for i in non_empty:
+        chars, adv, max_size, just = _line_layout(lines[i], offsets[i], sr, pr, scale, size_ratio)
+        mask, segments, adv, baseline_y, pad_x, boxes = _line_masks(chars, max_size)
+        anchor = cal.get("anchor") or just
+        if anchor == "center":
+            dx = float(cal.get("center_dx", (bb["left"] + bb["right"]) / 2.0 - tx))
+            x_pen = tx + dx - adv / 2.0
+        elif anchor == "right":
+            dx = float(cal.get("right_dx", bb["right"] - tx))
+            x_pen = tx + dx - adv
+        else:
+            x_pen = tx + float(cal.get("left_dx", 0.0))
+        rendered.append({"i": i, "ls": offsets[i], "mask": mask, "segments": segments,
+                         "x_pen": x_pen, "y": baselines[i], "baseline_y": baseline_y,
+                         "pad_x": pad_x, "boxes": boxes, "chars": chars})
+
+    regions = []
+    for rep in reps:
+        prefix = rep.get("prefix", "")
+        suffix = rep.get("suffix", "")
+        shift = sum(len(r2["new"]) - (r2["end"] - r2["start"])
+                    for r2 in reps if r2["end"] <= rep["start"])
+        s = rep["start"] + shift - len(prefix)
+        e = rep["start"] + shift + len(rep["new"]) + len(suffix)
+        rbox = None
+        for r in rendered:
+            for c, bx in zip(r["chars"], r["boxes"]):
+                if s <= c["gi"] < e:
+                    abs_box = (r["x_pen"] + bx[0], r["y"] - r["baseline_y"] + bx[1],
+                               r["x_pen"] + bx[2], r["y"] - r["baseline_y"] + bx[3])
+                    rbox = abs_box if rbox is None else (
+                        min(rbox[0], abs_box[0]), min(rbox[1], abs_box[1]),
+                        max(rbox[2], abs_box[2]), max(rbox[3], abs_box[3]))
+        if rbox is not None:
+            pad = 8
+            box = (int(rbox[0]) - pad, int(rbox[1]) - pad,
+                   int(rbox[2]) + pad, int(rbox[3]) + pad)
+            arrow = " -> " if ascii_arrow else " → "
+            regions.append({"box": box,
+                            "label": "%s%s%s%s%s" % (prefix, rep["old"], arrow, prefix, rep["new"]),
+                            "slot_key": rep.get("slot_key")})
+
+    sc = _shadow_params(layer, cal)
+    if sc is not None:
+        m = SR.layer_margin(layer)
+        t0, t1 = max(0, bb["top"] - m), min(arr.shape[0], bb["bottom"] + m)
+        l0, l1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
+        if t1 > t0 and l1 > l0:
+            alpha = np.zeros((t1 - t0, l1 - l0), dtype=np.float64)
+            for r in rendered:
+                x0 = int(round(r["x_pen"])) - r["pad_x"] - l0
+                y0 = int(round(r["y"])) - r["baseline_y"] - t0
+                h, w = r["mask"].shape
+                sx0, sy0 = max(0, x0), max(0, y0)
+                sx1, sy1 = min(l1 - l0, x0 + w), min(t1 - t0, y0 + h)
+                if sx1 > sx0 and sy1 > sy0:
+                    alpha[sy0:sy1, sx0:sx1] = np.maximum(
+                        alpha[sy0:sy1, sx0:sx1],
+                        r["mask"][sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0])
+            k = max(1, int(round(sc["spread_px"])))
+            kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+            spread = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
+            a = sc["opacity"] * cv2.GaussianBlur(spread, (0, 0), sc["sigma_px"])
+            region = arr[t0:t1, l0:l1]
+            reg = region.astype(np.float64)
+            if sc["blend"] == "multiply":
+                blended = reg * (sc["color_cmyk"] / 255.0)
+            else:
+                blended = np.broadcast_to(sc["color_cmyk"], reg.shape)
+            region[:] = np.clip(reg * (1 - a[..., None]) + blended * a[..., None],
+                                0, 255).astype(np.uint8)
+            for r in rendered:
+                x0 = int(round(r["x_pen"])) - r["pad_x"] - l0
+                y0 = int(round(r["y"])) - r["baseline_y"] - t0
+                for fill, seg in r["segments"]:
+                    SR._paste_alpha(region, seg, x0, y0, fill)
+            return regions
+
+    for r in rendered:
+        x0 = int(round(r["x_pen"])) - r["pad_x"]
+        y0 = int(round(r["y"])) - r["baseline_y"]
+        for fill, seg in r["segments"]:
+            SR._paste_alpha(arr, seg, x0, y0, fill)
+    return regions
+
+
+def _rects_overlap(a, b, pad: int = 2) -> bool:
+    return not (a[2] + pad <= b[0] or b[2] + pad <= a[0]
+                or a[3] + pad <= b[1] or b[3] + pad <= a[1])
+
+
+def _region_has_ink(arr: np.ndarray, rect, thresh: float = 40.0,
+                    frac: float = 0.015) -> bool:
+    """True si la region ya contiene texto/grafico del fondo (p. ej. PRECIO)."""
+    H, W = arr.shape[:2]
+    l, t, r, b = rect
+    reg = arr[max(0, t):min(H, b), max(0, l):min(W, r)]
+    if reg.size == 0:
+        return False
+    lum = reg.mean(axis=2)
+    return float((np.abs(lum - np.median(lum)) > thresh).mean()) > frac
+
+
+def draw_change_highlights(rgb: Image.Image, regions: list) -> tuple[Image.Image, list]:
+    """Recuadro semitransparente amarillo/naranja + borde magenta y etiqueta.
+
+    La etiqueta se coloca arriba de la cajita; si pisa el borde superior,
+    el encabezado PRECIO (u otro contenido del fondo), otra etiqueta u otro
+    recuadro de cambio, se mueve a la derecha/izquierda (o abajo) sin
+    solapamientos y siempre dentro de los limites de la imagen.
+    """
+    overlay = Image.new("RGBA", rgb.size, (0, 0, 0, 0))
+    dr = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default(size=30)
+    W, H = rgb.size
+    arr = np.asarray(rgb)
+    drawn = []
+    placed = []
+    all_boxes = [r["box"] for r in regions]
+    for r in regions:
+        l, t, rt, b = r["box"]
+        dr.rectangle([l, t, rt, b], fill=(255, 190, 0, 70),
+                     outline=(230, 0, 90, 255), width=3)
+        label = r["label"]
+        cw = int(font.getlength(label)) + 16
+        ch = 44
+        xc = max(4, min(l, W - cw - 4))
+        yc = max(4, min(t, H - ch - 4))
+        candidates = [(xc, t - ch - 6), (rt + 8, yc),
+                      (l - cw - 8, yc), (xc, b + 6)]
+        rect = None
+        for ci, (x, y) in enumerate(candidates):
+            if x < 4 or y < 4 or x + cw > W - 4 or y + ch > H - 4:
+                continue
+            cand = (x, y, x + cw, y + ch)
+            if any(_rects_overlap(cand, p) for p in placed + all_boxes):
+                continue
+            if ci == 0 and _region_has_ink(arr, cand):
+                continue
+            rect = cand
+            break
+        if rect is None:
+            rect = (xc, max(4, min(t - ch - 6, H - ch - 4)),
+                    xc + cw, max(4, min(t - ch - 6, H - ch - 4)) + ch)
+        x, y = rect[0], rect[1]
+        dr.rectangle([x, y, x + cw, y + ch], fill=(255, 255, 255, 235),
+                     outline=(230, 0, 90, 255), width=2)
+        dr.text((x + 8, y + 6), label, font=font, fill=(160, 0, 60, 255))
+        placed.append(rect)
+        drawn.append({"box": r["box"], "label_rect": rect, "label": label})
+    out = Image.alpha_composite(rgb.convert("RGBA"), overlay).convert("RGB")
+    return out, drawn
+
+
+def build_cmyk_pdf(path: str, pages: list, iccs: list,
+                   streams: list | None = None) -> dict:
+    """PDF multi-pagina CMYK /ICCBased /N 4 con ICC compartido (sin duplicar).
+
+    ``pages``: [(arr_cmyk_uint8, dpi)], ``iccs``: bytes ICC por pagina (se
+    deduplican: perfiles identicos comparten un unico objeto stream).
+    ``streams``: streams Flate ya comprimidos (reutilizacion entre PDFs).
+    """
+    n = len(pages)
+    if n == 0 or len(iccs) != n:
+        raise ValueError("paginas/perfiles ICC invalidos")
+    icc_ids: dict = {}
+    icc_objs: list = []
+    for icc in iccs:
+        if icc not in icc_ids:
+            icc_ids[icc] = 3 + 3 * n + len(icc_objs)
+            icc_objs.append(icc)
+    kids = " ".join("%d 0 R" % (3 + 3 * i) for i in range(n))
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, n)).encode("ascii")]
+    infos = []
+    out_streams = []
+    for i, (arr, dpi) in enumerate(pages):
+        h, w = arr.shape[:2]
+        pw, ph = w * 72.0 / dpi, h * 72.0 / dpi
+        page_id, img_id, cont_id = 3 + 3 * i, 4 + 3 * i, 5 + 3 * i
+        objs.append(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.4f %.4f] "
+                     "/Resources << /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>"
+                     % (pw, ph, img_id, cont_id)).encode("ascii"))
+        stream = streams[i] if streams is not None else zlib.compress(arr.tobytes(), 4)
+        out_streams.append(stream)
+        objs.append(("<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                     "/ColorSpace [/ICCBased %d 0 R] /BitsPerComponent 8 "
+                     "/Filter /FlateDecode /Length %d >>\nstream\n"
+                     % (w, h, icc_ids[iccs[i]], len(stream))).encode("ascii")
+                    + stream + b"\nendstream")
+        content = ("q %.4f 0 0 %.4f 0 0 cm /Im0 Do Q" % (pw, ph)).encode("ascii")
+        objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+        infos.append({"page": i + 1, "width_pt": pw, "height_pt": ph,
+                      "width_px": w, "height_px": h, "stream_bytes": len(stream)})
+    for icc in icc_objs:
+        comp = zlib.compress(icc, 6)
+        objs.append(b"<< /N 4 /Alternate /DeviceCMYK /Filter /FlateDecode /Length %d >>\nstream\n"
+                    % len(comp) + comp + b"\nendstream")
+    out = io.BytesIO()
+    out.write(b"%PDF-1.6\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for i, body in enumerate(objs, start=1):
+        offsets.append(out.tell())
+        out.write(("%d 0 obj\n" % i).encode("ascii") + body + b"\nendobj\n")
+    xref = out.tell()
+    out.write(("xref\n0 %d\n" % (len(objs) + 1)).encode("ascii"))
+    out.write(b"0000000000 65535 f \n")
+    for off in offsets:
+        out.write(("%010d 00000 n \n" % off).encode("ascii"))
+    out.write(("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+               % (len(objs) + 1, xref)).encode("ascii"))
+    with open(path, "wb") as f:
+        f.write(out.getvalue())
+    return {"pages": n, "icc_objects": len(icc_objs), "bytes": len(out.getvalue()),
+            "page_info": infos, "streams": out_streams}
+
+
+@dataclass
+class ExportOptions:
+    export_review_jpg: bool = True
+    highlight_changes: bool = True
+    export_print_pdf: bool = True
+    per_page_pdf: bool = False
+    export_flat_tiff: bool = True
+    jpg_quality: int = 92
+    target_icc_profile: str | bytes | None = None
+    size_ratio: float = 1.0
+    ascii_arrow: bool = False
+
+
+@dataclass
+class ExportReport:
+    ok: bool
+    slug: str
+    out_dir: str
+    pages: int
+    files: list = field(default_factory=list)
+    prices_changed: int = 0
+    prices_skipped: int = 0
+    icc_source: str = ""
+    icc_final: str = ""
+    timings: dict = field(default_factory=dict)
+    total_s: float = 0.0
+    highlight_regions: dict = field(default_factory=dict)
+    page_size_px: list = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+
+def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) -> str:
+    out = os.path.abspath(out_dir)
+    if os.path.isfile(out):
+        raise ValueError("out_dir apunta a un archivo (maestro?): %s" % out)
+    for p in protected_files:
+        if p and os.path.commonpath([out, os.path.abspath(p)]) == out:
+            raise ValueError("out_dir contiene un archivo maestro: %s" % p)
+    for base in protected_dirs:
+        if base and os.path.commonpath([out, os.path.abspath(base)]) == os.path.abspath(base):
+            raise ValueError("out_dir dentro del directorio maestro: %s" % base)
+    return out
+
+
+def export_manifest(manifest: dict | str, out_dir: str,
+                    options: ExportOptions | None = None) -> ExportReport:
+    t_total = time.perf_counter()
+    if isinstance(manifest, str):
+        with open(manifest, encoding="utf-8") as f:
+            manifest = json.load(f)
+    opts = options or ExportOptions()
+    stages = {k: 0.0 for k in ("load_bg_s", "render_s", "icc_convert_s",
+                               "export_tiff_s", "export_jpg_s", "highlight_s",
+                               "export_pdf_s")}
+
+    def tick(key, t0):
+        stages[key] = round(stages[key] + time.perf_counter() - t0, 3)
+
+    pages = sorted(manifest["pages"], key=lambda p: _page_number(p, 0))
+    extra = list(manifest.get("protected_paths") or [])
+    protected_files = [manifest.get("source")] + [p["background"] for p in pages] + extra
+    protected_dirs = ([os.path.dirname(manifest["source"])] if manifest.get("source") else []) \
+        + [p for p in extra if os.path.isdir(p)]
+    out = _guard_out_dir(out_dir, protected_files, protected_dirs)
+    os.makedirs(out, exist_ok=True)
+    slug = manifest.get("slug") or _slugify(
+        os.path.splitext(os.path.basename(manifest.get("source") or "carta"))[0])
+
+    dst_icc = dst_name = None
+    if opts.target_icc_profile is not None:
+        dst_icc, dst_name = icc_profiles.load_icc_bytes(opts.target_icc_profile)
+
+    files, pdf_pages, pdf_iccs = [], [], []
+    regions_by_page: dict = {}
+    prices_changed = 0
+    icc_source_name = icc_final_name = ""
+    page_size = []
+    cache: dict = {}
+
+    for idx, page in enumerate(pages, start=1):
+        num = _page_number(page, idx)
+        tag = "%s_Pag_%02d" % (slug, num)
+        bg_path = page["background"]
+        layers = [_norm_layer(L) for L in page.get("layers") or []]
+        ratio = float(page.get("size_ratio") or manifest.get("size_ratio") or opts.size_ratio)
+        key = (os.path.abspath(bg_path), os.stat(bg_path).st_mtime_ns,
+               os.stat(bg_path).st_size,
+               json.dumps(layers, sort_keys=True, ensure_ascii=False), ratio,
+               dst_name)
+        if key in cache:
+            arr_final, icc_final, regions, changed, dpi, w, h = cache[key]
+        else:
+            t = time.perf_counter()
+            bg_im = Image.open(bg_path)
+            if bg_im.mode != "CMYK":
+                raise ValueError("fondo no CMYK: %s (%s)" % (bg_path, bg_im.mode))
+            arr = np.asarray(bg_im).copy()
+            src_icc = bg_im.info.get("icc_profile")
+            if not src_icc:
+                raise ValueError("fondo sin perfil ICC: %s" % bg_path)
+            dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
+            h, w = arr.shape[:2]
+            icc_source_name = icc_profiles.icc_name(src_icc)
+            tick("load_bg_s", t)
+
+            t = time.perf_counter()
+            regions = []
+            changed = 0
+            for L in layers:
+                lr = float(L.get("size_ratio") or ratio)
+                regions.extend(render_layer(arr, L, lr, ascii_arrow=opts.ascii_arrow))
+                changed += len(L.get("replacements") or [])
+            tick("render_s", t)
+
+            t = time.perf_counter()
+            im = Image.fromarray(arr, mode="CMYK")
+            im.info["icc_profile"] = src_icc
+            im.info["dpi"] = (dpi, dpi)
+            if dst_icc is not None:
+                im = icc_profiles.convert_cmyk_profile(im, src_icc, dst_icc)
+                arr_final = np.asarray(im).copy()
+                icc_final = dst_icc
+            else:
+                arr_final, icc_final = arr, src_icc
+            tick("icc_convert_s", t)
+            cache[key] = (arr_final, icc_final, regions, changed, dpi, w, h)
+
+        icc_final_name = icc_profiles.icc_name(icc_final)
+        prices_changed += changed
+        page_size.append([w, h])
+        final_im = Image.fromarray(arr_final, mode="CMYK")
+        final_im.info["icc_profile"] = icc_final
+        final_im.info["dpi"] = (dpi, dpi)
+
+        if opts.export_flat_tiff:
+            t = time.perf_counter()
+            p = os.path.join(out, tag + "_CMYK.tif")
+            final_im.save(p, compression="tiff_lzw", dpi=(dpi, dpi), icc_profile=icc_final)
+            files.append({"type": "flat_tiff", "path": p, "page": num,
+                          "width_px": w, "height_px": h})
+            tick("export_tiff_s", t)
+
+        rgb = None
+        if opts.export_review_jpg or opts.highlight_changes:
+            t = time.perf_counter()
+            rgb = icc_profiles.cmyk_to_srgb(final_im, icc_final)
+            if opts.export_review_jpg:
+                p = os.path.join(out, tag + ".jpg")
+                rgb.save(p, quality=opts.jpg_quality, subsampling=0,
+                         icc_profile=rgb.info.get("icc_profile"))
+                files.append({"type": "review_jpg", "path": p, "page": num,
+                              "width_px": w, "height_px": h})
+            tick("export_jpg_s", t)
+
+        if opts.highlight_changes:
+            t = time.perf_counter()
+            hl, drawn = draw_change_highlights(rgb, regions)
+            p = os.path.join(out, tag + "_cambios.jpg")
+            hl.save(p, quality=opts.jpg_quality, subsampling=0,
+                    icc_profile=rgb.info.get("icc_profile"))
+            files.append({"type": "changes_jpg", "path": p, "page": num,
+                          "width_px": w, "height_px": h})
+            regions_by_page[str(num)] = drawn
+            tick("highlight_s", t)
+
+        if opts.export_print_pdf:
+            pdf_pages.append((arr_final, dpi))
+            pdf_iccs.append(icc_final)
+
+    if opts.export_print_pdf:
+        t = time.perf_counter()
+        p = os.path.join(out, slug + "_imprenta_CMYK.pdf")
+        info = build_cmyk_pdf(p, pdf_pages, pdf_iccs)
+        files.append({"type": "print_pdf", "path": p, "pages": info["pages"],
+                      "icc_objects": info["icc_objects"]})
+        if opts.per_page_pdf:
+            for j, ((arr, dpi), icc, pi) in enumerate(zip(pdf_pages, pdf_iccs, info["page_info"])):
+                pp = os.path.join(out, "%s_Pag_%02d_imprenta_CMYK.pdf" % (slug, pi["page"]))
+                build_cmyk_pdf(pp, [(arr, dpi)], [icc], streams=[info["streams"][j]])
+                files.append({"type": "print_pdf_page", "path": pp, "page": pi["page"],
+                              "width_px": pi["width_px"], "height_px": pi["height_px"]})
+        tick("export_pdf_s", t)
+
+    for f in files:
+        if os.path.commonpath([out, os.path.abspath(f["path"])]) != out:
+            raise ValueError("salida fuera de out_dir: %s" % f["path"])
+
+    summary = manifest.get("plan_summary") or {}
+    skipped = sum(len(summary[k]) if isinstance(summary.get(k), list)
+                  else int(summary.get(k) or 0)
+                  for k in ("unchanged", "blocked", "unconfirmed"))
+    total = round(time.perf_counter() - t_total, 3)
+    report = ExportReport(
+        ok=True, slug=slug, out_dir=out, pages=len(pages), files=files,
+        prices_changed=prices_changed, prices_skipped=skipped,
+        icc_source=icc_source_name, icc_final=icc_final_name,
+        timings=stages, total_s=total, highlight_regions=regions_by_page,
+        page_size_px=page_size)
+    with open(os.path.join(out, slug + "_export_report.json"), "w", encoding="utf-8") as f:
+        json.dump(report.to_dict(), f, ensure_ascii=False, indent=1)
+    return report
+
+
+# --------------------------------------------------------------------------- #
+# Soporte nativo del manifest.json de template_compiler (manifest_version 1)  #
+# --------------------------------------------------------------------------- #
+# Geometria verificada contra el render real de Photoshop de esta plantilla
+# (JPGs de revision de out/phase3/ps/comidas_1_5/jpg): con size_ratio 1.0 el
+# modelo generico (transform + justificacion + first_baseline_dy 0.7325)
+# alinea los glifos con IoU 0.82-0.97 y shift <= 1 px. Solo el interlineado
+# real difiere del modelo auto-leading (leading manual por parrafo en el
+# maestro, no extraido por el inspector): se captura con baseline_deltas
+# empiricos. Clave: (basename del maestro, layer_index). Capas sin entrada
+# usan el modelo generico completo.
+_MANIFEST_CALIBRATION = {
+    ("Cartas Comidas 2027-MVC (1-5).tif", 10): {
+        "baseline_deltas": [125.0, 173.0, 178.0],
+        "drop_shadow": {"opacity": 0.12, "spread_px": 30.0, "sigma_px": 22.8,
+                        "color_cmyk": [59, 60, 83, 0], "blend": "normal"}},
+    ("Cartas Comidas 2027-MVC (1-5).tif", 24): {
+        "baseline_deltas": [150.0, 150.0, 150.0, 152.0]},
+    ("Cartas Comidas 2027-MVC (1-5).tif", 41): {
+        "baseline_deltas": [175.0, 175.0, 177.0]},
+    ("Cartas Comidas 2027-MVC (1-5).tif", 43): {
+        "left_dx": -1.0, "baseline_deltas": [125.0, 125.0, 170.0]},
+    ("Cartas Comidas 2027-MVC (1-5).tif", 66): {
+        "center_dx": 93.2,
+        "baseline_deltas": [175.0, 125.0, 86.0, 86.0, 178.0, 175.0]},
+    ("Cartas Comidas 2027-MVC (1-5).tif", 86): {
+        "left_dx": -1.0, "baseline_deltas": [177.0, 275.0]},
+}
+
+
+def _load_db_prices(db_path: str, variant_id: int) -> dict:
+    """{(product_id, price_label): Decimal} activos de la variante (solo lectura)."""
+    conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT product_id, price_label, final_price, current_price "
+            "FROM product_prices WHERE variant_id=? AND active_in_variant=1",
+            (variant_id,)).fetchall()
+    finally:
+        conn.close()
+    prices = {}
+    for r in rows:
+        value = r["final_price"] or r["current_price"]
+        if value is not None:
+            prices[(r["product_id"], r["price_label"])] = Decimal(str(value))
+    return prices
+
+
+def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
+                         options: ExportOptions | None = None) -> ExportReport:
+    """Exportacion rapida 0% Photoshop desde el ``manifest.json`` compilado.
+
+    Acepta el formato nativo de ``template_compiler`` (``manifest_version: 1``:
+    ``pages[].background_path`` + ``pages[].price_layers[]`` con ``slots``) y
+    tambien el formato plano heredado de ``export_manifest``. Los precios se
+    toman de ``db_path`` (``final_price`` activo de la variante de la
+    plantilla); los slots del blueprint vigente en la DB (confirmaciones
+    manuales incluidas) tienen prioridad sobre el snapshot del manifest.
+
+    Reglas de visibilidad: una capa de precio se renderiza solo si su
+    ``visible`` propio es verdadero. ``effective_visible`` refleja el estado
+    guardado del maestro (p. ej. solo ``Pag 3`` visible al guardar); la
+    compilacion fuerza cada pagina visible, por lo que no se usa para
+    descartar capas. La capa oculta ``+$79 Convierte...`` (visible=false)
+    nunca se renderiza.
+
+    Cada ``StyleRun`` conserva su ``FillColor`` CMYK exacto por pagina
+    (letra blanca en ``Pag 2 SOPAS``, oscura en ``Pag 3 ENSALADAS``, etc.).
+    """
+    if isinstance(manifest_path, dict):
+        manifest = manifest_path
+    else:
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+    pages = manifest.get("pages") or []
+    is_v1 = manifest.get("manifest_version") == 1 or any(
+        "price_layers" in p for p in pages)
+    if not is_v1:
+        return export_manifest(manifest, out_dir, options)
+    opts = options if options is not None else ExportOptions(ascii_arrow=True)
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError("db no existe: %s" % db_path)
+    tpl = manifest.get("template") or {}
+    store = BlueprintStore(db_path)
+    try:
+        variant_id = tpl.get("variant_id")
+        if variant_id is None and tpl.get("id") is not None:
+            row = store.conn.execute("SELECT variant_id FROM templates WHERE id=?",
+                                     (tpl["id"],)).fetchone()
+            variant_id = row["variant_id"] if row else None
+        if variant_id is None:
+            raise ValueError("manifest sin variant_id y sin plantilla en la db")
+        prices = _load_db_prices(db_path, variant_id)
+        db_slots = None
+        if tpl.get("id") is not None:
+            try:
+                db_slots = store.load_blueprint(tpl["id"])["slots"]
+            except ValueError:
+                db_slots = None
+    finally:
+        store.close()
+
+    insp_layers, manifest_slots = [], []
+    for page in pages:
+        for L in page.get("price_layers") or []:
+            text = L.get("text") or ""
+            insp_layers.append({
+                "path": L.get("layer_path"), "index": L.get("layer_index"),
+                "name": L.get("layer_name"), "visible": L.get("visible"),
+                "text": {"text": text,
+                         "engine": {"style_runs": L.get("style_runs") or []}}})
+            for s in L.get("slots") or []:
+                s2 = dict(s)
+                s2.setdefault("layer_text_sha256",
+                              hashlib.sha256(text.encode("utf-8")).hexdigest())
+                manifest_slots.append(s2)
+    slots = db_slots if db_slots is not None else manifest_slots
+    inspect_result = {"file": manifest.get("source"), "layers": insp_layers}
+    plan = plan_updates({"slots": slots}, prices, inspect_result)
+    ready_by_index = {u["layer_index"]: u for u in plan["ready_updates"]}
+
+    src_base = os.path.basename(manifest.get("source") or tpl.get("file_path") or "")
+    compiled_dir = manifest.get("compiled_dir") or (
+        os.path.dirname(os.path.abspath(manifest_path))
+        if isinstance(manifest_path, str) else "")
+    legacy_pages = []
+    for page in pages:
+        bg = page.get("background_path") or os.path.join(
+            compiled_dir, page.get("background") or "")
+        layers = []
+        for L in page.get("price_layers") or []:
+            if L.get("visible") is False:
+                continue
+            u = ready_by_index.get(L.get("layer_index")) or {}
+            d = {"id": L.get("layer_path"), "index": L.get("layer_index"),
+                 "bbox": L.get("bbox"), "transform": L.get("transform"),
+                 "match_text": L.get("text") or "",
+                 "style_runs": L.get("style_runs") or [],
+                 "paragraph_runs": L.get("paragraph_runs") or [],
+                 "effects": L.get("effects"),
+                 "replacements": u.get("replacements") or [],
+                 "new_text": u.get("new_text") or L.get("text") or ""}
+            cal = L.get("calibration") or _MANIFEST_CALIBRATION.get(
+                (src_base, L.get("layer_index")))
+            if cal:
+                d["calibration"] = cal
+                if cal.get("size_ratio"):
+                    d["size_ratio"] = float(cal["size_ratio"])
+            layers.append(d)
+        legacy_pages.append({"page": page.get("name"), "name": page.get("name"),
+                             "background": bg, "layers": layers,
+                             "dpi": (page.get("background_info") or {}).get("dpi")})
+    slug = manifest.get("slug") or (
+        os.path.basename(compiled_dir.rstrip("/\\")) if compiled_dir else "") or \
+        _slugify(os.path.splitext(src_base or "carta")[0])
+    legacy = {"source": manifest.get("source"), "slug": slug,
+              "size_ratio": opts.size_ratio,
+              "plan_summary": {k: plan[k] for k in ("unchanged", "blocked", "unconfirmed")},
+              "pages": legacy_pages}
+    return export_manifest(legacy, out_dir, opts)

@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoCarta — Gestión Local de Precios y Vínculos</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Barra Superior -->
+  <header class="topbar">
+    <div class="brand-block">
+      <div class="brand-logo" aria-hidden="true">AC</div>
+      <div>
+        <div class="brand-title">
+          AutoCarta
+          <span class="badge-offline" title="Servidor local 127.0.0.1 sin llamadas a internet">
+            <span class="dot"></span> Local · Sin internet
+          </span>
+        </div>
+        <div id="status-db-label" style="font-size: 11px; color: var(--text-muted);">Cargando catálogo...</div>
+      </div>
+    </div>
+
+    <div class="global-selectors">
+      <div class="selector-group">
+        <label for="select-brand">Marca</label>
+        <select id="select-brand">
+          <option value="MVC">MVC — Mi Viejo Café</option>
+        </select>
+      </div>
+      <div class="selector-group">
+        <label for="select-variant">Variante</label>
+        <select id="select-variant">
+          <option value="Puebla">Puebla</option>
+          <option value="Teziutlán">Teziutlán</option>
+        </select>
+      </div>
+      <button type="button" class="btn" id="btn-open-history" title="Ver historial de cambios y revertir lotes">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+          <path d="M3 3v5h5"/>
+          <path d="M12 7v5l4 2"/>
+        </svg>
+        Historial / Deshacer
+      </button>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="tab-prices">
+        1. Hoja de Precios
+        <span class="tab-badge" id="badge-prices-count">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="tab-excel">
+        2. Importar Excel
+      </button>
+      <button type="button" class="tab-btn" data-tab="tab-blueprints">
+        3. Revisar Vínculos
+        <span class="tab-badge alert" id="badge-pending-slots">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="tab-export">
+        4. Exportar
+      </button>
+    </nav>
+  </header>
+
+  <main class="main-container">
+    <!-- PESTAÑA 1: HOJA DE PRECIOS -->
+    <section id="tab-prices" class="tab-panel active">
+      <!-- Barra de Filtros -->
+      <div class="toolbar-card">
+        <div class="filter-group">
+          <div class="pill-group" id="menu-pills">
+            <button type="button" class="pill-btn active" data-menu="all">Todas</button>
+            <button type="button" class="pill-btn" data-menu="desayunos">Desayunos</button>
+            <button type="button" class="pill-btn" data-menu="comidas">Comidas</button>
+            <button type="button" class="pill-btn" data-menu="bebidas">Bebidas</button>
+          </div>
+
+          <select id="filter-section" class="select-control" aria-label="Filtrar por sección">
+            <option value="all">Todas las secciones</option>
+          </select>
+
+          <input
+            type="search"
+            id="filter-search"
+            class="input-control"
+            placeholder="Buscar platillo, sección o precio..."
+            style="min-width: 240px;"
+          />
+        </div>
+
+        <div class="filter-group">
+          <span id="prices-summary-text" style="font-size: 12.5px; color: var(--text-muted); font-weight: 600;"></span>
+        </div>
+      </div>
+
+      <!-- Barra de Ajuste Masivo -->
+      <div class="toolbar-card bulk-bar">
+        <div class="filter-group">
+          <span class="bulk-label">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>
+            </svg>
+            Ajuste Masivo (sobre filtro actual):
+          </span>
+          <select id="bulk-mode" class="select-control">
+            <option value="percent">Porcentaje (+% / -%)</option>
+            <option value="fixed">Monto fijo (+$ / -$ MXN)</option>
+          </select>
+          <input
+            type="number"
+            id="bulk-value"
+            class="input-control"
+            step="0.5"
+            value="5"
+            style="width: 90px; font-family: var(--font-mono); font-weight: 700;"
+            aria-label="Valor de ajuste masivo"
+          />
+          <select id="bulk-rounding" class="select-control" aria-label="Regla de redondeo">
+            <option value="psychological_mvc">Psicológico MVC (.49 / termina en 9)</option>
+            <option value="nearest">Entero más cercano (.50 sube)</option>
+            <option value="ceil">Siempre hacia arriba (Techo)</option>
+            <option value="multiple_5">Múltiplo de $5 más cercano</option>
+            <option value="none">Sin redondeo (Exacto)</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <button type="button" class="btn" id="btn-bulk-preview">Vista previa</button>
+          <button type="button" class="btn btn-primary" id="btn-bulk-apply">Aplicar ajuste</button>
+        </div>
+      </div>
+
+      <!-- Tabla tipo Hoja de Cálculo -->
+      <div class="sheet-wrapper">
+        <div class="sheet-scroll">
+          <table class="sheet-table">
+            <thead>
+              <tr>
+                <th>Carta</th>
+                <th>Sección</th>
+                <th>Platillo / Producto</th>
+                <th>Porción</th>
+                <th class="num-col">Precio Actual</th>
+                <th class="num-col">Excel Crudo</th>
+                <th class="num-col">Precio Final (Enter guarda)</th>
+                <th class="num-col">Diferencia</th>
+                <th>Notas</th>
+              </tr>
+            </thead>
+            <tbody id="prices-tbody">
+              <tr><td colspan="9" style="text-align: center; padding: 24px;">Cargando precios...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PESTAÑA 2: IMPORTAR EXCEL -->
+    <section id="tab-excel" class="tab-panel">
+      <div class="toolbar-card">
+        <div class="filter-group">
+          <label for="excel-file-input" style="font-weight: 700; font-size: 13px;">Archivo Excel (.xlsx):</label>
+          <input type="file" id="excel-file-input" accept=".xlsx" class="input-control" />
+          <span style="color: var(--text-muted); font-size: 12px;">o ruta local:</span>
+          <input
+            type="text"
+            id="excel-path-input"
+            class="input-control"
+            placeholder="Ej. F:\Descargas\Documentos\03-Auto-Carta\Precios Carta 2027-MVC (12 %).xlsx"
+            style="min-width: 310px;"
+          />
+          <select id="excel-rounding" class="select-control">
+            <option value="psychological_mvc">Psicológico MVC (.49 / termina en 9)</option>
+            <option value="nearest">Entero más cercano</option>
+            <option value="ceil">Siempre hacia arriba</option>
+            <option value="multiple_5">Múltiplo de $5</option>
+            <option value="none">Sin redondeo</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <button type="button" class="btn btn-primary" id="btn-excel-preview">
+            Analizar cambios (Vista previa)
+          </button>
+          <button type="button" class="btn btn-success" id="btn-excel-apply" disabled>
+            Aplicar importación a la base de datos
+          </button>
+        </div>
+      </div>
+
+      <!-- Tarjetas KPI de Importación -->
+      <div class="kpi-grid" id="excel-kpis" style="display: none;">
+        <div class="kpi-card">
+          <div class="kpi-title">Subió</div>
+          <div class="kpi-value" id="kpi-excel-increased" style="color: var(--green);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Bajó</div>
+          <div class="kpi-value" id="kpi-excel-decreased" style="color: var(--amber);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Nuevo</div>
+          <div class="kpi-value" id="kpi-excel-added" style="color: var(--blue);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Eliminado</div>
+          <div class="kpi-value" id="kpi-excel-removed" style="color: var(--red);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Igual</div>
+          <div class="kpi-value" id="kpi-excel-unchanged">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Filas Ignoradas</div>
+          <div class="kpi-value" id="kpi-excel-skipped" style="color: var(--text-muted);">0</div>
+        </div>
+      </div>
+
+      <div class="toolbar-card" id="excel-filter-bar" style="display: none;">
+        <div class="filter-group">
+          <label for="excel-filter-type" style="font-weight: 600;">Filtrar cambio:</label>
+          <select id="excel-filter-type" class="select-control">
+            <option value="all">Todos los productos</option>
+            <option value="increased">Subió</option>
+            <option value="decreased">Bajó</option>
+            <option value="added">Nuevo</option>
+            <option value="removed">Eliminado</option>
+            <option value="unchanged">Igual</option>
+          </select>
+          <input type="search" id="excel-filter-q" class="input-control" placeholder="Filtrar por platillo o hoja..." />
+        </div>
+        <div id="excel-sheet-summary" style="font-size: 12px; color: var(--text-muted);"></div>
+      </div>
+
+      <div class="sheet-wrapper" id="excel-results-wrapper" style="display: none;">
+        <div class="sheet-scroll">
+          <table class="sheet-table">
+            <thead>
+              <tr>
+                <th>Hoja / Fila</th>
+                <th>Variante</th>
+                <th>Carta</th>
+                <th>Sección</th>
+                <th>Platillo</th>
+                <th>Estado</th>
+                <th class="num-col">Precio Anterior</th>
+                <th class="num-col">Excel Crudo</th>
+                <th class="num-col">Nuevo Final</th>
+              </tr>
+            </thead>
+            <tbody id="excel-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PESTAÑA 3: REVISAR VÍNCULOS (CONFIRMACIÓN 1-CLIC) -->
+    <section id="tab-blueprints" class="tab-panel">
+      <div class="kpi-grid" id="bp-kpis">
+        <div class="kpi-card">
+          <div class="kpi-title">Plantillas PSD/TIFF</div>
+          <div class="kpi-value" id="kpi-bp-templates">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Auto-vinculados</div>
+          <div class="kpi-value" id="kpi-bp-auto" style="color: var(--green);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Confirmados</div>
+          <div class="kpi-value" id="kpi-bp-confirmed" style="color: var(--blue);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Pendientes de Revisión</div>
+          <div class="kpi-value" id="kpi-bp-pending" style="color: var(--amber);">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-title">Ignorados</div>
+          <div class="kpi-value" id="kpi-bp-ignored" style="color: var(--text-muted);">0</div>
+        </div>
+      </div>
+
+      <div class="toolbar-card">
+        <div class="filter-group">
+          <label for="bp-filter-template" style="font-weight: 600;">Plantilla:</label>
+          <select id="bp-filter-template" class="select-control">
+            <option value="all">Todas las plantillas (8 cartas)</option>
+          </select>
+
+          <label for="bp-filter-status" style="font-weight: 600;">Estado:</label>
+          <select id="bp-filter-status" class="select-control">
+            <option value="pending">Pendientes (Requiere confirmación + Sin vincular)</option>
+            <option value="needs_confirmation">Solo Requiere confirmación</option>
+            <option value="unmatched">Solo Sin vincular</option>
+            <option value="confirmed">Confirmados manualmente</option>
+            <option value="auto_matched">Auto-vinculados</option>
+            <option value="ignored">Ignorados</option>
+            <option value="all">Todos los slots</option>
+          </select>
+
+          <input type="search" id="bp-filter-q" class="input-control" placeholder="Buscar platillo o capa..." />
+          <button
+            type="button"
+            class="btn"
+            id="btn-rescan"
+            title="Usa esto si cambiaste orden, colores o textos en Photoshop; tus confirmaciones manuales se conservan."
+          >
+            Re-escanear plantilla
+          </button>
+        </div>
+        <div id="bp-count-label" style="font-size: 12.5px; font-weight: 600; color: var(--text-muted);"></div>
+        <div class="rescan-hint">
+          Usa esto si cambiaste orden, colores o textos en Photoshop; tus confirmaciones manuales se conservan.
+          <span id="rescan-summary" style="font-weight: 700; color: var(--green);"></span>
+        </div>
+      </div>
+
+      <div class="sheet-wrapper">
+        <div class="sheet-scroll">
+          <table class="sheet-table">
+            <thead>
+              <tr>
+                <th>Plantilla / Página</th>
+                <th>Platillo detectado en Photoshop</th>
+                <th class="num-col">Token en Carta</th>
+                <th>Estado / Vínculo Actual</th>
+                <th>Confirmación en 1 Clic (Top-3 Candidatos / Buscador)</th>
+                <th>Acciones</th>
+              </tr>
+            </thead>
+            <tbody id="bp-slots-tbody">
+              <tr><td colspan="6" style="text-align: center; padding: 24px;">Cargando slots...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PESTAÑA 4: EXPORTAR (FASE 4B) -->
+    <section id="tab-export" class="tab-panel">
+      <!-- Panel de configuración (≤ 3 clics) -->
+      <div class="toolbar-card export-config-card">
+        <div class="filter-group">
+          <label for="export-template" class="export-label">Carta / Plantilla:</label>
+          <select id="export-template" class="select-control" style="min-width: 280px;"></select>
+          <span id="export-template-badge" class="chip chip-same">Verificando...</span>
+        </div>
+        <div class="filter-group">
+          <label for="export-icc" class="export-label">Perfil ICC de salida:</label>
+          <select id="export-icc" class="select-control">
+            <option value="original">Conservar original</option>
+          </select>
+        </div>
+        <div class="filter-group export-checks">
+          <label class="check-label"><input type="checkbox" id="export-jpg" checked /> JPGs de revisión</label>
+          <label class="check-label"><input type="checkbox" id="export-highlight" checked /> Resaltar cambios ($anterior → $nuevo)</label>
+          <label class="check-label"><input type="checkbox" id="export-pdf" checked /> PDF imprenta CMYK (300 DPI)</label>
+          <label class="check-label"><input type="checkbox" id="export-tiff" checked /> TIFF acoplado CMYK</label>
+          <label class="check-label" title="Solo afecta a la compilación con Photoshop"><input type="checkbox" id="export-clean-legacy" checked /> Limpiar grupos Viejo/ANTIGUOS (Photoshop)</label>
+        </div>
+        <div class="filter-group export-actions">
+          <button type="button" class="btn btn-primary" id="btn-export-fast">
+            Exportar Rápido (0% Photoshop · ~5–10 s)
+          </button>
+          <button type="button" class="btn" id="btn-export-ps">
+            Compilar / Generar .tif Editable (Photoshop)
+          </button>
+        </div>
+        <div class="export-status-line">
+          <span id="export-ready-summary">Verificando...</span>
+          <span id="export-status" role="status"></span>
+        </div>
+      </div>
+
+      <!-- Tarjeta de validación post-exportación -->
+      <div class="toolbar-card export-card-col" id="export-validation-card" style="display: none;">
+        <div class="export-card-head">
+          <h3>Validación post-exportación</h3>
+          <span id="export-validation-global" class="chip chip-same"></span>
+        </div>
+        <div id="export-validation-checks" class="validation-checks"></div>
+        <div id="export-run-meta" class="export-run-meta"></div>
+      </div>
+
+      <!-- Visor visual de páginas integrado -->
+      <div class="toolbar-card export-card-col" id="export-viewer-card" style="display: none;">
+        <div class="export-card-head">
+          <h3>Visor de páginas exportadas</h3>
+          <div class="filter-group">
+            <div class="pill-group" id="export-page-pills"></div>
+            <label class="switch-label" title="Alterna al instante entre la vista normal y los cambios resaltados">
+              <span>Vista normal</span>
+              <input type="checkbox" id="export-view-toggle" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span>Resaltar cambios</span>
+            </label>
+          </div>
+        </div>
+        <div class="export-viewer-stage">
+          <img id="export-page-img" alt="Página exportada de la carta" />
+        </div>
+        <div id="export-viewer-hint" class="export-hint"></div>
+      </div>
+
+      <!-- Historial de exportaciones recientes -->
+      <div class="toolbar-card export-card-col">
+        <div class="export-card-head">
+          <h3>Exportaciones recientes</h3>
+          <button type="button" class="btn btn-sm" id="btn-refresh-runs">Actualizar</button>
+        </div>
+        <div id="export-history-list" class="export-history-list">
+          <div class="export-hint">Aún no hay exportaciones en la carpeta de salida.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: VISTA PREVIA DE AJUSTE MASIVO -->
+  <div class="modal-backdrop" id="modal-bulk">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-bulk-title">Vista previa de ajuste masivo</h3>
+        <button type="button" class="btn btn-sm" id="btn-close-bulk-modal">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <p id="modal-bulk-summary" style="margin-bottom: 12px; font-weight: 600;"></p>
+        <div class="sheet-scroll" style="max-height: 50vh;">
+          <table class="sheet-table">
+            <thead>
+              <tr>
+                <th>Variante / Carta</th>
+                <th>Sección</th>
+                <th>Platillo</th>
+                <th class="num-col">Precio Anterior</th>
+                <th class="num-col">Nuevo Precio</th>
+              </tr>
+            </thead>
+            <tbody id="modal-bulk-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="btn-cancel-bulk-modal">Cancelar</button>
+        <button type="button" class="btn btn-primary" id="btn-confirm-bulk-modal">Confirmar y aplicar en BD</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: HISTORIAL Y DESHACER (ROLLBACK) -->
+  <div class="modal-backdrop" id="modal-history">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>Historial de Lotes de Cambio (Rollback en 1 Clic)</h3>
+        <button type="button" class="btn btn-sm" id="btn-close-history-modal">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <table class="sheet-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Tipo</th>
+              <th>Descripción</th>
+              <th class="num-col">Cambios</th>
+              <th>Fecha (UTC)</th>
+              <th>Estado / Acción</th>
+            </tr>
+          </thead>
+          <tbody id="history-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: BUSCADOR MANUAL DE PRODUCTO PARA UN SLOT -->
+  <div class="modal-backdrop" id="modal-product-search">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-search-title">Vincular slot manualmente con producto del catálogo</h3>
+        <button type="button" class="btn btn-sm" id="btn-close-search-modal">Cerrar</button>
+      </div>
+      <div class="modal-body">
+        <div class="filter-group" style="margin-bottom: 12px;">
+          <input
+            type="search"
+            id="modal-search-input"
+            class="input-control"
+            placeholder="Escribe el nombre del platillo o bebida..."
+            style="flex: 1;"
+          />
+        </div>
+        <div class="sheet-scroll" style="max-height: 48vh;">
+          <table class="sheet-table">
+            <thead>
+              <tr>
+                <th>Carta</th>
+                <th>Sección</th>
+                <th>Platillo</th>
+                <th class="num-col">Precio Final</th>
+                <th>Acción</th>
+              </tr>
+            </thead>
+            <tbody id="modal-search-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

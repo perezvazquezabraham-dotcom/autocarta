@@ -1,0 +1,162 @@
+"""Esquema SQLite local (WAL + foreign_keys=ON) para el catálogo de cartas.
+
+Los importes monetarios se guardan como ``TEXT`` con la representación exacta
+``Decimal`` (p. ej. ``'142.49'``) para no perder precisión en punto flotante.
+Las marcas de tiempo son ISO-8601 UTC. ``templates`` / ``price_bindings`` quedan
+preparadas (vacías) para la Fase 2.
+"""
+
+from __future__ import annotations
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS brands (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                   TEXT NOT NULL UNIQUE,
+    name                   TEXT NOT NULL,
+    default_rounding_rule  TEXT NOT NULL DEFAULT 'psychological_mvc',
+    created_at             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS variants (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand_id     INTEGER NOT NULL REFERENCES brands(id) ON DELETE CASCADE,
+    code         TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    folder_hint  TEXT,
+    UNIQUE (brand_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS menus (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    variant_id  INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+    code        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (variant_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand_id        INTEGER NOT NULL REFERENCES brands(id) ON DELETE CASCADE,
+    menu_type       TEXT NOT NULL,
+    section         TEXT NOT NULL DEFAULT '',
+    canonical_name  TEXT NOT NULL,
+    display_name    TEXT NOT NULL,
+    portion         TEXT,
+    notes           TEXT,
+    is_active       INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    UNIQUE (brand_id, menu_type, section, canonical_name)
+);
+
+CREATE TABLE IF NOT EXISTS product_prices (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id         INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    variant_id         INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+    price_label        TEXT NOT NULL DEFAULT 'default',
+    current_price      TEXT,
+    raw_excel_price    TEXT,
+    final_price        TEXT,
+    cost_amount        TEXT,
+    cost_pct           TEXT,
+    increment_pct      TEXT,
+    active_in_variant  INTEGER NOT NULL DEFAULT 1,
+    updated_at         TEXT NOT NULL,
+    UNIQUE (product_id, variant_id, price_label)
+);
+
+CREATE TABLE IF NOT EXISTS change_batches (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_type     TEXT NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    metadata_json   TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    rolled_back_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS price_history (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id          INTEGER NOT NULL REFERENCES change_batches(id) ON DELETE CASCADE,
+    product_price_id  INTEGER NOT NULL,
+    old_price         TEXT,
+    new_price         TEXT,
+    old_raw_price     TEXT,
+    new_raw_price     TEXT,
+    change_type       TEXT NOT NULL,
+    before_state      TEXT,
+    after_state       TEXT,
+    product_created   INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_history_batch ON price_history(batch_id);
+CREATE INDEX IF NOT EXISTS idx_prices_variant ON product_prices(variant_id);
+CREATE INDEX IF NOT EXISTS idx_products_brand_menu ON products(brand_id, menu_type);
+
+CREATE TABLE IF NOT EXISTS templates (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand_id    INTEGER REFERENCES brands(id) ON DELETE CASCADE,
+    variant_id  INTEGER REFERENCES variants(id) ON DELETE CASCADE,
+    menu_type   TEXT,
+    name        TEXT NOT NULL,
+    file_path   TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS price_bindings (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_id  INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+    product_id   INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    price_label  TEXT NOT NULL DEFAULT 'default',
+    layer_hint   TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE (template_id, product_id, price_label)
+);
+
+-- Fase 2: slots de blueprint (aditivo; no altera tablas de Fase 1).
+CREATE TABLE IF NOT EXISTS blueprint_slots (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    template_id          INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+    slot_key             TEXT NOT NULL,
+    page_name            TEXT NOT NULL DEFAULT '',
+    layer_index          INTEGER NOT NULL,
+    layer_path           TEXT NOT NULL,
+    layer_name           TEXT NOT NULL DEFAULT '',
+    layer_visible        INTEGER NOT NULL DEFAULT 1,
+    is_inline            INTEGER NOT NULL DEFAULT 0,
+    line_index           INTEGER NOT NULL DEFAULT 0,
+    token_start          INTEGER NOT NULL,
+    token_end            INTEGER NOT NULL,
+    amount_start         INTEGER NOT NULL,
+    amount_end           INTEGER NOT NULL,
+    prefix               TEXT NOT NULL DEFAULT '',
+    original_token       TEXT NOT NULL,
+    original_amount      TEXT NOT NULL,
+    suffix               TEXT NOT NULL DEFAULT '',
+    expected_line_context TEXT NOT NULL DEFAULT '',
+    layer_text_sha256    TEXT NOT NULL DEFAULT '',
+    matched_dish_text    TEXT NOT NULL DEFAULT '',
+    dish_layer_path      TEXT NOT NULL DEFAULT '',
+    product_id           INTEGER REFERENCES products(id) ON DELETE SET NULL,
+    price_label          TEXT NOT NULL DEFAULT 'default',
+    confidence           REAL NOT NULL DEFAULT 0.0,
+    status               TEXT NOT NULL DEFAULT 'unmatched',
+    candidates_json      TEXT NOT NULL DEFAULT '[]',
+    bbox_json            TEXT NOT NULL DEFAULT '{}',
+    updated_at           TEXT NOT NULL,
+    UNIQUE (template_id, slot_key)
+);
+CREATE INDEX IF NOT EXISTS idx_bp_slots_template ON blueprint_slots(template_id);
+CREATE INDEX IF NOT EXISTS idx_bp_slots_status ON blueprint_slots(status);
+CREATE INDEX IF NOT EXISTS idx_bp_slots_product ON blueprint_slots(product_id);
+"""
+
+
+def init_db(conn) -> None:
+    """Crea el esquema (idempotente) y activa WAL + claves foráneas."""
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA_SQL)
+    conn.commit()

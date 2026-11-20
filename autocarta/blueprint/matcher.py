@@ -1,0 +1,887 @@
+"""Emparejamiento geometrico linea por linea + vinculacion al catalogo SQLite.
+
+100% determinista (0% IA):
+  * Etapa A: modo inline (precio en el mismo renglon que el platillo) y modo
+    columna paralela (baseline Y por renglón, titulos en negrita vs
+    descripciones, alineacion monotona/bipartita que nunca cruza lineas).
+  * Etapa B: similitud de nombres normalizados (acentos/gramajes/puntuacion,
+    typos por token fuzzy + SequenceMatcher), encabezado de seccion
+    singularizado (``ENSALADAS`` + ``Del chef`` -> ``ensalada del chef``),
+    porcion y precio actual (``current_price``/``final_price`` o ±15%).
+
+Modelo de baseline Y: ``y(linea_i) = ty + escala_y * suma(leading_k)`` donde
+``leading_k`` es el leading resuelto del run al inicio de la linea k
+(``auto_leading`` -> 1.2 * font_size; si no, el leading almacenado).  La
+alineacion final es monotona por orden vertical con tolerancia amplia, de
+modo que pequenas desviaciones del modelo nunca crucen ni salten platillos.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import sqlite3
+import unicodedata
+from difflib import SequenceMatcher
+
+from .tokens import extract_price_tokens, is_pure_price_column, split_lines
+
+LEGACY_SEGMENTS = {"viejo", "antiguos", "antiguo", "backup", "old", "copia vieja"}
+_NEW_MARKERS = {"nuevo", "nuevos", "nuevos1", "nuevo1", "nueva", "nuevas", "correcto"}
+_GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer)\s*\d*$", re.IGNORECASE)
+_PAGE_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
+
+_CONNECTORS = {"de", "del", "la", "las", "los", "el", "a", "al", "en", "con",
+               "y", "o", "u", "e", "para", "por", "su", "tu", "un", "una"}
+_MODIFIERS = {"regular", "light", "normal", "natural", "naturales", "poblano",
+              "poblana", "poblanos", "poblanas"}
+_NUM_WORDS = {"uno": "1", "una": "1", "dos": "2", "tres": "3", "cuatro": "4",
+              "cinco": "5", "seis": "6", "siete": "7", "ocho": "8", "nueve": "9",
+              "diez": "10", "once": "11", "doce": "12"}
+_GRAMAJE_RE = re.compile(r"\([^)]*\)")
+_PUNCT_RE = re.compile(r"[^a-z0-9 ]+")
+
+
+# --------------------------------------------------------------------------- #
+# Normalizacion y similitud de nombres                                         #
+# --------------------------------------------------------------------------- #
+def strip_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", s)
+                   if not unicodedata.combining(c))
+
+
+def normalize_name(s: str) -> str:
+    s = strip_accents(s or "").lower()
+    s = _GRAMAJE_RE.sub(" ", s)
+    s = _PUNCT_RE.sub(" ", s)
+    toks = [_NUM_WORDS.get(t, t) for t in s.split()]
+    if toks and toks[0] in ("el", "la", "los", "las"):
+        toks = toks[1:]
+    return " ".join(toks)
+
+
+def core_tokens(norm: str) -> list:
+    return [t for t in norm.split() if t and t not in _CONNECTORS]
+
+
+def singularize(word: str) -> str:
+    if len(word) > 3 and word.endswith("es") and word[-3] in "aeiou":
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s"):
+        return word[:-1]
+    return word
+
+
+def _token_fuzzy(ta: list, tb: list) -> float:
+    if not ta and not tb:
+        return 1.0
+    if not ta or not tb:
+        return 0.0
+    pairs = []
+    for i, a in enumerate(ta):
+        for j, b in enumerate(tb):
+            r = SequenceMatcher(None, a, b).ratio()
+            if r >= 0.80:
+                pairs.append((-r, i, j))
+    pairs.sort()
+    used_a, used_b, acc = set(), set(), 0.0
+    for negr, i, j in pairs:
+        if i in used_a or j in used_b:
+            continue
+        used_a.add(i)
+        used_b.add(j)
+        acc += -negr
+    return acc / max(len(ta), len(tb))
+
+
+def _subsequence(core_a: list, core_b: list) -> bool:
+    """core_a aparece en core_b en el mismo orden (no necesariamente continuo)."""
+    if not core_a or len(core_a) > len(core_b):
+        return False
+    it = iter(core_b)
+    return all(any(x == y for y in it) for x in core_a)
+
+
+def name_similarity(card_norm: str, cat_norm: str) -> float:
+    if not card_norm or not cat_norm:
+        return 0.0
+    if card_norm == cat_norm:
+        return 1.0
+    seq = SequenceMatcher(None, card_norm, cat_norm).ratio()
+    nospace = SequenceMatcher(None, card_norm.replace(" ", ""),
+                              cat_norm.replace(" ", "")).ratio()
+    ca, cb = core_tokens(card_norm), core_tokens(cat_norm)
+    tok = _token_fuzzy(card_norm.split(), cat_norm.split())
+    core = _token_fuzzy(ca, cb)
+    best = max(seq, nospace, tok, core)
+    if ca and cb:
+        if set(cb) <= set(ca) and _subsequence(cb, ca):
+            extra = [t for t in ca if t not in cb]
+            if all(t in _MODIFIERS for t in extra):
+                best = max(best, 0.90)
+        elif set(ca) <= set(cb) and _subsequence(ca, cb):
+            best = max(best, 0.80 + 0.05 * (len(ca) / len(cb)))
+    return best
+
+
+# --------------------------------------------------------------------------- #
+# Catalogo                                                                     #
+# --------------------------------------------------------------------------- #
+def load_catalog(db_path: str, brand_code: str, variant_code: str) -> dict:
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    brand = conn.execute("SELECT id FROM brands WHERE code=?", (brand_code,)).fetchone()
+    variant = conn.execute("SELECT id FROM variants WHERE brand_id=? AND code=?",
+                           (brand["id"], variant_code)).fetchone()
+    products = []
+    for p in conn.execute("SELECT * FROM products WHERE brand_id=? ORDER BY id",
+                          (brand["id"],)):
+        prices = {}
+        for r in conn.execute("SELECT * FROM product_prices WHERE product_id=? AND variant_id=?",
+                              (p["id"], variant["id"])):
+            prices[r["price_label"]] = (r["current_price"], r["final_price"])
+        products.append({"id": p["id"], "menu_type": p["menu_type"],
+                         "section": p["section"], "canonical_name": p["canonical_name"],
+                         "display_name": p["display_name"], "portion": p["portion"],
+                         "prices": prices,
+                         "norm": normalize_name(p["canonical_name"]),
+                         "core": core_tokens(normalize_name(p["canonical_name"]))})
+    conn.close()
+    return {"brand_id": brand["id"], "variant_id": variant["id"],
+            "brand_code": brand_code, "variant_code": variant_code,
+            "products": products}
+
+
+def _norm_portion(s: str) -> str:
+    s = strip_accents(s or "").lower()
+    s = re.sub(r"[^a-z0-9.]", "", s)
+    return s.replace("gr", "g").replace("pzas", "pz").replace("piezas", "pz").replace("ml", "ml")
+
+
+def _card_portion(raw_title: str) -> str:
+    m = re.findall(r"\(([^()]*)\)", raw_title)
+    return _norm_portion(m[-1]) if m else ""
+
+
+def _price_signal(amount: str, product: dict) -> tuple:
+    """(boost, etiqueta, mismatch) contra current/final de la variante."""
+    try:
+        val = float(amount.replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0, "sin precio", False
+    best, label, refs = 0.0, "precio no coincide", []
+    for pl, (cur, final) in product["prices"].items():
+        for ref in (cur, final):
+            if ref is None:
+                continue
+            ref = float(ref)
+            refs.append(ref)
+            if ref == val:
+                if best < 0.10:
+                    best, label = 0.10, f"precio exacto ({pl})"
+            elif ref > 0 and abs(val - ref) / ref <= 0.15:
+                if best < 0.03:
+                    best, label = 0.03, f"precio ±15% ({pl})"
+    mismatch = bool(refs) and all(
+        ref <= 0 or abs(val - ref) / ref > 0.25 for ref in refs)
+    if mismatch:
+        label = "precio fuera de ±25%"
+    return best, label, mismatch
+
+
+def match_dish(dish_raw: str, headings: list, prev_title: str | None,
+               amount: str, menu_type: str, catalog: dict,
+               container: str | None = None, description: str = "",
+               price_label: str = "default") -> dict:
+    """Etapa B: devuelve product_id/confidence/status/candidatos (top-3)."""
+    base = normalize_name(dish_raw)
+    variants = [(base, None)]
+    for h in headings:
+        hn = normalize_name(re.sub(r"\d+", " ", h))
+        if not hn or hn in ("nuevo", "nuevos", "nuevos1", "correcto"):
+            continue
+        first = hn.split()[0]
+        rest = hn[len(first):].strip()
+        variants.append((hn + " " + base, first))
+        variants.append(((singularize(first) + " " + rest).strip() + " " + base,
+                         singularize(first)))
+    for ctx in (prev_title, container):
+        if ctx:
+            cn = normalize_name(ctx)
+            if cn and cn != base:
+                variants.append((cn + " " + base, cn.split()[0]))
+    variants = [(v, hw) for v, hw in dict.fromkeys(variants) if v]
+    portion = _card_portion(dish_raw)
+    desc_norm = normalize_name(description)
+    scored = []
+    for prod in catalog["products"]:
+        sim, best_plain = 0.0, 0.0
+        for v, hw in variants:
+            if hw and len(prod["core"]) > 1 and \
+                    SequenceMatcher(None, hw, prod["core"][0]).ratio() >= 0.80:
+                rv = core_tokens(v)[1:]
+                rp = prod["core"][1:]
+                s = name_similarity(" ".join(rv), " ".join(rp)) if rv and rp else \
+                    (1.0 if not rv and not rp else 0.0)
+            else:
+                s = name_similarity(v, prod["norm"])
+                if hw is None:
+                    best_plain = max(best_plain, s)
+            sim = max(sim, s)
+        if sim <= 0:
+            continue
+        if best_plain > 0 and set(prod["core"]) < set(core_tokens(base)):
+            ca = core_tokens(base)
+            if _subsequence(prod["core"], ca) and \
+                    not all(t in _MODIFIERS for t in ca if t not in prod["core"]):
+                sim = min(sim, best_plain * len(prod["core"]) / len(ca))
+        pboost, plabel, mismatch = _price_signal(amount, prod)
+        section_bonus = 0.0
+        if prod["section"]:
+            sec = normalize_name(prod["section"])
+            joined = " ".join(normalize_name(re.sub(r"\d+", " ", h))
+                              for h in headings if h)
+            if sec and sec in joined:
+                section_bonus = 0.05
+        portion_bonus = 0.0
+        if portion and prod["portion"]:
+            pp = _norm_portion(prod["portion"])
+            if pp == portion:
+                portion_bonus = 0.05
+            elif pp and (pp.startswith(portion) or portion.startswith(pp)):
+                portion_bonus = 0.02
+        desc_bonus = 0.05 if desc_norm and any(
+            t in desc_norm.split() for t in prod["core"] if len(t) >= 4) else 0.0
+        cross = 0.10 if prod["menu_type"] != menu_type else 0.0
+        no_price = 0.08 if not prod["prices"] else 0.0
+        raw = sim + section_bonus + pboost + portion_bonus + desc_bonus \
+            - cross - no_price - (0.10 if mismatch else 0.0)
+        conf = max(0.0, min(1.0, raw))
+        scored.append({"product_id": prod["id"], "canonical_name": prod["canonical_name"],
+                       "menu_type": prod["menu_type"], "section": prod["section"],
+                       "confidence": round(conf, 4), "name_sim": round(sim, 4),
+                       "price_signal": plabel, "_raw": raw,
+                       "_cross": prod["menu_type"] != menu_type,
+                       "price_label": price_label})
+    scored.sort(key=lambda c: (-c["_raw"], c["menu_type"] != menu_type, c["product_id"]))
+    top = scored[:3]
+    if not top or top[0]["confidence"] < 0.50:
+        status, pid = "unmatched", None
+    elif top[0]["confidence"] >= 0.80 and (
+            len(top) < 2 or top[0]["_raw"] - top[1]["_raw"] >= 0.04
+            or (not top[0]["_cross"] and top[1]["_cross"])):
+        status, pid = "auto_matched", top[0]["product_id"]
+    else:
+        status, pid = "needs_confirmation", None
+    for c in top:
+        c.pop("_raw", None)
+        c.pop("_cross", None)
+    return {"product_id": pid,
+            "price_label": top[0]["price_label"] if pid else price_label,
+            "confidence": top[0]["confidence"] if top else 0.0,
+            "status": status, "candidates": top,
+            "matched_name": top[0]["canonical_name"] if pid else None}
+
+
+# --------------------------------------------------------------------------- #
+# Geometria de capas                                                           #
+# --------------------------------------------------------------------------- #
+def page_of(path: str) -> str:
+    first = (path or "").split(" / ")[0].strip()
+    m = _PAGE_RE.match(first)
+    return f"Pag {int(m.group(1))}" if m else ""
+
+
+def is_legacy(path: str) -> bool:
+    return any(seg.strip().lower() in LEGACY_SEGMENTS
+               for seg in (path or "").split(" / "))
+
+
+def parent_group(path: str) -> str:
+    parts = [p.strip() for p in (path or "").split(" / ")]
+    return " / ".join(parts[:-1])
+
+
+def line_records(layer: dict) -> list:
+    """Renglones con offsets, estilo dominante y baseline Y estimada."""
+    t = layer.get("text") or {}
+    text = t.get("text") or ""
+    runs = ((t.get("engine") or {}).get("style_runs")) or []
+    tr = t.get("transform") or [1, 0, 0, 1, 0, 0]
+    sy = tr[3] or 1.0
+    ty = tr[5]
+    char_run = [None] * len(text)
+    for r in runs:
+        for p in range(r.get("start", 0), min(r.get("end", 0), len(text))):
+            char_run[p] = r
+    recs = []
+    y = 0.0
+    for k, (s, e) in enumerate(split_lines(text)):
+        seg = text[s:e]
+        p = s
+        while p < e and seg[p - s] in " \t":
+            p += 1
+        r = char_run[min(p, e - 1)] if e > s else (char_run[s] if s < len(text) else None)
+        r = r or (runs[-1] if runs else {})
+        size = r.get("font_size") or 50.0
+        lead = r.get("leading")
+        adv = (1.2 * size if r.get("auto_leading") else (lead or 1.2 * size))
+        font = r.get("font_name") or ""
+        recs.append({"i": k, "s": s, "e": e, "text": seg, "y": ty + y * sy,
+                     "font": font, "size": size,
+                     "bold": ("bold" in font.lower()) or bool(r.get("faux_bold")),
+                     "advance": adv * sy})
+        y += adv
+    return recs
+
+
+def _is_heading_layer(layer: dict, recs: list) -> bool:
+    nonempty = [r for r in recs if r["text"].strip()]
+    if not nonempty or len(nonempty) > 2:
+        return False
+    return all(r["bold"] and r["size"] >= 80 for r in nonempty)
+
+
+def _titles_of(recs: list) -> list:
+    """Lineas titulo (negrita con texto), fusionando continuaciones.
+
+    Un ``\\t`` dentro de la linea separa el titulo de texto decorativo.
+    Cada titulo arrastra su descripcion (lineas siguientes no-titulo).
+    """
+    titles = []
+    for r in recs:
+        txt = r["text"].split("\t")[0].strip()
+        if not txt or not r["bold"]:
+            if titles and txt and not r["bold"] and len(titles[-1]["desc"]) < 2:
+                titles[-1]["desc"].append(txt)
+            continue
+        if normalize_name(txt) in ("precio", "precios"):
+            continue
+        if not re.search(r"[a-zA-Z]", txt):
+            continue
+        if titles and (txt[0] in "(" or txt[0].islower()):
+            titles[-1]["text"] += " " + txt
+            titles[-1]["e"] = r["e"]
+            continue
+        titles.append({"i": r["i"], "s": r["s"], "e": r["e"], "text": txt,
+                       "y": r["y"], "size": r["size"], "desc": []})
+    if not titles:
+        titles = _bullet_titles(recs)
+    return titles
+
+
+def _bullet_titles(recs: list) -> list:
+    """Listas de opciones sin negrita (MVP): cada linea ``-Item`` es un titulo.
+
+    Solo aplica cuando NINGUNA linea es negrita y TODAS las lineas no vacias
+    empiezan con ``-`` (p. ej. ``-Pollo (60 g)`` / ``- Frijol`` en Pag 04 de
+    Desayunos MVP). Las cartas MVC usan titulos en negrita, nunca esta forma.
+    """
+    ne = [r for r in recs if r["text"].strip()]
+    if not ne or any(r["bold"] for r in ne):
+        return []
+    if not all(r["text"].strip().startswith("-") for r in ne):
+        return []
+    titles = []
+    for r in ne:
+        txt = r["text"].strip().lstrip("-").strip()
+        if txt and re.search(r"[a-zA-Z]", txt):
+            titles.append({"i": r["i"], "s": r["s"], "e": r["e"], "text": txt,
+                           "y": r["y"], "size": r["size"], "desc": [],
+                           "bullet": True})
+    return titles
+
+
+def _mixed_layer_titles(recs: list, tokens: list) -> list:
+    """Titulos dentro de una capa mixta con precios (patron MVP Comidas).
+
+    El titulo es la linea de texto (sin precio) con el tamano de fuente
+    dominante de la capa (p. ej. Carlingford 75 vs descripcion Montserrat 41);
+    no se exige negrita. Fusiona lineas consecutivas del mismo fuente/tamano
+    (``ARROZ CON`` + ``MOLE POBLANO``). Las lineas con token de precio y los
+    gramajes sueltos ``(180 g)`` nunca son titulos.
+    """
+    if not tokens:
+        return []
+    price_lines = {t["line_index"] for t in tokens}
+    cands = []
+    for r in recs:
+        txt = r["text"].strip()
+        if not txt or r["i"] in price_lines:
+            continue
+        if not re.search(r"[a-zA-Z]", txt):
+            continue
+        if re.match(r"^\([^)]*\)$", txt):
+            continue
+        cands.append(r)
+    if not cands:
+        return []
+    max_size = max(r["size"] for r in cands)
+    titles = []
+    for r in cands:
+        if r["size"] < 0.8 * max_size:
+            continue
+        txt = r["text"].split("\t")[0].strip()
+        if titles and r["i"] == titles[-1]["last_i"] + 1 and \
+                r["font"] == titles[-1]["font"] and \
+                abs(r["size"] - titles[-1]["size"]) < 1.0:
+            titles[-1]["text"] += " " + txt
+            titles[-1]["last_i"] = r["i"]
+            titles[-1]["e"] = r["e"]
+        else:
+            titles.append({"i": r["i"], "last_i": r["i"], "s": r["s"], "e": r["e"],
+                           "text": txt, "y": r["y"], "size": r["size"],
+                           "font": r["font"]})
+    return titles
+
+
+def _title_before(mtitles: list, line_index: int):
+    """Titulo no vacio inmediatamente anterior al renglon del precio."""
+    best = None
+    for t in mtitles:
+        if t["last_i"] < line_index:
+            best = t
+        else:
+            break
+    return best
+
+
+def _after_price(recs: list, mtitles: list, li: int) -> tuple:
+    """``(gramaje, descripcion)`` tras el precio, hasta el siguiente titulo o
+    linea en blanco. Solo el gramaje entre parentesis puro (``(180 g)``) cuenta
+    como porcion; ``3 Pz (210 g)`` y descripciones van al contexto.
+    """
+    stop = min((t["i"] for t in mtitles if t["i"] > li), default=len(recs))
+    portion, desc = None, []
+    for r in recs[li + 1:stop]:
+        txt = r["text"].strip()
+        if not txt:
+            if portion is not None or desc:
+                break
+            continue
+        if portion is None and re.match(r"^\([^)]*\)$", txt):
+            portion = txt
+            continue
+        desc.append(txt)
+    return portion, " ".join(desc)
+
+
+def _strip_line_tokens(line: str, rec: dict, line_toks: list) -> str:
+    dish = line
+    for tt in sorted(line_toks, key=lambda x: -x["start"]):
+        dish = dish[:tt["start"] - rec["s"]] + dish[tt["end"] - rec["s"]:]
+    return dish
+
+
+def _median_advance(recs: list) -> float:
+    advs = sorted(r["advance"] for r in recs if r["advance"] > 1)
+    return advs[len(advs) // 2] if advs else 75.0
+
+
+def _align(prices: list, titles: list, cap: float) -> list:
+    """Alineacion monotona (DP) precio->titulo; devuelve pares (pi, ti|None)."""
+    np_, nt = len(prices), len(titles)
+    if np_ == nt and np_ > 0:
+        return list(zip(range(np_), range(nt)))
+    INF = float("inf")
+    dp = [[INF] * (nt + 1) for _ in range(np_ + 1)]
+    bk = [[None] * (nt + 1) for _ in range(np_ + 1)]
+    dp[0][0] = 0.0
+    for i in range(np_ + 1):
+        for j in range(nt + 1):
+            cur = dp[i][j]
+            if cur == INF:
+                continue
+            if i < np_ and j < nt:
+                dy = abs(prices[i]["y"] - titles[j]["y"])
+                if dy <= cap:
+                    c = cur + dy + 0.001 * abs(i - j)
+                    if c < dp[i + 1][j + 1]:
+                        dp[i + 1][j + 1] = c
+                        bk[i + 1][j + 1] = ("m", i, j)
+            if i < np_ and cur + cap < dp[i + 1][j]:
+                dp[i + 1][j] = cur + cap
+                bk[i + 1][j] = ("p", i, j)
+            if j < nt and cur + cap < dp[i][j + 1]:
+                dp[i][j + 1] = cur + cap
+                bk[i][j + 1] = ("t", i, j)
+    i, j = np_, nt
+    pairs = []
+    while (i, j) != (0, 0):
+        step = bk[i][j]
+        if step is None:
+            break
+        kind, pi, tj = step
+        if kind == "m":
+            pairs.append((pi, tj))
+        elif kind == "p":
+            pairs.append((pi, None))
+        i, j = pi, tj
+    pairs.reverse()
+    return pairs
+
+
+# --------------------------------------------------------------------------- #
+# Construccion del blueprint por archivo                                       #
+# --------------------------------------------------------------------------- #
+def _overlap_y(a: dict, b: dict) -> float:
+    return max(0, min(a["bottom"], b["bottom"]) - max(a["top"], b["top"]))
+
+
+def build_file_blueprint(file_entry: dict, catalog: dict, menu_type: str,
+                         ignore_legacy: bool = True) -> dict:
+    layers = file_entry.get("layers") or []
+    warnings, legacy_skipped = [], []
+    pages = {}
+    for l in layers:
+        if not l.get("text"):
+            continue
+        path = l.get("path") or l.get("name") or ""
+        if ignore_legacy and is_legacy(path):
+            legacy_skipped.append(path)
+            continue
+        pages.setdefault(page_of(path), []).append(l)
+
+    slots, dup_pairs = [], []
+    for page in sorted(pages, key=lambda p: (len(p), p)):
+        slots.extend(_build_page(page, pages[page], catalog, menu_type,
+                                 warnings, dup_pairs))
+
+    _mark_hidden_versions(slots, dup_pairs, warnings)
+    occ = {}
+    for s in slots:
+        key = s["layer_path"]
+        h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+        n = occ.get(key, 0)
+        occ[key] = n + 1
+        s["slot_key"] = f"{s['page_name']}::{h}::{n}"
+    return {"slots": slots, "warnings": warnings,
+            "legacy_skipped": legacy_skipped,
+            "stats": _stats(slots)}
+
+
+def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
+                warnings: list, dup_pairs: list) -> list:
+    info = {}
+    for l in layers:
+        recs = line_records(l)
+        text = (l.get("text") or {}).get("text") or ""
+        toks = extract_price_tokens(text)
+        headings = []
+        if _is_heading_layer(l, recs):
+            headings = [r["text"].strip() for r in recs if r["text"].strip()]
+        info[l["index"]] = {"layer": l, "recs": recs, "tokens": toks,
+                            "titles": [] if toks or _is_heading_layer(l, recs)
+                            else _titles_of(recs),
+                            "headings": headings,
+                            "pure": is_pure_price_column(text) if toks else False}
+    heading_layers = [v for v in info.values() if v["headings"]]
+    name_layers = [v for v in info.values() if v["titles"]]
+    price_layers = [v for v in info.values() if v["tokens"]]
+
+    # Versiones solapadas (p. ej. Pag 13 'Nuevo' vs 'correcto'): aviso explicito.
+    for i in range(len(name_layers)):
+        for j in range(i + 1, len(name_layers)):
+            a, b = name_layers[i], name_layers[j]
+            pa, pb = parent_group(a["layer"]["path"]), parent_group(b["layer"]["path"])
+            if pa == pb:
+                continue
+            ta = " ".join(t["text"] for t in a["titles"])
+            tb = " ".join(t["text"] for t in b["titles"])
+            sim = SequenceMatcher(None, normalize_name(ta), normalize_name(tb)).ratio()
+            if sim >= 0.60 and _overlap_y(a["layer"]["bbox"], b["layer"]["bbox"]) > 0:
+                warnings.append(
+                    f"{page}: subgrupos solapados '{pa.split(' / ')[-1]}' vs "
+                    f"'{pb.split(' / ')[-1]}' (similitud {sim:.0%}); ambos se "
+                    f"procesan: revisar posibles precios duplicados entre versiones.")
+                dup_pairs.append((a["layer"]["index"], b["layer"]["index"]))
+
+    slots = []
+    groups = {}
+    for pv in price_layers:
+        l = pv["layer"]
+        inline = [t for t in pv["tokens"]
+                  if pv["recs"][t["line_index"]]["text"].replace(t["token"], "").strip(" \t")]
+        if inline and not pv["pure"]:
+            mtitles = None
+            for t in inline:
+                rec = pv["recs"][t["line_index"]]
+                line = rec["text"]
+                line_toks = sorted((tt for tt in pv["tokens"]
+                                    if tt["line_index"] == t["line_index"]),
+                                   key=lambda x: x["start"])
+                label = "default"
+                if len(line_toks) >= 2:
+                    # MVP: varios precios con etiqueta en el mismo renglon
+                    # (``IND $286 / HAZLO PAQUETE +$79``). Cada token toma la
+                    # etiqueta que lo precede; sin etiqueta, el titulo de la
+                    # linea anterior de la misma capa.
+                    k = line_toks.index(t)
+                    prev_end = line_toks[k - 1]["end"] if k else rec["s"]
+                    before = line[prev_end - rec["s"]:t["start"] - rec["s"]].strip(" \t/")
+                    if before:
+                        dish = before
+                        if t["prefix"].lstrip().startswith("+") or \
+                                re.search(r"\bpaq", before, re.IGNORECASE):
+                            label = "paquete"
+                    else:
+                        if mtitles is None:
+                            mtitles = _mixed_layer_titles(pv["recs"], pv["tokens"])
+                        title = _title_before(mtitles, t["line_index"])
+                        if title is not None:
+                            portion, _ = _after_price(pv["recs"], mtitles, t["line_index"])
+                            dish = title["text"] + (" " + portion if portion else "")
+                        else:
+                            dish = _strip_line_tokens(line, rec, line_toks)
+                else:
+                    dish = _strip_line_tokens(line, rec, line_toks)
+                slots.append(_make_slot(pv, t, dish.strip(" \t"), l["path"], True,
+                                        _headings_for(page, l, heading_layers, pv),
+                                        None, catalog, menu_type, price_label=label))
+            continue
+        nv = _pair_name_layer(pv, name_layers)
+        if nv is not None and not pv["pure"] and \
+                all(t.get("bullet") for t in nv["titles"]) and \
+                _mixed_layer_titles(pv["recs"], pv["tokens"]):
+            # La capa mixta trae sus propios titulos: no tomar una lista de
+            # opciones con vinetas ajena (p. ej. salsas vs enchiladas).
+            nv = None
+        if nv is None:
+            mtitles = [] if pv["pure"] else _mixed_layer_titles(pv["recs"], pv["tokens"])
+            if mtitles:
+                # MVP: titulo en la linea anterior dentro de la MISMA capa.
+                prev = None
+                for t in pv["tokens"]:
+                    rec = pv["recs"][t["line_index"]]
+                    price_only = not rec["text"].replace(t["token"], "").strip(" \t")
+                    title = _title_before(mtitles, t["line_index"]) if price_only else None
+                    if title is None:
+                        slots.append(_make_slot(pv, t, "", "", False, [], None,
+                                                catalog, menu_type, no_dish=True))
+                        continue
+                    portion, desc = _after_price(pv["recs"], mtitles, t["line_index"])
+                    dish = title["text"] + (" " + portion if portion else "")
+                    slots.append(_make_slot(pv, t, dish, l["path"], False,
+                                            _headings_for(page, l, heading_layers, pv),
+                                            prev, catalog, menu_type,
+                                            title_y=title["y"], description=desc))
+                    prev = title["text"]
+                continue
+            for t in pv["tokens"]:
+                slots.append(_make_slot(pv, t, "", "", False, [], None,
+                                        catalog, menu_type, no_dish=True))
+            continue
+        groups.setdefault(nv["layer"]["index"], []).append(pv)
+
+    for ni, pvs in groups.items():
+        nv = info[ni]
+        titles = nv["titles"]
+        vis_pvs = [pv for pv in pvs if pv["layer"].get("visible")]
+        hid_pvs = [pv for pv in pvs if not pv["layer"].get("visible")]
+        if vis_pvs and hid_pvs:
+            for pv in hid_pvs:
+                for t in pv["tokens"]:
+                    y = pv["recs"][t["line_index"]]["y"]
+                    title = min(titles, key=lambda tt: abs(tt["y"] - y)) if titles else None
+                    s = _make_slot(pv, t, title["text"] if title else "",
+                                   nv["layer"]["path"] if title else "", False,
+                                   [], None, catalog, menu_type,
+                                   no_dish=title is None,
+                                   title_y=title["y"] if title else None)
+                    s["status"] = "ignored"
+                    s["product_id"] = None
+                    s["unmatched_reason"] = "version oculta duplicada de una capa visible"
+                    slots.append(s)
+            pvs = vis_pvs
+        cap = max(120.0, 2.2 * _median_advance(nv["recs"]))
+        entries = []
+        for pv in pvs:
+            standalone = len(pv["tokens"]) == 1 and not pv["pure"]
+            for t in pv["tokens"]:
+                entries.append({"pv": pv, "t": t, "y": pv["recs"][t["line_index"]]["y"],
+                                "standalone": standalone})
+        entries.sort(key=lambda e: (e["y"], e["pv"]["layer"]["index"], e["t"]["start"]))
+        if len(pvs) > 1 and all(e["standalone"] for e in entries):
+            cap = max(cap, 200.0)
+        pairs = _align(entries, titles, cap)
+        ctx = {}
+        prev = container = None
+        for ti, title in enumerate(titles):
+            ctx[ti] = (prev, container)
+            prev = title["text"]
+            if normalize_name(title["text"]).endswith(" de"):
+                container = title["text"]
+        for ei, ti in pairs:
+            e = entries[ei]
+            pv, t = e["pv"], e["t"]
+            if ti is None:
+                slots.append(_make_slot(pv, t, "", "", False, [], None,
+                                        catalog, menu_type, no_dish=True))
+                continue
+            title = titles[ti]
+            prev, container = ctx[ti]
+            heads = _headings_for(page, nv["layer"], heading_layers, pv,
+                                  extra=_subgroup_headings(nv["layer"]))
+            slots.append(_make_slot(pv, t, title["text"], nv["layer"]["path"], False,
+                                    heads, prev, catalog, menu_type,
+                                    title_y=title["y"], container=container,
+                                    description=" ".join(title.get("desc") or [])))
+    return slots
+
+
+def _subgroup_headings(layer: dict) -> list:
+    parts = [p.strip() for p in (layer.get("path") or "").split(" / ")]
+    out = []
+    for seg in parts[1:-1]:
+        if _GENERIC_GROUP_RE.match(seg) or seg.lower() in _NEW_MARKERS:
+            continue
+        out.append(seg)
+    return out
+
+
+def _headings_for(page: str, layer: dict, heading_layers: list, pv: dict,
+                  extra: list | None = None) -> list:
+    """Encabezados de seccion por encima del bloque + subgrupos vigentes."""
+    bb = layer["bbox"]
+    above = []
+    for hv in heading_layers:
+        hb = hv["layer"]["bbox"]
+        if hb["bottom"] <= bb["top"] + 10 and _overlap_x(hb, bb) > 0:
+            above.append((hb["bottom"], hv))
+    above.sort(key=lambda x: -x[0])
+    heads = []
+    for _, hv in above[:2]:
+        heads.extend(hv["headings"])
+    heads.extend(extra or [])
+    heads.extend(_subgroup_headings(pv["layer"]))
+    return list(dict.fromkeys(heads))
+
+
+def _overlap_x(a: dict, b: dict) -> float:
+    return max(0, min(a["right"], b["right"]) - max(a["left"], b["left"]))
+
+
+def _pair_name_layer(pv: dict, name_layers: list):
+    pl = pv["layer"]
+    pb = pl["bbox"]
+    standalone = len(pv["tokens"]) == 1 and not pv["pure"]
+    best, best_score = None, None
+    for nv in name_layers:
+        nl = nv["layer"]
+        nb = nl["bbox"]
+        if nb["right"] > pb["left"] + 150 and not standalone:
+            continue
+        ov = _overlap_y(pb, nb)
+        sx_p = (pl["text"]["transform"] or [1])[0]
+        sx_n = (nl["text"]["transform"] or [1])[0]
+        bullet = bool(nv["titles"]) and all(t.get("bullet") for t in nv["titles"])
+        if abs(sx_p - sx_n) > (1.5 if bullet else 0.35):
+            continue
+        if standalone:
+            cy_p = (pb["top"] + pb["bottom"]) / 2
+            cx_p = (pb["left"] + pb["right"]) / 2
+            dy = max(nb["top"] - cy_p, 0, cy_p - nb["bottom"])
+            dx = max(nb["left"] - cx_p, 0, cx_p - nb["right"])
+            dist = (dx * dx + dy * dy) ** 0.5
+            if dist > 800:
+                continue
+            score = (0 if parent_group(nl["path"]) == parent_group(pl["path"]) else 1,
+                     0 if nl.get("visible") else 1, dist)
+        else:
+            if ov < 0.15 * max(1, pb["bottom"] - pb["top"]):
+                continue
+            score = (0 if parent_group(nl["path"]) == parent_group(pl["path"]) else 1,
+                     0 if nl.get("visible") else 1, -ov,
+                     abs(nb["right"] - pb["left"]))
+        if best_score is None or score < best_score:
+            best, best_score = nv, score
+    return best
+
+
+def _make_slot(pv: dict, t: dict, dish: str, dish_path: str, inline: bool,
+               headings: list, prev: str | None, catalog: dict, menu_type: str,
+               no_dish: bool = False, title_y: float | None = None,
+               container: str | None = None, description: str = "",
+               price_label: str = "default") -> dict:
+    l = pv["layer"]
+    text = l["text"]["text"]
+    rec = pv["recs"][t["line_index"]]
+    line_text = rec["text"]
+    if no_dish:
+        match = {"product_id": None, "price_label": "default", "confidence": 0.0,
+                 "status": "unmatched", "candidates": [], "matched_name": None}
+        reason = "sin platillo geometricamente asociado (posible precio sobrante/version antigua)"
+    else:
+        match = match_dish(dish, headings, prev, t["amount_str"], menu_type, catalog,
+                           container=container, description=description,
+                           price_label=price_label)
+        reason = None
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    bb = l["bbox"]
+    return {
+        "page_name": page_of(l["path"]),
+        "layer_index": l["index"],
+        "layer_path": l["path"],
+        "layer_name": l.get("name") or "",
+        "layer_visible": bool(l.get("visible")),
+        "is_inline": inline,
+        "line_index": t["line_index"],
+        "token_start": t["start"],
+        "token_end": t["end"],
+        "amount_start": t["amount_start"],
+        "amount_end": t["amount_end"],
+        "prefix": t["prefix"],
+        "original_token": t["token"],
+        "original_amount": t["amount_str"],
+        "suffix": t["suffix"],
+        "expected_line_context": line_text,
+        "layer_text_sha256": sha,
+        "matched_dish_text": dish,
+        "dish_layer_path": dish_path,
+        "product_id": match["product_id"],
+        "price_label": match["price_label"],
+        "confidence": match["confidence"],
+        "status": match["status"],
+        "candidates_json": match["candidates"],
+        "unmatched_reason": reason,
+        "bbox_json": {"layer_bbox": bb, "line_y": round(title_y if title_y is not None
+                                                       else rec["y"], 2),
+                      "line_top": bb["top"], "line_bottom": bb["bottom"]},
+    }
+
+
+def _mark_hidden_versions(slots: list, dup_pairs: list, warnings: list) -> None:
+    """Capas de precio ocultas que duplican una capa visible del mismo bloque."""
+    by_dish_layer = {}
+    for s in slots:
+        if s["dish_layer_path"]:
+            by_dish_layer.setdefault(s["dish_layer_path"], []).append(s)
+    marked = 0
+    for path, group in by_dish_layer.items():
+        vis = [s for s in group if s["layer_visible"]]
+        hid = [s for s in group if not s["layer_visible"]]
+        if vis and hid:
+            for s in hid:
+                s["status"] = "ignored"
+                s["unmatched_reason"] = "version oculta duplicada de una capa visible"
+                marked += 1
+    if marked:
+        warnings.append(f"{marked} slots de capas ocultas duplicadas marcados 'ignored'.")
+
+
+def _stats(slots: list) -> dict:
+    st = {"total": len(slots), "auto_matched": 0, "confirmed": 0,
+          "needs_confirmation": 0, "unmatched": 0, "ignored": 0}
+    for s in slots:
+        st[s["status"]] = st.get(s["status"], 0) + 1
+    active = st["total"] - st["ignored"]
+    auto = st["auto_matched"] + st["confirmed"]
+    st["active"] = active
+    st["pct_auto_total"] = round(100.0 * auto / active, 2) if active else 0.0
+    in_excel = [s for s in slots if s["status"] != "ignored" and
+                (s["product_id"] is not None or
+                 (s["candidates_json"] and s["candidates_json"][0]["confidence"] >= 0.60))]
+    st["in_excel"] = len(in_excel)
+    st["auto_in_excel"] = sum(1 for s in in_excel if s["status"] in ("auto_matched", "confirmed"))
+    st["pct_auto_excel"] = round(100.0 * st["auto_in_excel"] / len(in_excel), 2) if in_excel else 0.0
+    return st

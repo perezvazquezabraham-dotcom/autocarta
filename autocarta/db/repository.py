@@ -1,0 +1,390 @@
+"""Repositorio del catálogo sobre SQLite ( WAL + foreign_keys=ON ).
+
+Provee altas/bajas de marcas-variantes-cartas, upserts de productos y precios,
+auditoría por ``change_batches`` + ``price_history`` y rollback transaccional
+exacto (restaura la fila completa previa, incluidas altas y bajas).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from ..pricing import DEFAULT_RULE, round_price, to_decimal
+from ..pricing.bulk import adjust_fixed, adjust_percent
+from .schema import init_db
+
+_PRICE_FIELDS = ("current_price", "raw_excel_price", "final_price",
+                 "cost_amount", "cost_pct", "increment_pct")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _s(value):
+    """Decimal/None -> TEXT exacto para SQLite."""
+    if value is None:
+        return None
+    return str(to_decimal(value))
+
+
+def _d(text):
+    return None if text is None else Decimal(text)
+
+
+def _change_type(old, new) -> str:
+    if old is None or new is None:
+        return "unchanged"
+    if new > old:
+        return "increased"
+    if new < old:
+        return "decreased"
+    return "unchanged"
+
+
+class CatalogRepository:
+    def __init__(self, db_path: str):
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            parent = os.path.dirname(os.path.abspath(self.db_path))
+            os.makedirs(parent, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        init_db(self.conn)
+
+    def close(self):
+        self.conn.close()
+
+    @classmethod
+    def open_readonly(cls, db_path: str) -> "CatalogRepository":
+        """Conexión de solo lectura (para previews que no deben escribir)."""
+        self = cls.__new__(cls)
+        self.db_path = str(db_path)
+        self.conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        return self
+
+    # ------------------------------------------------------------------ #
+    # Lookups / altas idempotentes (sin commit: el llamador transacciona) #
+    # ------------------------------------------------------------------ #
+    def get_brand(self, code: str):
+        return self.conn.execute("SELECT * FROM brands WHERE code=?", (code,)).fetchone()
+
+    def ensure_brand(self, code: str, name: str | None = None,
+                     default_rounding_rule: str = DEFAULT_RULE) -> int:
+        row = self.get_brand(code)
+        if row:
+            return row["id"]
+        cur = self.conn.execute(
+            "INSERT INTO brands(code,name,default_rounding_rule,created_at) VALUES(?,?,?,?)",
+            (code, name or code, default_rounding_rule, _now()))
+        return cur.lastrowid
+
+    def get_variant(self, brand_id: int, code: str):
+        return self.conn.execute(
+            "SELECT * FROM variants WHERE brand_id=? AND code=?", (brand_id, code)).fetchone()
+
+    def ensure_variant(self, brand_id: int, code: str, name: str | None = None,
+                       folder_hint: str | None = None) -> int:
+        row = self.get_variant(brand_id, code)
+        if row:
+            return row["id"]
+        cur = self.conn.execute(
+            "INSERT INTO variants(brand_id,code,name,folder_hint) VALUES(?,?,?,?)",
+            (brand_id, code, name or code, folder_hint))
+        return cur.lastrowid
+
+    def ensure_menu(self, variant_id: int, code: str, name: str | None = None) -> int:
+        row = self.conn.execute(
+            "SELECT id FROM menus WHERE variant_id=? AND code=?", (variant_id, code)).fetchone()
+        if row:
+            return row["id"]
+        cur = self.conn.execute(
+            "INSERT INTO menus(variant_id,code,name,created_at) VALUES(?,?,?,?)",
+            (variant_id, code, name or code.capitalize(), _now()))
+        return cur.lastrowid
+
+    def get_product(self, brand_id: int, menu_type: str, section: str, canonical_name: str):
+        return self.conn.execute(
+            "SELECT * FROM products WHERE brand_id=? AND menu_type=? AND section=? AND canonical_name=?",
+            (brand_id, menu_type, section, canonical_name)).fetchone()
+
+    def get_or_create_product(self, brand_id: int, menu_type: str, section: str,
+                              canonical_name: str, display_name: str,
+                              portion: str | None = None, notes: str | None = None):
+        row = self.get_product(brand_id, menu_type, section, canonical_name)
+        if row:
+            return row, False
+        now = _now()
+        cur = self.conn.execute(
+            "INSERT INTO products(brand_id,menu_type,section,canonical_name,display_name,"
+            "portion,notes,is_active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,?,?)",
+            (brand_id, menu_type, section, canonical_name, display_name, portion, notes, now, now))
+        return self.conn.execute("SELECT * FROM products WHERE id=?", (cur.lastrowid,)).fetchone(), True
+
+    def get_price(self, product_id: int, variant_id: int, price_label: str = "default"):
+        return self.conn.execute(
+            "SELECT * FROM product_prices WHERE product_id=? AND variant_id=? AND price_label=?",
+            (product_id, variant_id, price_label)).fetchone()
+
+    def insert_price(self, product_id: int, variant_id: int, price_label: str = "default",
+                     active: int = 1, **fields) -> int:
+        vals = {k: _s(fields.get(k)) for k in _PRICE_FIELDS}
+        cur = self.conn.execute(
+            "INSERT INTO product_prices(product_id,variant_id,price_label,current_price,"
+            "raw_excel_price,final_price,cost_amount,cost_pct,increment_pct,active_in_variant,updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (product_id, variant_id, price_label, vals["current_price"], vals["raw_excel_price"],
+             vals["final_price"], vals["cost_amount"], vals["cost_pct"], vals["increment_pct"],
+             active, _now()))
+        return cur.lastrowid
+
+    def update_price(self, price_id: int, active: int | None = None, **fields):
+        sets, params = [], []
+        for k in _PRICE_FIELDS:
+            if k in fields:
+                sets.append(f"{k}=?")
+                params.append(_s(fields[k]))
+        if active is not None:
+            sets.append("active_in_variant=?")
+            params.append(int(active))
+        sets.append("updated_at=?")
+        params.append(_now())
+        params.append(price_id)
+        self.conn.execute(f"UPDATE product_prices SET {','.join(sets)} WHERE id=?", params)
+
+    # ------------------------------------------------------------------ #
+    # Auditoría                                                           #
+    # ------------------------------------------------------------------ #
+    def create_batch(self, source_type: str, description: str = "", metadata: dict | None = None) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO change_batches(source_type,description,metadata_json,created_at) VALUES(?,?,?,?)",
+            (source_type, description, json.dumps(metadata or {}, ensure_ascii=False), _now()))
+        return cur.lastrowid
+
+    def record_history(self, batch_id: int, price_id: int, before, after,
+                       change_type: str, product_created: bool = False):
+        self.conn.execute(
+            "INSERT INTO price_history(batch_id,product_price_id,old_price,new_price,"
+            "old_raw_price,new_raw_price,change_type,before_state,after_state,product_created,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (batch_id, price_id,
+             before["final_price"] if before else None,
+             after["final_price"] if after else None,
+             before["raw_excel_price"] if before else None,
+             after["raw_excel_price"] if after else None,
+             change_type,
+             json.dumps(dict(before), ensure_ascii=False) if before else None,
+             json.dumps(dict(after), ensure_ascii=False) if after else None,
+             int(product_created), _now()))
+
+    def get_batch(self, batch_id: int):
+        return self.conn.execute("SELECT * FROM change_batches WHERE id=?", (batch_id,)).fetchone()
+
+    def rollback_batch(self, batch_id: int) -> int:
+        """Revierte atómicamente un batch; devuelve el id del batch de rollback."""
+        batch = self.get_batch(batch_id)
+        if batch is None:
+            raise ValueError(f"batch inexistente: {batch_id}")
+        if batch["rolled_back_at"]:
+            raise ValueError(f"el batch {batch_id} ya fue revertido")
+        entries = self.conn.execute(
+            "SELECT * FROM price_history WHERE batch_id=? ORDER BY id DESC", (batch_id,)).fetchall()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            rb_id = self.create_batch("rollback", f"Rollback del batch {batch_id}",
+                                      {"rolled_back_batch_id": batch_id})
+            for h in entries:
+                before = json.loads(h["before_state"]) if h["before_state"] else None
+                after = json.loads(h["after_state"]) if h["after_state"] else None
+                pid = h["product_price_id"]
+                if h["change_type"] == "added" or before is None:
+                    self.conn.execute("DELETE FROM product_prices WHERE id=?", (pid,))
+                    if h["product_created"] and after:
+                        left = self.conn.execute(
+                            "SELECT COUNT(*) c FROM product_prices WHERE product_id=?",
+                            (after["product_id"],)).fetchone()["c"]
+                        if left == 0:
+                            self.conn.execute("DELETE FROM products WHERE id=?", (after["product_id"],))
+                    rev_type = "removed"
+                else:
+                    exists = self.conn.execute(
+                        "SELECT id FROM product_prices WHERE id=?", (pid,)).fetchone()
+                    if exists:
+                        self.update_price(pid, active=before["active_in_variant"],
+                                          **{k: before[k] for k in _PRICE_FIELDS})
+                        self.conn.execute("UPDATE product_prices SET updated_at=? WHERE id=?",
+                                          (before["updated_at"], pid))
+                    else:
+                        self.conn.execute(
+                            "INSERT INTO product_prices(id,product_id,variant_id,price_label,"
+                            "current_price,raw_excel_price,final_price,cost_amount,cost_pct,"
+                            "increment_pct,active_in_variant,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (pid, before["product_id"], before["variant_id"], before["price_label"],
+                             before["current_price"], before["raw_excel_price"], before["final_price"],
+                             before["cost_amount"], before["cost_pct"], before["increment_pct"],
+                             before["active_in_variant"], before["updated_at"]))
+                    if h["change_type"] == "removed":
+                        rev_type = "reactivated"
+                    elif h["change_type"] == "reactivated":
+                        rev_type = "removed"
+                    else:
+                        rev_type = _change_type(_d(after["final_price"]), _d(before["final_price"]))
+                self.record_history(rb_id, pid, after, before, rev_type,
+                                    product_created=bool(h["product_created"]))
+            self.conn.execute("UPDATE change_batches SET rolled_back_at=? WHERE id=?", (_now(), batch_id))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return rb_id
+
+    # ------------------------------------------------------------------ #
+    # Edición masiva / manual                                             #
+    # ------------------------------------------------------------------ #
+    def iter_filtered_prices(self, filter_spec: dict):
+        allowed = {"brand", "variant", "menu", "section", "price_label", "ids", "include_inactive"}
+        unknown = set(filter_spec) - allowed
+        if unknown:
+            raise ValueError(f"filtros desconocidos: {sorted(unknown)}")
+        sql = ("SELECT pp.*, p.display_name, p.canonical_name, p.menu_type, p.section,"
+               " v.code AS variant_code, b.code AS brand_code"
+               " FROM product_prices pp"
+               " JOIN products p ON p.id=pp.product_id"
+               " JOIN variants v ON v.id=pp.variant_id"
+               " JOIN brands b ON b.id=p.brand_id WHERE 1=1")
+        params = []
+        if not filter_spec.get("include_inactive"):
+            sql += " AND pp.active_in_variant=1"
+        for key, col in (("brand", "b.code"), ("variant", "v.code"),
+                         ("menu", "p.menu_type"), ("section", "p.section"),
+                         ("price_label", "pp.price_label")):
+            if filter_spec.get(key) is not None:
+                sql += f" AND {col}=?"
+                params.append(filter_spec[key])
+        if filter_spec.get("ids"):
+            marks = ",".join("?" * len(filter_spec["ids"]))
+            sql += f" AND pp.id IN ({marks})"
+            params.extend(filter_spec["ids"])
+        return self.conn.execute(sql + " ORDER BY pp.id", params).fetchall()
+
+    def _bulk_adjust(self, filter_spec: dict, *, percent=None, delta=None,
+                     rounding_rule: str = DEFAULT_RULE, dry_run: bool = False,
+                     source_type: str, description: str) -> dict:
+        rows = self.iter_filtered_prices(filter_spec)
+        changes = []
+        for r in rows:
+            base = _d(r["final_price"]) or _d(r["raw_excel_price"]) or _d(r["current_price"])
+            if base is None:
+                continue
+            raw = adjust_percent(base, percent) if percent is not None else adjust_fixed(base, delta)
+            new_final = round_price(raw, rounding_rule)
+            if new_final == base:
+                continue
+            changes.append({"product_price_id": r["id"], "name": r["display_name"],
+                            "variant": r["variant_code"], "menu": r["menu_type"],
+                            "section": r["section"], "old_price": str(base),
+                            "new_price": str(new_final),
+                            "change_type": _change_type(base, new_final), "_row": r})
+        report = {"dry_run": dry_run, "source_type": source_type,
+                  "rounding_rule": rounding_rule,
+                  "adjustment": {"percent": percent, "delta": delta},
+                  "matched": len(rows), "changed": len(changes),
+                  "changes": [{k: v for k, v in c.items() if k != "_row"} for c in changes],
+                  "batch_id": None}
+        if dry_run or not changes:
+            return report
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            batch_id = self.create_batch(source_type, description,
+                                         {"filter": filter_spec, "percent": percent,
+                                          "delta": delta, "rounding_rule": rounding_rule})
+            for c in changes:
+                r = c["_row"]
+                before = dict(r)
+                self.update_price(r["id"], final_price=c["new_price"])
+                after = dict(self.conn.execute(
+                    "SELECT * FROM product_prices WHERE id=?", (r["id"],)).fetchone())
+                self.record_history(batch_id, r["id"], before, after, c["change_type"])
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        report["batch_id"] = batch_id
+        return report
+
+    def bulk_adjust_percent(self, filter_spec: dict, percent, rounding_rule: str = DEFAULT_RULE,
+                            dry_run: bool = False) -> dict:
+        return self._bulk_adjust(filter_spec, percent=percent, rounding_rule=rounding_rule,
+                                 dry_run=dry_run, source_type="bulk_percent",
+                                 description=f"Ajuste masivo {percent:+g}%")
+
+    def bulk_adjust_fixed(self, filter_spec: dict, delta_amount, rounding_rule: str = DEFAULT_RULE,
+                          dry_run: bool = False) -> dict:
+        return self._bulk_adjust(filter_spec, delta=delta_amount, rounding_rule=rounding_rule,
+                                 dry_run=dry_run, source_type="bulk_fixed",
+                                 description=f"Ajuste masivo {delta_amount:+g} MXN")
+
+    def set_manual_price(self, product_price_id: int, new_price, note: str = "",
+                         rounding_rule: str = DEFAULT_RULE) -> dict:
+        r = self.conn.execute("SELECT * FROM product_prices WHERE id=?",
+                              (product_price_id,)).fetchone()
+        if r is None:
+            raise ValueError(f"product_price inexistente: {product_price_id}")
+        old = _d(r["final_price"])
+        final = round_price(new_price, rounding_rule)
+        change_type = _change_type(old, final)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            batch_id = self.create_batch("manual", note or "Edición manual de precio",
+                                         {"product_price_id": product_price_id,
+                                          "requested_price": str(to_decimal(new_price)),
+                                          "rounding_rule": rounding_rule})
+            before = dict(r)
+            self.update_price(product_price_id, final_price=final)
+            after = dict(self.conn.execute(
+                "SELECT * FROM product_prices WHERE id=?", (product_price_id,)).fetchone())
+            self.record_history(batch_id, product_price_id, before, after, change_type)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {"batch_id": batch_id, "product_price_id": product_price_id,
+                "old_price": None if old is None else str(old),
+                "new_price": str(final), "change_type": change_type}
+
+    # ------------------------------------------------------------------ #
+    # Resumen                                                             #
+    # ------------------------------------------------------------------ #
+    def export_summary(self) -> dict:
+        c = self.conn
+        brands = [dict(r) for r in c.execute("SELECT * FROM brands ORDER BY id")]
+        variants = [dict(r) for r in c.execute("SELECT * FROM variants ORDER BY id")]
+        menus = [dict(r) for r in c.execute("SELECT * FROM menus ORDER BY id")]
+        per_menu = [dict(r) for r in c.execute(
+            "SELECT b.code brand, v.code variant, p.menu_type,"
+            " COUNT(*) total_products,"
+            " SUM(CASE WHEN pp.active_in_variant=1 THEN 1 ELSE 0 END) active_products,"
+            " MIN(CAST(pp.final_price AS REAL)) min_price,"
+            " MAX(CAST(pp.final_price AS REAL)) max_price,"
+            " AVG(CAST(pp.final_price AS REAL)) avg_price"
+            " FROM product_prices pp"
+            " JOIN products p ON p.id=pp.product_id"
+            " JOIN variants v ON v.id=pp.variant_id"
+            " JOIN brands b ON b.id=p.brand_id"
+            " GROUP BY b.code, v.code, p.menu_type ORDER BY b.code, v.code, p.menu_type")]
+        batches = [dict(r) for r in c.execute(
+            "SELECT cb.*, (SELECT COUNT(*) FROM price_history h WHERE h.batch_id=cb.id) changes"
+            " FROM change_batches cb ORDER BY cb.id")]
+        totals = dict(c.execute(
+            "SELECT (SELECT COUNT(*) FROM products) products,"
+            " (SELECT COUNT(*) FROM product_prices) prices,"
+            " (SELECT COUNT(*) FROM product_prices WHERE active_in_variant=1) active_prices,"
+            " (SELECT COUNT(*) FROM change_batches) batches").fetchone())
+        return {"brands": brands, "variants": variants, "menus": menus,
+                "per_menu": per_menu, "batches": batches, "totals": totals}

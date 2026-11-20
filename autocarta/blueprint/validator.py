@@ -1,0 +1,168 @@
+"""Validador de seguridad previo a la edicion (0% corrupcion por desfase).
+
+Verifica cada slot activo contra el estado REAL del documento:
+  1. La capa existe en ``layer_path`` (o coincidencia unica verificada).
+  2. ``[token_start:token_end]`` sigue dentro de ``EngineData.Text`` y contiene
+     exactamente ``original_token`` (y el span del numero ``original_amount``).
+  3. El contexto de linea (o el sha256 de la capa si no se ha tocado) coincide.
+  4. El reemplazo NO cruza limites de ``StyleRun``.
+
+Codigos de bloqueo: ``LAYER_MISSING``, ``OFFSET_MISMATCH``,
+``STYLERUN_BOUNDARY_CROSS``, ``UNCONFIRMED_SLOT`` (+ ``NO_CATALOG_PRICE``).
+Solo ``auto_matched`` / ``confirmed`` son elegibles para actualizacion.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from decimal import Decimal
+
+from .tokens import split_lines
+
+ELIGIBLE = ("auto_matched", "confirmed")
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _find_layer(slot: dict, inspect_result: dict):
+    layers = inspect_result.get("layers") or []
+    exact = [l for l in layers if l.get("path") == slot["layer_path"]
+             and l.get("index") == slot.get("layer_index")]
+    if len(exact) == 1:
+        return exact[0], "path+index"
+    exact = [l for l in layers if l.get("path") == slot["layer_path"]]
+    if len(exact) == 1:
+        return exact[0], "path"
+    if len(exact) > 1:
+        return None, "path_ambiguous"
+    cands = [l for l in layers
+             if l.get("text") and l.get("name") == slot["layer_name"]
+             and _sha(l["text"].get("text") or "") == slot["layer_text_sha256"]]
+    if len(cands) == 1:
+        return cands[0], "unique_text_match"
+    return None, "missing"
+
+
+def _run_boundary_ok(layer: dict, start: int, end: int) -> bool:
+    runs = ((layer.get("text") or {}).get("engine") or {}).get("style_runs") or []
+    if not runs:
+        return True
+    return any(r.get("start", 0) <= start and end <= r.get("end", 0) for r in runs)
+
+
+def validate_slot(slot: dict, inspect_result: dict) -> dict:
+    sid = slot.get("id") or slot.get("slot_key")
+    if slot["status"] not in ELIGIBLE:
+        return {"slot_id": sid, "ok": False, "code": "UNCONFIRMED_SLOT",
+                "detail": f"status={slot['status']}"}
+    layer, how = _find_layer(slot, inspect_result)
+    if layer is None:
+        return {"slot_id": sid, "ok": False, "code": "LAYER_MISSING",
+                "detail": f"layer_path={slot['layer_path']!r} ({how})"}
+    text = (layer.get("text") or {}).get("text") or ""
+    ts, te = slot["token_start"], slot["token_end"]
+    as_, ae = slot["amount_start"], slot["amount_end"]
+    if not (0 <= ts < te <= len(text)) or text[ts:te] != slot["original_token"]:
+        return {"slot_id": sid, "ok": False, "code": "OFFSET_MISMATCH",
+                "detail": f"token [{ts}:{te}] != {slot['original_token']!r}"}
+    if not (ts <= as_ < ae <= te) or text[as_:ae] != slot["original_amount"]:
+        return {"slot_id": sid, "ok": False, "code": "OFFSET_MISMATCH",
+                "detail": f"amount [{as_}:{ae}] != {slot['original_amount']!r}"}
+    untouched = _sha(text) == slot["layer_text_sha256"]
+    if not untouched:
+        lines = split_lines(text)
+        li = slot["line_index"]
+        cur_line = text[lines[li][0]:lines[li][1]] if li < len(lines) else None
+        if cur_line != slot["expected_line_context"]:
+            return {"slot_id": sid, "ok": False, "code": "OFFSET_MISMATCH",
+                    "detail": "contexto de linea modificado (desfase)"}
+    if not _run_boundary_ok(layer, as_, ae):
+        return {"slot_id": sid, "ok": False, "code": "STYLERUN_BOUNDARY_CROSS",
+                "detail": f"span [{as_}:{ae}] cruza un limite de StyleRun"}
+    return {"slot_id": sid, "ok": True, "code": "OK",
+            "detail": f"layer={how}, sha={'intacto' if untouched else 'contexto verificado'}"}
+
+
+def validate_blueprint_against_document(blueprint: dict, inspect_result: dict) -> dict:
+    results = [validate_slot(s, inspect_result) for s in blueprint["slots"]]
+    blocked = [r for r in results if not r["ok"] and r["code"] != "UNCONFIRMED_SLOT"]
+    unconfirmed = [r for r in results if r["code"] == "UNCONFIRMED_SLOT"]
+    return {"template_id": blueprint.get("template", {}).get("id"),
+            "file": inspect_result.get("file"),
+            "total_slots": len(results),
+            "valid": sum(1 for r in results if r["ok"]),
+            "blocked": blocked, "unconfirmed": unconfirmed, "results": results}
+
+
+def _format_amount(new_price, original_amount: str) -> str:
+    d = Decimal(str(new_price))
+    if "." in original_amount:
+        places = len(original_amount.split(".")[1])
+        return f"{d:.{places}f}"
+    if d == d.to_integral_value():
+        return str(int(d))
+    return str(d)
+
+
+def plan_updates(blueprint: dict, db_prices: dict, inspect_result: dict) -> dict:
+    """Plan determinista de reemplazos exactos por capa (formato text_edit).
+
+    ``db_prices``: {(product_id, price_label): precio} o {product_id: precio}.
+    Devuelve ``ready_updates`` (por capa, con replacements start/end/old/new),
+    ``unchanged``, ``blocked`` y ``unconfirmed``.
+    """
+    ready, unchanged, blocked, unconfirmed = [], [], [], []
+    by_layer = {}
+    for slot in blueprint["slots"]:
+        v = validate_slot(slot, inspect_result)
+        sid = slot.get("id") or slot.get("slot_key")
+        if v["code"] == "UNCONFIRMED_SLOT":
+            unconfirmed.append({"slot_id": sid, "slot_key": slot["slot_key"],
+                                "status": slot["status"],
+                                "product_id": slot.get("product_id")})
+            continue
+        if not v["ok"]:
+            blocked.append({"slot_id": sid, "slot_key": slot["slot_key"],
+                            "code": v["code"], "detail": v["detail"]})
+            continue
+        key = (slot["product_id"], slot.get("price_label", "default"))
+        price = db_prices.get(key)
+        if price is None:
+            price = db_prices.get(slot["product_id"])
+        if price is None:
+            blocked.append({"slot_id": sid, "slot_key": slot["slot_key"],
+                            "code": "NO_CATALOG_PRICE",
+                            "detail": f"sin precio para product_id={slot['product_id']}"})
+            continue
+        new_amount = _format_amount(price, slot["original_amount"])
+        entry = {"slot_id": sid, "slot_key": slot["slot_key"],
+                 "product_id": slot["product_id"],
+                 "price_label": slot.get("price_label", "default"),
+                 "original_amount": slot["original_amount"], "new_amount": new_amount}
+        if new_amount == slot["original_amount"]:
+            unchanged.append(entry)
+            continue
+        rep = {"start": slot["amount_start"], "end": slot["amount_end"],
+               "old": slot["original_amount"], "new": new_amount,
+               "slot_id": sid, "slot_key": slot["slot_key"],
+               "product_id": slot["product_id"],
+               "price_label": slot.get("price_label", "default"),
+               "prefix": slot["prefix"], "suffix": slot["suffix"]}
+        by_layer.setdefault(slot["layer_index"], []).append((slot, rep))
+    for li in sorted(by_layer):
+        pairs = sorted(by_layer[li], key=lambda p: p[1]["start"])
+        slot0 = pairs[0][0]
+        reps = [p[1] for p in pairs]
+        layer = next(l for l in inspect_result["layers"] if l["index"] == li)
+        text = layer["text"]["text"]
+        new_text = text
+        for r in sorted(reps, key=lambda r: -r["start"]):
+            new_text = new_text[:r["start"]] + r["new"] + new_text[r["end"]:]
+        ready.append({"layer_index": li, "layer_path": slot0["layer_path"],
+                      "layer_name": slot0["layer_name"],
+                      "match_text": text, "new_text": new_text,
+                      "replacements": reps})
+    return {"ready_updates": ready, "unchanged": unchanged,
+            "blocked": blocked, "unconfirmed": unconfirmed}
