@@ -22,7 +22,9 @@ SRC_COMPILED = os.path.join(REPO, "out", "phase5", "compiled_all")
 )
 class TestProBridge(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix="autocarta_pro_bridge_")
+        self._tmp = tempfile.TemporaryDirectory(
+            prefix="autocarta_pro_bridge_", ignore_cleanup_errors=True
+        )
         self.ws = self._tmp.name
         data_dir = os.path.join(self.ws, "data")
         os.makedirs(data_dir, exist_ok=True)
