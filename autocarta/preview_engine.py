@@ -1061,6 +1061,53 @@ def _encode_jpeg_base64(rgb_arr: np.ndarray, quality: int = JPEG_QUALITY) -> str
     return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
 
 
+_FALLBACK_FONT_CACHE: list[str | None] = []
+
+
+def _preview_fallback_font_name() -> str | None:
+    """Devuelve una fuente instalada segura para fallback visual SOLO en vista previa."""
+    if _FALLBACK_FONT_CACHE:
+        return _FALLBACK_FONT_CACHE[0]
+    from autocarta.inspector import fonts_check
+    installed = fonts_check.scan_installed_fonts()
+    for candidate in ("Arial-BoldMT", "ArialMT", "SegoeUI-Bold", "SegoeUI",
+                      "Futura-75Bold", "Calibri-Bold", "Verdana-Bold"):
+        try:
+            SR.resolve_font_path(candidate, installed)
+            _FALLBACK_FONT_CACHE.append(candidate)
+            return candidate
+        except Exception:
+            continue
+    for item in installed.get("fonts") or []:
+        ps = item.get("postscript")
+        if ps:
+            _FALLBACK_FONT_CACHE.append(ps)
+            return ps
+    _FALLBACK_FONT_CACHE.append(None)
+    return None
+
+
+def _layer_with_fallback_fonts(layer: dict, fallback_font: str) -> tuple[dict, list[str]]:
+    from autocarta.inspector import fonts_check
+    installed = fonts_check.scan_installed_fonts()
+    missing = []
+    new_runs = []
+    for sr in layer.get("style_runs") or []:
+        sr_copy = dict(sr)
+        fn = sr_copy.get("font_name")
+        if fn:
+            try:
+                SR.resolve_font_path(fn, installed)
+            except Exception:
+                if fn not in missing:
+                    missing.append(fn)
+                sr_copy["font_name"] = fallback_font
+        new_runs.append(sr_copy)
+    cloned = dict(layer)
+    cloned["style_runs"] = new_runs
+    return cloned, missing
+
+
 def _inpaint_composite_bbox(arr: np.ndarray, bbox: dict, pad: int = 2) -> tuple[int, int, int, int] | None:
     """Limpia el precio original pintado en un composite no compilado usando el color de borde."""
     h, w = arr.shape[:2]
@@ -1164,6 +1211,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                       for pl in page_layers)
 
         regions = []
+        font_warnings: list[str] = []
         if not page_layers:
             bg_srgb_arr = _CACHE.background_srgb_array(bg, target_icc)
             rgb_arr = bg_srgb_arr
@@ -1231,7 +1279,18 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         sl0, sl1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
                         if st1 > st0 and sl1 > sl0:
                             dirty_rects.append((st0, st1, sl0, sl1))
-                    regions.extend(SE.render_layer(arr, layer, layer["size_ratio"]))
+                    try:
+                        regions.extend(SE.render_layer(arr, layer, layer["size_ratio"]))
+                    except FileNotFoundError:
+                        fb_font = _preview_fallback_font_name()
+                        if not fb_font:
+                            raise
+                        fb_layer, missing_fonts = _layer_with_fallback_fonts(layer, fb_font)
+                        for mf in missing_fonts:
+                            msg = "Fuente '%s' no instalada (mostrando respaldo en vista previa)" % mf
+                            if msg not in font_warnings:
+                                font_warnings.append(msg)
+                        regions.extend(SE.render_layer(arr, fb_layer, fb_layer["size_ratio"]))
             finally:
                 _DIRTY_TLS.target_arr = None
                 _DIRTY_TLS.rects = None
@@ -1269,6 +1328,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             "render_ms": elapsed_ms,
             "changed_count": int(changed),
             "icc_profile_applied": icc_profile_applied,
+            "font_warnings": font_warnings,
         }
     except Exception as exc:  # la UI siempre recibe un dict
         return {"ok": False, "error": str(exc)}
