@@ -1132,7 +1132,8 @@ class AutoCartaBridge:
     @_guard
     def render_preview(self, template_id, category_code: str, page_slug: str,
                        highlight_changes: bool = False,
-                       icc_profile: str | None = None) -> dict:
+                       icc_profile: str | None = None,
+                       show_original: bool = False) -> dict:
         path, manifest = self._find_manifest(template_id)
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
@@ -1147,7 +1148,8 @@ class AutoCartaBridge:
             repo.close()
         return preview_engine.render_page_preview(
             path, self.db_path, variant_id, page_slug,
-            highlight_changes=bool(highlight_changes), icc_profile=icc_profile)
+            highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
+            show_original=bool(show_original))
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:
@@ -1455,6 +1457,7 @@ class AutoCartaBridge:
         want_highlight = bool(formats.get("highlight_changes", False))
         want_pdf = bool(formats.get("pdf_cmyk", True))
         want_editable = bool(formats.get("tif_editable", False))
+        want_changes_xlsx = bool(formats.get("include_changes_xlsx", False))
         want_open_folder = bool(formats.get("open_folder", False))
         chosen_output_dir = output_dir if output_dir is not None else formats.get("output_dir")
         if not (want_jpg or want_highlight or want_pdf or want_editable):
@@ -1666,6 +1669,19 @@ class AutoCartaBridge:
         if qa_errors:
             errors.extend(qa_errors)
 
+        if want_changes_xlsx and brand is not None:
+            try:
+                from autocarta import onboarding as _onb
+                xlsx_path = os.path.join(staging, "Resumen_Cambios.xlsx")
+                xres = _onb.export_changes_summary_xlsx(
+                    self.db_path, brand["code"], category_code, xlsx_path,
+                    template_ids=template_ids,
+                )
+                if xres.get("ok") and os.path.isfile(xlsx_path):
+                    files.append({"type": "changes_xlsx", "path": xlsx_path})
+            except Exception as exc:
+                warnings.append("Resumen_Cambios.xlsx no generado: %s" % exc)
+
         os.replace(staging, out_dir)
         staging_abs = os.path.abspath(staging)
         file_list = []
@@ -1808,11 +1824,36 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
+        overflow_count = 0
+        overflow_items = []
+        try:
+            from autocarta import overflow_check
+            repo_b = self._repo()
+            try:
+                bcode_row = repo_b.conn.execute(
+                    "SELECT code FROM brands WHERE id=?", (brand_id,)
+                ).fetchone()
+                bcode_str = bcode_row["code"] if bcode_row else None
+            finally:
+                repo_b.close()
+            if bcode_str:
+                ov = overflow_check.detect_catalog_overflows(
+                    self.db_path, bcode_str, category_code,
+                    template_ids=tids, compiled_root=self.compiled_root,
+                )
+                if ov.get("ok"):
+                    overflow_count = int(ov.get("overflow_count") or 0)
+                    overflow_items = list(ov.get("items") or [])[:20]
+        except Exception:
+            pass
+
         pf_warnings = []
         if missing_compiled:
             pf_warnings.append("Sin compilar: %s" % ", ".join(missing_compiled[:3]))
         if unlinked_products:
             pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
+        if overflow_count:
+            pf_warnings.append("%d posible(s) desbordamiento(s) tipográfico(s)" % overflow_count)
 
         return {
             "ok": True,
@@ -1823,6 +1864,8 @@ class AutoCartaBridge:
             "total_products": total_products,
             "changed_prices_count": changed_prices,
             "unlinked_products_count": unlinked_products,
+            "overflow_count": overflow_count,
+            "overflow_items": overflow_items,
             "active_links_groups_count": active_links,
             "icc_profile": icc_profile or "Coated FOGRA39",
             "dpi": 300,
@@ -1830,6 +1873,140 @@ class AutoCartaBridge:
             "last_export_dir": (self._settings().get("ui_state") or {}).get("last_export_dir"),
             "warnings": pf_warnings,
         }
+
+    @_guard
+    def check_price_overflows(self, brand_code: str, category_code: str,
+                              menu: str | None = None,
+                              template_ids=None) -> dict:
+        """Detecta posibles desbordamientos tipográficos (salto de dígitos o texto largo)."""
+        from autocarta import overflow_check
+        menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
+        tids = [int(t) for t in template_ids] if isinstance(template_ids, (list, tuple)) else None
+        return overflow_check.detect_catalog_overflows(
+            self.db_path, brand_code, category_code,
+            menu_type=menu_arg, template_ids=tids,
+            compiled_root=self.compiled_root,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Instantáneas con nombre (Versiones locales en snapshots/)           #
+    # ------------------------------------------------------------------ #
+    def _snapshots_dir(self) -> str:
+        d = os.path.join(self.workspace_dir, "snapshots")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _snapshots_index_path(self) -> str:
+        return os.path.join(self._snapshots_dir(), "index.json")
+
+    def _load_snapshots_index(self) -> list:
+        path = self._snapshots_index_path()
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, list):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return []
+
+    def _save_snapshots_index(self, items: list) -> None:
+        path = self._snapshots_index_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(items, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+
+    @_guard
+    def list_named_snapshots(self) -> dict:
+        sdir = self._snapshots_dir()
+        items = []
+        for entry in self._load_snapshots_index():
+            fpath = os.path.join(sdir, entry.get("file") or "")
+            if os.path.isfile(fpath):
+                items.append({**entry, "size_kb": round(os.path.getsize(fpath) / 1024.0, 1)})
+        items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return {"ok": True, "count": len(items), "items": items}
+
+    @_guard
+    def save_named_snapshot(self, name: str, note: str = "") -> dict:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            return {"ok": False, "error": "Escribe un nombre para la versión"}
+        sdir = self._snapshots_dir()
+        snap_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+        fname = f"{snap_id}_{_slug(clean_name)[:40]}.sqlite"
+        dest = os.path.join(sdir, fname)
+        tmp = dest + ".tmp"
+        src = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True)
+        dst = sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        os.replace(tmp, dest)
+        entry = {
+            "id": snap_id,
+            "name": clean_name,
+            "note": str(note or "").strip(),
+            "file": fname,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "size_kb": round(os.path.getsize(dest) / 1024.0, 1),
+        }
+        items = self._load_snapshots_index()
+        items.append(entry)
+        self._save_snapshots_index(items)
+        return {"ok": True, "snapshot": entry}
+
+    @_guard
+    def restore_named_snapshot(self, snapshot_id: str) -> dict:
+        sid = str(snapshot_id or "").strip()
+        items = self._load_snapshots_index()
+        match = next((x for x in items if str(x.get("id")) == sid), None)
+        if match is None:
+            return {"ok": False, "error": "Versión no encontrada"}
+        src_path = os.path.join(self._snapshots_dir(), match["file"])
+        if not os.path.isfile(src_path):
+            return {"ok": False, "error": "Archivo de versión faltante"}
+        # Verificar integridad antes de restaurar
+        chk_conn = sqlite3.connect(Path(src_path).as_uri() + "?mode=ro", uri=True)
+        try:
+            chk = chk_conn.execute("PRAGMA integrity_check").fetchone()
+            if not chk or str(chk[0]).lower() != "ok":
+                return {"ok": False, "error": "La versión guardada está dañada"}
+        finally:
+            chk_conn.close()
+        # Respaldo automático antes de sobrescribir la BD activa
+        backup_path = self._backup_db("pre_restore_" + sid)
+        src = sqlite3.connect(Path(src_path).as_uri() + "?mode=ro", uri=True)
+        dst = sqlite3.connect(self.db_path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        return {"ok": True, "restored": match, "backup_path": backup_path}
+
+    @_guard
+    def delete_named_snapshot(self, snapshot_id: str) -> dict:
+        sid = str(snapshot_id or "").strip()
+        items = self._load_snapshots_index()
+        kept = []
+        removed = None
+        for entry in items:
+            if str(entry.get("id")) == sid:
+                removed = entry
+            else:
+                kept.append(entry)
+        if removed is None:
+            return {"ok": False, "error": "Versión no encontrada"}
+        fpath = os.path.join(self._snapshots_dir(), removed.get("file") or "")
+        if os.path.isfile(fpath):
+            os.remove(fpath)
+        self._save_snapshots_index(kept)
+        return {"ok": True, "deleted_id": sid}
 
     @_guard
     def create_variant_from_existing(self, brand_code: str, new_name: str,

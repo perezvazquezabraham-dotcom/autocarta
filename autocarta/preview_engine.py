@@ -1067,7 +1067,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         max_height: int = DEFAULT_MAX_HEIGHT,
                         icc_profile: str | None = None,
                         use_dirty_rects: bool = True,
-                        prewarm: bool = True) -> dict:
+                        prewarm: bool = True,
+                        show_original: bool = False) -> dict:
     """Renderiza una pagina real con los precios actualizados, como JPEG sRGB.
 
     Con ``icc_profile`` se aplica soft-proofing CMYK real: la imagen CMYK se
@@ -1090,7 +1091,9 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         orig_page = page
 
         db_sig = _db_signature(db_path)
-        overrides = _saved_link_calibration(manifest, page, db_path, db_sig=db_sig)
+        overrides = {} if show_original else _saved_link_calibration(
+            manifest, page, db_path, db_sig=db_sig
+        )
         if overrides:
             applied_key = (manifest_key, db_sig, str(page.get("slug") or page.get("name") or page_slug))
             with _CACHE._lock:
@@ -1109,9 +1112,22 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         if not os.path.isfile(bg_path):
             return {"ok": False, "error": "fondo compilado faltante: %s" % bg_path}
         bg = _CACHE.background(bg_path, max_height)
-        plan = _plan(manifest_path, manifest, page, db_path, variant_id,
-                     price_overrides, db_sig=db_sig, page_only=True)
-        ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
+        if show_original:
+            ready = {
+                pl["layer_index"]: {
+                    "layer_index": pl["layer_index"],
+                    "original_text": pl.get("text") or "",
+                    "new_text": pl.get("text") or "",
+                    "replacements": [],
+                }
+                for pl in (page.get("price_layers") or [])
+                if pl.get("visible") is not False and pl.get("layer_index") is not None
+            }
+            highlight_changes = False
+        else:
+            plan = _plan(manifest_path, manifest, page, db_path, variant_id,
+                         price_overrides, db_sig=db_sig, page_only=True)
+            ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
         page_layers = [pl for pl in page.get("price_layers") or []
                        if pl.get("visible") is not False
                        and pl.get("layer_index") in ready]

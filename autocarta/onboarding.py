@@ -26,6 +26,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter, column_index_from_string
 from PIL import Image
 
+from autocarta.bilingual_glossary import bilingual_similarity
 from autocarta.blueprint import matcher as _matcher
 from autocarta.blueprint.store import (_BOOL_FIELDS, _JSON_FIELDS, _SLOT_FIELDS)
 from autocarta.blueprint.tokens import extract_price_tokens, split_lines
@@ -1241,12 +1242,16 @@ def _parse_extra_category(item) -> tuple[str, Decimal, str] | None:
 
 def _match_shared_template_slots(conn, source_template_id: int,
                                  detections: list) -> list[tuple[int, str] | None]:
-    """Empareja detections con los slots del template origen por (pagina, orden) o (precio inicial, orden)."""
+    """Empareja detections con los slots del template origen priorizando similitud bilingüe."""
     src_rows = [
         dict(r) for r in conn.execute(
-            "SELECT id, page_name, product_id, price_label, original_amount, line_index "
-            "FROM blueprint_slots WHERE template_id=? AND product_id IS NOT NULL "
-            "AND (status IS NULL OR status != 'ignored') ORDER BY id",
+            "SELECT bs.id, bs.page_name, bs.product_id, bs.price_label, "
+            "bs.original_amount, bs.line_index, bs.matched_dish_text, "
+            "p.display_name, p.canonical_name "
+            "FROM blueprint_slots bs "
+            "LEFT JOIN products p ON p.id = bs.product_id "
+            "WHERE bs.template_id=? AND bs.product_id IS NOT NULL "
+            "AND (bs.status IS NULL OR bs.status != 'ignored') ORDER BY bs.id",
             (int(source_template_id),),
         )
     ]
@@ -1266,6 +1271,25 @@ def _match_shared_template_slots(conn, source_template_id: int,
     matched: list[tuple[int, str] | None] = [None] * len(detections)
     global_used: set[int] = set()
 
+    def _cand_bilingual_sim(det_name: str, cand: dict) -> float:
+        if not det_name:
+            return 0.0
+        best_s = 0.0
+        for field in ("matched_dish_text", "display_name", "canonical_name"):
+            c_txt = _clean(cand.get(field))
+            if not c_txt:
+                continue
+            s = max(
+                bilingual_similarity(det_name, c_txt),
+                _matcher.name_similarity(
+                    _matcher.normalize_name(det_name),
+                    _matcher.normalize_name(c_txt),
+                ),
+            )
+            if s > best_s:
+                best_s = s
+        return best_s
+
     for page_idx, (t_page, det_indices) in enumerate(tgt_pages.items()):
         if t_page in src_pages:
             pool = src_pages[t_page]
@@ -1274,7 +1298,48 @@ def _match_shared_template_slots(conn, source_template_id: int,
         else:
             pool = src_rows
 
+        pool_ids = {c["id"] for c in pool}
+        search_cands = list(pool) + [c for c in src_rows if c["id"] not in pool_ids]
+
+        # Fase A: Emparejamiento semántico bilingüe ES <-> EN (independiente del orden)
+        bilingual_pairs = []
         for order_idx, det_idx in enumerate(det_indices):
+            det = detections[det_idx]
+            det_name = _clean(det.get("name"))
+            det_price = det["price"]
+            det_label = _clean(det.get("price_label")) or "default"
+            for cand_idx, cand in enumerate(search_cands):
+                if cand["id"] in global_used:
+                    continue
+                sim = _cand_bilingual_sim(det_name, cand)
+                if sim < 0.38:
+                    continue
+                c_price = _price_value(cand.get("original_amount"))
+                c_lbl = _clean(cand.get("price_label")) or "default"
+                price_bonus = (
+                    0.20 if (det_price is not None and c_price is not None and det_price == c_price)
+                    else (-0.08 if (det_price is not None and c_price is not None and det_price != c_price) else 0.0)
+                )
+                label_bonus = 0.08 if c_lbl == det_label else -0.12
+                page_bonus = 0.04 if cand["id"] in pool_ids else 0.0
+                tie = -0.0001 * abs(order_idx - cand_idx)
+                score = sim + price_bonus + label_bonus + page_bonus + tie
+                bilingual_pairs.append((score, sim, det_idx, cand))
+
+        bilingual_pairs.sort(key=lambda item: (-item[0], -item[1]))
+        for _score, _sim, det_idx, cand in bilingual_pairs:
+            if matched[det_idx] is not None or cand["id"] in global_used:
+                continue
+            global_used.add(cand["id"])
+            matched[det_idx] = (
+                int(cand["product_id"]),
+                _clean(cand.get("price_label")) or "default",
+            )
+
+        # Fase B: Fallback por precio y posición para platillos no resueltos por glosario
+        for order_idx, det_idx in enumerate(det_indices):
+            if matched[det_idx] is not None:
+                continue
             det = detections[det_idx]
             det_price = det["price"]
             det_label = _clean(det.get("price_label")) or "default"
@@ -1689,6 +1754,273 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
             os.remove(tmp)
     return {"ok": True, "path": out_path, "sheets": sheet_names,
             "rows_written": rows_written}
+
+
+def export_changes_summary_xlsx(
+    db_path: str,
+    brand_code: str,
+    category_code: str,
+    out_path: str,
+    menu_type: str | None = None,
+    template_ids: list[int] | None = None,
+) -> dict:
+    """Exporta el reporte ejecutivo ``Resumen_Cambios.xlsx`` (hojas Resumen y Cambios)."""
+    from datetime import datetime
+
+    db_path_str = str(db_path or "")
+    out_abs = os.path.abspath(str(out_path))
+    if not os.path.isfile(db_path_str):
+        return {
+            "ok": False,
+            "path": out_abs,
+            "changed_count": 0,
+            "total_count": 0,
+            "avg_pct": 0.0,
+            "error": "base de datos no existe",
+        }
+
+    repo = CatalogRepository.open_readonly(db_path_str)
+    try:
+        conn = repo.conn
+        brand = repo.get_brand(brand_code)
+        if brand is None:
+            brand = conn.execute(
+                "SELECT * FROM brands WHERE lower(code)=lower(?) OR lower(name)=lower(?)",
+                (str(brand_code or ""), str(brand_code or "")),
+            ).fetchone()
+        if brand is None:
+            return {
+                "ok": False,
+                "path": out_abs,
+                "changed_count": 0,
+                "total_count": 0,
+                "avg_pct": 0.0,
+                "error": f"marca no existe: {brand_code}",
+            }
+
+        variant = repo.get_variant(brand["id"], category_code)
+        if variant is None:
+            variant = conn.execute(
+                "SELECT * FROM variants WHERE brand_id=? AND (lower(code)=lower(?) OR lower(name)=lower(?))",
+                (brand["id"], str(category_code or ""), str(category_code or "")),
+            ).fetchone()
+        if variant is None:
+            return {
+                "ok": False,
+                "path": out_abs,
+                "changed_count": 0,
+                "total_count": 0,
+                "avg_pct": 0.0,
+                "error": f"categoria no existe: {category_code}",
+            }
+
+        tpl_id_list = [int(t) for t in (template_ids or []) if t is not None]
+        allowed_pids: set[int] | None = None
+        allowed_menus: set[str] | None = None
+        if tpl_id_list:
+            marks = ",".join("?" * len(tpl_id_list))
+            slot_pids = conn.execute(
+                f"SELECT DISTINCT product_id FROM blueprint_slots "
+                f"WHERE template_id IN ({marks}) AND product_id IS NOT NULL "
+                f"AND (status IS NULL OR status != 'ignored')",
+                tpl_id_list,
+            ).fetchall()
+            if slot_pids:
+                allowed_pids = {int(r["product_id"]) for r in slot_pids}
+            else:
+                tpl_menus = conn.execute(
+                    f"SELECT DISTINCT lower(menu_type) AS m FROM templates "
+                    f"WHERE id IN ({marks}) AND menu_type IS NOT NULL",
+                    tpl_id_list,
+                ).fetchall()
+                if tpl_menus:
+                    allowed_menus = {str(r["m"]) for r in tpl_menus if r["m"]}
+
+        sql = (
+            "SELECT p.id AS product_id, p.menu_type, p.section, p.display_name, "
+            "pp.id AS price_id, pp.price_label, pp.current_price, pp.final_price "
+            "FROM product_prices pp "
+            "JOIN products p ON p.id = pp.product_id "
+            "WHERE p.brand_id = ? AND pp.variant_id = ? AND pp.active_in_variant = 1"
+        )
+        params: list = [brand["id"], variant["id"]]
+        if menu_type:
+            sql += " AND lower(p.menu_type) = lower(?)"
+            params.append(str(menu_type).strip())
+        sql += " ORDER BY p.menu_type, p.section, p.display_name, pp.id"
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        repo.close()
+
+    if allowed_pids is not None:
+        rows = [r for r in rows if int(r["product_id"]) in allowed_pids]
+    elif allowed_menus is not None:
+        rows = [r for r in rows if str(r["menu_type"] or "").lower() in allowed_menus]
+
+    total_count = len(rows)
+    increased_count = 0
+    decreased_count = 0
+    unchanged_count = 0
+    changed_rows = []
+    pct_ratios_changed: list[float] = []
+
+    for r in rows:
+        old_dec = _price_value(r["current_price"])
+        new_dec = _price_value(r["final_price"])
+        if old_dec is None and new_dec is not None:
+            old_dec = new_dec
+        elif new_dec is None and old_dec is not None:
+            new_dec = old_dec
+        elif old_dec is None and new_dec is None:
+            old_dec = Decimal("0")
+            new_dec = Decimal("0")
+
+        diff_dec = new_dec - old_dec
+        pct_ratio = float(diff_dec / old_dec) if old_dec > 0 else 0.0
+
+        if diff_dec > Decimal("0.001"):
+            estado = "Subió"
+            increased_count += 1
+            pct_ratios_changed.append(pct_ratio)
+            is_changed = True
+        elif diff_dec < Decimal("-0.001"):
+            estado = "Bajó"
+            decreased_count += 1
+            pct_ratios_changed.append(pct_ratio)
+            is_changed = True
+        else:
+            estado = "Sin cambio"
+            unchanged_count += 1
+            is_changed = False
+
+        if is_changed:
+            changed_rows.append({
+                "menu": _clean(r["menu_type"]) or "general",
+                "section": _clean(r["section"]) or "",
+                "dish": _clean(r["display_name"]),
+                "price_label": _clean(r["price_label"]) or "default",
+                "old_price": float(old_dec),
+                "new_price": float(new_dec),
+                "diff_amount": float(diff_dec),
+                "diff_pct_ratio": pct_ratio,
+                "status": estado,
+            })
+
+    changed_count = len(changed_rows)
+    avg_pct_ratio = (
+        sum(pct_ratios_changed) / len(pct_ratios_changed)
+        if pct_ratios_changed else 0.0
+    )
+    avg_pct_points = round(avg_pct_ratio * 100.0, 2)
+
+    wb = Workbook()
+    ws_res = wb.active
+    ws_res.title = "Resumen"
+
+    res_headers = ["Indicador", "Valor"]
+    ws_res.append(res_headers)
+    for cell in ws_res[1]:
+        cell.fill = _HDR_FILL
+        cell.font = _HDR_FONT
+        cell.alignment = Alignment(vertical="center")
+    ws_res.row_dimensions[1].height = 22
+    ws_res.freeze_panes = "A2"
+
+    date_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    summary_items = [
+        ("Marca", brand["name"] or brand["code"]),
+        ("Categoría / Tarifa", variant["name"] or variant["code"]),
+        ("Fecha", date_str),
+        ("Total platillos", total_count),
+        ("Total precios modificados", changed_count),
+        ("Subieron", increased_count),
+        ("Bajaron", decreased_count),
+        ("Sin cambio", unchanged_count),
+        ("Incremento promedio (%)", avg_pct_ratio),
+    ]
+    for label, val in summary_items:
+        ws_res.append([label, val])
+        lbl_cell = ws_res.cell(row=ws_res.max_row, column=1)
+        val_cell = ws_res.cell(row=ws_res.max_row, column=2)
+        lbl_cell.font = Font(bold=True)
+        if label == "Incremento promedio (%)":
+            val_cell.number_format = "0.0%"
+
+    ws_res.auto_filter.ref = f"A1:B{ws_res.max_row}"
+    ws_res.column_dimensions["A"].width = 30
+    ws_res.column_dimensions["B"].width = 24
+
+    # Hoja 2: Cambios
+    ws_cam = wb.create_sheet("Cambios")
+    cam_headers = [
+        "Menú",
+        "Sección",
+        "Platillo",
+        "Variante de precio",
+        "Precio anterior",
+        "Precio nuevo",
+        "Diferencia $",
+        "Diferencia %",
+        "Estado",
+    ]
+    ws_cam.append(cam_headers)
+    for cell in ws_cam[1]:
+        cell.fill = _HDR_FILL
+        cell.font = _HDR_FONT
+        cell.alignment = Alignment(vertical="center")
+    ws_cam.row_dimensions[1].height = 22
+    ws_cam.freeze_panes = "A2"
+
+    for item in changed_rows:
+        ws_cam.append([
+            item["menu"],
+            item["section"],
+            item["dish"],
+            item["price_label"],
+            item["old_price"],
+            item["new_price"],
+            item["diff_amount"],
+            item["diff_pct_ratio"],
+            item["status"],
+        ])
+        r_idx = ws_cam.max_row
+        ws_cam.cell(row=r_idx, column=5).number_format = _CURRENCY
+        ws_cam.cell(row=r_idx, column=6).number_format = _CURRENCY
+        ws_cam.cell(row=r_idx, column=7).number_format = _CURRENCY
+        ws_cam.cell(row=r_idx, column=8).number_format = "0.0%"
+
+    ws_cam.auto_filter.ref = f"A1:{get_column_letter(len(cam_headers))}{max(1, ws_cam.max_row)}"
+    for col_idx, hdr in enumerate(cam_headers, start=1):
+        col_letter = get_column_letter(col_idx)
+        max_len = len(str(hdr))
+        for r_idx in range(2, ws_cam.max_row + 1):
+            val = ws_cam.cell(row=r_idx, column=col_idx).value
+            if val is not None:
+                max_len = max(max_len, len(str(val)))
+        ws_cam.column_dimensions[col_letter].width = max(max_len + 4, 14)
+
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="resumen_cambios_", suffix=".xlsx", dir=out_dir)
+    os.close(fd)
+    try:
+        wb.save(tmp)
+        os.replace(tmp, out_abs)
+    finally:
+        wb.close()
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+    return {
+        "ok": True,
+        "path": out_abs,
+        "changed_count": changed_count,
+        "total_count": total_count,
+        "increased_count": increased_count,
+        "decreased_count": decreased_count,
+        "unchanged_count": unchanged_count,
+        "avg_pct": avg_pct_points,
+    }
 
 
 # --------------------------------------------------------------------------- #
