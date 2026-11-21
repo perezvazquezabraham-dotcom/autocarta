@@ -58,10 +58,15 @@
     // Quick filter de la hoja: all | edited | spell | overflow | unlinked
     sheetFilter: "all",
 
-    // Controles Pro
+    // Controles Pro + Pantalla de Inicio (proyectos recientes)
     overflowFlags: {}, // product_price_id -> item de desbordamiento
     showOriginal: false,
     previewSplitPct: 47,
+    recentProjects: [],
+    totalBrands: 0,
+    skipHomeOnStart: false,
+    homeShowingAll: false,
+    hasCompletedInitialBoot: false,
   };
 
   // ---------- Async sequencing (descarta respuestas obsoletas) ----------
@@ -680,8 +685,236 @@
     }
   }
 
+  // ---------- Inicio · Proyectos Recientes (estilo Figma / Photoshop) ----------
+  function formatRelativeTime(isoStr) {
+    if (!isoStr) return "";
+    const parsed = new Date(String(isoStr).replace(" ", "T"));
+    if (Number.isNaN(parsed.getTime())) return "";
+    const diffMs = Date.now() - parsed.getTime();
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 2) return "Ahora";
+    if (mins < 60) return `Hace ${mins} min`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `Hace ${hours} h`;
+    const days = Math.floor(hours / 24);
+    if (days === 1) return "Ayer";
+    if (days < 7) return `Hace ${days} días`;
+    return parsed.toLocaleDateString("es-MX", { day: "numeric", month: "short" });
+  }
+
+  function applyAppView(nextView) {
+    state.view = nextView;
+    document.body.dataset.view = nextView;
+    if ($("homeWorkspace")) $("homeWorkspace").hidden = nextView !== "home";
+    if ($("previewWorkspace")) $("previewWorkspace").hidden = nextView !== "preview";
+    if ($("sheetWorkspace")) $("sheetWorkspace").hidden = nextView !== "sheet";
+    document.querySelectorAll("[data-switch-view]").forEach((b) => {
+      const active = b.dataset.switchView === nextView;
+      b.classList.toggle("is-active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    if (nextView === "preview" || nextView === "sheet") {
+      liquidState.pill.x = null;
+      requestAnimationFrame(() => {
+        syncLiquidPillTabs(false);
+        requestAnimationFrame(() => {
+          syncLiquidPillTabs(false);
+          syncLiquidMenuTabs(false);
+        });
+      });
+    }
+  }
+
+  function openNewProjectWizard() {
+    openModal("importModal");
+    if (typeof window.__acSwitchImportTab === "function") {
+      window.__acSwitchImportTab("design");
+    } else {
+      const tabBtn = document.querySelector('[data-import-tab="design"]');
+      if (tabBtn) tabBtn.click();
+    }
+  }
+
+  function renderHomeProjects(animate = true) {
+    const grid = $("homeRecentGrid");
+    if (!grid) return;
+    grid.innerHTML = "";
+
+    const brandingCfg = (state.bootstrap && state.bootstrap.branding) || {};
+    const kicker = $("homeKicker");
+    if (kicker) {
+      const client = brandingCfg.client_name ? `${brandingCfg.client_name} · ` : "";
+      kicker.textContent = `${client}ESTUDIO DE CARTAS · 100% LOCAL`;
+    }
+    const chk = $("chkSkipHome");
+    if (chk) chk.checked = !!state.skipHomeOnStart;
+
+    const showAllBtn = $("btnHomeShowAll");
+    if (showAllBtn) {
+      const hasMore = (state.totalBrands || state.brands.length) > 5;
+      showAllBtn.hidden = !hasMore;
+      showAllBtn.textContent = state.homeShowingAll
+        ? "Mostrar solo los 5 más recientes"
+        : `Ver todos los proyectos (${state.totalBrands || state.brands.length})`;
+    }
+
+    const projects = state.recentProjects || [];
+    for (const proj of projects) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "home-project-card";
+      card.dataset.brandCode = proj.brand_code;
+
+      const tplLabel = `${proj.template_count || 0} ${(proj.template_count || 0) === 1 ? "carta" : "cartas"}`;
+      const pagesLabel = proj.page_count ? `· ${proj.page_count} págs` : "";
+      const prodLabel = `· ${proj.product_count || 0} platillos`;
+      const badgeLabel = proj.menus && proj.menus.length
+        ? `${proj.menus.length} ${proj.menus.length === 1 ? "menú" : "menús"}`
+        : tplLabel;
+      const monoCode = String(proj.brand_code || proj.brand_name || "AC").slice(0, 4).toUpperCase();
+      const cats = Array.isArray(proj.categories) ? proj.categories.slice(0, 3) : [];
+      const relTime = formatRelativeTime(proj.opened_at);
+
+      card.innerHTML = `
+        <div class="home-card-thumb">
+          ${proj.thumb_data_uri
+            ? `<img class="home-thumb-paper" src="${proj.thumb_data_uri}" alt="Vista previa de ${escapeHtml(proj.brand_name)}" />`
+            : `<div class="home-thumb-monogram"><strong>${escapeHtml(monoCode)}</strong><span>Sin vista previa</span></div>`
+          }
+          <span class="home-card-badge">${escapeHtml(badgeLabel)}</span>
+        </div>
+        <div class="home-card-body">
+          <div class="home-card-top">
+            <h2 class="home-card-title">${escapeHtml(proj.brand_name)}</h2>
+            ${relTime ? `<span class="home-card-time">${escapeHtml(relTime)}</span>` : ""}
+          </div>
+          <div class="home-card-meta">
+            <span>${escapeHtml(`${tplLabel} ${pagesLabel} ${prodLabel}`.replace(/\s+/g, " ").trim())}</span>
+          </div>
+          <div class="home-card-chips">
+            ${cats.map((c) => `<span class="home-cat-chip">${escapeHtml(c.name || c.code)}</span>`).join("")}
+            <span class="home-open-cue">Abrir →</span>
+          </div>
+        </div>
+      `;
+
+      card.addEventListener("click", () => openProjectFromHome(proj));
+      const M = motionLib();
+      if (M && !prefersReducedMotion()) {
+        card.addEventListener("pointerenter", () => {
+          M.animate(card, { y: -4 }, { type: "spring", stiffness: 460, damping: 26 });
+        });
+        card.addEventListener("pointerleave", () => {
+          M.animate(card, { y: 0, scale: 1 }, { type: "spring", stiffness: 460, damping: 26 });
+        });
+        card.addEventListener("pointerdown", () => {
+          M.animate(card, { scale: 0.985 }, { type: "spring", stiffness: 520, damping: 30 });
+        });
+        card.addEventListener("pointerup", () => {
+          M.animate(card, { scale: 1 }, { type: "spring", stiffness: 520, damping: 30 });
+        });
+      }
+      grid.appendChild(card);
+    }
+
+    // Tarjeta dedicada para importar un nuevo proyecto en 1 clic
+    const newCard = document.createElement("button");
+    newCard.type = "button";
+    newCard.id = "btnHomeNewCard";
+    newCard.className = "home-new-card";
+    newCard.innerHTML = `
+      <span class="home-new-card-icon" aria-hidden="true">
+        <svg viewBox="0 0 20 20" fill="none"><path d="M10 4V16M4 10H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </span>
+      <strong>${projects.length ? "Importar proyecto nuevo" : "Importar tu primera carta"}</strong>
+      <span>PSD · PSB · TIF · AI · Excel</span>
+    `;
+    newCard.addEventListener("click", openNewProjectWizard);
+    grid.appendChild(newCard);
+
+    if (animate && !prefersReducedMotion()) {
+      const M = motionLib();
+      const cards = Array.from(grid.children);
+      if (M && cards.length) {
+        const delayFn = typeof M.stagger === "function" ? M.stagger(0.055, { startDelay: 0.02 }) : 0;
+        M.animate(
+          cards,
+          { opacity: [0, 1], y: [14, 0], scale: [0.97, 1] },
+          { type: "spring", stiffness: 320, damping: 26, delay: delayFn }
+        );
+      }
+    }
+  }
+
+  async function enterHomeView(refresh = true) {
+    exitLinksMode();
+    applyAppView("home");
+    if (refresh && hasBridge()) {
+      const limit = state.homeShowingAll ? 50 : 5;
+      const res = await api("list_recent_projects", limit);
+      if (res && res.ok) {
+        state.recentProjects = res.projects || [];
+        state.totalBrands = res.total_brands ?? state.brands.length;
+      }
+    }
+    renderHomeProjects(true);
+  }
+
+  async function openProjectFromHome(proj) {
+    if (!proj || !proj.brand_code) return;
+    applyAppView("preview");
+    await selectBrand(proj.brand_code, true);
+
+    let contextChanged = false;
+    if (proj.last_category) {
+      const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(proj.last_category).toLowerCase());
+      if (cat && (!state.activeCategory || state.activeCategory.code !== cat.code)) {
+        state.activeCategory = cat;
+        renderCategoryPills();
+        if ($("expCategorySelect")) $("expCategorySelect").value = cat.code;
+        contextChanged = true;
+      }
+    }
+    if (proj.last_menu) {
+      const m = state.menus.find((x) => String(x).toLowerCase() === String(proj.last_menu).toLowerCase());
+      if (m && state.activeMenu !== m) {
+        state.activeMenu = m;
+        renderMenuPills(false);
+        contextChanged = true;
+      }
+    }
+    if (contextChanged) await refreshActiveContext();
+
+    if (proj.last_page_slug) {
+      const page = state.pages.find((p) => p.slug === proj.last_page_slug);
+      if (page) {
+        state.activePage = page;
+        if (page.template_id) {
+          state.activeTemplate = state.templates.find((t) => t.id === page.template_id) || state.activeTemplate;
+        }
+        renderPagePaginator();
+        renderPreviewTable();
+        await renderLiveProof();
+      }
+    }
+
+    requestAnimationFrame(() => {
+      syncLiquidPillTabs(false);
+      syncLiquidMenuTabs(false);
+    });
+    const M = motionLib();
+    if (M && !prefersReducedMotion() && $("previewWorkspace")) {
+      M.animate(
+        $("previewWorkspace"),
+        { opacity: [0.35, 1], y: [8, 0] },
+        { type: "spring", visualDuration: 0.34, bounce: 0 }
+      );
+    }
+    scheduleUiStateSave();
+  }
+
   // ---------- Bootstrap ----------
-  async function loadBootstrap() {
+  async function loadBootstrap(opts = {}) {
     const res = await api("get_bootstrap");
     if (!res.ok) {
       toast(res.error || "No se pudo cargar el espacio de trabajo", true);
@@ -695,6 +928,8 @@
     state.iccProfiles = res.icc_profiles || [];
     state.menusByBrand = res.menus_by_brand || {};
     state.menus = res.menus && res.menus.length ? res.menus : ["desayunos", "comidas", "bebidas"];
+    state.recentProjects = Array.isArray(res.recent_projects) ? res.recent_projects : [];
+    state.totalBrands = res.total_brands ?? state.brands.length;
 
     renderDoctorBadge(res.doctor);
     renderIccDropdowns();
@@ -702,6 +937,14 @@
     populateDesignDefaults();
 
     const uiState = res.ui_state && typeof res.ui_state === "object" ? res.ui_state : {};
+    state.skipHomeOnStart = !!uiState.skip_home_on_start;
+    if (uiState.preview_split_pct !== undefined && uiState.preview_split_pct !== null) {
+      applyPreviewSplit(uiState.preview_split_pct, false);
+    }
+
+    const isInitial = !state.hasCompletedInitialBoot;
+    state.hasCompletedInitialBoot = true;
+
     const firstBrand = res.active_brand || state.brands[0] || null;
     if (!firstBrand || !state.templates.length) {
       state.activeBrand = firstBrand;
@@ -714,11 +957,31 @@
       if (msg) msg.textContent = "Aún no hay carta cargada. Importa un diseño para empezar.";
       if (empty) empty.hidden = false;
       renderManageList();
+      if (isInitial && !opts.openEditor) {
+        applyAppView("home");
+        renderHomeProjects(true);
+      }
       return;
+    }
+
+    // Al iniciar el programa (estilo Figma/Photoshop): muestra tus 5 proyectos recientes salvo preferencia explícita
+    if (isInitial && !opts.openEditor && !state.skipHomeOnStart) {
+      applyAppView("home");
+      renderHomeProjects(true);
+      renderManageList();
+      return;
+    }
+
+    if (opts.openEditor || state.view === "home") {
+      applyAppView("preview");
     }
     const targetBrand = state.brands.find((b) => b.code === uiState.brand_code) || firstBrand;
     await selectBrand(targetBrand.code, true);
     await applyRestoredUiState(uiState);
+    requestAnimationFrame(() => {
+      syncLiquidPillTabs(false);
+      syncLiquidMenuTabs(false);
+    });
     renderManageList();
   }
 
@@ -779,21 +1042,25 @@
   }
 
   function renderDoctorBadge(doc) {
-    const dot = $("doctorDot");
-    const lbl = $("doctorLabel");
-    const btn = $("btnDoctorStatus");
-    if (!doc || !dot || !lbl) return;
-    dot.classList.remove("is-warn", "is-err");
-    if (btn) btn.classList.remove("has-alert");
-    if (doc.ok && !(doc.warnings && doc.warnings.length)) {
-      lbl.textContent = "Diagnóstico";
-    } else if (doc.ok) {
-      dot.classList.add("is-warn");
-      lbl.textContent = `${doc.warnings.length} aviso(s)`;
-    } else {
-      dot.classList.add("is-err");
-      if (btn) btn.classList.add("has-alert");
-      lbl.textContent = "Revisar";
+    const pairs = [
+      { dot: $("doctorDot"), lbl: $("doctorLabel"), btn: $("btnDoctorStatus") },
+      { dot: $("doctorDotHome"), lbl: $("doctorLabelHome"), btn: $("btnDoctorHome") },
+    ];
+    if (!doc) return;
+    for (const { dot, lbl, btn } of pairs) {
+      if (!dot || !lbl) continue;
+      dot.classList.remove("is-warn", "is-err");
+      if (btn) btn.classList.remove("has-alert");
+      if (doc.ok && !(doc.warnings && doc.warnings.length)) {
+        lbl.textContent = "Diagnóstico";
+      } else if (doc.ok) {
+        dot.classList.add("is-warn");
+        lbl.textContent = `${doc.warnings.length} aviso(s)`;
+      } else {
+        dot.classList.add("is-err");
+        if (btn) btn.classList.add("has-alert");
+        lbl.textContent = "Revisar";
+      }
     }
   }
 
@@ -921,8 +1188,9 @@
       template_id: state.activeTemplate ? state.activeTemplate.id : null,
       page_slug: state.activePage ? state.activePage.slug : null,
       icc_profile: state.activeIcc || null,
-      view: state.view,
+      view: state.view === "home" ? "preview" : state.view,
       preview_split_pct: state.previewSplitPct,
+      skip_home_on_start: state.skipHomeOnStart,
     };
   }
 
@@ -3424,7 +3692,7 @@
     `;
     toast("Importación completada");
 
-    await loadBootstrap();
+    await loadBootstrap({ openEditor: true });
     if (res.brand_code) {
       await selectBrand(res.brand_code, true);
       const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(res.primary_category || "").toLowerCase())
@@ -3440,6 +3708,41 @@
 
   // ---------- Event Wiring ----------
   function bindEvents() {
+    // Pantalla de Inicio (Inicio / Proyectos recientes)
+    if ($("btnGoHome")) {
+      $("btnGoHome").addEventListener("click", () => {
+        if (state.view === "home") return;
+        enterHomeView(true);
+      });
+    }
+    if ($("btnHomeNewProject")) {
+      $("btnHomeNewProject").addEventListener("click", openNewProjectWizard);
+    }
+    if ($("btnTopNewProject")) {
+      $("btnTopNewProject").addEventListener("click", openNewProjectWizard);
+    }
+    if ($("btnDoctorHome")) {
+      $("btnDoctorHome").addEventListener("click", openDoctorModal);
+    }
+    if ($("chkSkipHome")) {
+      $("chkSkipHome").addEventListener("change", (e) => {
+        state.skipHomeOnStart = !!e.target.checked;
+        scheduleUiStateSave();
+      });
+    }
+    if ($("btnHomeShowAll")) {
+      $("btnHomeShowAll").addEventListener("click", async () => {
+        state.homeShowingAll = !state.homeShowingAll;
+        const limit = state.homeShowingAll ? 50 : 5;
+        const res = await api("list_recent_projects", limit);
+        if (res && res.ok) {
+          state.recentProjects = res.projects || [];
+          state.totalBrands = res.total_brands ?? state.brands.length;
+        }
+        renderHomeProjects(true);
+      });
+    }
+
     // View switcher (siempre sale del modo mover al cambiar de vista)
     document.querySelectorAll("[data-switch-view]").forEach((btn) => {
       btn.addEventListener("click", async () => {

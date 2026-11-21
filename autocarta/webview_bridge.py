@@ -193,6 +193,7 @@ class AutoCartaBridge:
         self.window = window
         self._analysis_lock = threading.Lock()
         self._analysis_jobs = {}
+        self._thumb_cache = {}
 
     # ------------------------------------------------------------------ #
     # Helpers                                                             #
@@ -258,7 +259,7 @@ class AutoCartaBridge:
         allowed = (
             "brand_code", "category_code", "menu", "template_id",
             "page_slug", "icc_profile", "view", "last_export_dir",
-            "preview_split_pct",
+            "preview_split_pct", "skip_home_on_start",
         )
         clean = {}
         if isinstance(state_patch, dict):
@@ -271,10 +272,222 @@ class AutoCartaBridge:
                                 clean[k] = round(val, 2)
                         except (TypeError, ValueError):
                             pass
+                    elif k == "skip_home_on_start":
+                        clean[k] = bool(state_patch[k])
                     else:
                         clean[k] = state_patch[k]
-        saved = self._save_settings({"ui_state": clean})
+        patch = {"ui_state": clean}
+        bcode = str(clean.get("brand_code") or "").strip()
+        if bcode:
+            existing = self._settings().get("recent_projects")
+            recents = [r for r in existing if isinstance(r, dict)] if isinstance(existing, list) else []
+            key = _norm(bcode)
+            prev = next((r for r in recents if _norm(r.get("brand_code")) == key), {})
+            entry = {
+                "brand_code": bcode,
+                "opened_at": datetime.now().isoformat(timespec="seconds"),
+                "menu": clean.get("menu") or prev.get("menu"),
+                "category_code": clean.get("category_code") or prev.get("category_code"),
+                "page_slug": clean.get("page_slug") or prev.get("page_slug"),
+            }
+            recents = [entry] + [r for r in recents if _norm(r.get("brand_code")) != key]
+            patch["recent_projects"] = recents[:12]
+        saved = self._save_settings(patch)
         return {"ok": True, "ui_state": saved.get("ui_state") or {}}
+
+    def _render_project_thumb(self, manifest_entry: dict | None) -> str | None:
+        """Miniatura sRGB ligera (JPEG base64, solo lectura) de la primera página compilada."""
+        if not manifest_entry:
+            return None
+        mpath = manifest_entry.get("path") or ""
+        pages = (manifest_entry.get("manifest") or {}).get("pages") or []
+        if not pages:
+            return None
+        mdir = os.path.dirname(os.path.abspath(mpath)) if mpath else self.compiled_root
+        bg_path = None
+        for page in pages:
+            raw = page.get("background_path") or page.get("background") or ""
+            if not raw:
+                continue
+            cand = raw if os.path.isabs(raw) else os.path.join(mdir, raw)
+            if os.path.isfile(cand):
+                bg_path = os.path.abspath(cand)
+                break
+        if not bg_path:
+            return None
+        try:
+            mtime = int(os.path.getmtime(bg_path))
+        except OSError:
+            return None
+        cache_key = (bg_path, mtime)
+        cached = self._thumb_cache.get(cache_key)
+        if cached:
+            return cached
+        try:
+            import base64
+            import io
+            from PIL import Image
+
+            with Image.open(bg_path) as im:
+                if im.mode == "RGB":
+                    im.draft("RGB", (340, 460))
+                im.load()
+                thumb = im.copy()
+            thumb.thumbnail((340, 460), Image.Resampling.LANCZOS)
+            if thumb.mode == "CMYK":
+                icc_bytes = thumb.info.get("icc_profile") or b""
+                if not icc_bytes:
+                    try:
+                        icc_bytes, _ = IP.load_icc_bytes("Coated FOGRA39")
+                    except Exception:
+                        icc_bytes = b""
+                if icc_bytes:
+                    thumb = IP.cmyk_to_srgb(thumb, icc_bytes)
+                else:
+                    thumb = thumb.convert("RGB")
+            elif thumb.mode != "RGB":
+                thumb = thumb.convert("RGB")
+            buf = io.BytesIO()
+            thumb.save(buf, format="JPEG", quality=80, optimize=True)
+            uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            self._thumb_cache[cache_key] = uri
+            return uri
+        except Exception:
+            return None
+
+    def _build_recent_projects(self, limit: int = 5, compiled_by_tid: dict | None = None) -> dict:
+        """Lista los proyectos (marcas) más recientes con métricas y miniatura real."""
+        limit = max(1, min(int(limit or 5), 50))
+        if compiled_by_tid is None:
+            compiled_by_tid = {}
+            for entry in self._manifests():
+                tid = (entry["manifest"].get("template") or {}).get("id")
+                if tid is not None:
+                    compiled_by_tid[int(tid)] = entry
+
+        settings = self._settings()
+        saved_recents = settings.get("recent_projects")
+        saved_list = [r for r in saved_recents if isinstance(r, dict)] if isinstance(saved_recents, list) else []
+        recent_rank = {}
+        recent_meta = {}
+        for idx, item in enumerate(saved_list):
+            key = _norm(item.get("brand_code"))
+            if key and key not in recent_rank:
+                recent_rank[key] = idx
+                recent_meta[key] = item
+
+        repo = self._repo()
+        try:
+            conn = repo.conn
+            brands = [dict(r) for r in conn.execute("SELECT * FROM brands ORDER BY id")]
+            variants_by_brand = {}
+            for r in conn.execute("SELECT brand_id, code, name FROM variants ORDER BY id"):
+                variants_by_brand.setdefault(int(r["brand_id"]), []).append(
+                    {"code": r["code"], "name": r["name"] or r["code"]}
+                )
+            tpls_by_brand = {}
+            for r in conn.execute(
+                "SELECT id, brand_id, menu_type, created_at FROM templates ORDER BY id"
+            ):
+                tpls_by_brand.setdefault(int(r["brand_id"]), []).append(dict(r))
+
+            prod_stats = {}
+            for r in conn.execute(
+                "SELECT brand_id, COUNT(*) AS cnt, MAX(updated_at) AS last_upd"
+                " FROM products GROUP BY brand_id"
+            ):
+                prod_stats[int(r["brand_id"])] = {
+                    "count": int(r["cnt"] or 0),
+                    "last_upd": r["last_upd"],
+                }
+
+            edited_stats = {}
+            for r in conn.execute(
+                "SELECT p.brand_id,"
+                " SUM(CASE WHEN pp.final_price IS NOT NULL AND pp.current_price IS NOT NULL"
+                "          AND pp.final_price != pp.current_price THEN 1 ELSE 0 END) AS edited,"
+                " MAX(pp.updated_at) AS last_upd"
+                " FROM product_prices pp JOIN products p ON p.id=pp.product_id"
+                " GROUP BY p.brand_id"
+            ):
+                edited_stats[int(r["brand_id"])] = {
+                    "edited": int(r["edited"] or 0),
+                    "last_upd": r["last_upd"],
+                }
+        finally:
+            repo.close()
+
+        rows = []
+        for b in brands:
+            bid = int(b["id"])
+            code = b["code"]
+            key = _norm(code)
+            tpls = tpls_by_brand.get(bid, [])
+            menus = []
+            page_count = 0
+            thumb_entry = None
+            last_db_ts = b.get("updated_at") or b.get("created_at") or ""
+            for t in tpls:
+                mt = (t.get("menu_type") or "").strip().lower()
+                if mt and mt not in menus:
+                    menus.append(mt)
+                ts = t.get("updated_at") or t.get("created_at") or ""
+                if ts > last_db_ts:
+                    last_db_ts = ts
+                ent = compiled_by_tid.get(int(t["id"]))
+                if ent:
+                    pages = ent["manifest"].get("pages") or []
+                    page_count += len(pages)
+                    if thumb_entry is None and pages:
+                        thumb_entry = ent
+            ps = prod_stats.get(bid, {})
+            es = edited_stats.get(bid, {})
+            for ts in (ps.get("last_upd") or "", es.get("last_upd") or ""):
+                if ts > last_db_ts:
+                    last_db_ts = ts
+            rm = recent_meta.get(key) or {}
+            opened_at = rm.get("opened_at") or last_db_ts or None
+            rows.append({
+                "brand_id": bid,
+                "brand_code": code,
+                "brand_name": b.get("name") or code,
+                "template_count": len(tpls),
+                "page_count": page_count,
+                "product_count": ps.get("count", 0),
+                "edited_count": es.get("edited", 0),
+                "menus": menus,
+                "categories": variants_by_brand.get(bid, []),
+                "opened_at": opened_at,
+                "last_menu": rm.get("menu"),
+                "last_category": rm.get("category_code"),
+                "last_page_slug": rm.get("page_slug"),
+                "_rank": recent_rank.get(key, 10**6),
+                "_sort_ts": opened_at or "",
+                "_thumb_entry": thumb_entry,
+            })
+
+        rows.sort(key=lambda r: (r["_rank"], "" if r["_rank"] < 10**6 else "z",
+                                 "" if not r["_sort_ts"] else "0"))
+        # Orden secundario: sin rank en config.json, más reciente por timestamp SQLite primero
+        ranked = [r for r in rows if r["_rank"] < 10**6]
+        ranked.sort(key=lambda r: r["_rank"])
+        unranked = [r for r in rows if r["_rank"] >= 10**6]
+        unranked.sort(key=lambda r: (r["_sort_ts"], r["brand_id"]), reverse=True)
+        ordered = (ranked + unranked)[:limit]
+
+        projects = []
+        for r in ordered:
+            thumb_uri = self._render_project_thumb(r.pop("_thumb_entry", None))
+            r.pop("_rank", None)
+            r.pop("_sort_ts", None)
+            r["thumb_data_uri"] = thumb_uri
+            projects.append(r)
+        return {"ok": True, "projects": projects, "total_brands": len(brands)}
+
+    @_guard
+    def list_recent_projects(self, limit: int = 5) -> dict:
+        """Devuelve hasta `limit` proyectos recientes con miniatura y métricas."""
+        return self._build_recent_projects(limit=limit)
 
     def _manifests(self) -> list:
         entries, seen = [], set()
@@ -502,6 +715,7 @@ class AutoCartaBridge:
             doctor_summary = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
 
         settings = self._settings()
+        recents = self._build_recent_projects(limit=5, compiled_by_tid=compiled)
         return {
             "ok": True,
             "branding": branding.load_branding(self.workspace_dir),
@@ -513,6 +727,8 @@ class AutoCartaBridge:
                      or all_menus or ["desayunos", "comidas", "bebidas"],
             "menus_by_brand": menus_by_brand,
             "templates": templates,
+            "recent_projects": recents.get("projects") or [],
+            "total_brands": recents.get("total_brands", len(brands)),
             "doctor": doctor_summary,
             "settings": settings,
             "ui_state": settings.get("ui_state") or {},
@@ -2289,6 +2505,16 @@ class AutoCartaBridge:
             except Exception:
                 conn.rollback()
                 raise
+            # Quitar marca eliminada de la lista local de proyectos recientes
+            try:
+                existing = self._settings().get("recent_projects")
+                if isinstance(existing, list):
+                    pruned = [r for r in existing if isinstance(r, dict)
+                              and _norm(r.get("brand_code")) != _norm(code)]
+                    if len(pruned) != len(existing):
+                        self._save_settings({"recent_projects": pruned})
+            except Exception:
+                pass
             return {"ok": True, "deleted_brand_code": code,
                     "backup_path": backup_path}
         finally:

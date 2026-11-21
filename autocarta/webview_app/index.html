@@ -27,11 +27,16 @@
          ================================================================ -->
     <header class="topbar">
       <div class="topbar-left">
-        <img id="brandLogo" class="brand-logo" alt="Logo" />
-        <span class="brand-wordmark" id="appWordmark">AutoCarta</span>
+        <button type="button" id="btnGoHome" class="brand-home-btn" title="Inicio · Proyectos recientes" aria-label="Inicio · Proyectos recientes">
+          <img id="brandLogo" class="brand-logo" alt="Logo" />
+          <span class="brand-wordmark" id="appWordmark">AutoCarta</span>
+          <span class="brand-home-cue editor-only" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M2.5 7.4L8 2.8L13.5 7.4V13.2C13.5 13.6 13.2 13.9 12.8 13.9H9.8V9.8H6.2V13.9H3.2C2.8 13.9 2.5 13.6 2.5 13.2V7.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+          </span>
+        </button>
 
         <!-- Grupo dependiente: Marca + sus Categorías viven juntas -->
-        <div class="brand-context-group">
+        <div class="brand-context-group editor-only">
           <label class="select-pill brand-select-wrap" aria-label="Marca activa">
             <select id="brandSelect" class="native-select"></select>
             <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -40,7 +45,7 @@
         </div>
       </div>
 
-      <div class="topbar-right">
+      <div class="topbar-right editor-only">
         <div id="viewSegmented" class="view-segmented liquid-pill-tabs" role="tablist" aria-label="Modo de trabajo">
           <div class="liquid-pill-surface" aria-hidden="true">
             <div class="liquid-pill-goo">
@@ -58,12 +63,19 @@
           </button>
         </div>
       </div>
+
+      <div class="topbar-right home-only">
+        <button type="button" id="btnDoctorHome" class="doctor-pill" title="Diagnóstico y respaldos">
+          <span class="doctor-dot" id="doctorDotHome"></span>
+          <span id="doctorLabelHome">Diagnóstico</span>
+        </button>
+      </div>
     </header>
 
     <!-- ================================================================
          FRANJA SUPERIOR 2: Menús (única vez) + Herramientas agrupadas
          ================================================================ -->
-    <div class="subbar">
+    <div class="subbar editor-only">
       <div class="subbar-left">
         <nav id="menuPills" class="menu-pills liquid-folder-tabs" aria-label="Menús de la marca"></nav>
       </div>
@@ -110,6 +122,41 @@
         </div>
       </div>
     </div>
+
+    <!-- ================================================================
+         VISTA 0: INICIO · PROYECTOS RECIENTES (estilo Figma / Photoshop)
+         ================================================================ -->
+    <main id="homeWorkspace" class="workspace-home" hidden>
+      <div class="home-container">
+        <header class="home-hero">
+          <div class="home-hero-copy">
+            <span class="home-kicker" id="homeKicker">ESTUDIO DE CARTAS · 100% LOCAL</span>
+            <h1 class="home-title">Proyectos recientes</h1>
+            <p class="home-subtitle">Retoma cualquiera de tus últimos 5 trabajos o importa un diseño nuevo en PSD, PSB, TIF o AI.</p>
+          </div>
+          <div class="home-hero-actions">
+            <button type="button" id="btnHomeNewProject" class="primary-btn home-cta-btn">
+              <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+              <span>Importar nuevo proyecto</span>
+            </button>
+          </div>
+        </header>
+
+        <section aria-label="Últimos proyectos abiertos">
+          <div id="homeRecentGrid" class="home-projects-grid"></div>
+        </section>
+
+        <footer class="home-footer">
+          <label class="home-pref-check">
+            <input type="checkbox" id="chkSkipHome" />
+            <span>Abrir directamente mi último proyecto al iniciar AutoCarta</span>
+          </label>
+          <div class="home-footer-right">
+            <button type="button" id="btnHomeShowAll" class="ghost-btn" hidden>Ver todos los proyectos</button>
+          </div>
+        </footer>
+      </div>
+    </main>
 
     <!-- ================================================================
          VISTA 1: VISTA PREVIA & EDICIÓN PUNTUAL
@@ -239,7 +286,7 @@
             <span class="crop-mark cm-bl"></span>
             <span class="crop-mark cm-br"></span>
             <div class="specimen-paper" id="specimenPaper">
-              <img id="previewImage" class="specimen-img" alt="Vista previa de la carta" />
+              <img id="previewImage" class="specimen-img" alt="Vista previa de la carta" hidden />
               <span id="originalPill" class="original-pill" hidden>ORIGINAL</span>
               <div id="previewFontWarn" class="preview-font-warn" hidden></div>
               <div id="guidesOverlay" class="guides-overlay" hidden></div>
