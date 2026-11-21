@@ -1,11 +1,17 @@
 """Motor determinista de fórmulas de hoja de cálculo y pegado inteligente.
 
-Expone dos funciones puras (sin efectos secundarios, sin ``eval``):
+Expose funciones puras (sin efectos secundarios, sin ``eval``) para:
 
 * :func:`evaluate_formula` -- evaluador seguro de fórmulas/atajos de precio.
 * :func:`plan_clipboard_paste` -- planificador de pegado desde Excel/Sheets.
+* :func:`format_range_as_tsv` -- copiar una selección al portapapeles de Excel.
+* :func:`shift_formula_references` -- desplazar referencias al rellenar hacia abajo.
+* :func:`plan_fill_down` -- planificar un ``Ctrl+D`` sobre varias filas.
+* :func:`preview_batch_formula` -- vista previa en vivo de la barra ``fx``.
+* :func:`compute_selection_stats` -- estadísticas del pie de la hoja.
 
-Toda la aritmética usa ``Decimal`` para evitar ruido de punto flotante.
+Toda la aritmética usa ``Decimal`` para evitar ruido de punto flotante. Se aceptan
+alias en español e inglés, rangos ``A1:A6`` y formatos de moneda sucios.
 """
 
 from __future__ import annotations
@@ -19,7 +25,15 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 
 from .pricing import round_price, to_decimal
 
-__all__ = ["evaluate_formula", "plan_clipboard_paste"]
+__all__ = [
+    "evaluate_formula",
+    "plan_clipboard_paste",
+    "format_range_as_tsv",
+    "shift_formula_references",
+    "plan_fill_down",
+    "preview_batch_formula",
+    "compute_selection_stats",
+]
 
 
 class _FormulaError(Exception):
@@ -28,6 +42,7 @@ class _FormulaError(Exception):
 
 _MAX_EXPR = 4000
 _MAX_RANGE = 10000
+_MAX_MAGNITUDE = Decimal("1e15")
 
 _BINOPS = {
     ast.Add: operator.add,
@@ -36,23 +51,52 @@ _BINOPS = {
     ast.Div: operator.truediv,
 }
 
-_FUNC_ARITY = {"ROUND": (1, 2), "MROUND": (2, 2), "CEIL": (1, 1), "MVC": (1, 1)}
+_FUNC_ARITY = {
+    "SUM": (1, _MAX_RANGE),
+    "AVG": (1, _MAX_RANGE),
+    "MAX": (1, _MAX_RANGE),
+    "MIN": (1, _MAX_RANGE),
+    "ROUND": (1, 2),
+    "ROUNDUP": (1, 2),
+    "MROUND": (2, 2),
+    "CEIL": (1, 2),
+    "MVC": (1, 1),
+}
 
-_CELL_RE = re.compile(r"^([BCD])(\d+)$", re.IGNORECASE)
-_RANGE_RE = re.compile(
-    r"\b(SUM|AVG)\s*\(\s*([A-Za-z])(\d+)\s*:\s*([A-Za-z])(\d+)\s*\)",
-    re.IGNORECASE,
+_FUNC_ALIASES = {
+    "SUM": "SUM", "SUMA": "SUM",
+    "AVG": "AVG", "AVERAGE": "AVG", "PROMEDIO": "AVG",
+    "MAX": "MAX", "MAXIMO": "MAX", "MÁXIMO": "MAX",
+    "MIN": "MIN", "MINIMO": "MIN", "MÍNIMO": "MIN",
+    "ROUND": "ROUND", "REDONDEAR": "ROUND",
+    "ROUNDUP": "ROUNDUP", "REDONDEAR.MAS": "ROUNDUP", "REDONDEAR.MÁS": "ROUNDUP",
+    "MROUND": "MROUND",
+    "CEIL": "CEIL",
+    "MVC": "MVC",
+}
+
+_CELL_RE = re.compile(r"^([A-Z]{1,3})(\d+)$", re.IGNORECASE)
+_FUNC_NAME_RE = re.compile(r"(?<![A-Za-z0-9_.])([A-Za-z][A-Za-z0-9_.]*)\s*(?=\()")
+_RANGE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])([A-Za-z]{1,3})(\d+)\s*:\s*([A-Za-z]{1,3})(\d+)(?![A-Za-z0-9_])"
+)
+_SHIFT_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?P<cd>\$?)(?P<col>[A-Za-z]{1,3})(?P<rd>\$?)(?P<row>\d+)"
+    r"(?![A-Za-z0-9_])(?!\s*\()"
 )
 _PCT_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*%$")
 _SIGNED_RE = re.compile(r"^([+-])(\d+(?:\.\d+)?)$")
 _NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_CURRENCY_SUFFIX_RE = re.compile(r"^(?P<num>[+-]?[\d,]+(?:\.\d+)?)\s*[A-Za-z]{2,12}$")
 
 _HEADER_TOKENS = (
     "precio", "price", "final", "puebla", "teziutlan", "2027", "platillo",
     "dish", "producto", "nombre", "name", "costo", "cost", "margen",
-    "margin", "categoria", "category", "concepto",
+    "margin", "categoria", "category", "concepto", "actual",
 )
-_PRICE_HEADER_RE = re.compile(r"precio|price|final|puebla|teziutlan|2027", re.IGNORECASE)
+_PRICE_HEADER_RE = re.compile(
+    r"precio|price|final|puebla|teziutlan|2027|actual", re.IGNORECASE
+)
 
 
 def _to_decimal(value) -> Decimal:
@@ -65,6 +109,9 @@ def _to_decimal(value) -> Decimal:
     s = str(value).strip().replace("$", "").replace(",", "").replace("\u00a0", "")
     if not s:
         raise _FormulaError("Precio vacío.")
+    cur = _CURRENCY_SUFFIX_RE.match(s)
+    if cur:
+        s = cur.group("num")
     try:
         return Decimal(s)
     except (InvalidOperation, ValueError):
@@ -76,6 +123,27 @@ def _format_decimal(value: Decimal) -> str:
     if "." in s:
         s = s.rstrip("0").rstrip(".")
     return s or "0"
+
+
+def _guard_magnitude(value: Decimal) -> Decimal:
+    if value.copy_abs() > _MAX_MAGNITUDE:
+        raise _FormulaError("El número es demasiado grande.")
+    return value
+
+
+def _col_number(letters: str) -> int:
+    n = 0
+    for ch in letters:
+        n = n * 26 + (ord(ch.upper()) - 64)
+    return n
+
+
+def _col_letters(number: int) -> str:
+    s = ""
+    while number:
+        number, rem = divmod(number - 1, 26)
+        s = chr(65 + rem) + s
+    return s
 
 
 def _first_price(row: dict, keys) -> Decimal:
@@ -101,6 +169,8 @@ def _cell_value(ref: str, all_rows: list | None) -> Decimal:
         "C": ("current_price", "active_price", "final_price"),
         "D": ("comparison_price", "final_price", "current_price"),
     }
+    if col not in mapping:
+        raise _FormulaError(f"Columna '{col}' no soportada en referencias de celda.")
     return _first_price(row, mapping[col])
 
 
@@ -108,19 +178,36 @@ def _call_func(name: str, args, kwargs, rounding_rule: str) -> Decimal:
     lo, hi = _FUNC_ARITY[name]
     if len(args) + len(kwargs) < lo or len(args) + len(kwargs) > hi:
         raise _FormulaError(f"Número de argumentos inválido para {name}().")
-    if name == "ROUND":
+    if name in ("SUM", "AVG", "MAX", "MIN"):
+        if not args:
+            raise _FormulaError(f"{name}() requiere al menos un argumento.")
+        total = sum(args, Decimal(0))
+        if name == "SUM":
+            return total
+        if name == "AVG":
+            return total / Decimal(len(args))
+        if name == "MAX":
+            return max(args)
+        return min(args)
+    if name in ("ROUND", "ROUNDUP"):
         x = args[0]
-        n = args[1] if len(args) > 1 else kwargs.get("n", 0)
-        n = int(_to_decimal(n))
+        digits = args[1] if len(args) > 1 else kwargs.get("n", 0)
+        n = int(_to_decimal(digits))
         quantum = Decimal(1).scaleb(-n)
-        return x.quantize(quantum, rounding=ROUND_HALF_UP)
+        mode = ROUND_HALF_UP if name == "ROUND" else ROUND_CEILING
+        return x.quantize(quantum, rounding=mode)
     if name == "MROUND":
         x, m = args[0], args[1]
         if m == 0:
             raise _FormulaError("MROUND requiere un múltiplo distinto de cero.")
         return (_to_decimal(x) / _to_decimal(m)).quantize(Decimal(1), rounding=ROUND_HALF_UP) * _to_decimal(m)
     if name == "CEIL":
-        return args[0].to_integral_value(rounding=ROUND_CEILING)
+        x = args[0]
+        if len(args) > 1 or "n" in kwargs:
+            digits = args[1] if len(args) > 1 else kwargs["n"]
+            quantum = Decimal(1).scaleb(-int(_to_decimal(digits)))
+            return x.quantize(quantum, rounding=ROUND_CEILING)
+        return x.to_integral_value(rounding=ROUND_CEILING)
     if name == "MVC":
         return round_price(args[0], rounding_rule)
     raise _FormulaError(f"Función no soportada: {name}")
@@ -141,7 +228,7 @@ def _eval_node(node, all_rows, rounding_rule) -> Decimal:
         right = _eval_node(node.right, all_rows, rounding_rule)
         if isinstance(node.op, ast.Div) and right == 0:
             raise _FormulaError("División por cero no permitida.")
-        return _BINOPS[type(node.op)](left, right)
+        return _guard_magnitude(_BINOPS[type(node.op)](left, right))
     if isinstance(node, ast.Name):
         return _cell_value(node.id, all_rows)
     if isinstance(node, ast.Call):
@@ -153,33 +240,41 @@ def _eval_node(node, all_rows, rounding_rule) -> Decimal:
             if kw.arg is None:
                 raise _FormulaError("Argumentos posicionales no permitidos después de **.")
             kwargs[kw.arg] = _eval_node(kw.value, all_rows, rounding_rule)
-        return _call_func(node.func.id, args, kwargs, rounding_rule)
+        return _guard_magnitude(_call_func(node.func.id, args, kwargs, rounding_rule))
     raise _FormulaError("Expresión no soportada o potencialmente insegura.")
+
+
+def _normalize_func_names(expr: str) -> str:
+    def replace(match):
+        name = match.group(1).upper()
+        return _FUNC_ALIASES.get(name, match.group(1))
+
+    return _FUNC_NAME_RE.sub(replace, expr)
 
 
 def _expand_ranges(expr: str) -> str:
     def replace(match):
-        fn = match.group(1).upper()
-        col1, r1 = match.group(2).upper(), int(match.group(3))
-        col2, r2 = match.group(4).upper(), int(match.group(5))
-        if col1 != col2:
-            raise _FormulaError("Los rangos deben ser de una sola columna.")
-        if r2 < r1:
-            r1, r2 = r2, r1
-        if r2 - r1 + 1 > _MAX_RANGE:
+        c1, r1 = match.group(1).upper(), int(match.group(2))
+        c2, r2 = match.group(3).upper(), int(match.group(4))
+        lo, hi = _col_number(c1), _col_number(c2)
+        rlo, rhi = min(r1, r2), max(r1, r2)
+        if (rhi - rlo + 1) * (max(lo, hi) - min(lo, hi) + 1) > _MAX_RANGE:
             raise _FormulaError("El rango es demasiado grande.")
-        cells = [f"({col1}{r})" for r in range(r1, r2 + 1)]
-        total = "+".join(cells)
-        if fn == "AVG":
-            return f"(({total})/{len(cells)})"
-        return f"({total})"
+        cells = [
+            f"{_col_letters(col)}{row}"
+            for row in range(rlo, rhi + 1)
+            for col in range(min(lo, hi), max(lo, hi) + 1)
+        ]
+        return ",".join(cells)
 
-    return _RANGE_RE.sub(replace, expr)
+    return _RANGE_TOKEN_RE.sub(replace, expr)
 
 
 def _eval_excel(expr: str, all_rows, rounding_rule) -> Decimal:
     if len(expr) > _MAX_EXPR:
         raise _FormulaError("La fórmula es demasiado larga.")
+    expr = expr.replace("$", "")
+    expr = _normalize_func_names(expr)
     expr = _expand_ranges(expr)
     try:
         tree = ast.parse(expr, mode="eval")
@@ -200,6 +295,9 @@ def _eval_plain(expr: str, row_context: dict, rounding_rule) -> Decimal:
         amount = Decimal(match.group(2))
         base = _first_price(row_context or {}, ("current_price", "base_price"))
         return base + amount if match.group(1) == "+" else base - amount
+    cur = _CURRENCY_SUFFIX_RE.match(cleaned)
+    if cur:
+        return Decimal(cur.group("num"))
     if not _NUMBER_RE.match(cleaned):
         raise _FormulaError("Expresión de precio no válida.")
     return Decimal(cleaned)
@@ -216,7 +314,8 @@ def evaluate_formula(
     Devuelve ``{"ok": True, "value": Decimal, "formatted": str, "formula": expr}``
     o ``{"ok": False, "error": str}`` con mensaje en español. Nunca ejecuta
     código arbitrario: el AST solo permite números, operadores aritméticos y
-    funciones de la lista blanca.
+    funciones de la lista blanca. Acepta alias en español, rangos ``C1:C6``,
+    moneda sucia (``$1,250.50``, ``145 MXN``) y rechaza precios negativos.
     """
     if not isinstance(expr, str) or not expr.strip():
         return {"ok": False, "error": "La fórmula está vacía."}
@@ -226,11 +325,230 @@ def evaluate_formula(
             value = _eval_excel(raw[1:].strip(), all_rows, rounding_rule)
         else:
             value = _eval_plain(raw, row_context, rounding_rule)
+        _guard_magnitude(value)
+        if value < 0:
+            raise _FormulaError("No se permiten precios negativos.")
         return {"ok": True, "value": value, "formatted": _format_decimal(value), "formula": expr}
     except _FormulaError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception:
         return {"ok": False, "error": "Fórmula inválida o no soportada."}
+
+
+def format_range_as_tsv(
+    rows: list[dict], columns: list[str], include_headers: bool = False
+) -> str:
+    """Devuelve la selección como texto TSV listo para pegar en Excel/Sheets.
+
+    Usa ``\\t`` entre columnas y ``\\r\\n`` entre filas (formato real del
+    portapapeles de Excel). ``None`` se deja vacío y los ``Decimal`` se
+    formatean sin ceros sobrantes. Las celdas con tabuladores, saltos de línea
+    o comillas se entrecomillan según el estándar del portapapeles.
+    """
+    def cell(value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, Decimal):
+            return _format_decimal(value)
+        if isinstance(value, bool):
+            return "TRUE" if value else "FALSE"
+        text = str(value).strip()
+        if any(ch in text for ch in ('\t', '\n', '\r', '"')):
+            return '"' + text.replace('"', '""') + '"'
+        return text
+
+    lines = []
+    if include_headers:
+        lines.append("\t".join(str(col) for col in columns))
+    for row in rows or []:
+        lines.append("\t".join(cell(row.get(col)) for col in columns))
+    return "\r\n".join(lines)
+
+
+def shift_formula_references(expr: str, row_delta: int) -> str:
+    """Desplaza referencias relativas ``row_delta`` filas (Fill-Down/Ctrl+D).
+
+    Respeta los bloqueos absolutos de Excel: ``$B$1`` no cambia, ``$B1`` mueve
+    solo la fila y ``B$1`` se queda en la misma fila. Fuera de rango devuelve
+    ``#REF!`` como hace Excel.
+    """
+    if not isinstance(expr, str) or not expr:
+        return expr
+    delta = int(row_delta)
+
+    def replace(match):
+        rdollar, row = match.group("rd"), int(match.group("row"))
+        new_row = row if rdollar else row + delta
+        if new_row < 1:
+            return "#REF!"
+        return f"{match.group('cd')}{match.group('col')}{rdollar}{new_row}"
+
+    return _SHIFT_REF_RE.sub(replace, expr)
+
+
+def _item_for_row(row, position, formula, new_price, old_price) -> dict:
+    valid = new_price is not None
+    delta = new_price - old_price if valid else None
+    delta_pct = None
+    formatted = None
+    if valid:
+        formatted = _format_decimal(new_price)
+        if old_price != 0:
+            try:
+                delta_pct = ((new_price - old_price) / old_price * Decimal(100)).quantize(
+                    Decimal("0.0001")
+                )
+            except (InvalidOperation, ArithmeticError):
+                delta_pct = None
+        elif new_price == 0:
+            delta_pct = Decimal(0)
+    return {
+        "row_index": row.get("row_index", position) if isinstance(row, dict) else position,
+        "product_price_id": row.get("product_price_id") if isinstance(row, dict) else None,
+        "formula": formula,
+        "old_price": old_price,
+        "new_price": new_price,
+        "formatted": formatted,
+        "delta": delta,
+        "delta_pct": delta_pct,
+        "valid": valid,
+        "error": None,
+    }
+
+
+def plan_fill_down(
+    source_expr: str,
+    target_rows: list[dict],
+    source_row_index: int = 0,
+    all_rows=None,
+    rounding_rule: str = "psychological_mvc",
+) -> dict:
+    """Planifica un rellenar-hacia-abajo de precio, atajo o fórmula.
+
+    Para fórmulas ``=`` desplaza las referencias relativas según
+    ``posicion - source_row_index``; para valores/atajos los evalúa tal cual
+    contra cada fila. Aplica ``rounding_rule`` al precio final.
+    """
+    rows = list(target_rows or [])
+    eval_rows = all_rows if all_rows is not None else rows
+    is_formula = isinstance(source_expr, str) and source_expr.strip().startswith("=")
+    text = source_expr.strip() if isinstance(source_expr, str) else str(source_expr)
+
+    items, errors = [], []
+    for position, row in enumerate(rows):
+        formula = shift_formula_references(text, position - source_row_index) if is_formula else text
+        old_price = _display_price(row) if isinstance(row, dict) else Decimal(0)
+        try:
+            result = evaluate_formula(formula, row if isinstance(row, dict) else {}, eval_rows, rounding_rule)
+            if not result["ok"]:
+                raise _FormulaError(result["error"])
+            new_price = round_price(result["value"], rounding_rule)
+            item = _item_for_row(row, position, formula, new_price, old_price)
+        except Exception as exc:
+            message = str(exc) or "Fórmula no válida."
+            item = _item_for_row(row, position, formula, None, old_price)
+            item["error"] = message
+            errors.append({"row_index": item["row_index"], "formula": formula, "error": message})
+        items.append(item)
+
+    return {"ok": not errors, "count": len(items), "items": items, "errors": errors}
+
+
+def preview_batch_formula(
+    expr: str,
+    selected_contexts: list[dict],
+    all_rows=None,
+    rounding_rule: str = "psychological_mvc",
+) -> dict:
+    """Vista previa en vivo de la barra ``fx`` antes de pulsar Enter.
+
+    Devuelve la primera celda resuelta (``preview``) más un resumen con
+    ``min_new``, ``max_new``, ``avg_delta_pct``, ``valid_count`` y ``error``.
+    """
+    contexts = list(selected_contexts or [])
+    result = {
+        "ok": False, "preview": None, "first": None,
+        "min_new": None, "max_new": None, "avg_delta_pct": None,
+        "valid_count": 0, "count": len(contexts), "error": None,
+    }
+    if not isinstance(expr, str) or not expr.strip():
+        result["error"] = "La fórmula está vacía."
+        return result
+
+    plan = plan_fill_down(expr, contexts, 0, all_rows, rounding_rule)
+    valid = [item for item in plan["items"] if item["valid"]]
+    result["preview"] = plan["items"][0] if plan["items"] else None
+    result["first"] = result["preview"]
+    result["valid_count"] = len(valid)
+    if valid:
+        news = [item["new_price"] for item in valid]
+        result["min_new"] = min(news)
+        result["max_new"] = max(news)
+        pcts = [item["delta_pct"] for item in valid if item["delta_pct"] is not None]
+        if pcts:
+            try:
+                result["avg_delta_pct"] = (
+                    sum(pcts, Decimal(0)) / Decimal(len(pcts))
+                ).quantize(Decimal("0.0001"))
+            except (InvalidOperation, ArithmeticError):
+                pass
+        result["ok"] = True
+    else:
+        result["error"] = plan["errors"][0]["error"] if plan["errors"] else "No hay celdas válidas."
+    return result
+
+
+def compute_selection_stats(values, base_values=None) -> dict:
+    """Estadísticas exactas (``Decimal``) para el pie de la hoja.
+
+    Omite valores vacíos/no numéricos. Si se dan ``base_values`` alineados por
+    índice, añade ``avg_variation_pct`` con la variación media respecto a la
+    base (ignorando bases a cero).
+    """
+    parsed = []
+    for index, value in enumerate(values or []):
+        if value is None:
+            continue
+        try:
+            parsed.append((index, _to_decimal(value)))
+        except Exception:
+            continue
+
+    if not parsed:
+        return {
+            "count": 0, "sum": Decimal(0), "avg": None,
+            "min": None, "max": None, "avg_variation_pct": None,
+        }
+
+    numbers = [value for _, value in parsed]
+    total = sum(numbers, Decimal(0))
+    result = {
+        "count": len(numbers),
+        "sum": total,
+        "avg": total / Decimal(len(numbers)),
+        "min": min(numbers),
+        "max": max(numbers),
+        "avg_variation_pct": None,
+    }
+    if base_values is not None:
+        pcts = []
+        for index, value in parsed:
+            if index >= len(base_values) or base_values[index] is None:
+                continue
+            try:
+                base = _to_decimal(base_values[index])
+            except Exception:
+                continue
+            if base != 0:
+                pcts.append((value - base) / base * Decimal(100))
+        if pcts:
+            try:
+                result["avg_variation_pct"] = (
+                    sum(pcts, Decimal(0)) / Decimal(len(pcts))
+                ).quantize(Decimal("0.0001"))
+            except (InvalidOperation, ArithmeticError):
+                pass
+    return result
 
 
 def _grid_from_text(raw_text: str):
@@ -439,6 +757,8 @@ def plan_clipboard_paste(
     Detecta automáticamente entre pegado de una columna (solo precios,
     alineado secuencial desde ``start_row``) y pegado de varias columnas
     (nombre de platillo + precio, con columnas extra de costo/margen/etc.).
+    Tolera CRLF/LF, líneas en blanco, ``$``, comas de millar, moneda al final
+    (``MXN``) y encabezados como ``Platillo | Actual | Puebla | Teziutlán``.
     La coincidencia de nombres es insensible a acentos y mayúsculas.
     """
     warnings = []

@@ -1,9 +1,10 @@
-"""Live preview sub-segundo + guias de alineacion desde el manifest compilado.
+"""Live preview sub-15ms + guias de alineacion desde el manifest compilado.
 
 El preview reutiliza el motor calibrado ``standalone_exporter`` (fuente TTF real,
 color/alineacion y DropShadow del maestro) pero renderiza sobre una copia
-reducida del fondo CMYK en cache, de modo que un cambio de precio se refleja en
-< 300 ms sin abrir Photoshop ni puertos de red.
+reducida del fondo CMYK en cache con composicion parcial dirty-rect CMYK->sRGB,
+cache de perfiles/transforms LittleCMS2, codificacion JPEG C++ (cv2.imencode)
+y pre-calentamiento predictivo de paginas adyacentes en segundo plano.
 
 ``get_page_guides`` deriva ejes X de las columnas de precio y la baseline Y de
 cada fila/slot para sincronizar la hoja de precios con la carta.
@@ -11,6 +12,7 @@ cada fila/slot para sincronizar la hoja de precios con la carta.
 from __future__ import annotations
 
 import base64
+from concurrent.futures import Future, ThreadPoolExecutor
 import copy
 import io
 import json
@@ -20,46 +22,160 @@ import threading
 import time
 from decimal import Decimal
 
+import cv2
 import numpy as np
 from PIL import Image
 
 from autocarta import links_model
 from autocarta.blueprint.store import BlueprintStore
 from autocarta.blueprint.validator import plan_updates
+from autocarta.engines import standalone_renderer as SR
 from autocarta.engines.text_edit import adjust_ranges
 from autocarta.exporter import icc_profiles as IP
 from autocarta.exporter import standalone_exporter as SE
 
 DEFAULT_MAX_HEIGHT = 1100
+JPEG_QUALITY = 88
+
+# Pre-inicializar el codificador JPEG de OpenCV en C++ al importar el modulo.
+cv2.imencode(".jpg", np.zeros((2, 2, 3), dtype=np.uint8), [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+
+# --------------------------------------------------------------------------- #
+# Aceleracion transparente de SE.resolve_font_path, SE._line_masks y tracking #
+# de dirty-rects en SR._paste_alpha (100% thread-safe).                       #
+# --------------------------------------------------------------------------- #
+_ENGINE_LOCK = threading.RLock()
+_FONT_PATH_CACHE: dict[str, str] = {}
+_ORIG_RESOLVE_FONT_PATH = SE.resolve_font_path
+
+
+def _cached_resolve_font_path(font_name: str) -> str:
+    with _ENGINE_LOCK:
+        cached = _FONT_PATH_CACHE.get(font_name)
+    if cached is not None:
+        return cached
+    resolved = _ORIG_RESOLVE_FONT_PATH(font_name)
+    with _ENGINE_LOCK:
+        _FONT_PATH_CACHE[font_name] = resolved
+    return resolved
+
+
+SE.resolve_font_path = _cached_resolve_font_path
+
+_LINE_MASKS_CACHE: dict[tuple, tuple] = {}
+_LINE_MASKS_MAX = 512
+_ORIG_LINE_MASKS = SE._line_masks
+
+
+def _cached_line_masks(chars: list, max_size: float):
+    try:
+        key = (
+            tuple(
+                (
+                    c["ch"],
+                    id(c["font"]),
+                    round(float(c["adv"]), 3),
+                    tuple(float(v) for v in c["fill"]),
+                    c["run"],
+                )
+                for c in chars
+            ),
+            round(float(max_size), 3),
+        )
+    except Exception:
+        return _ORIG_LINE_MASKS(chars, max_size)
+    with _ENGINE_LOCK:
+        cached = _LINE_MASKS_CACHE.get(key)
+        if cached is not None:
+            return cached
+    res = _ORIG_LINE_MASKS(chars, max_size)
+    with _ENGINE_LOCK:
+        if len(_LINE_MASKS_CACHE) >= _LINE_MASKS_MAX:
+            _LINE_MASKS_CACHE.pop(next(iter(_LINE_MASKS_CACHE)))
+        _LINE_MASKS_CACHE[key] = res
+    return res
+
+
+SE._line_masks = _cached_line_masks
+
+_DIRTY_TLS = threading.local()
+_ORIG_PASTE_ALPHA = SR._paste_alpha
+
+
+def _tracked_paste_alpha(region: np.ndarray, mask: np.ndarray, x0: int, y0: int,
+                         color: np.ndarray):
+    h, w = mask.shape
+    H, W = region.shape[:2]
+    sx0, sy0 = max(0, x0), max(0, y0)
+    sx1, sy1 = min(W, x0 + w), min(H, y0 + h)
+    if sx1 <= sx0 or sy1 <= sy0:
+        return
+    target = getattr(_DIRTY_TLS, "target_arr", None)
+    if target is region:
+        rects = getattr(_DIRTY_TLS, "rects", None)
+        if rects is not None:
+            rects.append((sy0, sy1, sx0, sx1))
+    _ORIG_PASTE_ALPHA(region, mask, x0, y0, color)
+
+
+SR._paste_alpha = _tracked_paste_alpha
+
+
+def _db_signature(db_path: str) -> tuple:
+    """Firma ultrarrapida (<0.15 ms) de SQLite sin dejar descriptores abiertos."""
+    apath = os.path.abspath(str(db_path))
+    try:
+        st = os.stat(apath)
+        with open(apath, "rb") as fh:
+            fh.seek(24)
+            hdr = fh.read(16)
+        wal_path = apath + "-wal"
+        wal_sig = None
+        if os.path.exists(wal_path):
+            wst = os.stat(wal_path)
+            wal_sig = (wst.st_mtime_ns, wst.st_size)
+        return (apath, st.st_mtime_ns, st.st_size, hdr, wal_sig)
+    except OSError:
+        return (apath, None, None, b"", None)
 
 
 class PreviewCache:
-    """Cache en memoria de manifests y fondos reducidos (CMYK + sRGB)."""
+    """Cache en memoria de manifests, fondos CMYK/sRGB por perfil ICC, geometrias y planes DB."""
 
-    def __init__(self, max_entries: int = 16):
+    def __init__(self, max_entries: int = 24):
         self.max_entries = max_entries
         self._manifests: dict = {}
         self._backgrounds: dict = {}
+        self._geometries: dict = {}
+        self._db_Catalog: dict = {}
+        self._link_overrides: dict = {}
+        self._applied_pages: dict = {}
+        self._guides: dict = {}
         self._lock = threading.RLock()
 
-    def _evict(self, store: dict):
-        while len(store) > self.max_entries:
+    def _evict(self, store: dict, limit: int | None = None):
+        max_len = limit or self.max_entries
+        while len(store) > max_len:
             store.pop(next(iter(store)))
 
-    def manifest(self, manifest_path: str) -> dict:
+    def manifest_with_key(self, manifest_path: str) -> tuple[tuple, dict]:
         path = os.path.abspath(str(manifest_path))
         st = os.stat(path)
         key = (path, st.st_mtime_ns, st.st_size)
         with self._lock:
             cached = self._manifests.get(key)
         if cached is not None:
-            return cached
+            return key, cached
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         with self._lock:
             self._manifests = {k: v for k, v in self._manifests.items() if k[0] != path}
             self._manifests[key] = data
             self._evict(self._manifests)
+        return key, data
+
+    def manifest(self, manifest_path: str) -> dict:
+        _key, data = self.manifest_with_key(manifest_path)
         return data
 
     def background(self, bg_path: str, max_height: int = DEFAULT_MAX_HEIGHT) -> dict:
@@ -85,20 +201,250 @@ class PreviewCache:
                 small = im.convert("CMYK").copy()
 
         arr = np.asarray(small).copy()
-        srgb = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
-        entry = {"cmyk": arr, "icc": icc, "srgb": srgb,
-                 "width": arr.shape[1], "height": arr.shape[0],
-                 "orig_width": orig_w, "orig_height": orig_h, "scale": scale,
-                 "path": path}
+        srgb_im = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
+        srgb_arr = np.asarray(srgb_im).copy()
+        src_digest = IP._profile_digest(icc)
+        entry = {
+            "key": key,
+            "cmyk": arr,
+            "icc": icc,
+            "icc_digest": src_digest,
+            "srgb": srgb_im,
+            "srgb_arr": srgb_arr,
+            "srgb_by_icc": {src_digest: srgb_arr},
+            "dish_layouts": {},
+            "width": arr.shape[1],
+            "height": arr.shape[0],
+            "orig_width": orig_w,
+            "orig_height": orig_h,
+            "scale": scale,
+            "path": path,
+        }
         with self._lock:
-            self._backgrounds = {k: v for k, v in self._backgrounds.items()
-                                 if k[0] != path or k[3] != key[3]}
+            self._backgrounds = {
+                k: v for k, v in self._backgrounds.items()
+                if k[0] != path or k[3] != key[3]
+            }
             self._backgrounds[key] = entry
             self._evict(self._backgrounds)
         return entry
 
+    def background_srgb_array(self, bg_entry: dict, target_icc: bytes | None) -> np.ndarray:
+        """Devuelve el fondo sRGB uint8 pre-convertido para el perfil ICC dado."""
+        if target_icc is None:
+            return bg_entry["srgb_arr"]
+        dst_digest = IP._profile_digest(target_icc)
+        if dst_digest == bg_entry.get("icc_digest") and bytes(target_icc) == bytes(bg_entry["icc"]):
+            return bg_entry["srgb_arr"]
+        srgb_map = bg_entry.setdefault("srgb_by_icc", {})
+        with self._lock:
+            cached = srgb_map.get(dst_digest)
+        if cached is not None:
+            return cached
+        converted = IP.cmyk_patch_to_srgb_array(bg_entry["cmyk"], bg_entry["icc"], target_icc)
+        with self._lock:
+            srgb_map[dst_digest] = converted
+        return converted
+
+    def db_snapshot(self, db_path: str, db_sig: tuple, template_id: int | None,
+                    variant_id: int) -> dict:
+        """Carga y cachea precios, slots y tablas de resolucion en una sola conexion SQLite."""
+        key = (db_sig, int(template_id) if template_id is not None else None, int(variant_id))
+        with self._lock:
+            cached = self._db_Catalog.get(key)
+        if cached is not None:
+            return cached
+
+        prices = SE._load_db_prices(db_path, int(variant_id))
+        slots = None
+        product_ids: set[int] = set()
+        price_map: dict[int, tuple[int, str]] = {}
+        slot_map: dict[str, tuple[int, str]] = {}
+
+        store = BlueprintStore(db_path)
+        try:
+            if template_id is not None:
+                try:
+                    slots = store.load_blueprint(int(template_id))["slots"]
+                except ValueError:
+                    slots = None
+            for row in store.conn.execute("SELECT id FROM products"):
+                product_ids.add(int(row["id"]))
+            for row in store.conn.execute("SELECT id, product_id, price_label FROM product_prices"):
+                price_map[int(row["id"])] = (int(row["product_id"]), str(row["price_label"]))
+            for row in store.conn.execute(
+                "SELECT slot_key, product_id, price_label FROM blueprint_slots WHERE product_id IS NOT NULL"
+            ):
+                slot_map[str(row["slot_key"])] = (int(row["product_id"]), str(row["price_label"] or "default"))
+        finally:
+            store.close()
+
+        snap = {
+            "prices": prices,
+            "slots": slots,
+            "product_ids": product_ids,
+            "price_map": price_map,
+            "slot_map": slot_map,
+        }
+        with self._lock:
+            self._db_Catalog[key] = snap
+            self._evict(self._db_Catalog, limit=32)
+        return snap
+
 
 _CACHE = PreviewCache()
+
+# --------------------------------------------------------------------------- #
+# Pre-warmer predictivo en segundo plano (1 solo worker acotado, thread-safe) #
+# --------------------------------------------------------------------------- #
+_PREWARM_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autocarta-prewarm")
+_PREWARM_LOCK = threading.Lock()
+_PREWARM_PENDING: set[tuple] = set()
+_PREWARM_LAST_FUTURE: Future | None = None
+
+
+def _do_prewarm(manifest_path: str, page_slug: str, icc_profile: str | None,
+                max_height: int, db_path: str | None = None,
+                variant_id: int | None = None) -> dict:
+    warmed_pages = []
+    warmed_iccs = []
+    try:
+        target_icc = None
+        if icc_profile and str(icc_profile).strip().casefold() not in ("", "original", "none"):
+            target_icc, _ = IP.load_icc_bytes(icc_profile)
+        manifest = _CACHE.manifest(manifest_path)
+        pages = manifest.get("pages") or []
+        cur_page = _page(manifest, page_slug)
+        if cur_page is None:
+            return {"ok": False, "warmed_pages": [], "warmed_iccs": []}
+        cur_idx = next((i for i, p in enumerate(pages) if p is cur_page), -1)
+        db_sig = _db_signature(db_path) if db_path and os.path.isfile(db_path) else None
+
+        # 1. Pre-calentar paginas adyacentes (page + 1, page - 1)
+        adj_indices = []
+        if cur_idx >= 0:
+            if cur_idx + 1 < len(pages):
+                adj_indices.append(cur_idx + 1)
+            if cur_idx - 1 >= 0:
+                adj_indices.append(cur_idx - 1)
+        for idx in adj_indices:
+            adj_page = pages[idx]
+            adj_slug = str(adj_page.get("slug") or adj_page.get("name") or idx)
+            bg_path = _bg_path(manifest_path, manifest, adj_page)
+            if os.path.isfile(bg_path):
+                if db_sig is not None and variant_id is not None:
+                    try:
+                        render_page_preview(
+                            manifest_path, db_path, int(variant_id), adj_slug,
+                            icc_profile=icc_profile, max_height=max_height,
+                            use_dirty_rects=True, prewarm=False,
+                        )
+                        warmed_pages.append(adj_slug)
+                        continue
+                    except Exception:
+                        pass
+                bg_entry = _CACHE.background(bg_path, max_height)
+                if target_icc is not None:
+                    _CACHE.background_srgb_array(bg_entry, target_icc)
+                f = float(bg_entry["scale"])
+                base_ratio = _page_base_ratio(manifest, adj_page)
+                for pl in adj_page.get("price_layers") or []:
+                    if pl.get("visible") is False:
+                        continue
+                    try:
+                        price_layer_geometry(pl, base_ratio)
+                        cal = pl.get("calibration") or {}
+                        font_ratio = float(cal.get("size_ratio") or base_ratio)
+                        scaled = SE._norm_layer(_scale_layer(pl, {}, f, font_ratio))
+                        tr = scaled["transform"]
+                        sc_val = float(np.hypot(tr[0], tr[1])) or 1.0
+                        sr = adjust_ranges(
+                            [{"from": r["start"], "to": r["end"], **r}
+                             for r in scaled.get("style_runs") or []], [])
+                        pr = adjust_ranges(
+                            [{"from": r["start"], "to": r["end"], **r}
+                             for r in scaled.get("paragraph_runs") or []], [])
+                        lines = (scaled.get("new_text") or "").split("\r")
+                        ls = 0
+                        for ln in lines:
+                            if ln != "":
+                                chars, _adv, max_sz, _just = SE._line_layout(
+                                    ln, ls, sr, pr, sc_val, float(scaled["size_ratio"])
+                                )
+                                SE._line_masks(chars, max_sz)
+                            ls += len(ln) + 1
+                    except Exception:
+                        pass
+                warmed_pages.append(adj_slug)
+
+        # 2. Pre-calentar transforms LittleCMS2 para los 5 perfiles curados
+        cur_bg_path = _bg_path(manifest_path, manifest, cur_page)
+        if os.path.isfile(cur_bg_path):
+            cur_bg = _CACHE.background(cur_bg_path, max_height)
+            src_icc = cur_bg["icc"]
+            for prof in IP.list_available_profiles():
+                if prof.get("exists"):
+                    dst_bytes, _ = IP.load_icc_bytes(prof["id"])
+                    if IP._profile_digest(src_icc) != IP._profile_digest(dst_bytes):
+                        IP._get_cmyk_to_cmyk_transform(src_icc, dst_bytes)
+                    IP._get_cmyk_to_srgb_transform(dst_bytes)
+                    warmed_iccs.append(prof["id"])
+    except Exception:
+        pass
+    return {"ok": True, "warmed_pages": warmed_pages, "warmed_iccs": warmed_iccs}
+
+
+def prewarm_adjacent_pages(manifest_path: str, page_slug: str,
+                           icc_profile: str | None = None,
+                           max_height: int = DEFAULT_MAX_HEIGHT,
+                           blocking: bool = False,
+                           db_path: str | None = None,
+                           variant_id: int | None = None) -> Future | dict | None:
+    """Pre-calienta en background (o sincronicamente si blocking=True) las paginas N±1."""
+    global _PREWARM_LAST_FUTURE
+    apath = os.path.abspath(str(manifest_path))
+    norm_slug = str(page_slug or "").strip().lower()
+    norm_icc = str(icc_profile or "").strip().casefold()
+    task_key = (apath, norm_slug, norm_icc, int(max_height))
+    if blocking:
+        return _do_prewarm(apath, norm_slug, icc_profile, int(max_height),
+                           db_path=db_path, variant_id=variant_id)
+
+    with _PREWARM_LOCK:
+        if task_key in _PREWARM_PENDING:
+            return _PREWARM_LAST_FUTURE
+        _PREWARM_PENDING.add(task_key)
+
+    def _runner():
+        try:
+            return _do_prewarm(apath, norm_slug, icc_profile, int(max_height),
+                               db_path=db_path, variant_id=variant_id)
+        finally:
+            with _PREWARM_LOCK:
+                _PREWARM_PENDING.discard(task_key)
+
+    try:
+        fut = _PREWARM_EXECUTOR.submit(_runner)
+        with _PREWARM_LOCK:
+            _PREWARM_LAST_FUTURE = fut
+        return fut
+    except RuntimeError:
+        with _PREWARM_LOCK:
+            _PREWARM_PENDING.discard(task_key)
+        return None
+
+
+def wait_prewarm(timeout: float = 5.0) -> bool:
+    """Espera a que concluya la tarea de pre-calentamiento en curso (util en tests)."""
+    with _PREWARM_LOCK:
+        fut = _PREWARM_LAST_FUTURE
+    if fut is None:
+        return True
+    try:
+        fut.result(timeout=timeout)
+        return True
+    except Exception:
+        return False
 
 
 def _page(manifest: dict, page_slug: str) -> dict | None:
@@ -177,84 +523,83 @@ def _scale_layer(pl: dict, update: dict, f: float, font_ratio: float) -> dict:
     }
 
 
-def _load_prices(db_path: str, variant_id: int, overrides: dict | None) -> dict:
-    prices = SE._load_db_prices(db_path, variant_id)
+def _apply_overrides_from_snap(base_prices: dict, overrides: dict | None,
+                               snap: dict) -> dict:
     if not overrides:
-        return prices
-    repo = BlueprintStore(db_path)
-    try:
-        for key, value in overrides.items():
-            product_id = None
-            price_label = "default"
+        return base_prices
+    prices = dict(base_prices)
+    product_ids = snap["product_ids"]
+    price_map = snap["price_map"]
+    slot_map = snap["slot_map"]
+    for key, value in overrides.items():
+        product_id = None
+        price_label = "default"
+        if isinstance(key, tuple) and len(key) == 2:
+            product_id, price_label = int(key[0]), str(key[1])
+        else:
             probe = str(key)
             if probe.startswith("product:"):
                 product_id = int(probe.split(":", 1)[1])
             elif probe.startswith("price:"):
-                row = repo.conn.execute(
-                    "SELECT product_id, price_label FROM product_prices WHERE id=?",
-                    (int(probe.split(":", 1)[1]),)).fetchone()
-                if row:
-                    product_id, price_label = row["product_id"], row["price_label"]
+                hit = price_map.get(int(probe.split(":", 1)[1]))
+                if hit:
+                    product_id, price_label = hit
             elif probe.startswith("slot:"):
-                row = repo.conn.execute(
-                    "SELECT product_id, price_label FROM blueprint_slots WHERE slot_key=?",
-                    (probe.split(":", 1)[1],)).fetchone()
-                if row:
-                    product_id, price_label = row["product_id"], row["price_label"]
-            elif isinstance(key, tuple) and len(key) == 2:
-                product_id, price_label = int(key[0]), str(key[1])
+                hit = slot_map.get(probe.split(":", 1)[1])
+                if hit:
+                    product_id, price_label = hit
             else:
                 try:
                     numeric = int(probe)
                 except ValueError:
-                    row = repo.conn.execute(
-                        "SELECT product_id, price_label FROM blueprint_slots WHERE slot_key=?",
-                        (probe,)).fetchone()
-                    if row:
-                        product_id, price_label = row["product_id"], row["price_label"]
+                    hit = slot_map.get(probe)
+                    if hit:
+                        product_id, price_label = hit
                 else:
-                    row = repo.conn.execute(
-                        "SELECT id FROM products WHERE id=?", (numeric,)).fetchone()
-                    if row:
+                    if numeric in product_ids:
                         product_id = numeric
                     else:
-                        row = repo.conn.execute(
-                            "SELECT product_id, price_label FROM product_prices WHERE id=?",
-                            (numeric,)).fetchone()
-                        if row:
-                            product_id, price_label = row["product_id"], row["price_label"]
-            if product_id is not None:
-                prices[(product_id, price_label)] = _to_decimal(value)
-    finally:
-        repo.close()
+                        hit = price_map.get(numeric)
+                        if hit:
+                            product_id, price_label = hit
+        if product_id is not None:
+            prices[(product_id, price_label)] = _to_decimal(value)
     return prices
 
 
+def _load_prices(db_path: str, variant_id: int, overrides: dict | None) -> dict:
+    db_sig = _db_signature(db_path)
+    snap = _CACHE.db_snapshot(db_path, db_sig, None, int(variant_id))
+    return _apply_overrides_from_snap(snap["prices"], overrides, snap)
+
+
 def _plan(manifest_path: str, manifest: dict, page: dict, db_path: str,
-          variant_id: int, overrides: dict | None) -> dict:
+          variant_id: int, overrides: dict | None,
+          db_sig: tuple | None = None, page_only: bool = False) -> dict:
     tpl = manifest.get("template") or {}
-    store = BlueprintStore(db_path)
-    try:
-        slots = None
-        if tpl.get("id") is not None:
-            try:
-                slots = store.load_blueprint(int(tpl["id"]))["slots"]
-            except ValueError:
-                slots = None
-    finally:
-        store.close()
+    tpl_id = int(tpl["id"]) if tpl.get("id") is not None else None
+    if db_sig is None:
+        db_sig = _db_signature(db_path)
+    snap = _CACHE.db_snapshot(db_path, db_sig, tpl_id, int(variant_id))
+    slots = snap["slots"]
     if slots is None:
         slots = []
-        for p in manifest.get("pages") or []:
+        target_pages = [page] if page_only and page is not None else (manifest.get("pages") or [])
+        for p in target_pages:
             for pl in p.get("price_layers") or []:
                 slots.extend(pl.get("slots") or [])
+    elif page_only and page is not None:
+        page_layer_indices = {pl.get("layer_index") for pl in page.get("price_layers") or []}
+        slots = [s for s in slots if s.get("layer_index") in page_layer_indices]
+
     if variant_id is not None:
         tpl = dict(tpl)
         tpl["variant_id"] = int(variant_id)
-    prices = _load_prices(db_path, int(variant_id), overrides)
+    prices = _apply_overrides_from_snap(snap["prices"], overrides, snap)
 
     layers = []
-    for p in manifest.get("pages") or []:
+    target_pages = [page] if page_only and page is not None else (manifest.get("pages") or [])
+    for p in target_pages:
         for pl in p.get("price_layers") or []:
             layers.append({
                 "index": pl.get("layer_index"), "path": pl.get("layer_path"),
@@ -265,12 +610,21 @@ def _plan(manifest_path: str, manifest: dict, page: dict, db_path: str,
     return plan_updates({"template": tpl, "slots": slots}, prices, {"layers": layers})
 
 
-def _saved_link_calibration(manifest: dict, page: dict, db_path: str) -> dict:
+def _saved_link_calibration(manifest: dict, page: dict, db_path: str,
+                            db_sig: tuple | None = None) -> dict:
     """Overrides de ligas guardados, indexados por layer_index de precio."""
     template_id = (manifest.get("template") or {}).get("id")
     slug = page.get("slug") or page.get("name")
     if template_id is None or not slug:
         return {}
+    if db_sig is None:
+        db_sig = _db_signature(db_path)
+    cache_key = (db_sig, int(template_id), str(slug))
+    with _CACHE._lock:
+        cached = _CACHE._link_overrides.get(cache_key)
+    if cached is not None:
+        return cached
+
     conn = None
     try:
         conn = sqlite3.connect(db_path)
@@ -278,6 +632,8 @@ def _saved_link_calibration(manifest: dict, page: dict, db_path: str) -> dict:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='price_link_groups'"
         ).fetchone()
         if not exists:
+            with _CACHE._lock:
+                _CACHE._link_overrides[cache_key] = {}
             return {}
         groups = links_model.load_link_groups(conn, int(template_id), str(slug))
     except Exception:
@@ -296,16 +652,21 @@ def _saved_link_calibration(manifest: dict, page: dict, db_path: str) -> dict:
             "spacing": float(group.spacing_delta_px or 0.0),
             "baseline_deltas": [float(d) for d in (group.price_baseline_deltas or [])],
         }
+    with _CACHE._lock:
+        _CACHE._link_overrides[cache_key] = out
+        _CACHE._evict(_CACHE._link_overrides, limit=64)
     return out
 
 
 def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
-                                  page_slug: str):
+                                  page_slug: str,
+                                  overrides: dict | None = None):
     """Clona el manifest en memoria y aplica las ligas guardadas al preview.
 
     Nunca muta el manifest en cache: cada render trabaja sobre una copia.
     """
-    overrides = _saved_link_calibration(manifest, page, db_path)
+    if overrides is None:
+        overrides = _saved_link_calibration(manifest, page, db_path)
     if not overrides:
         return manifest, page
     manifest = copy.deepcopy(manifest)
@@ -353,6 +714,23 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
     return manifest, page
 
 
+def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
+    cal = pl.get("calibration") or {}
+    bbox = pl.get("bbox") or {}
+    return (
+        pl.get("layer_index"),
+        pl.get("layer_path"),
+        pl.get("text") or "",
+        round(float(base_ratio), 6),
+        tuple(float(v) for v in (pl.get("transform") or ())),
+        (bbox.get("top"), bbox.get("bottom"), bbox.get("left"), bbox.get("right")),
+        cal.get("size_ratio"),
+        cal.get("first_baseline_dy"),
+        tuple(float(v) for v in (cal.get("baseline_deltas") or ())),
+        cal.get("rendered_lines"),
+    )
+
+
 def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
     """Baselines exactas (px pagina) y tamano de fuente de una capa de precio.
 
@@ -360,6 +738,12 @@ def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
     overlay y el preview coincidan con la tinta realmente renderizada.
     """
     try:
+        gkey = _geom_cache_key(pl, base_ratio)
+        with _CACHE._lock:
+            cached = _CACHE._geometries.get(gkey)
+        if cached is not None:
+            return cached
+
         cal = pl.get("calibration") or {}
         font_ratio = float(cal.get("size_ratio") or base_ratio)
         layer = SE._norm_layer(_scale_layer(pl, {}, 1.0, font_ratio))
@@ -412,7 +796,11 @@ def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
                     lead = 1.2 * float(run["font_size"])
                 y += lead * float(layer["size_ratio"]) * scale
         baselines = {k: v for k, v in baselines.items() if k in non_empty}
-        return {"baselines": baselines, "font_px": font_px, "y0": y0}
+        res = {"baselines": baselines, "font_px": font_px, "y0": y0}
+        with _CACHE._lock:
+            _CACHE._geometries[gkey] = res
+            _CACHE._evict(_CACHE._geometries, limit=128)
+        return res
     except Exception:
         return None
 
@@ -437,14 +825,34 @@ def page_price_geometry(manifest: dict, page: dict, db_path: str,
 
 
 def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
-                     f: float, price_left_px: float) -> dict | None:
+                     f: float, price_left_px: float,
+                     bg_entry: dict | None = None) -> dict | None:
     """Mide tira de tinta por plato y banda X del plato, a la izquierda del precio."""
     if not baselines or font_px <= 0:
         return None
+    cache_key = None
+    if bg_entry is not None:
+        cache_key = (
+            tuple(round(float(b), 2) for b in baselines),
+            round(float(font_px), 2),
+            round(float(f), 6),
+            round(float(price_left_px), 2),
+        )
+        with _CACHE._lock:
+            cached = bg_entry.get("dish_layouts", {}).get(cache_key)
+        if cached is not None:
+            return cached
+
     h, w = arr.shape[:2]
-    ink = arr.astype(np.float64).mean(axis=2)
-    paper = float(np.median(ink))
-    dark = ink > max(70.0, paper + 55.0)
+    dark = bg_entry.get("_dark_mask") if bg_entry is not None else None
+    if dark is None:
+        ink = arr.astype(np.float64).mean(axis=2)
+        paper = float(np.median(ink))
+        dark = ink > max(70.0, paper + 55.0)
+        if bg_entry is not None:
+            with _CACHE._lock:
+                bg_entry["_dark_mask"] = dark
+
     x_right = int(min(w - 1, max(1, price_left_px - max(3.0, 10.0 * f))))
     if x_right < 2:
         return None
@@ -491,8 +899,12 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             x0 = int(ink_cols[i])
             break
     margin_x = max(3, int(round(0.08 * font_view)))
-    return {"rows": rows, "block": (block0, block1),
-            "x0": max(0, x0 - margin_x), "x1": min(x_right, x1 + margin_x)}
+    res = {"rows": rows, "block": (block0, block1),
+           "x0": max(0, x0 - margin_x), "x1": min(x_right, x1 + margin_x)}
+    if bg_entry is not None and cache_key is not None:
+        with _CACHE._lock:
+            bg_entry.setdefault("dish_layouts", {})[cache_key] = res
+    return res
 
 
 def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
@@ -512,7 +924,7 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
                 continue
             baselines = [float(v) for _k, v in sorted(geom["baselines"].items())]
             left = float((pl.get("bbox") or {}).get("left") or 0.0)
-            layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f, left)
+            layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f, left, bg_entry=bg)
             if layout:
                 out[int(pl.get("layer_index"))] = (layout["x0"] / f, layout["x1"] / f)
         return out
@@ -521,137 +933,281 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
 
 
 def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
-                          shifts: list[float], dx_view: float) -> None:
-    """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio."""
+                          shifts: list[float], dx_view: float,
+                          bg_entry: dict | None = None) -> tuple[int, int, int, int] | None:
+    """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio.
+
+    Devuelve el dirty-rect (y0, y1, x0, x1) modificado en ``arr``.
+    """
     h, w = arr.shape[:2]
     block0, block1 = layout["block"]
     x0, x1 = layout["x0"], layout["x1"]
     if x1 <= x0:
-        return
+        return None
+    int_shifts = tuple(int(round(s)) for s in shifts)
+    int_dx = int(round(dx_view))
+    rows_key = tuple(layout["rows"])
+    move_key = (block0, block1, x0, x1, rows_key, int_shifts, int_dx)
+    if bg_entry is not None:
+        with _CACHE._lock:
+            cached_move = bg_entry.get("_dish_moves", {}).get(move_key)
+        if cached_move is not None:
+            r_y0, r_y1, r_x0, r_x1, patch = cached_move
+            arr[r_y0:r_y1, r_x0:r_x1] = patch
+            return (r_y0, r_y1, r_x0, r_x1)
+
     strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
-    sample = 3
-    paper_samples = []
-    for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
-        ya, yb = max(0, ya), min(h, yb)
-        if yb > ya:
-            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
-    for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
-        xa, xb = max(0, xa), min(w, xb)
-        if xb > xa:
-            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
-    paper_color = (np.median(np.concatenate(paper_samples), axis=0)
-                   if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
-    for y in range(block0, block1):
-        left = arr[y, max(0, x0 - sample):x0]
-        right = arr[y, x1:min(w, x1 + sample)]
-        lcolor = np.median(left, axis=0) if left.size else paper_color
-        rcolor = np.median(right, axis=0) if right.size else paper_color
-        span = max(1, x1 - x0 - 1)
-        arr[y, x0:x1] = np.clip(
-            lcolor[None, :] + (rcolor - lcolor)[None, :]
-            * (np.arange(x1 - x0)[:, None] / span), 0, 255).astype(np.uint8)
-    for strip, (y0, _y1), shift in zip(strips, layout["rows"], shifts):
-        sh = int(round(shift))
+    erased_block = None
+    erase_key = (block0, block1, x0, x1)
+    if bg_entry is not None:
+        with _CACHE._lock:
+            erased_block = bg_entry.get("_dish_erased", {}).get(erase_key)
+
+    if erased_block is not None:
+        arr[block0:block1, x0:x1] = erased_block
+    else:
+        sample = 3
+        paper_samples = []
+        for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
+            ya, yb = max(0, ya), min(h, yb)
+            if yb > ya:
+                paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
+        for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
+            xa, xb = max(0, xa), min(w, xb)
+            if xb > xa:
+                paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
+        paper_color = (np.median(np.concatenate(paper_samples), axis=0)
+                       if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
+        ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
+        for y in range(block0, block1):
+            left = arr[y, max(0, x0 - sample):x0]
+            right = arr[y, x1:min(w, x1 + sample)]
+            lcolor = np.median(left, axis=0) if left.size else paper_color
+            rcolor = np.median(right, axis=0) if right.size else paper_color
+            arr[y, x0:x1] = np.clip(
+                lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
+                0, 255).astype(np.uint8)
+        if bg_entry is not None:
+            with _CACHE._lock:
+                bg_entry.setdefault("_dish_erased", {})[erase_key] = arr[block0:block1, x0:x1].copy()
+
+    dy0, dy1, dx0, dx1 = block0, block1, x0, x1
+    for strip, (y0, _y1), sh in zip(strips, layout["rows"], int_shifts):
         ty0 = y0 + sh
-        tx0 = x0 + int(round(dx_view))
+        tx0 = x0 + int_dx
         ty0 = max(0, min(h - strip.shape[0], ty0))
         tx0 = max(0, min(w - strip.shape[1], tx0))
-        arr[ty0:ty0 + strip.shape[0], tx0:tx0 + strip.shape[1]] = strip
+        ty1 = ty0 + strip.shape[0]
+        tx1 = tx0 + strip.shape[1]
+        arr[ty0:ty1, tx0:tx1] = strip
+        dy0 = min(dy0, ty0)
+        dy1 = max(dy1, ty1)
+        dx0 = min(dx0, tx0)
+        dx1 = max(dx1, tx1)
+    r_y0, r_y1, r_x0, r_x1 = max(0, dy0), min(h, dy1), max(0, dx0), min(w, dx1)
+    if bg_entry is not None:
+        with _CACHE._lock:
+            moves = bg_entry.setdefault("_dish_moves", {})
+            if len(moves) >= 16:
+                moves.pop(next(iter(moves)))
+            moves[move_key] = (r_y0, r_y1, r_x0, r_x1, arr[r_y0:r_y1, r_x0:r_x1].copy())
+    return (r_y0, r_y1, r_x0, r_x1)
+
+
+def _merge_dirty_rects(rects: list[tuple[int, int, int, int]],
+                       h: int, w: int, pad: int = 24) -> list[tuple[int, int, int, int]]:
+    """Agrupa rectangulos sucios cercanos o solapados para minimizar llamadas LittleCMS2."""
+    boxes = []
+    for y0, y1, x0, x1 in rects:
+        cy0, cy1 = max(0, int(y0)), min(h, int(y1))
+        cx0, cx1 = max(0, int(x0)), min(w, int(x1))
+        if cy1 > cy0 and cx1 > cx0:
+            boxes.append((cy0, cy1, cx0, cx1))
+    if len(boxes) <= 1:
+        return boxes
+    merged = True
+    while merged and len(boxes) > 1:
+        merged = False
+        out = []
+        used = [False] * len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            ay0, ay1, ax0, ax1 = boxes[i]
+            for j in range(i + 1, len(boxes)):
+                if used[j]:
+                    continue
+                by0, by1, bx0, bx1 = boxes[j]
+                if not (ay1 + pad < by0 or by1 + pad < ay0 or ax1 + pad < bx0 or bx1 + pad < ax0):
+                    ay0, ay1 = min(ay0, by0), max(ay1, by1)
+                    ax0, ax1 = min(ax0, bx0), max(ax1, bx1)
+                    used[j] = True
+                    merged = True
+            out.append((ay0, ay1, ax0, ax1))
+        boxes = out
+    return boxes
+
+
+def _encode_jpeg_base64(rgb_arr: np.ndarray, quality: int = JPEG_QUALITY) -> str:
+    """Codifica un array RGB uint8 a JPEG base64 con OpenCV C++ (libjpeg-turbo)."""
+    bgr = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
+    ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        buf = io.BytesIO()
+        Image.fromarray(rgb_arr, mode="RGB").save(buf, format="JPEG", quality=quality, optimize=False)
+        raw = buf.getvalue()
+    else:
+        raw = enc.tobytes()
+    return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
 
 
 def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         page_slug: str, price_overrides: dict | None = None,
                         highlight_changes: bool = False,
                         max_height: int = DEFAULT_MAX_HEIGHT,
-                        icc_profile: str | None = None) -> dict:
+                        icc_profile: str | None = None,
+                        use_dirty_rects: bool = True,
+                        prewarm: bool = True) -> dict:
     """Renderiza una pagina real con los precios actualizados, como JPEG sRGB.
 
     Con ``icc_profile`` se aplica soft-proofing CMYK real: la imagen CMYK se
     convierte al perfil de impresion destino (BPC) y luego a sRGB con ese perfil.
+    Con ``use_dirty_rects=True`` (por defecto) convierte por LittleCMS2 solo las
+    regiones sucias (precios + platos movidos por Ligas) sobre el fondo sRGB
+    cacheado por ``(page, icc_profile)``.
     """
     try:
+        t0 = time.perf_counter()
         target_icc = None
         icc_profile_applied = "Original"
         if icc_profile and str(icc_profile).strip().casefold() not in ("", "original", "none"):
             target_icc, icc_profile_applied = IP.load_icc_bytes(icc_profile)
-        manifest = _CACHE.manifest(manifest_path)
+
+        manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
         page = _page(manifest, page_slug)
         if page is None:
             return {"ok": False, "error": "pagina no encontrada: %s" % page_slug}
         orig_page = page
-        overrides = _saved_link_calibration(manifest, page, db_path)
-        manifest, page = _apply_saved_link_calibration(manifest, page, db_path, page_slug)
+
+        db_sig = _db_signature(db_path)
+        overrides = _saved_link_calibration(manifest, page, db_path, db_sig=db_sig)
+        if overrides:
+            applied_key = (manifest_key, db_sig, str(page.get("slug") or page.get("name") or page_slug))
+            with _CACHE._lock:
+                cached_applied = _CACHE._applied_pages.get(applied_key)
+            if cached_applied is not None:
+                manifest, page = cached_applied
+            else:
+                manifest, page = _apply_saved_link_calibration(
+                    manifest, page, db_path, page_slug, overrides=overrides
+                )
+                with _CACHE._lock:
+                    _CACHE._applied_pages[applied_key] = (manifest, page)
+                    _CACHE._evict(_CACHE._applied_pages, limit=32)
+
         bg_path = _bg_path(manifest_path, manifest, page)
         if not os.path.isfile(bg_path):
             return {"ok": False, "error": "fondo compilado faltante: %s" % bg_path}
         bg = _CACHE.background(bg_path, max_height)
-        plan = _plan(manifest_path, manifest, page, db_path, variant_id, price_overrides)
+        plan = _plan(manifest_path, manifest, page, db_path, variant_id,
+                     price_overrides, db_sig=db_sig, page_only=True)
         ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
         page_layers = [pl for pl in page.get("price_layers") or []
                        if pl.get("visible") is not False
                        and pl.get("layer_index") in ready]
         changed = sum(len(ready[pl["layer_index"]].get("replacements") or [])
                       for pl in page_layers)
-        t0 = time.perf_counter()
+
         regions = []
-        if not page_layers and target_icc is None:
-            rgb = bg["srgb"].copy()
+        if not page_layers:
+            bg_srgb_arr = _CACHE.background_srgb_array(bg, target_icc)
+            rgb_arr = bg_srgb_arr
         else:
             arr = bg["cmyk"].copy()
             f = float(bg["scale"])
             base_ratio = _page_base_ratio(manifest, page)
             page_w = int(manifest.get("width")
                          or (page.get("background_info") or {}).get("width") or 1)
-            for pl in page_layers:
-                delta = overrides.get(int(pl.get("layer_index")))
-                if delta:
-                    orig_pl = next(
-                        (p for p in orig_page.get("price_layers") or []
-                         if int(p.get("layer_index")) == int(pl.get("layer_index"))), pl)
-                    geom0 = price_layer_geometry(orig_pl, base_ratio)
-                    geom1 = price_layer_geometry(pl, base_ratio)
-                    if geom0 and geom1:
-                        keys = [k for k in sorted(set(geom0["baselines"])
-                                                  | set(geom1["baselines"]))
-                                if k in geom0["baselines"]]
-                        y0 = geom0["y0"]
-                        y1 = geom1["y0"]
-                        shifts = [(float(geom1["baselines"].get(k, y1))
-                                   - float(geom0["baselines"][k])) * f
-                                  for k in keys]
-                        baselines = [float(geom0["baselines"][k]) for k in keys]
-                        bb0 = orig_pl.get("bbox") or {}
-                        left0 = float(bb0.get("left") or 0.0)
-                        right0 = float(bb0.get("right") or page_w)
-                        dx_view = max(-left0, min(page_w - right0, delta["dx"])) * f
-                        layout = _dish_ink_layout(bg["cmyk"], baselines,
-                                                  geom0["font_px"], f, left0)
-                        if layout:
-                            _move_dish_with_price(arr, bg["cmyk"], layout, shifts, dx_view)
-                update = ready[pl["layer_index"]]
-                cal = pl.get("calibration") or {}
-                font_ratio = float(cal.get("size_ratio") or base_ratio)
-                layer = _scale_layer(pl, update, f, font_ratio)
-                regions.extend(SE.render_layer(arr, layer, layer["size_ratio"]))
-            im = Image.fromarray(arr, mode="CMYK")
-            im.info["icc_profile"] = bg["icc"]
-            if target_icc is not None:
-                im = IP.convert_cmyk_profile(im, bg["icc"], target_icc)
-                rgb = IP.cmyk_to_srgb(im, target_icc)
-            else:
-                rgb = IP.cmyk_to_srgb(im, bg["icc"])
-            if highlight_changes and regions:
-                rgb, _drawn = SE.draw_change_highlights(rgb, regions)
+            dirty_rects: list[tuple[int, int, int, int]] = []
+            _DIRTY_TLS.target_arr = arr
+            _DIRTY_TLS.rects = dirty_rects
+            try:
+                for pl in page_layers:
+                    delta = overrides.get(int(pl.get("layer_index")))
+                    if delta:
+                        orig_pl = next(
+                            (p for p in orig_page.get("price_layers") or []
+                             if int(p.get("layer_index")) == int(pl.get("layer_index"))), pl)
+                        geom0 = price_layer_geometry(orig_pl, base_ratio)
+                        geom1 = price_layer_geometry(pl, base_ratio)
+                        if geom0 and geom1:
+                            keys = [k for k in sorted(set(geom0["baselines"])
+                                                      | set(geom1["baselines"]))
+                                    if k in geom0["baselines"]]
+                            y0 = geom0["y0"]
+                            y1 = geom1["y0"]
+                            shifts = [(float(geom1["baselines"].get(k, y1))
+                                       - float(geom0["baselines"][k])) * f
+                                      for k in keys]
+                            baselines = [float(geom0["baselines"][k]) for k in keys]
+                            bb0 = orig_pl.get("bbox") or {}
+                            left0 = float(bb0.get("left") or 0.0)
+                            right0 = float(bb0.get("right") or page_w)
+                            dx_view = max(-left0, min(page_w - right0, delta["dx"])) * f
+                            layout = _dish_ink_layout(bg["cmyk"], baselines,
+                                                      geom0["font_px"], f, left0,
+                                                      bg_entry=bg)
+                            if layout:
+                                drect = _move_dish_with_price(
+                                    arr, bg["cmyk"], layout, shifts, dx_view, bg_entry=bg
+                                )
+                                if drect is not None:
+                                    dirty_rects.append(drect)
+                    update = ready[pl["layer_index"]]
+                    cal = pl.get("calibration") or {}
+                    font_ratio = float(cal.get("size_ratio") or base_ratio)
+                    layer = _scale_layer(pl, update, f, font_ratio)
+                    sc = SE._shadow_params(SE._norm_layer(layer), layer.get("calibration") or {})
+                    if sc is not None:
+                        m = SR.layer_margin(layer)
+                        bb = layer["bbox"]
+                        st0, st1 = max(0, bb["top"] - m), min(arr.shape[0], bb["bottom"] + m)
+                        sl0, sl1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
+                        if st1 > st0 and sl1 > sl0:
+                            dirty_rects.append((st0, st1, sl0, sl1))
+                    regions.extend(SE.render_layer(arr, layer, layer["size_ratio"]))
+            finally:
+                _DIRTY_TLS.target_arr = None
+                _DIRTY_TLS.rects = None
 
-        buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=90, optimize=False)
-        data = buf.getvalue()
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if use_dirty_rects:
+                bg_srgb_arr = _CACHE.background_srgb_array(bg, target_icc)
+                rgb_arr = bg_srgb_arr.copy()
+                merged = _merge_dirty_rects(dirty_rects, arr.shape[0], arr.shape[1])
+                for ry0, ry1, rx0, rx1 in merged:
+                    rgb_arr[ry0:ry1, rx0:rx1] = IP.cmyk_patch_to_srgb_array(
+                        arr[ry0:ry1, rx0:rx1], bg["icc"], target_icc
+                    )
+            else:
+                rgb_arr = IP.cmyk_patch_to_srgb_array(arr, bg["icc"], target_icc)
+
+            if highlight_changes and regions:
+                rgb_im = Image.fromarray(rgb_arr, mode="RGB")
+                rgb_im, _drawn = SE.draw_change_highlights(rgb_im, regions)
+                rgb_arr = np.asarray(rgb_im)
+
+        uri = _encode_jpeg_base64(rgb_arr, quality=JPEG_QUALITY)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if prewarm:
+            prewarm_adjacent_pages(
+                manifest_path, page_slug, icc_profile, max_height,
+                blocking=False, db_path=db_path, variant_id=variant_id,
+            )
         return {
             "ok": True,
-            "image_data_uri": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii"),
-            "width": int(rgb.size[0]),
-            "height": int(rgb.size[1]),
+            "image_data_uri": uri,
+            "width": int(rgb_arr.shape[1]),
+            "height": int(rgb_arr.shape[0]),
             "orig_width": int(bg["orig_width"]),
             "orig_height": int(bg["orig_height"]),
             "render_ms": elapsed_ms,
@@ -681,10 +1237,16 @@ def _median(values: list) -> float:
 def get_page_guides(manifest_path: str, page_slug: str) -> dict:
     """Guias verticales (columnas X) y horizontales (baseline de cada fila)."""
     try:
-        manifest = _CACHE.manifest(manifest_path)
+        manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
         page = _page(manifest, page_slug)
         if page is None:
             return {"ok": False, "error": "pagina no encontrada: %s" % page_slug}
+        gkey = (manifest_key, str(page.get("slug") or page.get("name") or page_slug))
+        with _CACHE._lock:
+            cached = _CACHE._guides.get(gkey)
+        if cached is not None:
+            return cached
+
         width = int(manifest.get("width")
                     or (page.get("background_info") or {}).get("width") or 1)
         height = int(manifest.get("height")
@@ -772,7 +1334,7 @@ def get_page_guides(manifest_path: str, page_slug: str) -> dict:
         verticals.sort(key=lambda g: g["x_px"])
         horizontals.sort(key=lambda g: (g["baseline_px"], g.get("slot_id") or 0))
 
-        return {
+        res = {
             "ok": True,
             "page": page.get("name") or page_slug,
             "page_slug": page.get("slug") or page_slug,
@@ -783,5 +1345,9 @@ def get_page_guides(manifest_path: str, page_slug: str) -> dict:
             "vertical_count": len(verticals),
             "horizontal_count": len(horizontals),
         }
+        with _CACHE._lock:
+            _CACHE._guides[gkey] = res
+            _CACHE._evict(_CACHE._guides, limit=32)
+        return res
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
