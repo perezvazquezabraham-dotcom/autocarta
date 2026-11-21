@@ -80,12 +80,14 @@ LEEME_TEXT = """================================================================
      no un servidor web.
 
 2. COMO ABRIRLA (DOBLE CLIC, SIN INSTALAR NADA)
-   - AutoCarta.cmd ............ abre la app de escritorio con el runtime
-     firmado (pythonw.exe -m autocarta.desktop_main). La interfaz completa
-     WebView2 llega en la Fase C; mientras tanto valida el entorno con:
-   - AutoCarta_Canario.cmd .... ventana WebView2 de estado "AutoCarta Canario
-     OK — Trend Micro + WebView2 + Doctor". Si esta ventana abre, Trend Micro
-     y WebView2 funcionan en esta PC.
+   - AutoCarta.cmd ............ abre el estudio completo de escritorio WebView2
+     con el runtime firmado (pythonw.exe -m autocarta.desktop_main): hoja de
+     precios tipo Excel, vista previa CMYK en tiempo real (5 perfiles ICC),
+     Ligas interactivas, corrector ortografico, importacion PSD/TIF/AI/Excel y
+     exportacion directa a JPG + PDF CMYK 300 DPI.
+   - AutoCarta_Canario.cmd .... ventana minima de prueba ("AutoCarta Canario
+     OK — Trend Micro + WebView2 + Doctor") por si deseas validar primero
+     Trend Micro y WebView2 en una PC nueva.
    - AutoCarta_Diagnostico.cmd  ejecuta el Doctor (fuentes, disco, Photoshop,
      WebView2, BD, firmas) y deja el resultado en pantalla. Genera tambien
      logs\\autocarta.log.

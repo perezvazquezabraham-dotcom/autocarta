@@ -225,6 +225,7 @@
 
     const firstBrand = res.active_brand || state.brands[0] || null;
     if (!firstBrand || !state.templates.length) {
+      state.activeBrand = firstBrand;
       const empty = $("previewEmpty");
       const msg = empty && empty.querySelector("p");
       $("previewLoader").hidden = true;
@@ -233,9 +234,11 @@
       $("editorStats").innerHTML = "";
       if (msg) msg.textContent = "Aún no hay carta cargada. Importa un diseño para empezar.";
       if (empty) empty.hidden = false;
+      renderManageList();
       return;
     }
     await selectBrand(firstBrand.code, false);
+    renderManageList();
   }
 
   function renderDoctorBadge(doc) {
@@ -353,6 +356,7 @@
       state.activeMenu = menus[0] || "desayunos";
     }
     renderMenuPills();
+    renderManageList();
     await refreshActiveContext();
   }
 
@@ -679,6 +683,105 @@
       bar.appendChild(makeEllipsisBtn());
       bar.appendChild(makePageBtn(state.pages[total - 1]));
     }
+  }
+
+  // ---------- Gestionar cartas (eliminar carta / marca) ----------
+  function disarmButton(btn) {
+    if (!btn) return;
+    clearTimeout(btn._armTimer);
+    if (btn.dataset.armed === "1") {
+      btn.dataset.armed = "";
+      btn.textContent = btn.dataset.armedLabel || "Eliminar";
+      btn.classList.remove("is-armed");
+    }
+  }
+
+  function armConfirm(btn, label) {
+    if (btn.dataset.armed === "1") {
+      disarmButton(btn);
+      return true;
+    }
+    btn.dataset.armed = "1";
+    btn.dataset.armedLabel = btn.textContent;
+    btn.textContent = label;
+    btn.classList.add("is-armed");
+    clearTimeout(btn._armTimer);
+    btn._armTimer = setTimeout(() => disarmButton(btn), 4000);
+    return false;
+  }
+
+  function renderManageList() {
+    const list = $("manageTemplateList");
+    if (!list) return;
+    const brand = state.activeBrand || state.brands[0] || null;
+    const title = $("manageBrandTitle");
+    const deleteBrandBtn = $("btnDeleteBrand");
+    if (title) title.textContent = brand ? `Cartas de ${brand.name || brand.code}` : "Cartas de la marca";
+    if (deleteBrandBtn) {
+      deleteBrandBtn.hidden = !brand;
+      disarmButton(deleteBrandBtn);
+    }
+    if (!brand) {
+      list.innerHTML = `<p class="muted-note">No hay marcas en el catálogo.</p>`;
+      return;
+    }
+    const templates = state.templates.filter((t) => t.brand_id === brand.id);
+    if (!templates.length) {
+      list.innerHTML = `
+        <div class="manage-empty">
+          <p>Aún no hay cartas en esta marca.</p>
+          <button type="button" class="secondary-btn" id="btnManageImportNew">Importar carta nueva</button>
+        </div>`;
+      const newBtn = $("btnManageImportNew");
+      if (newBtn) newBtn.addEventListener("click", () => switchImportTab("design"));
+      return;
+    }
+    list.innerHTML = templates.map((t) => {
+      const pages = t.compiled ? (t.compiled_pages || 0) : 0;
+      const status = t.compiled
+        ? `${pages} página(s) · Vista previa lista`
+        : "Sin vista previa compilada";
+      const menu = String(t.menu_type || "general");
+      return `
+        <div class="manage-row">
+          <div class="manage-row-info">
+            <strong>${escapeHtml(t.name)}</strong>
+            <span class="manage-row-meta">${escapeHtml(menu)} · ${escapeHtml(status)}</span>
+          </div>
+          <button type="button" class="secondary-btn manage-del"
+            data-template-id="${Number(t.id)}">Eliminar</button>
+        </div>`;
+    }).join("");
+    list.querySelectorAll(".manage-del").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!armConfirm(btn, "¿Confirmar?")) return;
+        const templateId = Number(btn.dataset.templateId);
+        const res = await api("delete_template", templateId, true);
+        if (!res.ok) {
+          toast(res.error || "No se pudo eliminar la carta", true);
+          return;
+        }
+        toast(`Carta eliminada${res.template_name ? `: ${res.template_name}` : ""}`);
+        await loadBootstrap();
+        if (state.importTab === "manage") renderManageList();
+      });
+    });
+  }
+
+  async function deleteActiveBrand() {
+    const brand = state.activeBrand || state.brands[0] || null;
+    if (!brand) return;
+    const btn = $("btnDeleteBrand");
+    if (btn && !armConfirm(btn, "¿Eliminar marca?")) return;
+    const res = await api("delete_brand", brand.code);
+    if (!res.ok) {
+      toast(res.error || "No se pudo eliminar la marca", true);
+      disarmButton(btn);
+      return;
+    }
+    toast(`Marca eliminada: ${res.deleted_brand_code || brand.code}`);
+    await loadBootstrap();
+    if (state.importTab === "manage") renderManageList();
   }
 
   async function renderLiveProof() {
@@ -2112,11 +2215,17 @@
       document.querySelectorAll("[data-import-panel]").forEach((p) => { p.hidden = p.dataset.importPanel !== tab; });
       $("btnConfirmImport").disabled = (tab === "paste" && !state.pendingPasteMatches.length)
         || (tab === "xlsx" && !state.pendingXlsxAction)
-        || (tab === "design" && !state.pickedDesignPath);
+        || (tab === "design" && !state.pickedDesignPath)
+        || tab === "manage";
+      if (tab === "manage") {
+        if ($("btnDeleteBrand")) disarmButton($("btnDeleteBrand"));
+        renderManageList();
+      }
     }
     document.querySelectorAll("[data-import-tab]").forEach((b) => {
       b.addEventListener("click", () => switchImportTab(b.dataset.importTab));
     });
+    $("btnDeleteBrand").addEventListener("click", deleteActiveBrand);
 
     // Import Tab 1: Paste (respeta la celda y categoría seleccionadas en la hoja)
     $("btnPreviewPaste").addEventListener("click", async () => {

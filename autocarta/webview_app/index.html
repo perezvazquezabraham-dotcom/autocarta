@@ -380,6 +380,7 @@
         <button type="button" class="mtab is-active" data-import-tab="paste">Pegar desde Excel</button>
         <button type="button" class="mtab" data-import-tab="xlsx">Subir Excel (.xlsx)</button>
         <button type="button" class="mtab" data-import-tab="design">Nueva carta (.psd / .tif / .ai)</button>
+        <button type="button" class="mtab" data-import-tab="manage">Gestionar cartas</button>
       </div>
 
       <div class="modal-body">
@@ -453,6 +454,18 @@
             </div>
             <button type="button" id="btnExportMasterXlsx" class="secondary-btn">Exportar Excel maestro</button>
           </div>
+        </div>
+
+        <!-- Tab 4: Gestionar cartas de la marca activa -->
+        <div class="import-panel" data-import-panel="manage" hidden>
+          <div class="manage-toolbar">
+            <div>
+              <strong id="manageBrandTitle">Cartas de la marca</strong>
+              <p class="muted-note">Elimina una carta o la marca completa. Se crea un respaldo automático antes de borrar.</p>
+            </div>
+            <button type="button" id="btnDeleteBrand" class="ghost-danger-btn">Eliminar marca</button>
+          </div>
+          <div id="manageTemplateList" class="manage-list"></div>
         </div>
       </div>
 

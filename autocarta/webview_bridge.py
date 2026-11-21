@@ -681,8 +681,10 @@ class AutoCartaBridge:
                     continue
                 if Decimal(item["new_price"]) == Decimal(item["old_price"]):
                     continue
+                row_ref = rows.get(item["product_price_id"])
                 items.append({"product_price_id": item["product_price_id"],
                               "old_price": _fmt_price(item["old_price"]),
+                              "base_price": None if row_ref is None else row_ref["current_price"],
                               "new_price": _fmt_price(item["new_price"]),
                               "formula": item["formula"]})
             batch_id = None
@@ -1230,8 +1232,8 @@ class AutoCartaBridge:
                         bottom = float(pair.price_bbox["bottom"])
                     y_k, box_top, box_bottom = (top + bottom) / 2.0, top, bottom
                 else:
-                    box_top = y_k - 0.88 * font_px
-                    box_bottom = box_top + 1.15 * font_px
+                    box_top = y_k - 0.80 * font_px
+                    box_bottom = y_k + 0.16 * font_px
                 price_x = dict(pair.price_bbox or {})
                 dish_x = dict(pair.dish_bbox or {})
                 measured = dish_columns.get(int(pair.price_layer_index))
@@ -1443,8 +1445,11 @@ class AutoCartaBridge:
         staging = out_dir + ".tmp"
         os.makedirs(staging, exist_ok=True)
 
+        def _norm_slug(value: str) -> str:
+            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
+
         wanted_slugs = formats.get("page_slugs")
-        wanted_set = {str(s).strip().lower() for s in wanted_slugs if str(s).strip()} \
+        wanted_set = {_norm_slug(s) for s in wanted_slugs if _norm_slug(s)} \
             if isinstance(wanted_slugs, (list, tuple)) and wanted_slugs else set()
         slug_check, pages_matched = False, False
 
@@ -1490,8 +1495,8 @@ class AutoCartaBridge:
                     slug_check = True
                     filtered_pages = [
                         p for p in (data.get("pages") or [])
-                        if str(p.get("slug") or "").strip().lower() in wanted_set
-                        or str(p.get("name") or "").strip().lower() in wanted_set
+                        if _norm_slug(p.get("slug")) in wanted_set
+                        or _norm_slug(p.get("name")) in wanted_set
                     ]
                     if not filtered_pages:
                         warnings.append("%s: ninguna página coincide con el rango seleccionado"
@@ -1596,6 +1601,123 @@ class AutoCartaBridge:
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),
                            "warnings": doc.get("warnings")}}
+
+    # ------------------------------------------------------------------ #
+    # Ciclo de vida de cartas y marcas                                    #
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _table_names(conn) -> set:
+        return {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+
+    @_guard
+    def delete_template(self, template_id: int, remove_orphaned_products: bool = True) -> dict:
+        """Elimina una carta y, opcionalmente, sus platillos huerfanos."""
+        template_id = int(template_id)
+        backup_path = self._backup_db("pre_delete_template")
+        repo = self._repo()
+        try:
+            conn = repo.conn
+            row = conn.execute("SELECT id, name FROM templates WHERE id=?",
+                               (template_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "error": "plantilla inexistente: %s" % template_id}
+            template_name = row["name"]
+            tables = self._table_names(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if "price_link_groups" in tables:
+                    conn.execute("DELETE FROM price_link_groups WHERE template_id=?",
+                                 (template_id,))
+                if "export_records" in tables:
+                    conn.execute("DELETE FROM export_records WHERE template_id=?",
+                                 (template_id,))
+                product_ids = [int(r[0]) for r in conn.execute(
+                    "SELECT DISTINCT product_id FROM blueprint_slots"
+                    " WHERE template_id=? AND product_id IS NOT NULL", (template_id,))]
+                exclusive = [pid for pid in product_ids if not conn.execute(
+                    "SELECT 1 FROM blueprint_slots WHERE product_id=? AND template_id!=?"
+                    " LIMIT 1", (pid, template_id)).fetchone()]
+                deleted_slots = conn.execute(
+                    "DELETE FROM blueprint_slots WHERE template_id=?",
+                    (template_id,)).rowcount
+                conn.execute("DELETE FROM templates WHERE id=?", (template_id,))
+                deleted_products = 0
+                if remove_orphaned_products:
+                    for product_id in exclusive:
+                        conn.execute(
+                            "DELETE FROM price_history WHERE product_price_id IN"
+                            " (SELECT id FROM product_prices WHERE product_id=?)",
+                            (product_id,))
+                        conn.execute("DELETE FROM price_bindings WHERE product_id=?",
+                                     (product_id,))
+                        conn.execute("DELETE FROM product_prices WHERE product_id=?",
+                                     (product_id,))
+                        conn.execute("DELETE FROM products WHERE id=?", (product_id,))
+                        deleted_products += 1
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return {"ok": True, "deleted_template_id": template_id,
+                    "template_name": template_name,
+                    "deleted_slots": int(deleted_slots),
+                    "deleted_products": deleted_products,
+                    "backup_path": backup_path}
+        finally:
+            repo.close()
+
+    @_guard
+    def delete_brand(self, brand_code: str) -> dict:
+        """Elimina una marca completa (cartas, precios, platillos y variantes)."""
+        backup_path = self._backup_db("pre_delete_brand")
+        repo = self._repo()
+        try:
+            conn = repo.conn
+            brand = self._brand(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+            brand_id = int(brand["id"])
+            code = brand["code"]
+            tables = self._table_names(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                template_ids = [int(r[0]) for r in conn.execute(
+                    "SELECT id FROM templates WHERE brand_id=?", (brand_id,))]
+                if template_ids:
+                    marks = ",".join("?" for _ in template_ids)
+                    if "price_link_groups" in tables:
+                        conn.execute("DELETE FROM price_link_groups WHERE template_id"
+                                     " IN (%s)" % marks, template_ids)
+                    if "export_records" in tables:
+                        conn.execute("DELETE FROM export_records WHERE template_id"
+                                     " IN (%s)" % marks, template_ids)
+                    conn.execute("DELETE FROM blueprint_slots WHERE template_id"
+                                 " IN (%s)" % marks, template_ids)
+                    conn.execute("DELETE FROM price_bindings WHERE template_id"
+                                 " IN (%s)" % marks, template_ids)
+                    conn.execute("DELETE FROM templates WHERE id IN (%s)" % marks,
+                                 template_ids)
+                conn.execute(
+                    "DELETE FROM price_history WHERE product_price_id IN"
+                    " (SELECT pp.id FROM product_prices pp JOIN products p"
+                    "  ON p.id=pp.product_id WHERE p.brand_id=?)", (brand_id,))
+                conn.execute("DELETE FROM product_prices WHERE product_id IN"
+                             " (SELECT id FROM products WHERE brand_id=?)", (brand_id,))
+                conn.execute("DELETE FROM products WHERE brand_id=?", (brand_id,))
+                conn.execute(
+                    "DELETE FROM menus WHERE variant_id IN"
+                    " (SELECT id FROM variants WHERE brand_id=?)", (brand_id,))
+                conn.execute("DELETE FROM variants WHERE brand_id=?", (brand_id,))
+                conn.execute("DELETE FROM brands WHERE id=?", (brand_id,))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return {"ok": True, "deleted_brand_code": code,
+                    "backup_path": backup_path}
+        finally:
+            repo.close()
 
     # ------------------------------------------------------------------ #
     # Diagnostico / respaldo / pickers                                    #
@@ -1759,6 +1881,7 @@ class AutoCartaBridge:
         return onboarding.import_new_design_file(
             file_path, self.db_path,
             brand_name=brand_name, category_name=category_name, menu_type=menu_type,
+            compiled_root=self.compiled_root,
         )
 
     @_guard

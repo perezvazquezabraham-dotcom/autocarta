@@ -11,28 +11,56 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
+import struct
 import tempfile
 from collections import OrderedDict
 from decimal import Decimal, InvalidOperation
 
+import numpy as np
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter, column_index_from_string
+from PIL import Image
 
 from autocarta.blueprint import matcher as _matcher
 from autocarta.blueprint.store import (_BOOL_FIELDS, _JSON_FIELDS, _SLOT_FIELDS)
 from autocarta.blueprint.tokens import extract_price_tokens
 from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
+from autocarta.exporter import icc_profiles as _icc
 from autocarta.inspector.tiff_psd_inspector import inspect_file
 
 _SUPPORTED = (".psd", ".psb", ".tif", ".tiff")
 _PAGE_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
 _GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer)\s*\d*$", re.IGNORECASE)
+_JUNK_LABEL_WORDS = frozenset({
+    "ind", "paq", "pza", "pzas", "pz", "precio", "precios",
+    "mxn", "ml", "gr", "g", "kg", "oz", "lt", "l", "cc",
+})
 _MATCH_THRESHOLD = 0.82
+
+
+def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
+    """Filtra basura tipica de disenos reales (lineas de puros precios o IND/PAQ)."""
+    clean = _clean(text)
+    if not clean:
+        return True
+    tokens = extract_price_tokens(clean)
+    if for_heading and tokens:
+        return True
+    if len(tokens) >= 2:
+        return True
+    stripped = re.sub(r"\+?\s*\$\s*[\d.,]+", " ", clean)
+    words = [w.strip(".,;:/-()").lower() for w in stripped.split()]
+    words = [w for w in words if any(ch.isalpha() for ch in w)]
+    if not words:
+        return True
+    meaningful = [w for w in words if w not in _JUNK_LABEL_WORDS and len(w) >= 2]
+    return len(meaningful) == 0
 
 _HDR_FILL = PatternFill(fill_type="solid", start_color="43695B", end_color="43695B")
 _SEC_FILL = PatternFill(fill_type="solid", start_color="E8F0ED", end_color="E8F0ED")
@@ -170,7 +198,7 @@ def _heading_info(layers: list) -> list:
             continue
         for r in recs:
             txt = _clean(r.get("text"))
-            if txt and _matcher.normalize_name(txt) not in ("precio", "precios"):
+            if txt and not _is_junk_text(txt, for_heading=True):
                 out.append({"text": txt, "bbox": l.get("bbox") or {}})
     return out
 
@@ -254,10 +282,326 @@ def _smart_object_warnings(inspect_result: dict, file_path: str) -> list:
 
 
 # --------------------------------------------------------------------------- #
+# Vista previa automatica al importar (manifest compilado o extractor TIFF)    #
+# --------------------------------------------------------------------------- #
+_PREVIEW_MAX_PX = 1600
+
+
+def _file_slug(path) -> str:
+    stem = os.path.splitext(os.path.basename(str(path)))[0]
+    slug = "_".join(re.sub(r"[^a-z0-9]+", " ", _clean(stem).lower()).split())
+    return slug or "carta"
+
+
+def _iter_manifests(compiled_root):
+    root = os.path.abspath(str(compiled_root))
+    if not os.path.isdir(root):
+        return
+    for base, dirs, files in os.walk(root):
+        dirs.sort()
+        if "manifest.json" not in files:
+            continue
+        path = os.path.join(base, "manifest.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            yield path, data
+
+
+def _write_manifest_atomic(path: str, data: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix="manifest_", suffix=".json",
+                               dir=os.path.dirname(path))
+    os.close(fd)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _default_cmyk_icc():
+    try:
+        data, _name = _icc.load_icc_bytes("fogra39")
+        return data
+    except Exception:
+        return None
+
+
+def _image_dpi(im) -> float:
+    dpi = im.info.get("dpi")
+    if isinstance(dpi, (tuple, list)) and dpi:
+        dpi = dpi[0]
+    try:
+        value = float(dpi)
+    except (TypeError, ValueError):
+        return 300.0
+    return value if value > 0 else 300.0
+
+
+def _read_tiff_tag_values(fh, bo: str, typ: int, cnt: int, val_bytes: bytes,
+                          is_big: bool):
+    """Lee valores escalares/arrays de un tag IFD0 sin tocar tags gigantes."""
+    type_sizes = {1: ("B", 1), 2: ("s", 1), 3: ("H", 2), 4: ("I", 4),
+                  5: ("II", 8), 7: ("B", 1), 16: ("Q", 8)}
+    if typ not in type_sizes:
+        return None
+    fmt_char, unit = type_sizes[typ]
+    total = cnt * unit
+    inline_max = 8 if is_big else 4
+    if total <= inline_max:
+        raw = val_bytes[:total]
+    else:
+        off_fmt = bo + ("Q" if is_big else "I")
+        offset = struct.unpack(off_fmt, val_bytes[:inline_max])[0]
+        fh.seek(offset)
+        raw = fh.read(total)
+        if len(raw) < total:
+            return None
+    if typ in (1, 7):
+        return raw
+    if typ == 5:
+        vals = struct.unpack(bo + ("II" * cnt), raw)
+        return [(vals[2 * k], vals[2 * k + 1]) for k in range(cnt)]
+    return list(struct.unpack(bo + (fmt_char * cnt), raw))
+
+
+def _fast_tiff_preview_extract(file_path: str, max_px: int):
+    """Ruta rapida O(max_px) para TIFF Photoshop sin comprimir.
+
+    Evita que Pillow lea el tag 37724 (ImageSourceData, hasta varios GB)
+    durante ``Image.open()``. Devuelve ``(PIL.Image, dpi, icc_bytes)`` o
+    ``None`` si el TIFF usa compresion/formato no cubierto (fallback Pillow).
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".tif", ".tiff"):
+        return None
+    wanted = {256, 257, 258, 259, 262, 273, 277, 278, 279, 282, 284, 34675}
+    try:
+        with open(file_path, "rb") as fh:
+            hdr = fh.read(16)
+            if len(hdr) < 8 or hdr[:2] not in (b"II", b"MM"):
+                return None
+            bo = "<" if hdr[:2] == b"II" else ">"
+            ver = struct.unpack(bo + "H", hdr[2:4])[0]
+            if ver not in (42, 43):
+                return None
+            is_big = ver == 43
+            if is_big:
+                if len(hdr) < 16:
+                    return None
+                ifd_off = struct.unpack(bo + "Q", hdr[8:16])[0]
+                fh.seek(ifd_off)
+                n_raw = fh.read(8)
+                if len(n_raw) < 8:
+                    return None
+                n_entries = struct.unpack(bo + "Q", n_raw)[0]
+                entry_size = 20
+            else:
+                ifd_off = struct.unpack(bo + "I", hdr[4:8])[0]
+                fh.seek(ifd_off)
+                n_raw = fh.read(2)
+                if len(n_raw) < 2:
+                    return None
+                n_entries = struct.unpack(bo + "H", n_raw)[0]
+                entry_size = 12
+            if n_entries <= 0 or n_entries > 4096:
+                return None
+            raw_entries = fh.read(n_entries * entry_size)
+            if len(raw_entries) < n_entries * entry_size:
+                return None
+
+            tags = {}
+            for i in range(n_entries):
+                chunk = raw_entries[i * entry_size:(i + 1) * entry_size]
+                if is_big:
+                    tag, typ, cnt = struct.unpack(bo + "HHQ", chunk[:12])
+                    val_bytes = chunk[12:20]
+                else:
+                    tag, typ, cnt = struct.unpack(bo + "HHI", chunk[:8])
+                    val_bytes = chunk[8:12]
+                if tag not in wanted:
+                    continue
+                if tag == 34675 and cnt > 16 * 1024 * 1024:
+                    continue
+                tags[tag] = _read_tiff_tag_values(fh, bo, typ, cnt, val_bytes, is_big)
+
+            width = (tags.get(256) or [0])[0]
+            height = (tags.get(257) or [0])[0]
+            compression = (tags.get(259) or [1])[0]
+            photometric = (tags.get(262) or [0])[0]
+            spp = (tags.get(277) or [0])[0]
+            planar = (tags.get(284) or [1])[0]
+            bps = tags.get(258) or []
+            strip_offsets = tags.get(273) or []
+            strip_counts = tags.get(279) or []
+            rows_per_strip = (tags.get(278) or [height])[0] or height
+
+            if (compression != 1 or planar != 1 or width <= 0 or height <= 0
+                    or not strip_offsets or len(strip_offsets) != len(strip_counts)):
+                return None
+            if (photometric, spp) not in ((5, 4), (2, 3)):
+                return None
+            if not bps or any(b != 8 for b in bps[:spp]):
+                return None
+
+            dpi = 300.0
+            xres = tags.get(282)
+            if isinstance(xres, list) and xres and xres[0][1]:
+                val = float(xres[0][0]) / float(xres[0][1])
+                if val > 0:
+                    dpi = val
+            icc = tags.get(34675)
+            icc_bytes = bytes(icc) if isinstance(icc, (bytes, bytearray)) and icc else None
+
+            scale = min(1.0, float(max_px) / max(width, height))
+            new_w = max(1, int(round(width * scale)))
+            new_h = max(1, int(round(height * scale)))
+            row_bytes_len = width * spp
+            x_idx = np.linspace(0, width - 1, new_w).round().astype(np.intp)
+            y_idx = np.linspace(0, height - 1, new_h).round().astype(np.intp)
+
+            out = np.empty((new_h, new_w, spp), dtype=np.uint8)
+            for out_y, src_y in enumerate(y_idx):
+                s_idx = int(src_y) // int(rows_per_strip)
+                if s_idx >= len(strip_offsets):
+                    return None
+                row_in_strip = int(src_y) - s_idx * int(rows_per_strip)
+                byte_off = int(strip_offsets[s_idx]) + row_in_strip * row_bytes_len
+                if row_in_strip * row_bytes_len + row_bytes_len > int(strip_counts[s_idx]):
+                    return None
+                fh.seek(byte_off)
+                buf = fh.read(row_bytes_len)
+                if len(buf) < row_bytes_len:
+                    return None
+                row = np.frombuffer(buf, dtype=np.uint8).reshape(width, spp)
+                out[out_y] = row[x_idx]
+
+            mode = "CMYK" if photometric == 5 else "RGB"
+            im = Image.fromarray(out, mode=mode)
+            return im, dpi, scale, icc_bytes
+    except Exception:
+        return None
+
+
+def _extract_preview_background(file_path: str, out_dir: str) -> dict:
+    """Escribe ``pag_01_bg.tif`` (CMYK <=1600 px, con ICC) y su geometria."""
+    bg_path = os.path.join(out_dir, "pag_01_bg.tif")
+    fast = _fast_tiff_preview_extract(file_path, _PREVIEW_MAX_PX)
+    if fast is not None:
+        image, dpi, scale, icc = fast
+        rgb_source = image.mode != "CMYK"
+        if rgb_source:
+            image = image.convert("CMYK")
+        if rgb_source or not icc:
+            icc = _default_cmyk_icc()
+        new_w, new_h = image.size
+    else:
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = None
+        try:
+            with Image.open(file_path) as im:
+                source_mode = im.mode
+                dpi = _image_dpi(im)
+                width, height = im.size
+                scale = min(1.0, float(_PREVIEW_MAX_PX) / max(width, height))
+                new_w = max(1, int(round(width * scale)))
+                new_h = max(1, int(round(height * scale)))
+                icc = im.info.get("icc_profile")
+                rgb_source = source_mode not in ("CMYK",)
+                image = im.convert("CMYK") if rgb_source else im.copy()
+                if rgb_source or not icc:
+                    icc = _default_cmyk_icc()
+                if scale < 1.0:
+                    image = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+
+    effective_dpi = round(dpi * scale, 4) if scale < 1.0 else dpi
+    save_kwargs = {"format": "TIFF", "compression": "tiff_lzw",
+                   "dpi": (effective_dpi, effective_dpi)}
+    if icc:
+        save_kwargs["icc_profile"] = bytes(icc)
+    image.save(bg_path, **save_kwargs)
+    try:
+        icc_name = _icc.icc_name(bytes(icc)) if icc else ""
+    except Exception:
+        icc_name = ""
+    return {"path": bg_path, "width": new_w, "height": new_h,
+            "dpi": effective_dpi, "icc_name": icc_name}
+
+
+def _build_preview_manifest(compiled_root, template_id, file_path, template,
+                            meta: dict) -> str | None:
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".tif", ".tiff", ".psd", ".psb"):
+        return None
+    out_dir = os.path.join(os.path.abspath(str(compiled_root)),
+                           _file_slug(file_path))
+    os.makedirs(out_dir, exist_ok=True)
+    info = _extract_preview_background(file_path, out_dir)
+    manifest = {
+        "manifest_version": 1,
+        "generated_by": "autocarta.onboarding",
+        "template": {
+            "id": int(template_id),
+            "name": os.path.basename(file_path),
+            "brand_id": template.get("brand_id"),
+            "variant_id": template.get("variant_id"),
+            "menu_type": template.get("menu_type"),
+            "source_name": os.path.basename(file_path),
+        },
+        "width": info["width"], "height": info["height"], "dpi": info["dpi"],
+        "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+        "pages": [{
+            "name": "Pag 1", "slug": "pag1",
+            "background": os.path.basename(info["path"]),
+            "background_exists": True,
+            "background_info": {
+                "width": info["width"], "height": info["height"],
+                "dpi": info["dpi"], "color_mode": "CMYK",
+                "icc_profile_name": info["icc_name"],
+            },
+            "price_layers": [],
+        }],
+    }
+    manifest_path = os.path.join(out_dir, "manifest.json")
+    _write_manifest_atomic(manifest_path, manifest)
+    meta["compiled_manifest"] = manifest_path
+    meta["compiled_pages"] = 1
+    return manifest_path
+
+
+def _attach_preview_manifest(compiled_root, template_id, file_path, template,
+                             meta: dict) -> str | None:
+    """Vincula (o crea) el paquete compilado del diseno recien importado."""
+    if not compiled_root or not os.path.isdir(str(compiled_root)):
+        return None
+    target = os.path.basename(str(template.get("file_name") or file_path)).casefold()
+    for path, data in _iter_manifests(compiled_root):
+        tpl = data.get("template") or {}
+        names = [tpl.get("source_name"), tpl.get("name")]
+        if any(os.path.basename(str(name or "")).casefold() == target
+               for name in names if name):
+            tpl["id"] = int(template_id)
+            data["template"] = tpl
+            _write_manifest_atomic(path, data)
+            meta["compiled_manifest"] = path
+            meta["compiled_pages"] = len(data.get("pages") or [])
+            return path
+    return _build_preview_manifest(compiled_root, template_id, file_path,
+                                   template, meta)
+
+
+# --------------------------------------------------------------------------- #
 # 1. Onboarding sin Excel                                                      #
 # --------------------------------------------------------------------------- #
 def import_new_design_file(file_path, db_path, brand_name=None, category_name=None,
-                           menu_type=None) -> dict:
+                           menu_type=None, compiled_root=None) -> dict:
     """Importa un diseno PSD/PSB/TIFF al catalogo SQLite sin archivo Excel."""
     file_path = str(file_path)
     warnings: list = []
@@ -265,6 +609,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         "ok": False, "brand_code": None, "category_code": None, "template_id": None,
         "menu_type": None, "pages_detected": 0, "dishes_created": 0,
         "prices_created": 0, "slots_created": 0, "warnings": warnings, "dishes": [],
+        "preview_manifest": None,
     }
     if os.path.splitext(file_path)[1].lower() not in _SUPPORTED:
         warnings.append("extension no soportada: %s" % file_path)
@@ -329,7 +674,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                 continue
             for t in _matcher._titles_of(recs):
                 dish = _clean(t.get("text"))
-                if not dish or _matcher.normalize_name(dish) in ("precio", "precios"):
+                if not dish or _is_junk_text(dish):
                     continue
                 detections.append({
                     "page": page_name,
@@ -403,6 +748,18 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                 })
 
             template_id = _save_template_and_slots(conn, template, prepared)
+            try:
+                preview_manifest = _attach_preview_manifest(
+                    compiled_root, template_id, file_path, template,
+                    template["metadata_json"])
+                if preview_manifest:
+                    conn.execute(
+                        "UPDATE templates SET metadata_json=? WHERE id=?",
+                        (json.dumps(template["metadata_json"], ensure_ascii=False),
+                         template_id))
+            except Exception as exc:
+                preview_manifest = None
+                warnings.append("vista previa no vinculada: %s" % exc)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -415,7 +772,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         "template_id": template_id, "menu_type": menu_type,
         "pages_detected": len([p for p in pages if p[1]]),
         "slots_created": len(prepared), "sections": sections,
-        "dishes": by_detection,
+        "dishes": by_detection, "preview_manifest": preview_manifest,
     })
     return result
 
