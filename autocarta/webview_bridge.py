@@ -258,12 +258,21 @@ class AutoCartaBridge:
         allowed = (
             "brand_code", "category_code", "menu", "template_id",
             "page_slug", "icc_profile", "view", "last_export_dir",
+            "preview_split_pct",
         )
         clean = {}
         if isinstance(state_patch, dict):
             for k in allowed:
                 if k in state_patch and state_patch[k] is not None:
-                    clean[k] = state_patch[k]
+                    if k == "preview_split_pct":
+                        try:
+                            val = float(state_patch[k])
+                            if 20.0 <= val <= 80.0:
+                                clean[k] = round(val, 2)
+                        except (TypeError, ValueError):
+                            pass
+                    else:
+                        clean[k] = state_patch[k]
         saved = self._save_settings({"ui_state": clean})
         return {"ok": True, "ui_state": saved.get("ui_state") or {}}
 

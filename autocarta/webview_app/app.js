@@ -62,6 +62,7 @@
     overflowFlags: {}, // product_price_id -> item de desbordamiento
     showOriginal: false,
     highlightChanges: false,
+    previewSplitPct: 47,
   };
 
   // ---------- Async sequencing (descarta respuestas obsoletas) ----------
@@ -160,6 +161,129 @@
       void nav.offsetWidth;
       nav.classList.remove("is-instant");
     }
+  }
+
+  // ---------- Divisor horizontal arrastrable (Vista Previa personalizable) ----------
+  const DEFAULT_PREVIEW_SPLIT_PCT = 47;
+  const MIN_EDITOR_PX = 260;
+  const MIN_PROOFING_PX = 280;
+  const SPLIT_STORAGE_KEY = "autocarta_preview_split_pct";
+
+  function clampPreviewSplitPct(rawPct) {
+    let pct = Number(rawPct);
+    if (!Number.isFinite(pct)) pct = DEFAULT_PREVIEW_SPLIT_PCT;
+    const ws = $("previewWorkspace");
+    const totalW = ws ? ws.getBoundingClientRect().width : window.innerWidth;
+    let minPct = 22;
+    let maxPct = 78;
+    if (totalW > MIN_EDITOR_PX + MIN_PROOFING_PX + 20) {
+      minPct = Math.max(minPct, (MIN_EDITOR_PX / totalW) * 100);
+      maxPct = Math.min(maxPct, ((totalW - MIN_PROOFING_PX) / totalW) * 100);
+    }
+    return Math.max(minPct, Math.min(maxPct, pct));
+  }
+
+  function applyPreviewSplit(rawPct, animate = false) {
+    const ws = $("previewWorkspace");
+    const splitter = $("previewSplitter");
+    if (!ws) return;
+    const pct = clampPreviewSplitPct(rawPct);
+    state.previewSplitPct = Number(pct.toFixed(2));
+    if (animate && !prefersReducedMotion()) {
+      ws.classList.add("is-resetting-split");
+      setTimeout(() => ws.classList.remove("is-resetting-split"), 250);
+    }
+    ws.style.setProperty("--preview-split", `${state.previewSplitPct}%`);
+    if (splitter) {
+      splitter.setAttribute("aria-valuenow", String(Math.round(state.previewSplitPct)));
+    }
+    try {
+      window.localStorage.setItem(SPLIT_STORAGE_KEY, String(state.previewSplitPct));
+    } catch (_) {}
+  }
+
+  function initPreviewSplitter() {
+    const ws = $("previewWorkspace");
+    const splitter = $("previewSplitter");
+    if (!ws || !splitter) return;
+
+    // Restauración instantánea sin parpadeo antes de que llegue get_bootstrap
+    try {
+      const cached = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+      if (cached !== null) applyPreviewSplit(parseFloat(cached), false);
+    } catch (_) {}
+
+    let dragging = false;
+
+    const updateFromClientX = (clientX) => {
+      const rect = ws.getBoundingClientRect();
+      if (!rect.width) return;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      applyPreviewSplit(pct, false);
+    };
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      splitter.classList.remove("is-dragging");
+      document.body.classList.remove("is-resizing-split");
+      scheduleUiStateSave();
+    };
+
+    splitter.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      dragging = true;
+      splitter.classList.add("is-dragging");
+      document.body.classList.add("is-resizing-split");
+      if (splitter.setPointerCapture) {
+        try { splitter.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      updateFromClientX(ev.clientX);
+    });
+
+    splitter.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      updateFromClientX(ev.clientX);
+    });
+
+    splitter.addEventListener("pointerup", (ev) => {
+      if (splitter.releasePointerCapture) {
+        try { splitter.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
+      endDrag();
+    });
+    splitter.addEventListener("pointercancel", endDrag);
+    window.addEventListener("blur", endDrag);
+
+    // Doble clic: restablece proporción por defecto (47% / 53%)
+    splitter.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      applyPreviewSplit(DEFAULT_PREVIEW_SPLIT_PCT, true);
+      scheduleUiStateSave();
+    });
+
+    // Teclado accesible: flechas ±2%, Home/Enter restablece
+    splitter.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        applyPreviewSplit(state.previewSplitPct - (ev.shiftKey ? 5 : 2), false);
+        scheduleUiStateSave();
+      } else if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        applyPreviewSplit(state.previewSplitPct + (ev.shiftKey ? 5 : 2), false);
+        scheduleUiStateSave();
+      } else if (ev.key === "Home" || ev.key === "Enter") {
+        ev.preventDefault();
+        applyPreviewSplit(DEFAULT_PREVIEW_SPLIT_PCT, true);
+        scheduleUiStateSave();
+      }
+    });
+
+    // Re-clamp seguro si cambia el tamaño de la ventana de Windows
+    window.addEventListener("resize", () => {
+      applyPreviewSplit(state.previewSplitPct, false);
+    });
   }
 
   function setupLiquidObservers() {
@@ -520,6 +644,10 @@
     if (!ui || typeof ui !== "object") return;
     let contextChanged = false;
 
+    if (ui.preview_split_pct !== undefined && ui.preview_split_pct !== null) {
+      applyPreviewSplit(ui.preview_split_pct, false);
+    }
+
     if (ui.category_code) {
       const cat = state.categories.find((c) => c.code === ui.category_code);
       if (cat) {
@@ -712,6 +840,7 @@
       page_slug: state.activePage ? state.activePage.slug : null,
       icc_profile: state.activeIcc || null,
       view: state.view,
+      preview_split_pct: state.previewSplitPct,
     };
   }
 
@@ -719,7 +848,7 @@
     clearTimeout(uiStateTimer);
     uiStateTimer = setTimeout(() => {
       const patch = currentUiState();
-      if (patch.brand_code) api("save_ui_state", patch);
+      if (patch.brand_code || patch.preview_split_pct !== undefined) api("save_ui_state", patch);
     }, 250);
   }
 
@@ -3950,6 +4079,7 @@
 
   // ---------- Init ----------
   bindEvents();
+  initPreviewSplitter();
   setupLiquidObservers();
   window.addEventListener("pywebviewready", () => { loadBootstrap(); });
   // Fallback si ya estaba listo al cargar DOM
