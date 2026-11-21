@@ -15,8 +15,11 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
+import threading
 import time
 import unicodedata
+import uuid
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -188,6 +191,8 @@ class AutoCartaBridge:
         self.exports_root = os.path.abspath(str(exports_root)) if exports_root \
             else os.path.join(ws, "exports")
         self.window = window
+        self._analysis_lock = threading.Lock()
+        self._analysis_jobs = {}
 
     # ------------------------------------------------------------------ #
     # Helpers                                                             #
@@ -228,6 +233,39 @@ class AutoCartaBridge:
             except (OSError, ValueError):
                 pass
         return {}
+
+    def _save_settings(self, patch: dict) -> dict:
+        data = self._settings()
+        if isinstance(patch, dict):
+            for key, value in patch.items():
+                if isinstance(value, dict) and isinstance(data.get(key), dict):
+                    merged = dict(data[key])
+                    merged.update(value)
+                    data[key] = merged
+                else:
+                    data[key] = value
+        os.makedirs(self.workspace_dir, exist_ok=True)
+        path = os.path.join(self.workspace_dir, "config.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return data
+
+    @_guard
+    def save_ui_state(self, state_patch: dict) -> dict:
+        """Persiste en config.json local el último estado de trabajo (nunca en SQLite)."""
+        allowed = (
+            "brand_code", "category_code", "menu", "template_id",
+            "page_slug", "icc_profile", "view", "last_export_dir",
+        )
+        clean = {}
+        if isinstance(state_patch, dict):
+            for k in allowed:
+                if k in state_patch and state_patch[k] is not None:
+                    clean[k] = state_patch[k]
+        saved = self._save_settings({"ui_state": clean})
+        return {"ok": True, "ui_state": saved.get("ui_state") or {}}
 
     def _manifests(self) -> list:
         entries, seen = [], set()
@@ -392,9 +430,23 @@ class AutoCartaBridge:
         try:
             brands = [dict(r) for r in repo.conn.execute("SELECT * FROM brands ORDER BY id")]
             variants = [dict(r) for r in repo.conn.execute("SELECT * FROM variants ORDER BY id")]
-            menus = [r["menu_type"] for r in repo.conn.execute(
-                "SELECT DISTINCT menu_type FROM products WHERE menu_type IS NOT NULL"
-                " AND menu_type!='' ORDER BY menu_type")]
+
+            _MENU_ORDER = {"desayunos": 0, "comidas": 1, "bebidas": 2, "cenas": 3, "postres": 4}
+
+            def _sort_menus(items):
+                uniq = list(dict.fromkeys(str(m).strip() for m in items if str(m or "").strip()))
+                return sorted(uniq, key=lambda m: (_MENU_ORDER.get(m.lower(), 50), m.lower()))
+
+            menus_by_brand = {}
+            for r in repo.conn.execute(
+                "SELECT DISTINCT brand_id, menu_type FROM products"
+                " WHERE menu_type IS NOT NULL AND menu_type!=''"
+                " UNION SELECT DISTINCT brand_id, menu_type FROM templates"
+                " WHERE menu_type IS NOT NULL AND menu_type!=''"
+            ):
+                menus_by_brand.setdefault(str(r["brand_id"]), []).append(r["menu_type"])
+            menus_by_brand = {k: _sort_menus(v) for k, v in menus_by_brand.items()}
+            all_menus = _sort_menus(m for lst in menus_by_brand.values() for m in lst)
             templates = []
             compiled = {}
             for entry in self._manifests():
@@ -403,10 +455,20 @@ class AutoCartaBridge:
                     compiled[int(tid)] = entry
             for row in repo.conn.execute("SELECT * FROM templates ORDER BY id"):
                 item = dict(row)
+                try:
+                    meta = json.loads(item.get("metadata_json") or "{}")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                except ValueError:
+                    meta = {}
                 entry = compiled.get(int(row["id"]))
                 item["compiled"] = entry is not None
                 item["compiled_manifest"] = entry["path"] if entry else None
                 item["compiled_pages"] = len(entry["manifest"].get("pages") or []) if entry else 0
+                item["language"] = meta.get("language") or "es"
+                item["currency"] = meta.get("currency") or "MXN"
+                item["structure"] = meta.get("structure") or "pag_folders"
+                item["shared_prices_from"] = meta.get("shared_prices_from")
                 item.pop("metadata_json", None)
                 templates.append(item)
         finally:
@@ -423,6 +485,7 @@ class AutoCartaBridge:
         except Exception as exc:
             doctor_summary = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
 
+        settings = self._settings()
         return {
             "ok": True,
             "branding": branding.load_branding(self.workspace_dir),
@@ -430,10 +493,13 @@ class AutoCartaBridge:
             "active_brand": active_brand,
             "categories": categories.get(active_brand["id"], []) if active_brand else [],
             "categories_by_brand": {str(k): v for k, v in categories.items()},
-            "menus": menus or ["desayunos", "comidas", "bebidas"],
+            "menus": (menus_by_brand.get(str(active_brand["id"])) if active_brand else None)
+                     or all_menus or ["desayunos", "comidas", "bebidas"],
+            "menus_by_brand": menus_by_brand,
             "templates": templates,
             "doctor": doctor_summary,
-            "settings": self._settings(),
+            "settings": settings,
+            "ui_state": settings.get("ui_state") or {},
             "workspace": self.workspace_dir,
             "db_path": self.db_path,
             "icc_profiles": IP.list_available_profiles(),
@@ -1624,6 +1690,11 @@ class AutoCartaBridge:
 
         ok_final = qa_ok and not errors
         opened_folder = False
+        if ok_final and chosen_output_dir and str(chosen_output_dir).strip():
+            try:
+                self._save_settings({"ui_state": {"last_export_dir": os.path.abspath(str(chosen_output_dir).strip())}})
+            except Exception:
+                pass
         if ok_final and want_open_folder:
             opened_folder = bool(self._open_dir_in_os(out_dir))
 
@@ -1635,6 +1706,217 @@ class AutoCartaBridge:
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),
                            "warnings": doc.get("warnings")}}
+
+    @_guard
+    def get_export_preflight(self, template_ids, category_code: str,
+                             page_slugs=None,
+                             icc_profile: str = "Coated FOGRA39") -> dict:
+        """Resumen rápido de preflight (solo lectura) antes de exportar."""
+        if isinstance(template_ids, (int, str)):
+            template_ids = [template_ids]
+        tids = [int(t) for t in (template_ids or [])]
+        if not tids:
+            return {"ok": False, "error": "Sin plantillas seleccionadas"}
+
+        def _nslug(value: str) -> str:
+            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
+
+        wanted = {_nslug(s) for s in (page_slugs or []) if _nslug(s)} \
+            if isinstance(page_slugs, (list, tuple)) and page_slugs else set()
+
+        repo = self._repo()
+        try:
+            tpl_rows = [self._template_row(repo, tid) for tid in tids]
+            brand_id = int(tpl_rows[0]["brand_id"])
+            variant = self._variant(repo, brand_id, category_code)
+            if variant is None:
+                return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+            menus = sorted({str(r["menu_type"] or "") for r in tpl_rows if r["menu_type"]})
+
+            pages_count = 0
+            compiled_count = 0
+            missing_compiled = []
+            for trow in tpl_rows:
+                tid = int(trow["id"])
+                path, manifest = self._find_manifest(tid)
+                if path is None or not manifest:
+                    missing_compiled.append(trow["name"])
+                    continue
+                compiled_count += 1
+                mpages = manifest.get("pages") or []
+                if wanted:
+                    mpages = [
+                        p for p in mpages
+                        if _nslug(p.get("slug")) in wanted or _nslug(p.get("name")) in wanted
+                    ]
+                pages_count += len(mpages)
+
+            ph_tids = ",".join("?" for _ in tids)
+            linked_pids = {
+                int(r["product_id"])
+                for r in repo.conn.execute(
+                    f"SELECT DISTINCT product_id FROM blueprint_slots"
+                    f" WHERE template_id IN ({ph_tids}) AND product_id IS NOT NULL",
+                    tids,
+                )
+            }
+            prod_sql = (
+                "SELECT pp.product_id, pp.current_price, pp.final_price"
+                " FROM product_prices pp JOIN products p ON p.id=pp.product_id"
+                " WHERE pp.variant_id=? AND p.brand_id=?"
+            )
+            prod_params = [variant["id"], brand_id]
+            if menus:
+                ph_m = ",".join("?" for _ in menus)
+                prod_sql += f" AND p.menu_type IN ({ph_m})"
+                prod_params.extend(menus)
+            price_rows = repo.conn.execute(prod_sql, prod_params).fetchall()
+            total_products = len(price_rows)
+            changed_prices = 0
+            unlinked_products = 0
+            for pr in price_rows:
+                cur = _decimal(pr["current_price"])
+                fin = _decimal(pr["final_price"])
+                if cur is not None and fin is not None and fin != cur:
+                    changed_prices += 1
+                if int(pr["product_id"]) not in linked_pids:
+                    unlinked_products += 1
+
+            active_links = 0
+            has_plg = repo.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='price_link_groups'"
+            ).fetchone()
+            if has_plg:
+                for row in repo.conn.execute(
+                    f"SELECT payload_json FROM price_link_groups WHERE template_id IN ({ph_tids})",
+                    tids,
+                ):
+                    try:
+                        pl = json.loads(row["payload_json"] or "{}")
+                    except ValueError:
+                        continue
+                    pairs = pl.get("pairs") or []
+                    if (
+                        abs(float(pl.get("spacing_delta_px") or 0.0)) > 0.01
+                        or any(
+                            abs(float(p.get("dx_offset") or 0.0)) > 0.01
+                            or abs(float(p.get("dy_offset") or 0.0)) > 0.01
+                            for p in pairs
+                        )
+                    ):
+                        active_links += 1
+        finally:
+            repo.close()
+
+        pf_warnings = []
+        if missing_compiled:
+            pf_warnings.append("Sin compilar: %s" % ", ".join(missing_compiled[:3]))
+        if unlinked_products:
+            pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
+
+        return {
+            "ok": True,
+            "templates_count": len(tids),
+            "compiled_templates": compiled_count,
+            "missing_compiled_templates": missing_compiled,
+            "pages_count": pages_count,
+            "total_products": total_products,
+            "changed_prices_count": changed_prices,
+            "unlinked_products_count": unlinked_products,
+            "active_links_groups_count": active_links,
+            "icc_profile": icc_profile or "Coated FOGRA39",
+            "dpi": 300,
+            "color_mode": "CMYK",
+            "last_export_dir": (self._settings().get("ui_state") or {}).get("last_export_dir"),
+            "warnings": pf_warnings,
+        }
+
+    @_guard
+    def create_variant_from_existing(self, brand_code: str, new_name: str,
+                                     source_category_code: str | None = None,
+                                     pct_adjust: float = 0.0,
+                                     rounding_rule: str = "none") -> dict:
+        """Crea una sucursal/tarifa/canal/temporada y opcionalmente clona precios con %."""
+        clean_name = str(new_name or "").strip()
+        if not clean_name:
+            return {"ok": False, "error": "Escribe un nombre para la sucursal, canal o temporada"}
+        rule_aliases = {"integer": "nearest", "entero": "nearest", "mvc": "psychological_mvc"}
+        rounding_rule = rule_aliases.get(str(rounding_rule or "none").strip().lower(), str(rounding_rule or "none").strip())
+        if rounding_rule not in RULES:
+            return {"ok": False, "error": "Regla de redondeo desconocida: %s" % rounding_rule}
+        try:
+            pct_dec = Decimal(str(pct_adjust or 0))
+        except (InvalidOperation, ValueError):
+            return {"ok": False, "error": "Porcentaje inválido: %s" % pct_adjust}
+
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+            existing = self._variant(repo, brand["id"], clean_name)
+            if existing is not None:
+                return {"ok": False, "error": "Ya existe la tarifa '%s'" % clean_name}
+
+            source_var = self._variant(repo, brand["id"], source_category_code) \
+                if source_category_code else None
+            conn = repo.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                new_var_id = repo.ensure_variant(brand["id"], clean_name, clean_name)
+                cloned = 0
+                batch_id = None
+                if source_var is not None:
+                    factor = Decimal("1") + (pct_dec / Decimal("100"))
+                    src_rows = conn.execute(
+                        "SELECT * FROM product_prices WHERE variant_id=?",
+                        (source_var["id"],),
+                    ).fetchall()
+                    batch_id = repo.create_batch(
+                        "variant_clone",
+                        f"Nueva tarifa '{clean_name}' desde '{source_var['name']}' ({pct_dec:+}%)",
+                        {
+                            "brand_code": brand["code"],
+                            "source_variant": source_var["code"],
+                            "new_variant": clean_name,
+                            "pct_adjust": str(pct_dec),
+                            "rounding_rule": rounding_rule,
+                        },
+                    )
+                    for r in src_rows:
+                        base_dec = _decimal(r["final_price"])
+                        if base_dec is None:
+                            base_dec = _decimal(r["current_price"])
+                        if base_dec is None:
+                            new_val = None
+                        else:
+                            raw_new = base_dec * factor
+                            new_val = round_price(raw_new, rounding_rule)
+                        new_str = None if new_val is None else _fmt_price(new_val)
+                        base_str = None if base_dec is None else _fmt_price(base_dec)
+                        repo.insert_price(
+                            r["product_id"], new_var_id, r["price_label"],
+                            current_price=base_str,
+                            raw_excel_price=new_str,
+                            final_price=new_str,
+                            active=r["active_in_variant"],
+                        )
+                        cloned += 1
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return {
+                "ok": True,
+                "brand_code": brand["code"],
+                "variant": {"id": new_var_id, "brand_id": brand["id"],
+                            "code": clean_name, "name": clean_name},
+                "cloned_prices": cloned,
+                "pct_adjust": float(pct_dec),
+                "batch_id": batch_id,
+            }
+        finally:
+            repo.close()
 
     # ------------------------------------------------------------------ #
     # Ciclo de vida de cartas y marcas                                    #
@@ -1782,33 +2064,46 @@ class AutoCartaBridge:
         result = workspace.backup_workspace_zip(self.workspace_dir, out)
         return {"ok": True, **result}
 
-    def _dialog(self, kind: str, file_types=None):
+    def _dialog(self, kind: str, file_types=None, allow_multiple: bool = False,
+                directory: str | None = None):
         if self.window is None:
             return {"ok": False, "error": "Sin ventana WebView2 (modo headless)"}
         try:
             import webview
         except ImportError:
             return {"ok": False, "error": "pywebview no disponible"}
+        dir_arg = str(directory) if directory and os.path.isdir(str(directory)) else ""
         if kind == "folder":
             dialog = getattr(webview, "FOLDER_DIALOG", None)
             if dialog is None:
                 dialog = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
             if dialog is None:
                 return {"ok": False, "error": "pywebview sin selector de carpetas"}
-            result = self.window.create_file_dialog(dialog)
+            kwargs = {"directory": dir_arg} if dir_arg else {}
+            result = self.window.create_file_dialog(dialog, **kwargs)
         else:
             dialog = getattr(webview, "OPEN_DIALOG", None)
             if dialog is None:
                 dialog = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
             if dialog is None:
                 return {"ok": False, "error": "pywebview sin selector de archivos"}
-            result = self.window.create_file_dialog(
-                dialog, allow_multiple=False, file_types=file_types
-                or ("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"))
+            kwargs = {
+                "allow_multiple": bool(allow_multiple),
+                "file_types": file_types
+                or ("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"),
+            }
+            if dir_arg:
+                kwargs["directory"] = dir_arg
+            result = self.window.create_file_dialog(dialog, **kwargs)
         if not result:
             return {"ok": False, "error": "Seleccion cancelada"}
-        path = result[0] if isinstance(result, (list, tuple)) else result
-        return {"ok": True, "path": str(path)}
+        if isinstance(result, (list, tuple)):
+            paths = [str(p) for p in result if p]
+        else:
+            paths = [str(result)]
+        if not paths:
+            return {"ok": False, "error": "Seleccion cancelada"}
+        return {"ok": True, "path": paths[0], "paths": paths}
 
     @staticmethod
     def _open_dir_in_os(path: str) -> bool:
@@ -1838,8 +2133,9 @@ class AutoCartaBridge:
                 "error": None if opened else "No se pudo abrir la carpeta"}
 
     @_guard
-    def pick_folder(self) -> dict:
-        return self._dialog("folder")
+    def pick_folder(self, directory: str | None = None) -> dict:
+        start_dir = directory or (self._settings().get("ui_state") or {}).get("last_export_dir")
+        return self._dialog("folder", directory=start_dir)
 
     @_guard
     def pick_excel_file(self) -> dict:
@@ -1849,6 +2145,20 @@ class AutoCartaBridge:
     def pick_design_file(self) -> dict:
         return self._dialog(
             "file",
+            file_types=(
+                "Diseños (*.psd;*.psb;*.tif;*.tiff;*.ai)",
+                "Photoshop (*.psd;*.psb;*.tif;*.tiff)",
+                "Illustrator (*.ai)",
+                "Todos los archivos (*.*)",
+            ),
+        )
+
+    @_guard
+    def pick_design_files(self) -> dict:
+        """Selector multi-archivo para importar 1..N PSD/PSB/TIF/AI en una tirada."""
+        return self._dialog(
+            "file",
+            allow_multiple=True,
             file_types=(
                 "Diseños (*.psd;*.psb;*.tif;*.tiff;*.ai)",
                 "Photoshop (*.psd;*.psb;*.tif;*.tiff)",
@@ -1944,6 +2254,200 @@ class AutoCartaBridge:
             brand_name=brand_name, category_name=category_name, menu_type=menu_type,
             compiled_root=self.compiled_root,
         )
+
+    @staticmethod
+    def _public_analysis_item(item: dict) -> dict:
+        return {k: v for k, v in item.items() if not str(k).startswith("_")}
+
+    @_guard
+    def start_design_analysis(self, file_paths) -> dict:
+        """Lanza análisis en segundo plano de 1..N archivos PSD/PSB/TIF/AI."""
+        if isinstance(file_paths, str):
+            file_paths = [file_paths]
+        paths = [os.path.abspath(str(p)) for p in (file_paths or []) if str(p or "").strip()]
+        if not paths:
+            return {"ok": False, "error": "Selecciona al menos un archivo de diseño"}
+
+        job_id = uuid.uuid4().hex[:12]
+        items = [{
+            "index": idx,
+            "file_path": p,
+            "file_name": os.path.basename(p),
+            "size_mb": round(os.path.getsize(p) / 1e6, 2) if os.path.isfile(p) else 0.0,
+            "status": "pending",
+            "format": os.path.splitext(p)[1].lstrip(".").upper(),
+            "structure": None,
+            "pages_count": 0,
+            "dishes_count": 0,
+            "prices_count": 0,
+            "multi_price_dishes": 0,
+            "suggested_menu": "general",
+            "suggested_language": "es",
+            "suggested_currency": "MXN",
+            "warnings": [],
+            "error": None,
+        } for idx, p in enumerate(paths)]
+
+        job = {
+            "job_id": job_id,
+            "status": "running",
+            "total": len(items),
+            "completed": 0,
+            "items": items,
+            "done_event": threading.Event(),
+        }
+        with self._analysis_lock:
+            self._analysis_jobs[job_id] = job
+
+        def _worker():
+            from autocarta import onboarding
+            for idx, path in enumerate(paths):
+                with self._analysis_lock:
+                    job["items"][idx]["status"] = "analyzing"
+                try:
+                    info = onboarding.analyze_design_file(path)
+                    with self._analysis_lock:
+                        cur = job["items"][idx]
+                        cur.update({
+                            "status": "done" if info.get("ok") else "error",
+                            "format": info.get("format") or cur["format"],
+                            "structure": info.get("structure"),
+                            "pages_count": int(info.get("pages_count") or 0),
+                            "pages": info.get("pages") or [],
+                            "dishes_count": int(info.get("dishes_count") or 0),
+                            "prices_count": int(info.get("prices_count") or 0),
+                            "multi_price_dishes": int(info.get("multi_price_dishes") or 0),
+                            "suggested_menu": info.get("suggested_menu") or "general",
+                            "suggested_language": info.get("suggested_language") or "es",
+                            "suggested_currency": info.get("suggested_currency") or "MXN",
+                            "warnings": list(info.get("warnings") or []),
+                            "error": info.get("error"),
+                            "_inspected": info.get("_inspected"),
+                        })
+                        job["completed"] += 1
+                except Exception as exc:
+                    with self._analysis_lock:
+                        job["items"][idx]["status"] = "error"
+                        job["items"][idx]["error"] = str(exc)
+                        job["completed"] += 1
+            with self._analysis_lock:
+                job["status"] = "done"
+            job["done_event"].set()
+
+        t = threading.Thread(target=_worker, name=f"autocarta-analyze-{job_id}", daemon=True)
+        t.start()
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "status": "running",
+            "total": len(items),
+            "completed": 0,
+            "items": [self._public_analysis_item(i) for i in items],
+        }
+
+    @_guard
+    def get_design_analysis(self, job_id: str) -> dict:
+        with self._analysis_lock:
+            job = self._analysis_jobs.get(str(job_id or ""))
+            if job is None:
+                return {"ok": False, "error": "Trabajo de análisis no encontrado"}
+            return {
+                "ok": True,
+                "job_id": job["job_id"],
+                "status": job["status"],
+                "total": job["total"],
+                "completed": job["completed"],
+                "items": [self._public_analysis_item(i) for i in job["items"]],
+            }
+
+    @_guard
+    def commit_design_import_batch(self, job_id: str | None, config: dict) -> dict:
+        """Importa un lote de 1..N diseños usando el análisis cacheado + respuestas del usuario."""
+        from autocarta import onboarding
+        cfg = dict(config or {})
+        cache_by_path = {}
+        if job_id:
+            with self._analysis_lock:
+                job = self._analysis_jobs.get(str(job_id))
+            if job is not None:
+                job["done_event"].wait(timeout=180.0)
+                with self._analysis_lock:
+                    for it in job["items"]:
+                        if it.get("_inspected") is not None:
+                            cache_by_path[os.path.abspath(it["file_path"])] = it["_inspected"]
+
+        brand_name = str(cfg.get("brand_name") or "").strip() or None
+        primary_cat = str(cfg.get("primary_category") or "General").strip() or "General"
+        extra_cats = cfg.get("extra_categories") or []
+        currency = str(cfg.get("currency") or "MXN").strip().upper() or "MXN"
+        files_cfg = list(cfg.get("files") or [])
+        if not files_cfg:
+            return {"ok": False, "error": "No hay archivos en el lote de importación"}
+
+        # Importar primero idiomas principales (sin vínculo), luego secundarios enlazados (ej. EN -> ES)
+        indexed = list(enumerate(files_cfg))
+        primary_entries = [x for x in indexed if not x[1].get("share_prices_with_menu")
+                           and not x[1].get("share_prices_from_template_id")]
+        linked_entries = [x for x in indexed if x[1].get("share_prices_with_menu")
+                          or x[1].get("share_prices_from_template_id")]
+
+        ordered = primary_entries + linked_entries
+        imported_by_menu = {}
+        results = []
+        warnings = []
+        total_dishes = total_prices = total_slots = 0
+        brand_code = None
+
+        for orig_idx, entry in ordered:
+            fpath = os.path.abspath(str(entry.get("file_path") or ""))
+            menu_type = str(entry.get("menu_type") or "").strip().lower() or None
+            language = str(entry.get("language") or "es").strip().lower() or "es"
+            share_tid = entry.get("share_prices_from_template_id")
+            if not share_tid and entry.get("share_prices_with_menu"):
+                share_tid = imported_by_menu.get(
+                    str(entry["share_prices_with_menu"]).strip().lower()
+                )
+
+            if fpath.lower().endswith(".ai"):
+                res = self.import_new_design_file(
+                    fpath, brand_name=brand_name, category_name=primary_cat, menu_type=menu_type
+                )
+            else:
+                res = onboarding.import_new_design_file(
+                    fpath, self.db_path,
+                    brand_name=brand_name,
+                    category_name=primary_cat,
+                    menu_type=menu_type,
+                    compiled_root=self.compiled_root,
+                    inspected_cache=cache_by_path.get(fpath),
+                    extra_categories=extra_cats if not share_tid else None,
+                    language=language,
+                    currency=currency,
+                    share_prices_from_template_id=share_tid,
+                )
+            results.append({"index": orig_idx, "file_name": os.path.basename(fpath), **res})
+            warnings.extend(res.get("warnings") or [])
+            if res.get("ok"):
+                brand_code = brand_code or res.get("brand_code")
+                if not share_tid and res.get("template_id") and res.get("menu_type"):
+                    imported_by_menu.setdefault(str(res["menu_type"]).lower(), res["template_id"])
+                total_dishes += int(res.get("dishes_created") or 0)
+                total_prices += int(res.get("prices_created") or 0)
+                total_slots += int(res.get("slots_created") or 0)
+
+        ok_count = sum(1 for r in results if r.get("ok"))
+        return {
+            "ok": ok_count > 0,
+            "brand_code": brand_code,
+            "primary_category": primary_cat,
+            "templates_imported": ok_count,
+            "total_files": len(results),
+            "total_dishes": total_dishes,
+            "total_prices": total_prices,
+            "total_slots": total_slots,
+            "results": results,
+            "warnings": warnings,
+        }
 
     @_guard
     def export_excel_from_catalog(self, brand_code: str, menu: str | None = None) -> dict:

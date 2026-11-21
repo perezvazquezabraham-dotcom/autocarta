@@ -1168,7 +1168,105 @@ def _scan_linked_layers(f, offset, length, rev):
 
 _MAX_BLOCK = 8 * 1024 * 1024
 _INTERESTING = {"luni", "lsct", "lsdk", "TySh", "lfx2", "lmfx", "lrFX",
-                "SoLd", "SoLE", "PlLd"}
+                "SoLd", "SoLE", "PlLd", "artb", "artd"}
+
+
+def _normalize_artboard_rect(rect: dict | None) -> dict | None:
+    """Normaliza coordenadas de un artboard asegurando ints y width/height positivos."""
+    if not isinstance(rect, dict):
+        return None
+
+    def _val(d, keys):
+        for k in keys:
+            if k in d:
+                v = d[k]
+                if isinstance(v, dict) and "value" in v:
+                    v = v["value"]
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return float(v)
+        return None
+
+    top = _val(rect, ("Top ", "Top", "top"))
+    left = _val(rect, ("Left", "left"))
+    bottom = _val(rect, ("Btom", "Btm ", "Bottom", "bottom"))
+    right = _val(rect, ("Rght", "Right", "right"))
+    if top is None or left is None or bottom is None or right is None:
+        return None
+    t_i = int(round(top))
+    l_i = int(round(left))
+    b_i = int(round(bottom))
+    r_i = int(round(right))
+    if b_i < t_i:
+        t_i, b_i = b_i, t_i
+    if r_i < l_i:
+        l_i, r_i = r_i, l_i
+    w_i = max(1, r_i - l_i)
+    h_i = max(1, b_i - t_i)
+    return {
+        "top": t_i,
+        "left": l_i,
+        "bottom": b_i,
+        "right": r_i,
+        "width": w_i,
+        "height": h_i,
+    }
+
+
+def _rect_from_artboard_desc(desc: dict | None) -> dict | None:
+    if not isinstance(desc, dict):
+        return None
+    cand = desc.get("artboardRect")
+    if isinstance(cand, dict):
+        norm = _normalize_artboard_rect(cand)
+        if norm is not None:
+            return norm
+    norm = _normalize_artboard_rect(desc)
+    if norm is not None:
+        return norm
+    ab_list = desc.get("artboardList")
+    if isinstance(ab_list, list):
+        for item in ab_list:
+            if isinstance(item, dict):
+                norm = _rect_from_artboard_desc(item)
+                if norm is not None:
+                    return norm
+    return None
+
+
+def extract_artboard_rect(block: bytes, e: str = ">", rev: bool = False) -> dict | None:
+    """Decodifica un bloque artb/artd (4 bytes version int32 + descriptor Action Manager)."""
+    import io
+    if not block or len(block) < 16:
+        return None
+    alt_e = "<" if e == ">" else ">"
+    for off, endian, is_rev in (
+        (4, e, rev),
+        (8, e, rev),
+        (0, e, rev),
+        (4, alt_e, not rev),
+        (8, alt_e, not rev),
+    ):
+        if len(block) <= off:
+            continue
+        try:
+            f = io.BytesIO(block)
+            f.seek(off)
+            desc = read_descriptor(f, endian, is_rev)
+            rect = _rect_from_artboard_desc(desc)
+            if rect is not None:
+                return rect
+        except Exception:
+            pass
+    for anchor in (0, 4, 8):
+        try:
+            parsed = _desc_from_block(block, anchor)
+            if parsed:
+                rect = _rect_from_artboard_desc(parsed[0])
+                if rect is not None:
+                    return rect
+        except Exception:
+            pass
+    return None
 
 
 def parse_layer_records(f, offset, psb, e, rev):
@@ -1217,6 +1315,7 @@ def parse_layer_records(f, offset, psb, e, rev):
             "effects": None,
             "effects_legacy": None,
             "smart_object": None,
+            "artboard_rect": None,
             "addinfo_keys": [],
         }
         while f.tell() < extra_end:
@@ -1287,6 +1386,10 @@ def _apply_addinfo(rec, key, content, e, rev):
         rec["effects_legacy"] = extract_lrFX(content, e, rev)
     elif key in ("SoLd", "SoLE", "PlLd"):
         rec["smart_object"] = extract_smart_object(content, key)
+    elif key in ("artb", "artd"):
+        rect = extract_artboard_rect(content, e, rev)
+        if rect is not None:
+            rec["artboard_rect"] = rect
 
 
 # ---------------------------------------------------------------------------
@@ -1303,6 +1406,10 @@ def build_group_tree(records):
             frame = {"name": None, "kind": "group", "visible": True,
                      "children": [], "open": None, "folder_index": None,
                      "divider_index": rec["index"]}
+            ab_rect = _normalize_artboard_rect(rec.get("artboard_rect"))
+            if ab_rect is not None:
+                frame["is_artboard"] = True
+                frame["artboard_rect"] = ab_rect
             stack[-1]["children"].append(frame)
             stack.append(frame)
         elif t in (1, 2):  # folder: cierra grupo y le pone nombre/visibilidad
@@ -1312,6 +1419,10 @@ def build_group_tree(records):
                 frame["visible"] = rec["visible"]
                 frame["open"] = (t == 1)
                 frame["folder_index"] = rec["index"]
+                ab_rect = _normalize_artboard_rect(rec.get("artboard_rect"))
+                if ab_rect is not None:
+                    frame["is_artboard"] = True
+                    frame["artboard_rect"] = ab_rect
                 groups.append(frame)
             else:
                 rec["is_group_folder"] = True
@@ -1328,7 +1439,7 @@ def _walk_tree(node, path, out_groups, out_layers, ancestor_visible):
             gpath = (path + " / " + name) if path else name
             vis = bool(child.get("visible"))
             eff = ancestor_visible and vis
-            out_groups.append({
+            g_entry = {
                 "name": name,
                 "path": gpath,
                 "visible": vis,
@@ -1336,7 +1447,11 @@ def _walk_tree(node, path, out_groups, out_layers, ancestor_visible):
                 "open": child.get("open"),
                 "folder_index": child.get("folder_index"),
                 "layer_count": _count_layers(child),
-            })
+            }
+            if child.get("is_artboard") and child.get("artboard_rect"):
+                g_entry["is_artboard"] = True
+                g_entry["artboard_rect"] = dict(child["artboard_rect"])
+            out_groups.append(g_entry)
             _walk_tree(child, gpath, out_groups, out_layers, eff)
         else:
             rec = child
@@ -1344,6 +1459,58 @@ def _walk_tree(node, path, out_groups, out_layers, ancestor_visible):
             rec["path"] = lpath
             rec["effective_visible"] = ancestor_visible and rec["visible"]
             out_layers.append(rec)
+
+
+def _collect_sorted_artboards(out_groups: list) -> list:
+    """Extrae todos los grupos artboard ordenados visualmente (top-to-bottom, left-to-right)."""
+    raw = []
+    for g in out_groups:
+        if not g.get("is_artboard") or not g.get("artboard_rect"):
+            continue
+        rect = _normalize_artboard_rect(g["artboard_rect"])
+        if rect is None:
+            continue
+        raw.append({
+            "name": g.get("name"),
+            "path": g.get("path"),
+            "index": g.get("folder_index"),
+            "visible": bool(g.get("effective_visible", g.get("visible", True))),
+            "rect": rect,
+        })
+    if len(raw) <= 1:
+        return raw
+    by_top = sorted(
+        raw,
+        key=lambda a: (
+            a["rect"]["top"],
+            a["rect"]["left"],
+            a["index"] if a["index"] is not None else 0,
+        ),
+    )
+    rows = []
+    for ab in by_top:
+        top = ab["rect"]["top"]
+        h = max(1, ab["rect"]["height"])
+        placed = False
+        for row in rows:
+            tol = max(10, int(0.5 * min(row["height"], h)))
+            if abs(top - row["top"]) <= tol:
+                row["items"].append(ab)
+                placed = True
+                break
+        if not placed:
+            rows.append({"top": top, "height": h, "items": [ab]})
+    ordered = []
+    for row in rows:
+        row["items"].sort(
+            key=lambda a: (
+                a["rect"]["left"],
+                a["rect"]["top"],
+                a["index"] if a["index"] is not None else 0,
+            )
+        )
+        ordered.extend(row["items"])
+    return ordered
 
 
 def _count_layers(node):
@@ -1469,7 +1636,7 @@ def inspect_file(path):
                 psb = ext == ".psb"
                 result["format"] = "PSB" if psb else "PSD"
                 hdr = f.read(26)
-                if hdr[:4] != b"8BIM":
+                if hdr[:4] not in (b"8BPS", b"8BIM"):
                     raise ValueError("firma PSD invalida")
                 version = struct.unpack(">H", hdr[4:6])[0]
                 channels = struct.unpack(">H", hdr[12:14])[0]
@@ -1584,6 +1751,7 @@ def inspect_file(path):
                 fonts_used[nm] += 1
 
     result["groups"] = out_groups
+    result["artboards"] = _collect_sorted_artboards(out_groups)
     result["layer_count"] = len(out_layers)
     result["text_layer_count"] = len(text_layers)
     result["layers"] = out_layers

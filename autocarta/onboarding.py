@@ -28,20 +28,64 @@ from PIL import Image
 
 from autocarta.blueprint import matcher as _matcher
 from autocarta.blueprint.store import (_BOOL_FIELDS, _JSON_FIELDS, _SLOT_FIELDS)
-from autocarta.blueprint.tokens import extract_price_tokens
+from autocarta.blueprint.tokens import extract_price_tokens, split_lines
 from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as _icc
 from autocarta.inspector.tiff_psd_inspector import inspect_file
+from autocarta.pricing import RULES, round_price, to_decimal
 
 _SUPPORTED = (".psd", ".psb", ".tif", ".tiff")
+_ANALYZE_SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _PAGE_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
-_GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer)\s*\d*$", re.IGNORECASE)
+_GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer|precios|platos|texto|text)\s*\d*$", re.IGNORECASE)
 _JUNK_LABEL_WORDS = frozenset({
     "ind", "paq", "pza", "pzas", "pz", "precio", "precios",
     "mxn", "ml", "gr", "g", "kg", "oz", "lt", "l", "cc",
+    "chico", "chica", "mediano", "mediana", "grande", "individual",
+    "paquete", "copa", "botella", "sencillo", "sencilla", "doble",
 })
 _MATCH_THRESHOLD = 0.82
+
+_MENU_KEYWORDS = (
+    ("desayunos", ("desayuno", "breakfast")),
+    ("comidas", ("comida", "lunch", "almuerzo")),
+    ("cenas", ("cena", "dinner")),
+    ("postres", ("postre", "dessert", "dulce")),
+    ("vinos", ("vino", "wine", "licor")),
+    ("kids", ("kids", "infantil", "ninos", "nino")),
+    ("bebidas", ("bebida", "drink", "barra", "coctel", "cafeteria", "cafe")),
+)
+
+_EN_KEYWORDS_RE = re.compile(
+    r"(?:^|[\s_\-./])(?:breakfast|eggs?|pancakes?|sandwich(?:es)?|drinks?|"
+    r"salads?|burgers?|chicken|english|en)(?:$|[\s_\-./])",
+    re.IGNORECASE,
+)
+_ES_KEYWORDS_RE = re.compile(
+    r"\b(?:desayunos?|comidas?|almuerzos?|bebidas?|cenas?|postres?|vinos?|"
+    r"infantil|ninos|huevos?|chilaquiles|enchiladas|tacos|quesadillas|"
+    r"ensaladas?|pollo|jugos?|aguas?|sopas?|carnes?)\b",
+    re.IGNORECASE,
+)
+
+_PRICE_LABEL_PATTERNS = (
+    ("chico", re.compile(r"\b(?:chico|chica|small)\b", re.IGNORECASE)),
+    ("mediano", re.compile(r"\b(?:mediano|mediana|medium)\b", re.IGNORECASE)),
+    ("grande", re.compile(r"\b(?:grande|grde|large)\b", re.IGNORECASE)),
+    ("individual", re.compile(r"\b(?:individual|ind)\b", re.IGNORECASE)),
+    ("paquete", re.compile(r"\b(?:hazlo\s+paquete|paquete|paq)\b", re.IGNORECASE)),
+    ("copa", re.compile(r"\b(?:copa|glass)\b", re.IGNORECASE)),
+    ("botella", re.compile(r"\b(?:botella|bot|bottle)\b", re.IGNORECASE)),
+    ("sencillo", re.compile(r"\b(?:sencillo|sencilla|single)\b", re.IGNORECASE)),
+    ("doble", re.compile(r"\b(?:doble|double)\b", re.IGNORECASE)),
+)
+_ALL_LABEL_WORDS_RE = re.compile(
+    r"\b(?:hazlo\s+paquete|chico|chica|small|mediano|mediana|medium|"
+    r"grande|grde|large|individual|ind|paquete|paq|copa|glass|"
+    r"botella|bot|bottle|sencillo|sencilla|single|doble|double)\b\.?",
+    re.IGNORECASE,
+)
 
 
 def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
@@ -98,7 +142,15 @@ def _price_value(value):
 
 
 def _price_str(value) -> str | None:
-    return None if value is None else str(value)
+    if value is None:
+        return None
+    try:
+        text = format(to_decimal(value), "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text or "0"
+    except Exception:
+        return str(value)
 
 
 def _first_segment(layer: dict) -> str:
@@ -110,12 +162,86 @@ def _has_visible_price(layer: dict, groups: list) -> bool:
     return bool(extract_price_tokens(text)) and is_layer_active_in_page(layer, groups)
 
 
-def _infer_menu_type(file_path: str) -> str:
-    name = os.path.basename(str(file_path)).lower()
-    for key in ("desayuno", "comida", "bebida"):
-        if key in name:
-            return key + "s" if not key.endswith("s") else key
+def _collect_corpus_strings(inspect_result: dict | None) -> list[str]:
+    if not isinstance(inspect_result, dict):
+        return []
+    out = []
+    for g in inspect_result.get("groups") or []:
+        if g.get("name"):
+            out.append(str(g["name"]))
+    for l in inspect_result.get("layers") or []:
+        if l.get("name"):
+            out.append(str(l["name"]))
+        txt = ((l.get("text") or {}).get("text") or "")
+        if txt:
+            out.append(str(txt))
+    return out
+
+
+def _infer_menu_type(file_path: str, inspect_result: dict | None = None) -> str:
+    name = _matcher.strip_accents(os.path.basename(str(file_path or ""))).lower()
+    for menu_code, keys in _MENU_KEYWORDS:
+        for key in keys:
+            if key in name:
+                return menu_code
+    if inspect_result:
+        corpus = _matcher.strip_accents(" \n ".join(_collect_corpus_strings(inspect_result))).lower()
+        best_menu, best_hits = "general", 0
+        for menu_code, keys in _MENU_KEYWORDS:
+            hits = 0
+            for key in keys:
+                hits += len(re.findall(r"\b" + re.escape(key) + r"s?\b", corpus))
+            if hits > best_hits:
+                best_menu, best_hits = menu_code, hits
+        if best_hits > 0:
+            return best_menu
     return "general"
+
+
+def _infer_language(file_path: str, inspect_result: dict | None = None) -> str:
+    stem = _matcher.strip_accents(os.path.splitext(os.path.basename(str(file_path or "")))[0]).lower()
+    corpus_parts = [stem] + [_matcher.strip_accents(s).lower() for s in _collect_corpus_strings(inspect_result)]
+    full_text = " \n ".join(corpus_parts)
+    en_hits = len(_EN_KEYWORDS_RE.findall(full_text))
+    if re.search(r"(?:^|[_\-\s])en(?:$|[_\-\s])", stem) or "english" in stem:
+        en_hits += 2
+    es_hits = len(_ES_KEYWORDS_RE.findall(full_text))
+    if re.search(r"(?:^|[_\-\s])es(?:$|[_\-\s])", stem) or "espanol" in stem or "carta" in stem:
+        es_hits += 2
+    if en_hits > 0 and en_hits > es_hits:
+        return "en"
+    return "es"
+
+
+def _infer_currency(file_path: str, inspect_result: dict | None = None) -> str:
+    parts = [os.path.basename(str(file_path or ""))] + _collect_corpus_strings(inspect_result)
+    full_text = " \n ".join(parts)
+    if "€" in full_text or re.search(r"\bEUR\b", full_text, re.IGNORECASE):
+        return "EUR"
+    if re.search(r"\bUSD\b|US\s*\$", full_text, re.IGNORECASE):
+        return "USD"
+    return "MXN"
+
+
+def _detect_structure(inspect_result: dict | None) -> str:
+    if not isinstance(inspect_result, dict):
+        return "single_page"
+    if inspect_result.get("artboards"):
+        return "artboards"
+    groups = inspect_result.get("groups") or []
+    layers = [l for l in (inspect_result.get("layers") or []) if l.get("text")]
+    roots = []
+    for g in groups:
+        path = _clean(g.get("path"))
+        if path and " / " not in path and path not in roots:
+            roots.append(path)
+    for l in layers:
+        first = _first_segment(l)
+        if first and " / " in (l.get("path") or "") and first not in roots:
+            roots.append(first)
+    if any(_PAGE_RE.match(n) for n in roots):
+        return "pag_folders"
+    return "single_page"
 
 
 def _derive_brand_code(brand_name, file_path, conn) -> str:
@@ -132,10 +258,53 @@ def _derive_brand_code(brand_name, file_path, conn) -> str:
     return existing.get(code.lower(), code)
 
 
+def _layer_in_rect(layer: dict, rect: dict | None) -> bool:
+    if not isinstance(rect, dict):
+        return False
+    bbox = layer.get("bbox") or {}
+    if bbox and bbox.get("left") is not None and bbox.get("top") is not None:
+        cx = 0.5 * (float(bbox.get("left", 0)) + float(bbox.get("right", bbox.get("left", 0))))
+        cy = 0.5 * (float(bbox.get("top", 0)) + float(bbox.get("bottom", bbox.get("top", 0))))
+        return (rect["left"] <= cx <= rect["right"]) and (rect["top"] <= cy <= rect["bottom"])
+    tr = (layer.get("text") or {}).get("transform")
+    if isinstance(tr, (list, tuple)) and len(tr) >= 6:
+        tx, ty = float(tr[4]), float(tr[5])
+        return (rect["left"] <= tx <= rect["right"]) and (rect["top"] <= ty <= rect["bottom"])
+    return False
+
+
 def _group_pages(inspect_result: dict) -> list:
     """``[(pagina, [layers], root), ...]`` segun regla de agrupado inteligente."""
     groups = inspect_result.get("groups") or []
     layers = [l for l in (inspect_result.get("layers") or []) if l.get("text")]
+
+    artboards = inspect_result.get("artboards") or []
+    if artboards:
+        pages = []
+        assigned_ids = set()
+        ab_entries = []
+        for idx, ab in enumerate(artboards, start=1):
+            ab_name = _clean(ab.get("name")) or ("Pag %d" % idx)
+            ab_path = _clean(ab.get("path")) or ab_name
+            ab_root = ab_path.split(" / ")[0].strip()
+            ab_layers = []
+            for l in layers:
+                lpath = _clean(l.get("path"))
+                if _first_segment(l) == ab_root or lpath == ab_path or lpath.startswith(ab_path + " / "):
+                    ab_layers.append(l)
+                    assigned_ids.add(id(l))
+            ab_entries.append([ab_name, ab_layers, ab_root, ab.get("rect")])
+        for l in layers:
+            if id(l) in assigned_ids:
+                continue
+            for entry in ab_entries:
+                if _layer_in_rect(l, entry[3]):
+                    entry[1].append(l)
+                    assigned_ids.add(id(l))
+                    break
+        for ab_name, ab_layers, ab_root, _rect in ab_entries:
+            pages.append((ab_name, ab_layers, ab_root))
+        return pages
 
     roots = []
     for g in groups:
@@ -488,9 +657,8 @@ def _fast_tiff_preview_extract(file_path: str, max_px: int):
         return None
 
 
-def _extract_preview_background(file_path: str, out_dir: str) -> dict:
-    """Escribe ``pag_01_bg.tif`` (CMYK <=1600 px, con ICC) y su geometria."""
-    bg_path = os.path.join(out_dir, "pag_01_bg.tif")
+def _load_preview_composite(file_path: str, inspected: dict | None = None):
+    """Carga el composite del archivo para generar vistas previas (ruta rapida TIFF o Pillow)."""
     fast = _fast_tiff_preview_extract(file_path, _PREVIEW_MAX_PX)
     if fast is not None:
         image, dpi, scale, icc = fast
@@ -499,29 +667,43 @@ def _extract_preview_background(file_path: str, out_dir: str) -> dict:
             image = image.convert("CMYK")
         if rgb_source or not icc:
             icc = _default_cmyk_icc()
-        new_w, new_h = image.size
-    else:
-        prev_max = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = None
-        try:
-            with Image.open(file_path) as im:
-                source_mode = im.mode
-                dpi = _image_dpi(im)
-                width, height = im.size
-                scale = min(1.0, float(_PREVIEW_MAX_PX) / max(width, height))
-                new_w = max(1, int(round(width * scale)))
-                new_h = max(1, int(round(height * scale)))
-                icc = im.info.get("icc_profile")
-                rgb_source = source_mode not in ("CMYK",)
-                image = im.convert("CMYK") if rgb_source else im.copy()
-                if rgb_source or not icc:
-                    icc = _default_cmyk_icc()
-                if scale < 1.0:
-                    image = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_max
+        return image, dpi, scale, icc
 
-    effective_dpi = round(dpi * scale, 4) if scale < 1.0 else dpi
+    prev_max = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = None
+    try:
+        with Image.open(file_path) as im:
+            source_mode = im.mode
+            dpi = _image_dpi(im)
+            icc = im.info.get("icc_profile")
+            rgb_source = source_mode not in ("CMYK",)
+            image = im.convert("CMYK") if rgb_source else im.copy()
+            if rgb_source or not icc:
+                icc = _default_cmyk_icc()
+            return image, dpi, 1.0, icc
+    except Exception:
+        w = int((inspected or {}).get("width") or 800)
+        h = int((inspected or {}).get("height") or 1000)
+        dpi = float((inspected or {}).get("dpi") or 300.0)
+        icc = _default_cmyk_icc()
+        image = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
+        return image, dpi, 1.0, icc
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_max
+
+
+def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
+                           base_scale: float, icc) -> dict:
+    w, h = image.size
+    extra_scale = min(1.0, float(_PREVIEW_MAX_PX) / max(w, h))
+    if extra_scale < 1.0:
+        new_w = max(1, int(round(w * extra_scale)))
+        new_h = max(1, int(round(h * extra_scale)))
+        image = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
+    else:
+        new_w, new_h = w, h
+    total_scale = base_scale * extra_scale
+    effective_dpi = round(dpi * total_scale, 4) if total_scale < 1.0 else dpi
     save_kwargs = {"format": "TIFF", "compression": "tiff_lzw",
                    "dpi": (effective_dpi, effective_dpi)}
     if icc:
@@ -535,15 +717,83 @@ def _extract_preview_background(file_path: str, out_dir: str) -> dict:
             "dpi": effective_dpi, "icc_name": icc_name}
 
 
+def _extract_preview_background(file_path: str, out_dir: str,
+                                inspected: dict | None = None) -> dict:
+    """Escribe ``pag_01_bg.tif`` (CMYK <=1600 px, con ICC) y su geometria."""
+    bg_path = os.path.join(out_dir, "pag_01_bg.tif")
+    image, dpi, base_scale, icc = _load_preview_composite(file_path, inspected)
+    return _save_preview_cmyk_tif(image, bg_path, dpi, base_scale, icc)
+
+
 def _build_preview_manifest(compiled_root, template_id, file_path, template,
-                            meta: dict) -> str | None:
+                            meta: dict, inspected: dict | None = None) -> str | None:
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in (".tif", ".tiff", ".psd", ".psb"):
         return None
     out_dir = os.path.join(os.path.abspath(str(compiled_root)),
                            _file_slug(file_path))
     os.makedirs(out_dir, exist_ok=True)
-    info = _extract_preview_background(file_path, out_dir)
+
+    artboards = [ab for ab in ((inspected or {}).get("artboards") or [])
+                 if isinstance(ab.get("rect"), dict)]
+    if artboards:
+        base_im, dpi, base_scale, icc = _load_preview_composite(file_path, inspected)
+        comp_w, comp_h = base_im.size
+        manifest_pages = []
+        first_info = None
+        for idx, ab in enumerate(artboards, start=1):
+            rect = ab["rect"]
+            x0 = max(0, min(comp_w, int(round(rect["left"] * base_scale))))
+            y0 = max(0, min(comp_h, int(round(rect["top"] * base_scale))))
+            x1 = max(x0, min(comp_w, int(round(rect["right"] * base_scale))))
+            y1 = max(y0, min(comp_h, int(round(rect["bottom"] * base_scale))))
+            if x1 > x0 and y1 > y0:
+                crop_im = base_im.crop((x0, y0, x1, y1))
+            else:
+                cw = max(1, int(round(rect.get("width", 100) * base_scale)))
+                ch = max(1, int(round(rect.get("height", 100) * base_scale)))
+                crop_im = Image.new("CMYK", (cw, ch), (0, 0, 0, 0))
+            bg_name = "pag_%02d_bg.tif" % idx
+            bg_path = os.path.join(out_dir, bg_name)
+            info = _save_preview_cmyk_tif(crop_im, bg_path, dpi, base_scale, icc)
+            if first_info is None:
+                first_info = info
+            manifest_pages.append({
+                "name": _clean(ab.get("name")) or ("Pag %d" % idx),
+                "slug": "pag%d" % idx,
+                "rect": dict(rect),
+                "background": os.path.basename(info["path"]),
+                "background_exists": True,
+                "background_info": {
+                    "width": info["width"], "height": info["height"],
+                    "dpi": info["dpi"], "color_mode": "CMYK",
+                    "icc_profile_name": info["icc_name"],
+                },
+                "price_layers": [],
+            })
+        manifest = {
+            "manifest_version": 1,
+            "generated_by": "autocarta.onboarding",
+            "template": {
+                "id": int(template_id),
+                "name": os.path.basename(file_path),
+                "brand_id": template.get("brand_id"),
+                "variant_id": template.get("variant_id"),
+                "menu_type": template.get("menu_type"),
+                "source_name": os.path.basename(file_path),
+            },
+            "width": first_info["width"], "height": first_info["height"],
+            "dpi": first_info["dpi"],
+            "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
+            "pages": manifest_pages,
+        }
+        manifest_path = os.path.join(out_dir, "manifest.json")
+        _write_manifest_atomic(manifest_path, manifest)
+        meta["compiled_manifest"] = manifest_path
+        meta["compiled_pages"] = len(manifest_pages)
+        return manifest_path
+
+    info = _extract_preview_background(file_path, out_dir, inspected=inspected)
     manifest = {
         "manifest_version": 1,
         "generated_by": "autocarta.onboarding",
@@ -577,7 +827,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
 
 
 def _attach_preview_manifest(compiled_root, template_id, file_path, template,
-                             meta: dict) -> str | None:
+                             meta: dict, inspected: dict | None = None) -> str | None:
     """Vincula (o crea) el paquete compilado del diseno recien importado."""
     if not compiled_root or not os.path.isdir(str(compiled_root)):
         return None
@@ -594,45 +844,112 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
             meta["compiled_pages"] = len(data.get("pages") or [])
             return path
     return _build_preview_manifest(compiled_root, template_id, file_path,
-                                   template, meta)
+                                   template, meta, inspected=inspected)
 
 
 # --------------------------------------------------------------------------- #
-# 1. Onboarding sin Excel                                                      #
+# 1. Analisis en background + Onboarding sin Excel                            #
 # --------------------------------------------------------------------------- #
-def import_new_design_file(file_path, db_path, brand_name=None, category_name=None,
-                           menu_type=None, compiled_root=None) -> dict:
-    """Importa un diseno PSD/PSB/TIFF al catalogo SQLite sin archivo Excel."""
-    file_path = str(file_path)
-    warnings: list = []
-    result = {
-        "ok": False, "brand_code": None, "category_code": None, "template_id": None,
-        "menu_type": None, "pages_detected": 0, "dishes_created": 0,
-        "prices_created": 0, "slots_created": 0, "warnings": warnings, "dishes": [],
-        "preview_manifest": None,
-    }
-    if os.path.splitext(file_path)[1].lower() not in _SUPPORTED:
-        warnings.append("extension no soportada: %s" % file_path)
-        return result
+def _detect_price_label(text: str) -> str | None:
+    clean = _matcher.strip_accents(_clean(text))
+    if not clean:
+        return None
+    matches = []
+    for label, pat in _PRICE_LABEL_PATTERNS:
+        for m in pat.finditer(clean):
+            matches.append((m.start(), label))
+    if matches:
+        matches.sort(key=lambda x: x[0])
+        return matches[-1][1]
+    return None
 
-    inspected = inspect_file(file_path)
-    warnings.extend(str(w) for w in (inspected.get("warnings") or []))
-    warnings.extend("inspector: %s" % w for w in (inspected.get("errors") or []))
-    if inspected.get("errors"):
-        return result
 
+def _strip_price_labels(text: str) -> str:
+    if not text:
+        return ""
+    stripped = _ALL_LABEL_WORDS_RE.sub(" ", str(text))
+    stripped = re.sub(r"^[\s/:,\-|().]+|[\s/:,\-|().]+$", "", stripped)
+    return _clean(stripped)
+
+
+def _resolve_multi_price_line_dish(layer: dict, line_index: int, seg_before_0: str,
+                                   line_slots: list, active_layers: list) -> str:
+    candidate = _strip_price_labels(seg_before_0)
+    if candidate and not _is_junk_text(candidate):
+        return candidate
+
+    try:
+        recs = _matcher.line_records(layer)
+    except Exception:
+        recs = []
+    if recs and not _matcher._is_heading_layer(layer, recs):
+        for r in reversed(recs[:line_index]):
+            raw_line = _clean(r.get("text"))
+            if not raw_line or extract_price_tokens(raw_line):
+                continue
+            cleaned = _strip_price_labels(raw_line)
+            if cleaned and not _is_junk_text(cleaned):
+                return cleaned
+
+    for s in line_slots:
+        md = _strip_price_labels(_clean(s.get("matched_dish_text")))
+        if md and not _is_junk_text(md):
+            return md
+
+    line_y = recs[line_index]["y"] if line_index < len(recs) else None
+    if line_y is not None:
+        best_title, best_dy = None, 150.0
+        for other in active_layers:
+            if other.get("index") == layer.get("index") or not other.get("text"):
+                continue
+            try:
+                orecs = _matcher.line_records(other)
+            except Exception:
+                continue
+            if _matcher._is_heading_layer(other, orecs):
+                continue
+            for r in orecs:
+                otxt = _clean(r.get("text"))
+                if not otxt or extract_price_tokens(otxt):
+                    continue
+                cleaned = _strip_price_labels(otxt)
+                if not cleaned or _is_junk_text(cleaned):
+                    continue
+                dy = abs(float(r.get("y", 0.0)) - float(line_y))
+                if dy < best_dy:
+                    best_dy = dy
+                    best_title = cleaned
+        if best_title:
+            return best_title
+
+    lname = _clean(layer.get("name"))
+    if lname and not _GENERIC_GROUP_RE.match(lname):
+        no_toks = re.sub(r"\+?\s*\$\s*[\d.,]+", " ", lname)
+        cleaned_lname = _strip_price_labels(no_toks)
+        if cleaned_lname and not _GENERIC_GROUP_RE.match(cleaned_lname) and not _is_junk_text(cleaned_lname):
+            return cleaned_lname
+
+    parts = [_clean(p) for p in (layer.get("path") or "").split(" / ")]
+    for seg in reversed(parts[:-1]):
+        if seg and not _PAGE_RE.match(seg) and not _GENERIC_GROUP_RE.match(seg):
+            return seg
+
+    return "Platillo"
+
+
+def _extract_detections(inspected: dict, pages: list, menu_type: str,
+                        category_name: str) -> tuple[list, list, list]:
+    """Extrae (detections, sections, warnings) resolviendo lineas multi-precio."""
     groups = inspected.get("groups") or []
-    pages = _group_pages(inspected)
-    menu_type = _clean(menu_type).lower() if menu_type else _infer_menu_type(file_path)
-    category_name = _clean(category_name) or "General"
-    filename = os.path.basename(file_path)
-
     detections: list = []
     sections: list = []
+    warnings: list = []
+
     for page_name, page_layers, page_root in pages:
         active = [l for l in page_layers if _layer_active(l, groups, page_root)]
         if not active:
             continue
+        layer_by_idx = {l.get("index"): l for l in active}
         headings = _heading_info(active)
         for h in headings:
             sections.append({"page": page_name, "name": h["text"]})
@@ -644,23 +961,93 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         warnings.extend(page_warnings)
         used_paths = set()
 
+        # Agrupar slots activos por (layer_index, line_index) para detectar multi-precio en linea
+        by_line: OrderedDict = OrderedDict()
         for slot in slots:
             if slot.get("status") == "ignored":
                 continue
-            dish = _clean(slot.get("matched_dish_text"))
-            if not dish:
-                continue
-            used_paths.add(slot.get("layer_path"))
-            used_paths.add(slot.get("dish_layer_path"))
-            detections.append({
-                "page": page_name,
-                "section": _section_for(slot.get("layer_path") or slot.get("dish_layer_path"),
-                                        (slot.get("bbox_json") or {}).get("layer_bbox") or {},
-                                        headings, page_name),
-                "name": dish,
-                "price": _price_value(slot.get("original_amount")),
-                "slot": slot,
-            })
+            key = (slot.get("layer_index"), slot.get("line_index"))
+            by_line.setdefault(key, []).append(slot)
+
+        for (l_idx, ln_idx), line_slots in by_line.items():
+            if len(line_slots) >= 2:
+                line_slots.sort(key=lambda s: int(s.get("token_start") or 0))
+                layer = layer_by_idx.get(l_idx) or {}
+                full_text = ((layer.get("text") or {}).get("text") or "")
+                lines = split_lines(full_text)
+                if isinstance(ln_idx, int) and 0 <= ln_idx < len(lines):
+                    ls, le = lines[ln_idx]
+                    line_text = full_text[ls:le]
+                else:
+                    ls = 0
+                    line_text = str(line_slots[0].get("expected_line_context") or "")
+
+                seg_before_0 = line_text[:max(0, int(line_slots[0].get("token_start") or 0) - ls)]
+                dish = _resolve_multi_price_line_dish(
+                    layer, int(ln_idx or 0), seg_before_0, line_slots, active
+                )
+
+                raw_labels = []
+                for k, slot in enumerate(line_slots):
+                    rel_start = max(0, int(slot.get("token_start") or 0) - ls)
+                    rel_end = max(rel_start, int(slot.get("token_end") or 0) - ls)
+                    prev_end = max(0, int(line_slots[k - 1].get("token_end") or 0) - ls) if k > 0 else 0
+                    next_start = (
+                        max(rel_end, int(line_slots[k + 1].get("token_start") or 0) - ls)
+                        if k + 1 < len(line_slots) else len(line_text)
+                    )
+                    seg_before = line_text[prev_end:rel_start]
+                    seg_after = line_text[rel_end:next_start].split("/")[0]
+                    lbl = _detect_price_label(seg_before + " " + str(slot.get("original_token") or ""))
+                    if not lbl:
+                        lbl = _detect_price_label(seg_after)
+                    if not lbl and str(slot.get("prefix") or "").lstrip().startswith("+"):
+                        lbl = "paquete" if re.search(r"\bpaq", seg_before, re.IGNORECASE) else None
+                    raw_labels.append(lbl)
+
+                used_labels = set()
+                for k, slot in enumerate(line_slots):
+                    lbl = raw_labels[k]
+                    if not lbl:
+                        lbl = "default" if (k == 0 and "default" not in used_labels) else ("opcion_%d" % (k + 1))
+                    elif lbl in used_labels:
+                        lbl = "opcion_%d" % (k + 1)
+                    used_labels.add(lbl)
+                    slot["matched_dish_text"] = dish
+                    slot["price_label"] = lbl
+                    used_paths.add(slot.get("layer_path"))
+                    used_paths.add(slot.get("dish_layer_path"))
+                    detections.append({
+                        "page": page_name,
+                        "section": _section_for(
+                            slot.get("layer_path") or slot.get("dish_layer_path"),
+                            (slot.get("bbox_json") or {}).get("layer_bbox") or {},
+                            headings, page_name),
+                        "name": dish,
+                        "price": _price_value(slot.get("original_amount")),
+                        "price_label": lbl,
+                        "slot": slot,
+                        "multi_line": True,
+                    })
+            else:
+                slot = line_slots[0]
+                dish = _clean(slot.get("matched_dish_text"))
+                if not dish:
+                    continue
+                used_paths.add(slot.get("layer_path"))
+                used_paths.add(slot.get("dish_layer_path"))
+                detections.append({
+                    "page": page_name,
+                    "section": _section_for(
+                        slot.get("layer_path") or slot.get("dish_layer_path"),
+                        (slot.get("bbox_json") or {}).get("layer_bbox") or {},
+                        headings, page_name),
+                    "name": dish,
+                    "price": _price_value(slot.get("original_amount")),
+                    "price_label": _clean(slot.get("price_label")) or "default",
+                    "slot": slot,
+                    "multi_line": False,
+                })
 
         # PLANILLAS SIN PRECIOS: capturar titulos de seccion/platillo igualmente.
         for l in active:
@@ -680,9 +1067,318 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                     "page": page_name,
                     "section": _section_for(l.get("path"), l.get("bbox") or {},
                                             headings, page_name),
-                    "name": dish, "price": None, "slot": None,
+                    "name": dish, "price": None, "price_label": "default",
+                    "slot": None, "multi_line": False,
                 })
 
+    # Normalizar price_label por producto: si un platillo tiene solo 1 precio, conserva "default" exacto.
+    by_product: OrderedDict = OrderedDict()
+    for det in detections:
+        if det["price"] is None:
+            continue
+        pkey = (det["section"], _matcher.normalize_name(det["name"]))
+        by_product.setdefault(pkey, []).append(det)
+
+    for pkey, p_dets in by_product.items():
+        if len(p_dets) == 1 and not p_dets[0].get("multi_line"):
+            p_dets[0]["price_label"] = "default"
+            if p_dets[0]["slot"] is not None:
+                p_dets[0]["slot"]["price_label"] = "default"
+        else:
+            seen_lbls = set()
+            for idx, det in enumerate(p_dets):
+                lbl = _clean(det.get("price_label")) or "default"
+                if lbl in seen_lbls:
+                    lbl = "opcion_%d" % (idx + 1)
+                    while lbl in seen_lbls:
+                        idx += 1
+                        lbl = "opcion_%d" % (idx + 1)
+                seen_lbls.add(lbl)
+                det["price_label"] = lbl
+                if det["slot"] is not None:
+                    det["slot"]["price_label"] = lbl
+
+    return detections, sections, warnings
+
+
+def analyze_design_file(file_path) -> dict:
+    """Analisis rapido en solo lectura (NO toca SQLite)."""
+    file_path = str(file_path)
+    ext = os.path.splitext(file_path)[1].lower()
+    base_res = {
+        "ok": False,
+        "file_path": os.path.abspath(file_path),
+        "file_name": os.path.basename(file_path),
+        "format": ext.lstrip(".").upper(),
+        "structure": None,
+        "pages_count": 0,
+        "pages": [],
+        "dishes_count": 0,
+        "prices_count": 0,
+        "multi_price_dishes": 0,
+        "suggested_menu": "general",
+        "suggested_language": "es",
+        "suggested_currency": "MXN",
+        "warnings": [],
+        "error": None,
+        "_inspected": None,
+    }
+    if ext not in _ANALYZE_SUPPORTED:
+        msg = "extension no soportada: %s" % file_path
+        base_res["warnings"].append(msg)
+        base_res["error"] = msg
+        return base_res
+
+    if ext == ".ai":
+        base_res.update({
+            "ok": True,
+            "format": "AI",
+            "structure": "ai_artboards",
+            "pages_count": 1,
+            "pages": [{"name": "Pag 1", "slug": "pag1", "rect": None}],
+            "suggested_menu": _infer_menu_type(file_path, None),
+            "suggested_language": _infer_language(file_path, None),
+            "suggested_currency": _infer_currency(file_path, None),
+        })
+        return base_res
+
+    inspected = inspect_file(file_path)
+    warnings = [str(w) for w in (inspected.get("warnings") or [])]
+    warnings.extend("inspector: %s" % w for w in (inspected.get("errors") or []))
+    warnings.extend(_smart_object_warnings(inspected, file_path))
+    base_res["warnings"] = warnings
+    base_res["_inspected"] = inspected
+    base_res["format"] = inspected.get("format") or base_res["format"]
+    if inspected.get("errors"):
+        base_res["error"] = "; ".join(str(e) for e in inspected["errors"])
+        return base_res
+
+    structure = _detect_structure(inspected)
+    grouped_pages = _group_pages(inspected)
+    artboards = inspected.get("artboards") or []
+    pages_meta = []
+    if structure == "artboards" and artboards:
+        for idx, ab in enumerate(artboards, start=1):
+            pages_meta.append({
+                "name": _clean(ab.get("name")) or ("Pag %d" % idx),
+                "slug": "pag%d" % idx,
+                "rect": dict(ab["rect"]) if isinstance(ab.get("rect"), dict) else None,
+            })
+    else:
+        for idx, (p_name, _p_layers, _p_root) in enumerate(grouped_pages, start=1):
+            pages_meta.append({
+                "name": p_name,
+                "slug": "pag%d" % idx,
+                "rect": None,
+            })
+
+    suggested_menu = _infer_menu_type(file_path, inspected)
+    suggested_language = _infer_language(file_path, inspected)
+    suggested_currency = _infer_currency(file_path, inspected)
+    detections, _sections, det_warnings = _extract_detections(
+        inspected, grouped_pages, suggested_menu, "General"
+    )
+    for w in det_warnings:
+        if w not in warnings:
+            warnings.append(w)
+
+    unique_dishes = OrderedDict()
+    for det in detections:
+        key = (det["section"], _matcher.normalize_name(det["name"]))
+        unique_dishes.setdefault(key, []).append(det)
+
+    prices_count = sum(1 for det in detections if det["price"] is not None)
+    multi_price_dishes = sum(
+        1 for dets in unique_dishes.values()
+        if sum(1 for d in dets if d["price"] is not None) > 1
+        or any(d.get("multi_line") for d in dets)
+    )
+
+    base_res.update({
+        "ok": True,
+        "structure": structure,
+        "pages_count": len(pages_meta),
+        "pages": pages_meta,
+        "dishes_count": len(unique_dishes),
+        "prices_count": prices_count,
+        "multi_price_dishes": multi_price_dishes,
+        "suggested_menu": suggested_menu,
+        "suggested_language": suggested_language,
+        "suggested_currency": suggested_currency,
+    })
+    return base_res
+
+
+def _parse_extra_category(item) -> tuple[str, Decimal, str] | None:
+    if isinstance(item, str):
+        name = _clean(item)
+        if not name:
+            return None
+        m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", name)
+        pct = Decimal(m.group(1)) if m else Decimal("0")
+        return name, pct, "none"
+    if isinstance(item, dict):
+        name = _clean(
+            item.get("name") or item.get("code") or item.get("category") or item.get("title")
+        )
+        if not name:
+            return None
+        raw_pct = item.get("pct")
+        if raw_pct is None:
+            raw_pct = item.get("percent", item.get("pct_adjust", item.get("delta_pct", 0)))
+        try:
+            pct = Decimal(str(raw_pct or 0))
+        except (InvalidOperation, ValueError):
+            pct = Decimal("0")
+        rounding = _clean(
+            item.get("rounding") or item.get("rounding_rule") or item.get("rule") or "none"
+        ) or "none"
+        if rounding not in RULES:
+            rounding = "none"
+        return name, pct, rounding
+    return None
+
+
+def _match_shared_template_slots(conn, source_template_id: int,
+                                 detections: list) -> list[tuple[int, str] | None]:
+    """Empareja detections con los slots del template origen por (pagina, orden) o (precio inicial, orden)."""
+    src_rows = [
+        dict(r) for r in conn.execute(
+            "SELECT id, page_name, product_id, price_label, original_amount, line_index "
+            "FROM blueprint_slots WHERE template_id=? AND product_id IS NOT NULL "
+            "AND (status IS NULL OR status != 'ignored') ORDER BY id",
+            (int(source_template_id),),
+        )
+    ]
+    if not src_rows:
+        return [None] * len(detections)
+
+    src_pages: OrderedDict = OrderedDict()
+    for r in src_rows:
+        src_pages.setdefault(r.get("page_name") or "", []).append(r)
+    src_page_list = list(src_pages.values())
+
+    tgt_pages: OrderedDict = OrderedDict()
+    for idx, det in enumerate(detections):
+        if det["price"] is not None or det["slot"] is not None:
+            tgt_pages.setdefault(det["page"], []).append(idx)
+
+    matched: list[tuple[int, str] | None] = [None] * len(detections)
+    global_used: set[int] = set()
+
+    for page_idx, (t_page, det_indices) in enumerate(tgt_pages.items()):
+        if t_page in src_pages:
+            pool = src_pages[t_page]
+        elif page_idx < len(src_page_list):
+            pool = src_page_list[page_idx]
+        else:
+            pool = src_rows
+
+        for order_idx, det_idx in enumerate(det_indices):
+            det = detections[det_idx]
+            det_price = det["price"]
+            det_label = _clean(det.get("price_label")) or "default"
+            chosen = None
+
+            # 1. Posicion exacta en la pagina si coincide el precio inicial
+            if order_idx < len(pool):
+                cand = pool[order_idx]
+                if cand["id"] not in global_used:
+                    c_price = _price_value(cand.get("original_amount"))
+                    if det_price is not None and c_price == det_price:
+                        chosen = cand
+
+            # 2. Por (precio inicial, price_label, orden) dentro de la pagina
+            if chosen is None and det_price is not None:
+                for cand in pool:
+                    if cand["id"] in global_used:
+                        continue
+                    c_price = _price_value(cand.get("original_amount"))
+                    c_lbl = _clean(cand.get("price_label")) or "default"
+                    if c_price == det_price and c_lbl == det_label:
+                        chosen = cand
+                        break
+
+            # 3. Por (precio inicial, orden) dentro de la pagina
+            if chosen is None and det_price is not None:
+                for cand in pool:
+                    if cand["id"] in global_used:
+                        continue
+                    c_price = _price_value(cand.get("original_amount"))
+                    if c_price == det_price:
+                        chosen = cand
+                        break
+
+            # 4. Por (pagina, orden)
+            if chosen is None:
+                if order_idx < len(pool) and pool[order_idx]["id"] not in global_used:
+                    chosen = pool[order_idx]
+                else:
+                    for cand in pool:
+                        if cand["id"] not in global_used:
+                            chosen = cand
+                            break
+
+            # 5. Fallback en cualquier pagina del template origen
+            if chosen is None:
+                for cand in src_rows:
+                    if cand["id"] not in global_used:
+                        chosen = cand
+                        break
+            if chosen is None and pool:
+                chosen = pool[min(order_idx, len(pool) - 1)]
+
+            if chosen is not None:
+                global_used.add(chosen["id"])
+                matched[det_idx] = (
+                    int(chosen["product_id"]),
+                    _clean(chosen.get("price_label")) or "default",
+                )
+    return matched
+
+
+def import_new_design_file(file_path, db_path, brand_name=None, category_name=None,
+                           menu_type=None, compiled_root=None, inspected_cache=None,
+                           extra_categories=None, language=None, currency="MXN",
+                           share_prices_from_template_id=None) -> dict:
+    """Importa un diseno PSD/PSB/TIFF al catalogo SQLite sin archivo Excel."""
+    file_path = str(file_path)
+    warnings: list = []
+    result = {
+        "ok": False, "brand_code": None, "category_code": None, "template_id": None,
+        "menu_type": None, "pages_detected": 0, "dishes_created": 0,
+        "prices_created": 0, "slots_created": 0, "warnings": warnings, "dishes": [],
+        "preview_manifest": None,
+    }
+    if os.path.splitext(file_path)[1].lower() not in _SUPPORTED:
+        warnings.append("extension no soportada: %s" % file_path)
+        return result
+
+    if isinstance(inspected_cache, dict):
+        if "_inspected" in inspected_cache and isinstance(inspected_cache.get("_inspected"), dict):
+            inspected = inspected_cache["_inspected"]
+        else:
+            inspected = inspected_cache
+    else:
+        inspected = inspect_file(file_path)
+
+    warnings.extend(str(w) for w in (inspected.get("warnings") or []))
+    warnings.extend("inspector: %s" % w for w in (inspected.get("errors") or []))
+    if inspected.get("errors"):
+        return result
+
+    structure = _detect_structure(inspected)
+    pages = _group_pages(inspected)
+    menu_type = _clean(menu_type).lower() if menu_type else _infer_menu_type(file_path, inspected)
+    category_name = _clean(category_name) or "General"
+    eff_language = _clean(language).lower() if language else _infer_language(file_path, inspected)
+    eff_currency = _clean(currency).upper() if currency else _infer_currency(file_path, inspected)
+    filename = os.path.basename(file_path)
+
+    detections, sections, det_warnings = _extract_detections(
+        inspected, pages, menu_type, category_name
+    )
+    warnings.extend(det_warnings)
     warnings.extend(_smart_object_warnings(inspected, file_path))
 
     repo = CatalogRepository(db_path)
@@ -690,68 +1386,170 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         conn = repo.conn
         conn.execute("BEGIN IMMEDIATE")
         try:
-            brand_code = _derive_brand_code(brand_name, file_path, conn)
-            brand_id = repo.ensure_brand(brand_code, _clean(brand_name) or brand_code)
-            variant_id = repo.ensure_variant(brand_id, category_name, category_name)
+            src_tpl = None
+            if share_prices_from_template_id is not None:
+                src_tpl = conn.execute(
+                    "SELECT * FROM templates WHERE id=?",
+                    (int(share_prices_from_template_id),),
+                ).fetchone()
+
+            if src_tpl is not None and not brand_name:
+                b_row = conn.execute(
+                    "SELECT code, name FROM brands WHERE id=?", (src_tpl["brand_id"],)
+                ).fetchone()
+                brand_code = b_row["code"] if b_row else _derive_brand_code(brand_name, file_path, conn)
+                brand_id = int(src_tpl["brand_id"])
+            else:
+                brand_code = _derive_brand_code(brand_name, file_path, conn)
+                brand_id = repo.ensure_brand(brand_code, _clean(brand_name) or brand_code)
+
+            if src_tpl is not None and src_tpl["variant_id"] is not None and category_name == "General":
+                variant_id = int(src_tpl["variant_id"])
+                v_row = conn.execute(
+                    "SELECT code FROM variants WHERE id=?", (variant_id,)
+                ).fetchone()
+                if v_row:
+                    category_name = v_row["code"]
+            else:
+                variant_id = repo.ensure_variant(brand_id, category_name, category_name)
+
+            meta_dict = {
+                "source_file": filename,
+                "pages": [p[0] for p in pages],
+                "sections": sections,
+                "format": inspected.get("format"),
+                "language": eff_language or "es",
+                "currency": eff_currency or "MXN",
+                "structure": structure,
+            }
+            if share_prices_from_template_id is not None:
+                meta_dict["shared_prices_from"] = int(share_prices_from_template_id)
+
             template = {
                 "brand_id": brand_id, "variant_id": variant_id,
                 "menu_type": menu_type, "name": filename,
                 "file_path": os.path.abspath(file_path),
                 "file_name": filename, "rel_path": filename,
-                "metadata_json": {"source_file": filename,
-                                  "pages": [p[0] for p in pages],
-                                  "sections": sections,
-                                  "format": inspected.get("format")},
+                "metadata_json": meta_dict,
             }
 
-            # Prepara slots con sus datos geometricos ya calculados por el matcher.
             prepared, occ = [], {}
             by_detection = []
-            for det in detections:
-                portion = _matcher._card_portion(det["name"])
-                key = (det["section"], _matcher.normalize_name(det["name"]))
-                prod, created = repo.get_or_create_product(
-                    brand_id, menu_type, det["section"],
-                    _matcher.normalize_name(det["name"]), det["name"], portion)
-                if created:
-                    result["dishes_created"] += 1
+            imported_prices = []
 
-                if det["price"] is not None:
-                    existing = repo.get_price(prod["id"], variant_id, "default")
-                    if existing is None:
-                        repo.insert_price(prod["id"], variant_id, "default",
-                                          current_price=_price_str(det["price"]),
-                                          final_price=_price_str(det["price"]))
-                        result["prices_created"] += 1
-                    else:
-                        repo.update_price(existing["id"],
-                                          current_price=_price_str(det["price"]),
-                                          final_price=_price_str(det["price"]))
+            if share_prices_from_template_id is not None:
+                shared_links = _match_shared_template_slots(
+                    conn, int(share_prices_from_template_id), detections
+                )
+                for idx, det in enumerate(detections):
+                    link = shared_links[idx]
+                    if link is None:
+                        continue
+                    src_pid, src_plabel = link
+                    slot = dict(det["slot"]) if det["slot"] else None
+                    if slot:
+                        slot["page_name"] = det["page"]
+                        slot["matched_dish_text"] = det["name"]
+                        slot["product_id"] = src_pid
+                        slot["price_label"] = src_plabel
+                        slot["status"] = "auto_matched"
+                        sk = slot["layer_path"]
+                        h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
+                        n = occ.get(sk, 0)
+                        occ[sk] = n + 1
+                        slot["slot_key"] = "%s::%s::%d" % (det["page"], h, n)
+                        prepared.append(slot)
+                    by_detection.append({
+                        "name": det["name"], "section": det["section"],
+                        "page": det["page"],
+                        "price": _price_str(det["price"]),
+                        "price_label": src_plabel,
+                        "product_id": src_pid,
+                    })
+            else:
+                for det in detections:
+                    portion = _matcher._card_portion(det["name"])
+                    prod, created = repo.get_or_create_product(
+                        brand_id, menu_type, det["section"],
+                        _matcher.normalize_name(det["name"]), det["name"], portion)
+                    if created:
+                        result["dishes_created"] += 1
 
-                slot = dict(det["slot"]) if det["slot"] else None
-                if slot:
-                    slot["page_name"] = det["page"]
-                    slot["matched_dish_text"] = det["name"]
-                    slot["product_id"] = prod["id"]
-                    slot["status"] = "auto_matched"
-                    sk = slot["layer_path"]
-                    h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
-                    n = occ.get(sk, 0)
-                    occ[sk] = n + 1
-                    slot["slot_key"] = "%s::%s::%d" % (det["page"], h, n)
-                    prepared.append(slot)
+                    plabel = _clean(det.get("price_label")) or "default"
+                    if det["price"] is not None:
+                        p_str = _price_str(det["price"])
+                        existing = repo.get_price(prod["id"], variant_id, plabel)
+                        if existing is None:
+                            repo.insert_price(prod["id"], variant_id, plabel,
+                                              current_price=p_str,
+                                              final_price=p_str)
+                            result["prices_created"] += 1
+                        else:
+                            repo.update_price(existing["id"],
+                                              current_price=p_str,
+                                              final_price=p_str)
+                        imported_prices.append((int(prod["id"]), plabel, det["price"]))
 
-                by_detection.append({
-                    "name": det["name"], "section": det["section"],
-                    "page": det["page"],
-                    "price": _price_str(det["price"]), "product_id": prod["id"],
-                })
+                    slot = dict(det["slot"]) if det["slot"] else None
+                    if slot:
+                        slot["page_name"] = det["page"]
+                        slot["matched_dish_text"] = det["name"]
+                        slot["product_id"] = prod["id"]
+                        slot["price_label"] = plabel
+                        slot["status"] = "auto_matched"
+                        sk = slot["layer_path"]
+                        h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
+                        n = occ.get(sk, 0)
+                        occ[sk] = n + 1
+                        slot["slot_key"] = "%s::%s::%d" % (det["page"], h, n)
+                        prepared.append(slot)
+
+                    by_detection.append({
+                        "name": det["name"], "section": det["section"],
+                        "page": det["page"],
+                        "price": _price_str(det["price"]),
+                        "price_label": plabel,
+                        "product_id": prod["id"],
+                    })
+
+            extra_created = []
+            if extra_categories and share_prices_from_template_id is None:
+                for extra_item in extra_categories:
+                    parsed_extra = _parse_extra_category(extra_item)
+                    if parsed_extra is None:
+                        continue
+                    ex_name, ex_pct, ex_rounding = parsed_extra
+                    ex_vid = repo.ensure_variant(brand_id, ex_name, ex_name)
+                    if ex_vid == variant_id:
+                        continue
+                    factor = Decimal("1") + (ex_pct / Decimal("100"))
+                    for pid, plabel, base_dec in imported_prices:
+                        raw_adj = max(Decimal("0"), to_decimal(base_dec) * factor)
+                        rounded_dec = round_price(raw_adj, ex_rounding)
+                        adj_str = _price_str(rounded_dec)
+                        base_str = _price_str(base_dec)
+                        ex_existing = repo.get_price(pid, ex_vid, plabel)
+                        if ex_existing is None:
+                            repo.insert_price(
+                                pid, ex_vid, plabel,
+                                current_price=base_str,
+                                raw_excel_price=adj_str,
+                                final_price=adj_str,
+                            )
+                        else:
+                            repo.update_price(
+                                ex_existing["id"],
+                                current_price=base_str,
+                                raw_excel_price=adj_str,
+                                final_price=adj_str,
+                            )
+                    extra_created.append(ex_name)
 
             template_id = _save_template_and_slots(conn, template, prepared)
             try:
                 preview_manifest = _attach_preview_manifest(
                     compiled_root, template_id, file_path, template,
-                    template["metadata_json"])
+                    template["metadata_json"], inspected=inspected)
                 if preview_manifest:
                     conn.execute(
                         "UPDATE templates SET metadata_json=? WHERE id=?",
@@ -770,9 +1568,13 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
     result.update({
         "ok": True, "brand_code": brand_code, "category_code": category_name,
         "template_id": template_id, "menu_type": menu_type,
-        "pages_detected": len([p for p in pages if p[1]]),
+        "pages_detected": len([p for p in pages if p[1]]) or len(pages),
         "slots_created": len(prepared), "sections": sections,
         "dishes": by_detection, "preview_manifest": preview_manifest,
+        "language": eff_language or "es",
+        "currency": eff_currency or "MXN",
+        "structure": structure,
+        "extra_categories_created": extra_created,
     })
     return result
 
