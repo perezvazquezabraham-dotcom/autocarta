@@ -988,8 +988,13 @@
     const startY = ev.clientY;
     const pageW = group.page_width || (state.activePage && state.activePage.width) || 2953;
     const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
+    setProofInteracting(true);
 
+    const onCancel = () => {
+      setProofInteracting(false);
+    };
     const onUp = async (upEv) => {
+      setProofInteracting(false);
       const dxScreen = upEv.clientX - startX;
       const dyScreen = upEv.clientY - startY;
       if (Math.abs(dxScreen) < 3 && Math.abs(dyScreen) < 3) return;
@@ -1011,7 +1016,7 @@
         toast(res.error || "No se pudo mover la liga", true, "links_move");
       }
     };
-    attachDragTerminators(onUp);
+    attachDragTerminators(onUp, onCancel);
   }
 
   function startSpacingDrag(ev, group) {
@@ -1019,14 +1024,19 @@
     const rect = paper.getBoundingClientRect();
     const startY = ev.clientY;
     const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
+    setProofInteracting(true);
 
+    const onCancel = () => {
+      setProofInteracting(false);
+    };
     const onUp = async (upEv) => {
+      setProofInteracting(false);
       const dyScreen = upEv.clientY - startY;
       if (Math.abs(dyScreen) < 3) return;
       const deltaPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
       await nudgeGroupSpacing(group.group_id, deltaPx);
     };
-    attachDragTerminators(onUp);
+    attachDragTerminators(onUp, onCancel);
   }
 
   async function nudgeGroupSpacing(groupId, deltaPx) {
@@ -1866,6 +1876,35 @@
   });
 
   // ---------- Zoom & Pan estilo Photoshop (hacia el cursor + scroll cámara) ----------
+  let proofInteractTimer = null;
+  let proofInteractHeld = false;
+
+  function setProofInteracting(held) {
+    proofInteractHeld = Boolean(held);
+    const pane = document.querySelector(".proofing-pane");
+    if (!pane) return;
+    if (proofInteractHeld) {
+      if (proofInteractTimer) {
+        clearTimeout(proofInteractTimer);
+        proofInteractTimer = null;
+      }
+      pane.classList.add("is-interacting");
+    } else if (!proofInteractTimer) {
+      pane.classList.remove("is-interacting");
+    }
+  }
+
+  function pulseProofInteracting(holdMs = 650) {
+    const pane = document.querySelector(".proofing-pane");
+    if (!pane) return;
+    pane.classList.add("is-interacting");
+    if (proofInteractTimer) clearTimeout(proofInteractTimer);
+    proofInteractTimer = setTimeout(() => {
+      proofInteractTimer = null;
+      if (!proofInteractHeld) pane.classList.remove("is-interacting");
+    }, holdMs);
+  }
+
   function clampPan() {
     const stage = $("proofingStage");
     if (!stage) return;
@@ -1942,6 +1981,21 @@
       pageSlugs = slice.map((p) => p.slug);
     }
 
+    // Preguntar al usuario en qué carpeta desea guardar la exportación
+    let chosenOutputDir = null;
+    const picked = await api("pick_folder");
+    if (picked && picked.ok && picked.path) {
+      chosenOutputDir = picked.path;
+    } else {
+      const errMsg = String((picked && picked.error) || "").toLowerCase();
+      // Si el usuario canceló explícitamente el diálogo nativo, abortar sin error
+      if (errMsg.includes("cancel")) {
+        toast("Exportación cancelada");
+        return;
+      }
+      // En modo sin ventana nativa (ej. navegador/auditoría headless), usar exports/ por defecto
+    }
+
     $("btnRunExport").disabled = true;
     $("exportProgressBox").hidden = false;
     $("exportResultBox").hidden = true;
@@ -1952,7 +2006,14 @@
       "export_formats",
       templateIds,
       catCode,
-      { jpg: wantJpg, pdf_cmyk: wantPdf, tif_editable: wantTif, page_slugs: pageSlugs },
+      {
+        jpg: wantJpg,
+        pdf_cmyk: wantPdf,
+        tif_editable: wantTif,
+        page_slugs: pageSlugs,
+        output_dir: chosenOutputDir,
+        open_folder: true,
+      },
       icc
     );
 
@@ -1963,8 +2024,16 @@
     box.hidden = false;
     if (res.ok) {
       $("exportProgressText").textContent = `Completado en ${res.elapsed_s || 0}s`;
-      box.innerHTML = `<strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/><span class="muted-note">${escapeHtml(res.out_dir || "")}</span>`;
-      toast("Exportación completada");
+      box.innerHTML = `
+        <strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/>
+        <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
+        ${res.out_dir ? `<div class="export-result-actions"><button type="button" id="btnOpenExportedDir" class="secondary-btn">Abrir carpeta</button></div>` : ""}
+      `;
+      const openBtn = $("btnOpenExportedDir");
+      if (openBtn && res.out_dir) {
+        openBtn.addEventListener("click", () => api("open_folder", res.out_dir));
+      }
+      toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
     } else {
       $("exportProgressText").textContent = "Error al exportar";
       box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml(res.error || "Fallo desconocido")}`;
@@ -2037,6 +2106,7 @@
     const stage = $("proofingStage");
     stage.addEventListener("wheel", (e) => {
       e.preventDefault();
+      pulseProofInteracting(650);
       if (e.altKey) {
         const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
         setZoom(state.zoom * factor, e.clientX, e.clientY);
@@ -2057,11 +2127,13 @@
         e.preventDefault();
         state.spaceHeld = true;
         stage.classList.add("is-space-pan");
+        setProofInteracting(true);
       }
     });
     const releaseSpacePan = () => {
       state.spaceHeld = false;
       stage.classList.remove("is-space-pan");
+      if (!dragging) setProofInteracting(false);
     };
     window.addEventListener("keyup", (e) => {
       if (e.code === "Space") releaseSpacePan();
@@ -2079,6 +2151,7 @@
       dragStartY = e.clientY - state.panY;
       stage.classList.add("is-dragging");
       $("specimenFrame").classList.add("is-dragging");
+      setProofInteracting(true);
     });
     window.addEventListener("mousemove", (e) => {
       if (!dragging) return;
@@ -2091,6 +2164,7 @@
       dragging = false;
       stage.classList.remove("is-dragging");
       $("specimenFrame").classList.remove("is-dragging");
+      if (!state.spaceHeld) setProofInteracting(false);
     };
     window.addEventListener("mouseup", stopPan);
     window.addEventListener("blur", stopPan);
@@ -2114,6 +2188,7 @@
         const baseSpacing = Math.round(Number(grp.spacing_delta_px || 0));
         let pendingDelta = 0;
         scrub.classList.add("is-scrubbing");
+        setProofInteracting(true);
 
         const onMove = (mEv) => {
           const dx = mEv.clientX - startX;
@@ -2125,7 +2200,10 @@
             $("linksSpacingVal").textContent = `${previewVal >= 0 ? "+" : ""}${previewVal} px`;
           }
         };
-        const stopMove = () => window.removeEventListener("mousemove", onMove);
+        const stopMove = () => {
+          window.removeEventListener("mousemove", onMove);
+          setProofInteracting(false);
+        };
         const onUp = async () => {
           stopMove();
           scrub.classList.remove("is-scrubbing");

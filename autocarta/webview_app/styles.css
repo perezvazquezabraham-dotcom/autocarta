@@ -918,6 +918,7 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   justify-content: center;
   z-index: 5;
   flex-shrink: 0;
+  transition: opacity 180ms var(--ease-out);
 }
 
 .floating-capsule {
@@ -1288,6 +1289,17 @@ body.links-active .specimen-img {
   gap: 12px;
   z-index: 5;
   flex-shrink: 0;
+  transition: opacity 180ms var(--ease-out);
+}
+
+/* Al interactuar con la vista previa (zoom, mover, Ligas), atenuar barras horizontales */
+.proofing-pane.is-interacting .proofing-top-bar,
+.proofing-pane.is-interacting .proofing-bottom-bar {
+  opacity: 0.22;
+}
+.proofing-pane.is-interacting .proofing-top-bar:hover,
+.proofing-pane.is-interacting .proofing-bottom-bar:hover {
+  opacity: 1;
 }
 
 .capsule-pages {
@@ -1934,13 +1946,25 @@ body.links-active .specimen-img {
 .export-spell-warning {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 11px 13px;
+  gap: 6px;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   color: var(--warn);
   font-size: 12.5px;
+}
+.export-spell-explain {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+.export-result-actions {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* Spellcheck popover */

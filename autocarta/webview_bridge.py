@@ -1377,7 +1377,8 @@ class AutoCartaBridge:
     @_guard
     def export_formats(self, template_ids, category_code: str,
                        formats: dict | None = None,
-                       icc_profile: str = "Coated FOGRA39") -> dict:
+                       icc_profile: str = "Coated FOGRA39",
+                       output_dir: str | None = None) -> dict:
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import post_validator as PV
         from autocarta.exporter import standalone_exporter as SE
@@ -1388,6 +1389,8 @@ class AutoCartaBridge:
         want_highlight = bool(formats.get("highlight_changes", False))
         want_pdf = bool(formats.get("pdf_cmyk", True))
         want_editable = bool(formats.get("tif_editable", False))
+        want_open_folder = bool(formats.get("open_folder", False))
+        chosen_output_dir = output_dir if output_dir is not None else formats.get("output_dir")
         if not (want_jpg or want_highlight or want_pdf or want_editable):
             return {"ok": False, "error": "Selecciona al menos un formato de salida"}
 
@@ -1434,14 +1437,39 @@ class AutoCartaBridge:
             if not os.path.isfile(PS_EXE):
                 return {"ok": False, "error": "Photoshop no está instalado en esta PC"}
 
+        export_parent = self.exports_root
+        if chosen_output_dir is not None and str(chosen_output_dir).strip():
+            candidate_dir = os.path.abspath(str(chosen_output_dir).strip())
+            if os.path.isfile(candidate_dir):
+                return {"ok": False, "error": "La ruta de salida apunta a un archivo, elige una carpeta"}
+            protected_dirs = []
+            masters_root = self._settings().get("masters_root")
+            if masters_root and os.path.isdir(str(masters_root)):
+                protected_dirs.append(os.path.abspath(str(masters_root)))
+            for trow in tpl_rows:
+                fp = trow["file_path"] if "file_path" in trow.keys() else None
+                if fp and os.path.isfile(str(fp)):
+                    protected_dirs.append(os.path.dirname(os.path.abspath(str(fp))))
+            for pdir in protected_dirs:
+                try:
+                    if os.path.commonpath([pdir, candidate_dir]) == pdir:
+                        return {
+                            "ok": False,
+                            "error": "Por seguridad, elige una carpeta distinta a la de los archivos maestros originales",
+                        }
+                except ValueError:
+                    pass
+            os.makedirs(candidate_dir, exist_ok=True)
+            export_parent = candidate_dir
+
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         base_name = "%s_%s_%s" % (stamp, _slug(brand["code"] if brand else "marca"),
                                   _slug(category_code))
-        out_dir = os.path.join(self.exports_root, base_name)
+        out_dir = os.path.join(export_parent, base_name)
         suffix = 1
         while os.path.exists(out_dir) or os.path.exists(out_dir + ".tmp"):
             suffix += 1
-            out_dir = os.path.join(self.exports_root, "%s_%d" % (base_name, suffix))
+            out_dir = os.path.join(export_parent, "%s_%d" % (base_name, suffix))
         staging = out_dir + ".tmp"
         os.makedirs(staging, exist_ok=True)
 
@@ -1594,8 +1622,14 @@ class AutoCartaBridge:
             qa_ok = False
             errors.append("archivos de salida faltantes o vacios")
 
-        return {"ok": qa_ok and not errors, "out_dir": out_dir, "files": file_list,
-                "qa_ok": qa_ok, "elapsed_s": round(time.perf_counter() - t0, 3),
+        ok_final = qa_ok and not errors
+        opened_folder = False
+        if ok_final and want_open_folder:
+            opened_folder = bool(self._open_dir_in_os(out_dir))
+
+        return {"ok": ok_final, "out_dir": out_dir, "files": file_list,
+                "qa_ok": qa_ok, "opened_folder": opened_folder,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
                 "doctor": {"ok": doc.get("ok"),
@@ -1775,6 +1809,33 @@ class AutoCartaBridge:
             return {"ok": False, "error": "Seleccion cancelada"}
         path = result[0] if isinstance(result, (list, tuple)) else result
         return {"ok": True, "path": str(path)}
+
+    @staticmethod
+    def _open_dir_in_os(path: str) -> bool:
+        target = os.path.abspath(str(path or ""))
+        if not target or not os.path.isdir(target):
+            return False
+        try:
+            if sys.platform == "win32":
+                os.startfile(target)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                import subprocess
+                subprocess.Popen(["open", target])
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", target])
+            return True
+        except Exception:
+            return False
+
+    @_guard
+    def open_folder(self, path: str) -> dict:
+        target = os.path.abspath(str(path or ""))
+        if not target or not os.path.isdir(target):
+            return {"ok": False, "error": "Carpeta no encontrada"}
+        opened = self._open_dir_in_os(target)
+        return {"ok": opened, "path": target,
+                "error": None if opened else "No se pudo abrir la carpeta"}
 
     @_guard
     def pick_folder(self) -> dict:

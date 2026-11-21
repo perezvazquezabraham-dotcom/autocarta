@@ -199,6 +199,50 @@ class TestOvernightBridge(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.ws, "exports")) and any(
             name.endswith(".tmp") for name in os.listdir(os.path.join(self.ws, "exports"))))
 
+    def test_export_formats_custom_output_dir_and_auto_open(self):
+        from unittest import mock
+
+        custom_dest = os.path.join(self.ws, "mi_carpeta_destino")
+        os.makedirs(custom_dest, exist_ok=True)
+        opened = []
+        with mock.patch.object(
+            self.bridge, "_open_dir_in_os",
+            side_effect=lambda p: (opened.append(p) or True),
+        ):
+            result = self.bridge.export_formats(
+                [7], "Puebla",
+                formats={
+                    "jpg": True,
+                    "pdf_cmyk": False,
+                    "page_slugs": ["pag_5"],
+                    "output_dir": custom_dest,
+                    "open_folder": True,
+                },
+            )
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(result["opened_folder"])
+        self.assertTrue(os.path.abspath(result["out_dir"]).startswith(os.path.abspath(custom_dest)))
+        self.assertEqual(opened, [result["out_dir"]])
+
+    def test_export_formats_rejects_masters_folder_as_output_dir(self):
+        import json
+        fake_masters = os.path.join(self.ws, "maestros_protegidos")
+        os.makedirs(fake_masters, exist_ok=True)
+        with open(os.path.join(self.ws, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"masters_root": fake_masters}, fh)
+        sub = os.path.join(fake_masters, "sub")
+        os.makedirs(sub, exist_ok=True)
+        result = self.bridge.export_formats(
+            [7], "Puebla",
+            formats={"jpg": True, "pdf_cmyk": False, "output_dir": sub},
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("maestros", result["error"].lower())
+
+    def test_open_folder_missing_returns_false(self):
+        res = self.bridge.open_folder(os.path.join(self.ws, "no_existe_12345"))
+        self.assertFalse(res["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
