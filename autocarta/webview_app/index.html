@@ -284,6 +284,8 @@
       </div>
 
       <div class="modal-body">
+        <div id="exportPreflightBar" class="preflight-bar" hidden></div>
+
         <div class="form-block">
           <label class="form-label">Formatos de salida</label>
           <div class="check-pill-row">
@@ -314,7 +316,7 @@
             </label>
             <label class="radio-row">
               <input type="radio" name="exportScope" value="all_menus" />
-              <span>Toda la marca (Desayunos, Comidas y Bebidas)</span>
+              <span id="expAllMenusLabel">Toda la marca (Desayunos, Comidas y Bebidas)</span>
             </label>
             <label class="radio-row">
               <input type="radio" name="exportScope" value="page_range" />
@@ -428,25 +430,88 @@
         <!-- Tab 3: Abrir carta nueva sin Excel + Exportar Excel maestro -->
         <div class="import-panel" data-import-panel="design" hidden>
           <div class="form-block">
-            <label class="form-label">Abrir cualquier diseño sin Excel (.psd, .psb, .tif, .ai)</label>
+            <label class="form-label">Abrir uno o varios diseños sin Excel (.psd, .psb, .tif, .ai)</label>
             <div class="file-pick-row">
-              <button type="button" id="btnPickDesignFile" class="secondary-btn">Elegir archivo PSD / TIF / AI…</button>
+              <button type="button" id="btnPickDesign" class="secondary-btn">Elegir diseños…</button>
               <span id="pickedDesignPath" class="muted-note">Ningún archivo seleccionado</span>
             </div>
+            <p class="muted-note">El análisis corre en segundo plano mientras respondes las preguntas de abajo.</p>
           </div>
+
           <div class="form-block three-col">
             <div>
-              <label class="form-label" for="newBrandInput">Nombre de marca</label>
-              <input type="text" id="newBrandInput" class="modal-input" placeholder="Ej. Nueva Marca" />
+              <label class="form-label" for="impBrandName">Marca</label>
+              <input type="text" id="impBrandName" class="modal-input" list="brandNameList" placeholder="Elige o escribe una marca" />
+              <datalist id="brandNameList"></datalist>
             </div>
             <div>
-              <label class="form-label" for="newCategoryInput">Categoría inicial</label>
-              <input type="text" id="newCategoryInput" class="modal-input" value="General" />
+              <label class="form-label" for="impCategoryName">Tarifa principal</label>
+              <input type="text" id="impCategoryName" class="modal-input" value="General" />
             </div>
             <div>
-              <label class="form-label" for="newMenuInput">Menú</label>
-              <input type="text" id="newMenuInput" class="modal-input" value="general" />
+              <label class="form-label" for="impMenuType">Menú principal (referencia)</label>
+              <select id="impMenuType" class="modal-select">
+                <option value="general">General</option>
+                <option value="desayunos">Desayunos</option>
+                <option value="comidas">Comidas</option>
+                <option value="bebidas">Bebidas</option>
+                <option value="cenas">Cenas</option>
+                <option value="postres">Postres</option>
+              </select>
             </div>
+          </div>
+
+          <div class="form-block">
+            <label class="form-label">¿Dividir por sucursales / canales / temporadas?</label>
+            <div class="inline-actions">
+              <button type="button" id="btnAddExtraCat" class="secondary-btn">+ Agregar sucursal/canal</button>
+              <span class="muted-note">Opcional: incluye el % en el nombre (ej. "Uber Eats +25%").</span>
+            </div>
+            <div id="extraCatsList" class="extra-cats-list"></div>
+          </div>
+
+          <details class="subtle-details">
+            <summary>Opciones regionales: MXN (por defecto)</summary>
+            <div class="form-block two-col" style="margin-top:10px">
+              <div>
+                <label class="form-label" for="impCurrency">Moneda</label>
+                <select id="impCurrency" class="modal-select">
+                  <option value="MXN" selected>MXN</option>
+                  <option value="USD">USD</option>
+                  <option value="EUR">EUR</option>
+                </select>
+              </div>
+              <div>
+                <label class="form-label" for="impRounding">Redondeo al ajustar %</label>
+                <select id="impRounding" class="modal-select">
+                  <option value="none" selected>Sin redondeo</option>
+                  <option value="psychological_mvc">Redondeo MVC</option>
+                  <option value="nearest">Entero</option>
+                </select>
+              </div>
+            </div>
+          </details>
+
+          <div class="form-block">
+            <label class="form-label">Archivos seleccionados</label>
+            <div id="designFilesEmpty" class="muted-note">Elige uno o varios diseños para analizarlos en paralelo.</div>
+            <div class="design-files-wrap">
+              <table class="design-files-table" id="designFilesTable" hidden>
+                <thead>
+                  <tr>
+                    <th>Archivo</th>
+                    <th>Menú</th>
+                    <th>Idioma / Precios</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inline-actions">
+            <button type="button" id="btnRunImportDesign" class="primary-btn" disabled>Confirmar e importar</button>
+            <span id="designImportHint" class="muted-note"></span>
           </div>
           <div id="designImportResult" class="result-box" hidden></div>
 
@@ -476,6 +541,55 @@
       <div class="modal-foot">
         <button type="button" class="secondary-btn" data-close-modal="importModal">Cerrar</button>
         <button type="button" id="btnConfirmImport" class="primary-btn" disabled>Aplicar cambios</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: NUEVA TARIFA / SUCURSAL / CANAL / TEMPORADA
+       ================================================================ -->
+  <div id="variantModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-compact" role="dialog" aria-modal="true" aria-labelledby="variantModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="variantModalTitle" class="modal-title">Nueva tarifa / sucursal / canal</h2>
+          <p class="modal-sub">Clona los precios actuales y ajústalos con un porcentaje.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="variantModal" aria-label="Cerrar">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-block">
+          <label class="form-label" for="variantName">Nombre</label>
+          <input type="text" id="variantName" class="modal-input" placeholder="Ej. Uber Eats, CDMX, Temporada Alta, Digital" />
+        </div>
+        <div class="variant-chips">
+          <button type="button" class="filter-chip" data-variant-preset="Delivery" data-pct="25">Delivery (+25%)</button>
+          <button type="button" class="filter-chip" data-variant-preset="Temporada Alta" data-pct="10">Temporada Alta (+10%)</button>
+          <button type="button" class="filter-chip" data-variant-preset="Digital" data-pct="0">Digital (0%)</button>
+          <button type="button" class="filter-chip" data-variant-preset="Sucursal nueva" data-pct="0">Sucursal nueva (0%)</button>
+        </div>
+        <div class="form-block">
+          <label class="form-label" for="variantSource">Copiar precios desde</label>
+          <select id="variantSource" class="modal-select"></select>
+        </div>
+        <div class="form-block two-col">
+          <div>
+            <label class="form-label" for="variantPct">Ajuste porcentual</label>
+            <input type="number" id="variantPct" class="modal-input" value="0" step="1" />
+          </div>
+          <div>
+            <label class="form-label" for="variantRounding">Redondeo</label>
+            <select id="variantRounding" class="modal-select">
+              <option value="none" selected>Sin redondeo</option>
+              <option value="psychological_mvc">Redondeo MVC</option>
+              <option value="nearest">Entero</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="secondary-btn" data-close-modal="variantModal">Cancelar</button>
+        <button type="button" id="btnCreateVariant" class="primary-btn">Crear tarifa</button>
       </div>
     </div>
   </div>

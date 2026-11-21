@@ -13,6 +13,7 @@
     categories: [], // solo las categorías de activeBrand
     activeCategory: null,
     menus: [],
+    menusByBrand: {},
     activeMenu: null,
     templates: [],
     activeTemplate: null,
@@ -50,7 +51,9 @@
     pendingPasteMatches: [],
     pickedXlsxPath: null,
     pendingXlsxAction: null,
-    pickedDesignPath: null,
+    pickedDesignFiles: [],
+    extraCats: [],
+    analysisJobId: null,
 
     // Quick filter de la hoja: all | edited | spell | unlinked
     sheetFilter: "all",
@@ -60,6 +63,9 @@
   let proofSeq = 0;
   let linksSeq = 0;
   let guidesSeq = 0;
+  let preflightSeq = 0;
+  let uiStateTimer = null;
+  let analysisPollToken = 0;
 
   // ---------- Pop de páginas (un solo listener vivo) ----------
   let activeJumpPop = null;
@@ -217,12 +223,15 @@
     state.brands = res.brands || [];
     state.templates = res.templates || [];
     state.iccProfiles = res.icc_profiles || [];
+    state.menusByBrand = res.menus_by_brand || {};
     state.menus = res.menus && res.menus.length ? res.menus : ["desayunos", "comidas", "bebidas"];
 
     renderDoctorBadge(res.doctor);
     renderIccDropdowns();
     renderBrandSelect();
+    populateDesignDefaults();
 
+    const uiState = res.ui_state && typeof res.ui_state === "object" ? res.ui_state : {};
     const firstBrand = res.active_brand || state.brands[0] || null;
     if (!firstBrand || !state.templates.length) {
       state.activeBrand = firstBrand;
@@ -237,8 +246,62 @@
       renderManageList();
       return;
     }
-    await selectBrand(firstBrand.code, false);
+    const targetBrand = state.brands.find((b) => b.code === uiState.brand_code) || firstBrand;
+    await selectBrand(targetBrand.code, true);
+    await applyRestoredUiState(uiState);
     renderManageList();
+  }
+
+  async function applyRestoredUiState(ui) {
+    if (!ui || typeof ui !== "object") return;
+    let contextChanged = false;
+
+    if (ui.category_code) {
+      const cat = state.categories.find((c) => c.code === ui.category_code);
+      if (cat) {
+        state.activeCategory = cat;
+        renderCategoryPills();
+        $("expCategorySelect").value = cat.code;
+        contextChanged = true;
+      }
+    }
+    if (ui.menu) {
+      const menu = state.menus.find((m) => String(m).toLowerCase() === String(ui.menu).toLowerCase());
+      if (menu) {
+        state.activeMenu = menu;
+        renderMenuPills();
+        contextChanged = true;
+      }
+    }
+    if (ui.icc_profile) {
+      const known = state.iccProfiles.some((p) => (p.name || p.id || p) === ui.icc_profile);
+      if (known) {
+        state.activeIcc = ui.icc_profile;
+        if ($("iccSelect")) $("iccSelect").value = state.activeIcc;
+        if ($("expIccSelect")) $("expIccSelect").value = state.activeIcc;
+        contextChanged = true;
+      }
+    }
+    if (contextChanged) await refreshActiveContext();
+
+    if (ui.page_slug) {
+      const page = state.pages.find((p) => p.slug === ui.page_slug);
+      if (page) {
+        state.activePage = page;
+        if (page.template_id) {
+          state.activeTemplate = state.templates.find((t) => t.id === page.template_id) || state.activeTemplate;
+        }
+        renderPagePaginator();
+        renderPreviewTable();
+        await renderLiveProof();
+      }
+    }
+
+    if (ui.view === "sheet" && state.view !== "sheet") {
+      const sheetBtn = document.querySelector('[data-switch-view="sheet"]');
+      if (sheetBtn) sheetBtn.click();
+    }
+    scheduleUiStateSave();
   }
 
   function renderDoctorBadge(doc) {
@@ -319,6 +382,12 @@
   }
 
   const MENU_ORDER = ["desayunos", "comidas", "cenas", "bebidas", "postres", "general"];
+  const MENU_LABELS = {
+    desayunos: "Desayunos", comidas: "Comidas", bebidas: "Bebidas",
+    cenas: "Cenas", postres: "Postres", cocteleria: "Coctelería",
+    vinos: "Vinos", kids: "Kids", general: "General",
+  };
+
   function sortMenus(list) {
     return [...list].sort((a, b) => {
       const ia = MENU_ORDER.indexOf(String(a || "").toLowerCase());
@@ -328,6 +397,39 @@
       if (ib !== -1) return 1;
       return String(a).localeCompare(String(b));
     });
+  }
+
+  function prettyMenu(menu) {
+    const key = String(menu || "").toLowerCase();
+    if (!key) return "General";
+    return MENU_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1);
+  }
+
+  function priceLabelText(label) {
+    const text = String(label || "").trim();
+    if (!text || text === "default") return "";
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  // ---------- Persistencia del último estado de trabajo ----------
+  function currentUiState() {
+    return {
+      brand_code: state.activeBrand ? state.activeBrand.code : null,
+      category_code: state.activeCategory ? state.activeCategory.code : null,
+      menu: state.activeMenu || null,
+      template_id: state.activeTemplate ? state.activeTemplate.id : null,
+      page_slug: state.activePage ? state.activePage.slug : null,
+      icc_profile: state.activeIcc || null,
+      view: state.view,
+    };
+  }
+
+  function scheduleUiStateSave() {
+    clearTimeout(uiStateTimer);
+    uiStateTimer = setTimeout(() => {
+      const patch = currentUiState();
+      if (patch.brand_code) api("save_ui_state", patch);
+    }, 250);
   }
 
   // ---------- Brand / Category / Menu Selection ----------
@@ -346,18 +448,21 @@
     renderCategoryPills();
     renderExportCategoryOptions();
 
-    // Menús disponibles para esta marca en orden natural (Desayunos → Comidas → Bebidas)
+    // Menús reales de esta marca en orden natural (Desayunos → Comidas → Bebidas)
     const brandTemplates = state.templates.filter((t) => t.brand_id === brand.id);
     const tplMenus = [...new Set(brandTemplates.map((t) => t.menu_type).filter(Boolean))];
-    const menus = sortMenus(tplMenus.length ? tplMenus : state.menus);
+    const brandMenus = (state.menusByBrand && state.menusByBrand[String(brand.id)]) || [];
+    const menus = sortMenus(brandMenus.length ? brandMenus : (tplMenus.length ? tplMenus : state.menus));
     state.menus = menus;
 
     if (!preserveMenu || !menus.includes(state.activeMenu)) {
       state.activeMenu = menus[0] || "desayunos";
     }
     renderMenuPills();
+    populateDesignDefaults();
     renderManageList();
     await refreshActiveContext();
+    scheduleUiStateSave();
   }
 
   function renderCategoryPills() {
@@ -371,6 +476,15 @@
       btn.addEventListener("click", () => selectCategory(cat.code));
       nav.appendChild(btn);
     }
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.id = "btnAddVariant";
+    addBtn.className = "cat-pill cat-add-btn";
+    addBtn.textContent = "+";
+    addBtn.title = "Agregar sucursal, canal o temporada (ej. Uber Eats +25%, Temporada Alta)";
+    addBtn.setAttribute("aria-label", "Agregar tarifa, sucursal o canal");
+    addBtn.addEventListener("click", openVariantModal);
+    nav.appendChild(addBtn);
   }
 
   function renderExportCategoryOptions() {
@@ -392,13 +506,15 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "menu-pill" + (state.activeMenu === m ? " is-active" : "");
-      btn.textContent = m.charAt(0).toUpperCase() + m.slice(1);
+      btn.textContent = prettyMenu(m);
       btn.addEventListener("click", () => selectMenu(m));
       nav.appendChild(btn);
     }
-    $("expActiveMenuName").textContent = state.activeMenu
-      ? state.activeMenu.charAt(0).toUpperCase() + state.activeMenu.slice(1)
-      : "Activo";
+    $("expActiveMenuName").textContent = prettyMenu(state.activeMenu);
+    const allLabel = $("expAllMenusLabel");
+    if (allLabel) {
+      allLabel.textContent = `Toda la marca (${state.menus.map(prettyMenu).join(", ") || "todos los menús"})`;
+    }
   }
 
   async function selectCategory(catCode) {
@@ -409,6 +525,7 @@
     renderCategoryPills();
     $("expCategorySelect").value = cat.code;
     await refreshActiveContext();
+    scheduleUiStateSave();
   }
 
   async function selectMenu(menu) {
@@ -416,6 +533,7 @@
     state.activeMenu = menu;
     renderMenuPills();
     await refreshActiveContext();
+    scheduleUiStateSave();
   }
 
   function pickTemplatesForContext() {
@@ -501,7 +619,7 @@
         <div class="global-item-info">
           <div class="global-item-name">${escapeHtml(g.display_name)}</div>
           <div class="global-item-meta">Enlazado en: ${escapeHtml(pagesTxt)}</div>
-          ${g.warning ? `<div class="global-item-warn">⚠ ${escapeHtml(g.warning)}</div>` : ""}
+          ${g.warning ? `<div class="global-item-warn">Aviso: ${escapeHtml(g.warning)}</div>` : ""}
         </div>
         <div class="price-input-wrap">
           <input type="text" class="price-input" value="${escapeHtml(formatMoney(g.active_price))}"
@@ -614,6 +732,7 @@
       renderPagePaginator();
       renderPreviewTable();
       await renderLiveProof();
+      scheduleUiStateSave();
     };
 
     const makePageBtn = (p) => {
@@ -1164,6 +1283,7 @@
             <div class="dish-line">
               <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
               ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
+              ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
             </div>
           </div>
         </td>
@@ -1262,6 +1382,7 @@
           const item = {
             key,
             product_id: r.product_id,
+            price_label: r.price_label,
             display_name: r.display_name,
             portion: r.portion,
             section: r.section || "General",
@@ -1360,6 +1481,7 @@
           <div class="dish-flex-row">
             <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
             ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
+            ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
             ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : ""}
           </div>
         </td>
@@ -1946,26 +2068,16 @@
   function openModal(id) { $(id).hidden = false; }
   function closeModal(id) { $(id).hidden = true; }
 
-  async function runExport() {
-    const wantJpg = $("expFmtJpg").checked;
-    const wantPdf = $("expFmtPdf").checked;
-    const wantTif = $("expFmtTif").checked;
-    if (!wantJpg && !wantPdf && !wantTif) {
-      toast("Selecciona al menos un formato (JPG, PDF o TIF)", true);
-      return;
-    }
-    if (unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked) {
-      toast("Confirma la exportación con avisos de ortografía o corrige las palabras marcadas.", true);
-      return;
-    }
-
-    const scope = document.querySelector('input[name="exportScope"]:checked').value;
+  function resolveExportTargets() {
+    const scopeEl = document.querySelector('input[name="exportScope"]:checked');
+    const scope = scopeEl ? scopeEl.value : "current_menu";
     const catCode = $("expCategorySelect").value || (state.activeCategory && state.activeCategory.code);
     const icc = $("expIccSelect").value || state.activeIcc;
-
+    const brandTpls = state.activeBrand
+      ? state.templates.filter((t) => t.brand_id === state.activeBrand.id)
+      : [];
     let templateIds = [];
     let pageSlugs = null;
-    const brandTpls = state.templates.filter((t) => t.brand_id === state.activeBrand.id);
 
     if (scope === "all_menus") {
       templateIds = brandTpls.map((t) => t.id);
@@ -1979,7 +2091,65 @@
       templateIds = [...new Set(slice.map((p) => p.template_id).filter(Boolean))];
       if (!templateIds.length && state.activeTemplate) templateIds = [state.activeTemplate.id];
       pageSlugs = slice.map((p) => p.slug);
+    } else if (state.activeTemplate) {
+      templateIds = [state.activeTemplate.id];
+      if (state.activePage) pageSlugs = [state.activePage.slug];
     }
+    return { scope, catCode, icc, templateIds, pageSlugs };
+  }
+
+  async function refreshExportPreflight() {
+    const bar = $("exportPreflightBar");
+    if (!bar) return;
+    const seq = ++preflightSeq;
+    const { catCode, icc, templateIds, pageSlugs } = resolveExportTargets();
+    if (!catCode || !templateIds.length) {
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
+    }
+    const res = await api("get_export_preflight", templateIds, catCode, pageSlugs, icc);
+    if (seq !== preflightSeq) return;
+    if (!res || !res.ok) {
+      bar.hidden = true;
+      bar.innerHTML = "";
+      return;
+    }
+
+    const badges = [];
+    badges.push(`<span class="preflight-badge">${Number(res.pages_count) || 0} páginas</span>`);
+    badges.push(`<span class="preflight-badge">${Number(res.changed_prices_count) || 0} precios cambiados</span>`);
+    const unlinked = Number(res.unlinked_products_count) || 0;
+    badges.push(`<span class="preflight-badge${unlinked > 0 ? " is-warn" : ""}">${unlinked} sin vínculo</span>`);
+    const iccShort = shortIccLabel(res.icc_profile || icc);
+    badges.push(`<span class="preflight-badge">${Number(res.dpi) || 300} DPI ${escapeHtml(res.color_mode || "CMYK")} · ${escapeHtml(iccShort)}</span>`);
+    const movedLinks = Number(res.active_links_groups_count) || 0;
+    if (movedLinks > 0) {
+      badges.push(`<span class="preflight-badge">${movedLinks} Ligas movidas</span>`);
+    }
+
+    let html = `<div class="preflight-row">${badges.join("")}</div>`;
+    if (res.last_export_dir) {
+      html += `<div class="preflight-last-dir" title="${escapeHtml(res.last_export_dir)}">Última carpeta: <span>${escapeHtml(res.last_export_dir)}</span></div>`;
+    }
+    bar.innerHTML = html;
+    bar.hidden = false;
+  }
+
+  async function runExport() {
+    const wantJpg = $("expFmtJpg").checked;
+    const wantPdf = $("expFmtPdf").checked;
+    const wantTif = $("expFmtTif").checked;
+    if (!wantJpg && !wantPdf && !wantTif) {
+      toast("Selecciona al menos un formato (JPG, PDF o TIF)", true);
+      return;
+    }
+    if (unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked) {
+      toast("Confirma la exportación con avisos de ortografía o corrige las palabras marcadas.", true);
+      return;
+    }
+
+    const { catCode, icc, templateIds, pageSlugs } = resolveExportTargets();
 
     // Preguntar al usuario en qué carpeta desea guardar la exportación
     let chosenOutputDir = null;
@@ -2039,6 +2209,7 @@
       box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml(res.error || "Fallo desconocido")}`;
       toast(res.error || "Error al exportar", true);
     }
+    refreshExportPreflight();
   }
 
   async function openDoctorModal() {
@@ -2057,6 +2228,454 @@
       ${errs.map((e) => `<div style="color:var(--danger);margin-top:4px">• ${escapeHtml(e)}</div>`).join("")}
       ${warns.map((w) => `<div style="color:var(--warn);margin-top:4px">• ${escapeHtml(w)}</div>`).join("")}
     `;
+  }
+
+  // ---------- Nueva tarifa / sucursal / canal ----------
+  function openVariantModal() {
+    if (!state.activeBrand) return;
+    $("variantName").value = "";
+    $("variantPct").value = "0";
+    $("variantRounding").value = "none";
+    const source = $("variantSource");
+    source.innerHTML = `<option value="">Sin copiar / empezar vacío</option>`;
+    for (const cat of state.categories) {
+      const opt = document.createElement("option");
+      opt.value = cat.code;
+      opt.textContent = cat.name || cat.code;
+      source.appendChild(opt);
+    }
+    source.value = state.activeCategory ? state.activeCategory.code : "";
+    openModal("variantModal");
+    setTimeout(() => $("variantName").focus(), 30);
+  }
+
+  async function createVariant() {
+    if (!state.activeBrand) return;
+    const name = $("variantName").value.trim();
+    if (!name) {
+      toast("Escribe un nombre para la sucursal, canal o temporada", true);
+      return;
+    }
+    const btn = $("btnCreateVariant");
+    btn.disabled = true;
+    const res = await api(
+      "create_variant_from_existing",
+      state.activeBrand.code,
+      name,
+      $("variantSource").value || null,
+      Number($("variantPct").value || 0),
+      $("variantRounding").value || "none"
+    );
+    btn.disabled = false;
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudo crear la tarifa", true);
+      return;
+    }
+    closeModal("variantModal");
+    const copied = Number(res.cloned_prices) || 0;
+    toast(copied ? `Tarifa creada · ${copied} precios copiados` : "Tarifa creada");
+    const brandCode = res.brand_code || state.activeBrand.code;
+    const newCode = (res.variant && res.variant.code) || name;
+    await loadBootstrap();
+    await selectBrand(brandCode, true);
+    const created = state.categories.find((c) => c.code === newCode);
+    if (created) await selectCategory(created.code);
+  }
+
+  // ---------- Asistente multi-archivo (Nueva carta) ----------
+  const DESIGN_MENU_VALUES = [
+    "desayunos", "comidas", "bebidas", "cenas", "postres",
+    "cocteleria", "vinos", "kids", "general",
+  ];
+
+  function designMenuChoices(extra) {
+    const values = new Set(DESIGN_MENU_VALUES);
+    (state.menus || []).forEach((m) => values.add(String(m).toLowerCase()));
+    if (extra) values.add(String(extra).toLowerCase());
+    const ordered = DESIGN_MENU_VALUES.filter((m) => values.has(m));
+    const rest = [...values].filter((m) => !ordered.includes(m)).sort();
+    return ordered.concat(rest);
+  }
+
+  function populateDesignDefaults() {
+    const brandList = $("brandNameList");
+    if (brandList) {
+      brandList.innerHTML = state.brands
+        .map((b) => `<option value="${escapeHtml(b.name || b.code)}"></option>`)
+        .join("");
+    }
+    const menuSel = $("impMenuType");
+    if (menuSel) {
+      const current = menuSel.value || (state.activeMenu || "general");
+      const values = designMenuChoices(current);
+      menuSel.innerHTML = values
+        .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(prettyMenu(m))}</option>`)
+        .join("");
+      menuSel.value = values.includes(current) ? current : "general";
+    }
+  }
+
+  function renderExtraCats() {
+    const list = $("extraCatsList");
+    if (!list) return;
+    list.innerHTML = "";
+    state.extraCats.forEach((entry, idx) => {
+      const row = document.createElement("div");
+      row.className = "extra-cat-row";
+
+      const name = document.createElement("input");
+      name.type = "text";
+      name.className = "modal-input extra-cat-name";
+      name.placeholder = "Ej. Puebla, Teziutlán, Uber Eats +25%";
+      name.value = entry.name || "";
+      name.addEventListener("input", () => { entry.name = name.value; });
+
+      const pct = document.createElement("input");
+      pct.type = "number";
+      pct.className = "modal-input extra-cat-pct";
+      pct.title = "Ajuste porcentual";
+      pct.step = "1";
+      pct.value = String(entry.pct || 0);
+      pct.addEventListener("input", () => { entry.pct = Number(pct.value || 0); });
+
+      name.addEventListener("blur", () => {
+        const match = String(entry.name || "").match(/([+-]?\d+(?:[.,]\d+)?)\s*%/);
+        if (match && !Number(entry.pct)) {
+          entry.pct = Number(String(match[1]).replace(",", "."));
+          pct.value = String(entry.pct);
+          entry.name = String(entry.name).replace(/\s*[+-]?\d+(?:[.,]\d+)?\s*%/, "").trim();
+          name.value = entry.name;
+        }
+      });
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "extra-cat-del";
+      remove.title = "Quitar";
+      remove.setAttribute("aria-label", "Quitar sucursal o canal");
+      remove.textContent = "×";
+      remove.addEventListener("click", () => {
+        state.extraCats.splice(idx, 1);
+        renderExtraCats();
+      });
+
+      row.append(name, pct, remove);
+      list.appendChild(row);
+    });
+  }
+
+  function addExtraCategory() {
+    state.extraCats.push({ name: "", pct: 0 });
+    renderExtraCats();
+    const inputs = $("extraCatsList").querySelectorAll(".extra-cat-name");
+    const last = inputs[inputs.length - 1];
+    if (last) last.focus();
+  }
+
+  function sameDesignPath(a, b) {
+    return String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  }
+
+  function mergeDesignAnalysis(items) {
+    for (const item of (items || [])) {
+      const row = state.pickedDesignFiles.find((r) => sameDesignPath(r.file_path, item.file_path))
+        || state.pickedDesignFiles.find((r) => r.file_name === item.file_name);
+      if (!row) continue;
+      row.status = item.status || row.status;
+      row.format = item.format || row.format;
+      row.structure = item.structure || row.structure;
+      row.pages_count = Number(item.pages_count || 0);
+      row.dishes_count = Number(item.dishes_count || 0);
+      row.prices_count = Number(item.prices_count || 0);
+      row.multi_price_dishes = Number(item.multi_price_dishes || 0);
+      row.warnings = Array.isArray(item.warnings) ? item.warnings : [];
+      row.error = item.error || null;
+      if (!row.size_mb && item.size_mb) row.size_mb = Number(item.size_mb);
+      if (!row.userMenu && item.suggested_menu) {
+        row.menu_type = String(item.suggested_menu).toLowerCase();
+      }
+      if (!row.userLang && String(item.suggested_language || "es").toLowerCase() === "en") {
+        row.langMode = "en_share";
+      }
+    }
+  }
+
+  function designRowMenu(row) {
+    if (row.customOpen) return String(row.customMenu || "").trim().toLowerCase() || "general";
+    return String(row.menu_type || "general").toLowerCase();
+  }
+
+  function designStatus(row) {
+    const status = row.status || "pending";
+    if (status === "error") {
+      return { cls: "is-err", text: row.error ? `Aviso: ${row.error}` : "No se pudo analizar" };
+    }
+    if (status === "done") {
+      const parts = [];
+      if (row.structure === "pag_folders") parts.push(`${row.pages_count} carpetas Pag`);
+      else if (row.structure === "artboards") parts.push(`${row.pages_count} Mesas de trabajo`);
+      else if (row.structure === "single_page") parts.push("Página única");
+      else if (row.pages_count) parts.push(`${row.pages_count} página(s)`);
+      if (row.prices_count) parts.push(`${row.prices_count} precios`);
+      else if (row.dishes_count) parts.push(`${row.dishes_count} platillos`);
+      if (row.multi_price_dishes) parts.push(`${row.multi_price_dishes} con varios precios`);
+      if (row.warnings && row.warnings.length) parts.push(row.warnings[0]);
+      return { cls: "is-done", text: parts.join(" · ") || "Listo" };
+    }
+    if (status === "analyzing") return { cls: "is-running", text: "Analizando…" };
+    return { cls: "is-running", text: "En cola…" };
+  }
+
+  function renderDesignFilesTable() {
+    const table = $("designFilesTable");
+    const empty = $("designFilesEmpty");
+    const runBtn = $("btnRunImportDesign");
+    if (!table || !empty || !runBtn) return;
+
+    if (!state.pickedDesignFiles.length) {
+      table.hidden = true;
+      empty.hidden = false;
+      runBtn.disabled = true;
+      $("designImportHint").textContent = "";
+      return;
+    }
+
+    table.hidden = false;
+    empty.hidden = true;
+    runBtn.disabled = false;
+    const total = state.pickedDesignFiles.length;
+    $("designImportHint").textContent = total === 1
+      ? "Se importará 1 archivo con los ajustes de arriba."
+      : `Se importarán ${total} archivos en un solo lote.`;
+
+    const tbody = table.querySelector("tbody");
+    tbody.innerHTML = state.pickedDesignFiles.map((row, idx) => {
+      const badge = designStatus(row);
+      const choices = designMenuChoices(row.menu_type);
+      const current = String(row.menu_type || "general").toLowerCase();
+      const menuOptions = choices.map((m) => {
+        const selected = !row.customOpen && m === current ? " selected" : "";
+        return `<option value="${escapeHtml(m)}"${selected}>${escapeHtml(prettyMenu(m))}</option>`;
+      }).join("");
+      const otherSelected = row.customOpen ? " selected" : "";
+      const sizeText = row.size_mb ? `${Number(row.size_mb).toFixed(1)} MB` : (row.format || "");
+      return `
+        <tr data-design-index="${idx}">
+          <td>
+            <div class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</div>
+            <div class="design-file-meta">${escapeHtml(sizeText)}</div>
+            <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.text)}">${escapeHtml(badge.text)}</span>
+          </td>
+          <td>
+            <select class="modal-select" data-design-menu="${idx}">
+              ${menuOptions}
+              <option value="__other__"${otherSelected}>Otro…</option>
+            </select>
+            ${row.customOpen ? `<input type="text" class="modal-input design-other-input" data-design-custom="${idx}" placeholder="Nombre del menú" value="${escapeHtml(row.customMenu || "")}" />` : ""}
+          </td>
+          <td>
+            <select class="modal-select" data-design-lang="${idx}">
+              <option value="es"${row.langMode !== "en_share" && row.langMode !== "en_own" ? " selected" : ""}>ES (Principal)</option>
+              <option value="en_share"${row.langMode === "en_share" ? " selected" : ""}>EN (Compartir precios con ES)</option>
+              <option value="en_own"${row.langMode === "en_own" ? " selected" : ""}>EN (Precios propios)</option>
+            </select>
+          </td>
+        </tr>`;
+    }).join("");
+
+    tbody.querySelectorAll("[data-design-menu]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const idx = Number(select.dataset.designMenu);
+        const row = state.pickedDesignFiles[idx];
+        if (!row) return;
+        row.userMenu = true;
+        if (select.value === "__other__") {
+          row.customOpen = true;
+          renderDesignFilesTable();
+        } else {
+          row.customOpen = false;
+          row.menu_type = select.value;
+        }
+      });
+    });
+    tbody.querySelectorAll("[data-design-custom]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const idx = Number(input.dataset.designCustom);
+        const row = state.pickedDesignFiles[idx];
+        if (!row) return;
+        row.userMenu = true;
+        row.customMenu = input.value;
+      });
+    });
+    tbody.querySelectorAll("[data-design-lang]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const idx = Number(select.dataset.designLang);
+        const row = state.pickedDesignFiles[idx];
+        if (!row) return;
+        row.userLang = true;
+        row.langMode = select.value;
+      });
+    });
+  }
+
+  function updateDesignAnalysisCells() {
+    const table = $("designFilesTable");
+    if (!table) return;
+    const tbody = table.querySelector("tbody");
+    state.pickedDesignFiles.forEach((row, idx) => {
+      const tr = tbody.querySelector(`tr[data-design-index="${idx}"]`);
+      if (!tr) return;
+      const badge = designStatus(row);
+      const badgeEl = tr.querySelector(".design-status-badge");
+      if (badgeEl) {
+        badgeEl.className = `design-status-badge ${badge.cls}`;
+        badgeEl.textContent = badge.text;
+        badgeEl.title = badge.text;
+      }
+      const meta = tr.querySelector(".design-file-meta");
+      if (meta) meta.textContent = row.size_mb ? `${Number(row.size_mb).toFixed(1)} MB` : (row.format || "");
+      const menuSel = tr.querySelector("[data-design-menu]");
+      if (menuSel && !row.userMenu && !row.customOpen) {
+        const target = String(row.menu_type || "general").toLowerCase();
+        if ([...menuSel.options].some((o) => o.value === target)) menuSel.value = target;
+      }
+      const langSel = tr.querySelector("[data-design-lang]");
+      if (langSel && !row.userLang) langSel.value = row.langMode || "es";
+    });
+  }
+
+  async function runDesignAnalysis(paths) {
+    const token = ++analysisPollToken;
+    const res = await api("start_design_analysis", paths);
+    if (token !== analysisPollToken) return;
+    if (!res || !res.ok || !res.job_id) {
+      if (res && res.error) toast(res.error, true);
+      return;
+    }
+    state.analysisJobId = res.job_id;
+    mergeDesignAnalysis(res.items || []);
+    updateDesignAnalysisCells();
+    const jobId = res.job_id;
+    const tick = async () => {
+      if (token !== analysisPollToken) return;
+      const upd = await api("get_design_analysis", jobId);
+      if (token !== analysisPollToken) return;
+      if (!upd || !upd.ok) return;
+      mergeDesignAnalysis(upd.items || []);
+      updateDesignAnalysisCells();
+      if (upd.status === "done" || (upd.total && upd.completed >= upd.total)) return;
+      setTimeout(tick, 400);
+    };
+    setTimeout(tick, 400);
+  }
+
+  async function pickDesignFiles() {
+    const res = await api("pick_design_files");
+    const paths = res && res.ok
+      ? (Array.isArray(res.paths) && res.paths.length ? res.paths : (res.path ? [res.path] : []))
+      : [];
+    if (!paths.length) {
+      if (res && res.error && !/cancel/i.test(res.error)) toast(res.error, true);
+      return;
+    }
+    analysisPollToken += 1;
+    state.analysisJobId = null;
+    const defaultMenu = ($("impMenuType") && $("impMenuType").value) || "general";
+    state.pickedDesignFiles = paths.map((path) => ({
+      file_path: path,
+      file_name: path.split(/[\\/]/).pop() || path,
+      size_mb: 0,
+      status: "pending",
+      structure: null,
+      pages_count: 0,
+      dishes_count: 0,
+      prices_count: 0,
+      multi_price_dishes: 0,
+      suggested_menu: defaultMenu,
+      suggested_language: "es",
+      menu_type: defaultMenu,
+      langMode: "es",
+      userMenu: false,
+      userLang: false,
+      customOpen: false,
+      customMenu: "",
+      warnings: [],
+      error: null,
+    }));
+    $("pickedDesignPath").textContent = paths.length === 1 ? paths[0] : `${paths.length} archivos seleccionados`;
+    $("designImportResult").hidden = true;
+    if (!$("impBrandName").value.trim()) {
+      const base = String(paths[0]).split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+      $("impBrandName").value = base.slice(0, 28);
+    }
+    renderDesignFilesTable();
+    await runDesignAnalysis(paths);
+  }
+
+  async function commitDesignImportBatch() {
+    if (!state.pickedDesignFiles.length) {
+      toast("Elige al menos un diseño para importar", true);
+      return;
+    }
+    const files = state.pickedDesignFiles.map((row) => {
+      const menu = designRowMenu(row);
+      const langMode = row.langMode || "es";
+      return {
+        file_path: row.file_path,
+        menu_type: menu,
+        language: langMode.startsWith("en") ? "en" : "es",
+        share_prices_with_menu: langMode === "en_share" ? menu : null,
+      };
+    });
+    const extraCategories = state.extraCats
+      .filter((entry) => String(entry.name || "").trim())
+      .map((entry) => ({
+        name: String(entry.name).trim(),
+        pct: Number(entry.pct) || 0,
+        rounding: $("impRounding").value || "none",
+      }));
+    const config = {
+      brand_name: $("impBrandName").value.trim() || null,
+      primary_category: $("impCategoryName").value.trim() || "General",
+      extra_categories: extraCategories,
+      currency: ($("impCurrency").value || "MXN").toUpperCase(),
+      files,
+    };
+
+    const btn = $("btnRunImportDesign");
+    btn.disabled = true;
+    btn.textContent = "Importando…";
+    const res = await api("commit_design_import_batch", state.analysisJobId, config);
+    btn.textContent = "Confirmar e importar";
+    btn.disabled = false;
+
+    const box = $("designImportResult");
+    box.hidden = false;
+    if (!res || !res.ok) {
+      box.innerHTML = `<strong style="color:var(--danger)">No se pudo importar</strong><br/><span class="muted-note">${escapeHtml((res && res.error) || "Revisa los archivos e inténtalo de nuevo.")}</span>`;
+      toast((res && res.error) || "No se pudo importar el lote", true);
+      return;
+    }
+
+    box.innerHTML = `
+      <strong>Listo: ${Number(res.templates_imported) || 0} de ${Number(res.total_files) || files.length} archivo(s)</strong>
+      <div class="muted-note">${Number(res.total_dishes) || 0} platillos · ${Number(res.total_prices) || 0} precios · ${Number(res.total_slots) || 0} posiciones</div>
+      ${(res.warnings || []).slice(0, 3).map((w) => `<div class="muted-note">Aviso: ${escapeHtml(w)}</div>`).join("")}
+    `;
+    toast("Importación completada");
+
+    await loadBootstrap();
+    if (res.brand_code) {
+      await selectBrand(res.brand_code, true);
+      const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(res.primary_category || "").toLowerCase())
+        || state.categories[0];
+      if (cat) await selectCategory(cat.code);
+    }
+    closeModal("importModal");
+    state.analysisJobId = null;
+    state.pickedDesignFiles = [];
+    state.extraCats = [];
+    renderDesignFilesTable();
   }
 
   // ---------- Event Wiring ----------
@@ -2082,6 +2701,7 @@
           renderPreviewTable();
           await renderLiveProof();
         }
+        scheduleUiStateSave();
       });
     });
 
@@ -2093,6 +2713,7 @@
       state.activeIcc = e.target.value;
       $("expIccSelect").value = state.activeIcc;
       await renderLiveProof();
+      scheduleUiStateSave();
     });
 
     // Zoom estilo Photoshop: clic en 100% restablece; Alt + Rueda acerca hacia el cursor;
@@ -2261,10 +2882,24 @@
       bd.addEventListener("click", (e) => { if (e.target === bd) bd.hidden = true; });
     });
 
+    // Nueva tarifa / sucursal / canal
+    document.querySelectorAll("[data-variant-preset]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        $("variantName").value = chip.dataset.variantPreset || "";
+        $("variantPct").value = chip.dataset.pct || "0";
+        $("variantName").focus();
+      });
+    });
+    $("btnCreateVariant").addEventListener("click", createVariant);
+    $("variantName").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); createVariant(); }
+    });
+
     // Export modal triggers (avisa si hay faltas de ortografía sin revisar)
     const openExportGuarded = () => {
       openModal("exportModal");
       updateExportSpellingGate();
+      refreshExportPreflight();
     };
     $("btnOpenExportPreview").addEventListener("click", openExportGuarded);
     $("btnOpenExportSheet").addEventListener("click", openExportGuarded);
@@ -2274,8 +2909,18 @@
     document.querySelectorAll('input[name="exportScope"]').forEach((r) => {
       r.addEventListener("change", () => {
         $("pageRangeRow").hidden = r.value !== "page_range" || !r.checked;
+        refreshExportPreflight();
       });
     });
+    ["expPageFrom", "expPageTo"].forEach((id) => {
+      const input = $(id);
+      if (input) {
+        input.addEventListener("change", refreshExportPreflight);
+        input.addEventListener("input", refreshExportPreflight);
+      }
+    });
+    $("expCategorySelect").addEventListener("change", refreshExportPreflight);
+    $("expIccSelect").addEventListener("change", refreshExportPreflight);
     $("btnRunExport").addEventListener("click", runExport);
 
     // Import modal triggers & tabs (Importar vive en Hoja de Cálculo)
@@ -2291,10 +2936,16 @@
       state.importTab = tab;
       document.querySelectorAll("[data-import-tab]").forEach((b) => b.classList.toggle("is-active", b.dataset.importTab === tab));
       document.querySelectorAll("[data-import-panel]").forEach((p) => { p.hidden = p.dataset.importPanel !== tab; });
-      $("btnConfirmImport").disabled = (tab === "paste" && !state.pendingPasteMatches.length)
+      const confirmBtn = $("btnConfirmImport");
+      confirmBtn.hidden = tab === "design";
+      confirmBtn.disabled = (tab === "paste" && !state.pendingPasteMatches.length)
         || (tab === "xlsx" && !state.pendingXlsxAction)
-        || (tab === "design" && !state.pickedDesignPath)
         || tab === "manage";
+      if (tab === "design") {
+        populateDesignDefaults();
+        renderExtraCats();
+        renderDesignFilesTable();
+      }
       if (tab === "manage") {
         if ($("btnDeleteBrand")) disarmButton($("btnDeleteBrand"));
         renderManageList();
@@ -2387,18 +3038,10 @@
       $("btnConfirmImport").disabled = !changed.length;
     });
 
-    // Import Tab 3: New Design File (.psd / .psb / .tif / .ai) sin Excel
-    $("btnPickDesignFile").addEventListener("click", async () => {
-      const res = await api("pick_design_file");
-      if (!res.ok || !res.path) return;
-      state.pickedDesignPath = res.path;
-      $("pickedDesignPath").textContent = res.path;
-      if (!$("newBrandInput").value.trim()) {
-        const base = res.path.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
-        $("newBrandInput").value = base.slice(0, 28);
-      }
-      $("btnConfirmImport").disabled = false;
-    });
+    // Import Tab 3: uno o varios diseños, análisis en paralelo
+    $("btnPickDesign").addEventListener("click", pickDesignFiles);
+    $("btnAddExtraCat").addEventListener("click", addExtraCategory);
+    $("btnRunImportDesign").addEventListener("click", commitDesignImportBatch);
 
     $("btnExportMasterXlsx").addEventListener("click", async () => {
       if (!state.activeBrand) return;
@@ -2442,22 +3085,6 @@
           await refreshActiveContext();
         } else {
           toast(res.error || "Error al aplicar Excel", true);
-        }
-      } else if (state.importTab === "design") {
-        const res = await api(
-          "import_new_design_file",
-          state.pickedDesignPath,
-          $("newBrandInput").value.trim() || null,
-          $("newCategoryInput").value.trim() || "General",
-          $("newMenuInput").value.trim() || "general"
-        );
-        if (res.ok) {
-          toast(`Carta importada: ${res.dishes_created || 0} platillos detectados`);
-          await loadBootstrap();
-          if (res.brand_code) await selectBrand(res.brand_code, false);
-          closeModal("importModal");
-        } else {
-          toast(res.error || "No se pudo importar el diseño", true);
         }
       }
     });

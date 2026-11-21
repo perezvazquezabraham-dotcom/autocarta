@@ -773,6 +773,19 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   color: var(--ink-muted);
   font-size: 12px;
 }
+.price-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 
 /* Badges: Sin vínculo + Ortografía de alto contraste */
 .pill-badge {
@@ -2127,3 +2140,175 @@ body.links-active .specimen-img {
   font-size: 12.5px;
   color: var(--ink-secondary);
 }
+
+/* ==========================================================================
+   PREFLIGHT DE EXPORTACIÓN (banda compacta en modal Exportar)
+   ========================================================================== */
+.preflight-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-white);
+}
+.preflight-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.preflight-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.preflight-badge.is-warn {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+}
+.preflight-last-dir {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.preflight-last-dir span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   NUEVA TARIFA / SUCURSAL / CANAL
+   ========================================================================== */
+.modal-compact { max-width: 470px; }
+.cat-add-btn {
+  width: 30px;
+  padding: 0;
+  flex-shrink: 0;
+  justify-content: center;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--ink-secondary);
+}
+.variant-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ==========================================================================
+   ASISTENTE MULTI-ARCHIVO (Nueva carta)
+   ========================================================================== */
+.subtle-details {
+  padding: 9px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-white);
+}
+.subtle-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.subtle-details[open] summary { margin-bottom: 2px; }
+
+.extra-cats-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.extra-cat-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.extra-cat-row .extra-cat-name { flex: 1; min-width: 0; }
+.extra-cat-pct { width: 72px; flex-shrink: 0; }
+.extra-cat-del {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  color: var(--ink-secondary);
+  font-size: 16px;
+  line-height: 1;
+}
+.extra-cat-del:hover { background: var(--surface-muted); color: var(--ink-primary); }
+
+.design-files-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.design-files-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+.design-files-table th {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.design-files-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  vertical-align: top;
+  font-size: 12px;
+}
+.design-files-table th:nth-child(1),
+.design-files-table td:nth-child(1) { width: 46%; }
+.design-files-table th:nth-child(2),
+.design-files-table td:nth-child(2) { width: 27%; }
+.design-files-table th:nth-child(3),
+.design-files-table td:nth-child(3) { width: 27%; }
+.design-files-table select,
+.design-files-table input {
+  width: 100%;
+  min-width: 0;
+}
+.design-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.design-file-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.design-status-badge {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 3px;
+  padding: 1px 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.design-status-badge.is-running { background: var(--brand-accent-wash); color: var(--warn); }
+.design-status-badge.is-done { background: var(--brand-primary-tint); color: var(--brand-primary-ink); }
+.design-status-badge.is-err { background: var(--danger-bg); color: var(--danger); }
+.design-other-input { margin-top: 4px; }
