@@ -22,16 +22,33 @@ _UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_AMOUNT = r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?"
-_PREFIX = r"(?:IND\s+)?(?:\+\s*\$|\$)"
+_AMOUNT = (
+    r"\d{1,3}(?:,\d{3})+(?:\s*\.\s*\d(?:\s*\d)?)?"
+    r"|\d+(?:\s*\.\s*\d(?:\s*\d)?|,\d{1,2}(?!\d)|\.\d{1,2}(?!\d))?"
+)
+_PREFIX = r"(?:IND\s+)?(?:\+\s*[$€]|[$€])"
+_PREFIX_PRICE_RE = (
+    r"(?P<prefix>" + _PREFIX + r")\s*(?P<amount>" + _AMOUNT + r")(?P<suffix>\s*IND\b)?"
+)
+_SUFFIX_PRICE_RE = (
+    r"(?<![\w$€.,-])(?P<s_amount>" + _AMOUNT + r")\s*(?P<s_suffix>[$€](?:\s*IND\b)?)"
+)
 _PRICE_RE = re.compile(
-    r"(?P<prefix>" + _PREFIX + r")\s*(?P<amount>" + _AMOUNT + r")(?P<suffix>\s*IND\b)?",
+    _PREFIX_PRICE_RE + r"|" + _SUFFIX_PRICE_RE,
     re.IGNORECASE,
 )
 _BARE_RE = re.compile(r"(?P<amount>" + _AMOUNT + r")(?P<suffix>\s*IND\b)?", re.IGNORECASE)
 _PRICE_LINE_RE = re.compile(
-    r"^\s*(?:" + _PREFIX + r")?\s*" + _AMOUNT + r"(?:\s*IND)?\s*$", re.IGNORECASE
+    r"^\s*(?:(?:" + _PREFIX + r")?\s*(?:" + _AMOUNT + r")|(?:" + _AMOUNT + r")\s*[$€])(?:\s*IND)?\s*$",
+    re.IGNORECASE,
 )
+
+
+def _normalize_amount(raw: str) -> str:
+    amt = re.sub(r"\s+", "", raw or "")
+    if re.match(r"^\d+,\d{1,2}$", amt):
+        amt = amt.replace(",", ".")
+    return amt
 
 
 def split_lines(text: str) -> list:
@@ -54,6 +71,8 @@ def is_pure_price_column(text: str) -> bool:
     """>80% de las lineas no vacias son exclusivamente un precio."""
     nonempty = [text[s:e] for s, e in split_lines(text) if text[s:e].strip()]
     if not nonempty:
+        return False
+    if len(nonempty) == 1 and not ("$" in nonempty[0] or "€" in nonempty[0]):
         return False
     hits = sum(1 for ln in nonempty if _PRICE_LINE_RE.match(ln))
     return hits / len(nonempty) > 0.80
@@ -83,7 +102,10 @@ def extract_price_tokens(text: str, pure_column: bool | None = None) -> list:
     out = []
     spans = []
     for m in _PRICE_RE.finditer(text):
-        if _followed_by_unit(text, m.end("amount")):
+        am_group = "amount" if m.groupdict().get("amount") is not None else "s_amount"
+        if _followed_by_unit(text, m.end(am_group)):
+            continue
+        if _followed_by_unit(text, m.end()):
             continue
         spans.append((m.start(), m.end()))
         out.append(_token(m, text, lines, True))
@@ -103,19 +125,30 @@ def extract_price_tokens(text: str, pure_column: bool | None = None) -> list:
 
 
 def _token(m: re.Match, text: str, lines: list, has_currency: bool) -> dict:
-    prefix = m.groupdict().get("prefix") or ""
-    suffix = m.groupdict().get("suffix") or ""
-    amount = m.group("amount")
+    gd = m.groupdict()
+    if gd.get("amount") is not None:
+        prefix = gd.get("prefix") or ""
+        suffix = gd.get("suffix") or ""
+        raw_amount = m.group("amount")
+        amount_start, amount_end = m.start("amount"), m.end("amount")
+    else:
+        prefix = ""
+        raw_suffix = gd.get("s_suffix") or ""
+        suffix = raw_suffix.lstrip()
+        raw_amount = m.group("s_amount")
+        amount_start, amount_end = m.start("s_amount"), m.end("s_amount")
+    amount = _normalize_amount(raw_amount)
     start, end = m.start(), m.end()
     li = _line_of(lines, start)
     ls, le = lines[li]
     return {
         "start": start,
         "end": end,
-        "amount_start": m.start("amount"),
-        "amount_end": m.end("amount"),
+        "amount_start": amount_start,
+        "amount_end": amount_end,
         "prefix": prefix,
         "amount_str": amount,
+        "amount": amount,
         "suffix": suffix,
         "token": text[start:end],
         "line_index": li,

@@ -1061,6 +1061,35 @@ def _encode_jpeg_base64(rgb_arr: np.ndarray, quality: int = JPEG_QUALITY) -> str
     return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
 
 
+def _inpaint_composite_bbox(arr: np.ndarray, bbox: dict, pad: int = 2) -> tuple[int, int, int, int] | None:
+    """Limpia el precio original pintado en un composite no compilado usando el color de borde."""
+    h, w = arr.shape[:2]
+    y0 = max(0, int(round(float(bbox.get("top") or 0))) - pad)
+    y1 = min(h, int(round(float(bbox.get("bottom") or 0))) + pad)
+    x0 = max(0, int(round(float(bbox.get("left") or 0))) - pad)
+    x1 = min(w, int(round(float(bbox.get("right") or 0))) + pad)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    samples = []
+    by0, by1 = max(0, y0 - 4), min(h, y1 + 4)
+    bx0, bx1 = max(0, x0 - 4), min(w, x1 + 4)
+    if by0 < y0:
+        samples.append(arr[by0:y0, bx0:bx1].reshape(-1, arr.shape[2]))
+    if y1 < by1:
+        samples.append(arr[y1:by1, bx0:bx1].reshape(-1, arr.shape[2]))
+    if bx0 < x0:
+        samples.append(arr[y0:y1, bx0:x0].reshape(-1, arr.shape[2]))
+    if x1 < bx1:
+        samples.append(arr[y0:y1, x1:bx1].reshape(-1, arr.shape[2]))
+    if samples:
+        ring = np.concatenate(samples, axis=0)
+        fill = np.median(ring, axis=0).astype(arr.dtype)
+    else:
+        fill = np.zeros(arr.shape[2], dtype=arr.dtype)
+    arr[y0:y1, x0:x1] = fill
+    return (y0, y1, x0, x1)
+
+
 def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         page_slug: str, price_overrides: dict | None = None,
                         highlight_changes: bool = False,
@@ -1180,9 +1209,20 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                 if drect is not None:
                                     dirty_rects.append(drect)
                     update = ready[pl["layer_index"]]
+                    is_composite = bool(
+                        pl.get("composite_inpaint")
+                        or manifest.get("generated_by") == "autocarta.onboarding"
+                    )
+                    if is_composite and not (update.get("replacements") or []):
+                        # Composite sin cambios en esta capa: conservar tipografia original intacta
+                        continue
                     cal = pl.get("calibration") or {}
                     font_ratio = float(cal.get("size_ratio") or base_ratio)
                     layer = _scale_layer(pl, update, f, font_ratio)
+                    if is_composite:
+                        d_inpaint = _inpaint_composite_bbox(arr, layer["bbox"])
+                        if d_inpaint is not None:
+                            dirty_rects.append(d_inpaint)
                     sc = SE._shadow_params(SE._norm_layer(layer), layer.get("calibration") or {})
                     if sc is not None:
                         m = SR.layer_margin(layer)

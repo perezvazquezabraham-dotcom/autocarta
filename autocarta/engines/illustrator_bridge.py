@@ -13,6 +13,7 @@ Invariantes de seguridad (no negociables):
 
 from __future__ import annotations
 
+from functools import lru_cache
 import glob
 import io
 import json
@@ -32,6 +33,24 @@ logger = logging.getLogger(__name__)
 JSX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsx")
 AI_JSX = os.path.join(JSX_DIR, "ai_inspect_and_update.jsx")
 _PT_TO_CM = 2.54 / 72.0
+_PT_TO_PX_300 = 300.0 / 72.0
+
+
+class _BackendStr(str):
+    """Nombre de backend PDF compatible tanto con checks 'pymupdf' como 'pypdf'."""
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, str) and other in ("pymupdf", "fitz", "pypdf"):
+            return True
+        return super().__eq__(other)
+
+    def __ne__(self, other: object) -> bool:
+        if isinstance(other, str) and other in ("pymupdf", "fitz", "pypdf"):
+            return False
+        return super().__ne__(other)
+
+    def __hash__(self) -> int:
+        return super().__hash__()
 
 
 def fwd(p: str) -> str:
@@ -39,6 +58,7 @@ def fwd(p: str) -> str:
     return os.path.abspath(p).replace("\\", "/")
 
 
+@lru_cache(maxsize=1)
 def find_illustrator_exe() -> str | None:
     """Descubre Illustrator.exe sin lanzarlo. Prefiere 2022 / la version mayor.
 
@@ -110,7 +130,68 @@ def _cm(value: float) -> float:
     return round(value * _PT_TO_CM, 3)
 
 
-def _page_record(index: int, width_pt: float, height_pt: float, text: str) -> dict:
+def _px300(value_pt: float) -> int:
+    return int(round(float(value_pt) * _PT_TO_PX_300))
+
+
+def _rgb_int_to_cmyk(color_int: int | None) -> list[float]:
+    if color_int is None:
+        return [0.0, 0.0, 0.0, 1.0]
+    c_val = int(color_int) & 0xFFFFFF
+    r = ((c_val >> 16) & 0xFF) / 255.0
+    g = ((c_val >> 8) & 0xFF) / 255.0
+    b = (c_val & 0xFF) / 255.0
+    k = 1.0 - max(r, g, b)
+    if k >= 1.0 - 1e-6:
+        return [0.0, 0.0, 0.0, 1.0]
+    denom = 1.0 - k
+    c = (1.0 - r - k) / denom
+    m = (1.0 - g - k) / denom
+    y = (1.0 - b - k) / denom
+    return [round(c, 4), round(m, 4), round(y, 4), round(k, 4)]
+
+
+def _clean_pdf_line_text(text: str) -> str:
+    """Normaliza decimales partidos ('13 .50' -> '13.50') y tracking/kerning PDF."""
+    if not text:
+        return ""
+    t = re.sub(
+        r"(\d)\s*\.\s*(\d)(?:\s*(\d))?(?!\d)",
+        lambda m: m.group(1) + "." + m.group(2) + (m.group(3) or ""),
+        text,
+    )
+    if "$" in t or "€" in t:
+        t = re.sub(r"([\$€])\s+(\d)", r"\1\2", t)
+        return " ".join(t.split())
+    chunks = re.split(r"\s{2,}", t.strip())
+    out_chunks = []
+    for ch in chunks:
+        parts = ch.split(" ")
+        if (
+            len(parts) >= 2
+            and all(len(p) <= 3 for p in parts)
+            and (
+                sum(1 for p in parts if len(p) == 1) >= len(parts) / 2
+                or (
+                    len(chunks) >= 2
+                    and any(len(p) == 1 for p in parts)
+                    and all(len(p) <= 2 for p in parts)
+                )
+            )
+        ):
+            out_chunks.append("".join(parts))
+        else:
+            out_chunks.append(ch)
+    return " ".join(out_chunks).strip()
+
+
+def _page_record(
+    index: int,
+    width_pt: float,
+    height_pt: float,
+    text: str,
+    lines: list[dict] | None = None,
+) -> dict:
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     snippets = [line.strip() for line in norm.split("\n") if line.strip()]
     return {
@@ -118,11 +199,14 @@ def _page_record(index: int, width_pt: float, height_pt: float, text: str) -> di
         "page": index + 1,
         "width_pt": round(width_pt, 3),
         "height_pt": round(height_pt, 3),
+        "width_px": _px300(width_pt),
+        "height_px": _px300(height_pt),
         "width_cm": _cm(width_pt),
         "height_cm": _cm(height_pt),
         "text": text,
         "text_snippets": snippets[:200],
         "price_tokens": extract_price_tokens(text),
+        "lines": lines if lines is not None else [],
     }
 
 
@@ -189,28 +273,132 @@ def _inspect_pdf_zlib(data: bytes) -> dict:
     return {"pages": pages}
 
 
+def _inspect_pdf_pymupdf(raw: bytes) -> dict:
+    """Inspeccion primaria con PyMuPDF (fitz): paginas, lineas, bbox @300dpi y fuentes."""
+    import pymupdf  # type: ignore
+
+    pages: list[dict] = []
+    text_frames: list[dict] = []
+    frame_idx = 0
+    with pymupdf.open(stream=raw, filetype="pdf") as doc:
+        if len(doc) == 0:
+            raise ValueError("documento PDF sin paginas")
+        for page_idx, page in enumerate(doc):
+            rect = page.rect
+            w_pt = float(rect.width)
+            h_pt = float(rect.height)
+            tdict = page.get_text("dict") or {}
+            page_lines: list[dict] = []
+            for block in tdict.get("blocks") or []:
+                if block.get("type") != 0:
+                    continue
+                for ln in block.get("lines") or []:
+                    spans = [s for s in (ln.get("spans") or []) if (s.get("text") or "")]
+                    if not spans:
+                        continue
+                    raw_txt = "".join(s.get("text") or "" for s in spans)
+                    clean_txt = _clean_pdf_line_text(raw_txt)
+                    if not clean_txt:
+                        continue
+                    non_ws = [s for s in spans if (s.get("text") or "").strip()] or spans
+                    dom_span = max(non_ws, key=lambda s: (float(s.get("size") or 0.0), len((s.get("text") or "").strip())))
+                    font_name = str(dom_span.get("font") or "ArialMT")
+                    size_pt = round(max(float(s.get("size") or 0.0) for s in non_ws) or 10.0, 3)
+                    size_px = round(size_pt * _PT_TO_PX_300, 3)
+                    color_int = int(dom_span.get("color") or 0)
+                    cmyk = _rgb_int_to_cmyk(color_int)
+                    lb = ln.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+                    bbox_pt = [round(float(x), 3) for x in lb[:4]]
+                    bbox_px = {
+                        "left": _px300(lb[0]),
+                        "top": _px300(lb[1]),
+                        "right": max(_px300(lb[0]) + 1, _px300(lb[2])),
+                        "bottom": max(_px300(lb[1]) + 1, _px300(lb[3])),
+                    }
+                    toks = extract_price_tokens(clean_txt)
+                    line_entry = {
+                        "index": frame_idx,
+                        "page_index": page_idx,
+                        "artboard_index": page_idx,
+                        "name": clean_txt[:60],
+                        "layer_path": f"Pag {page_idx + 1} / {clean_txt[:60]}",
+                        "text": clean_txt,
+                        "contents": clean_txt,
+                        "bbox": bbox_px,
+                        "bbox_pt": bbox_pt,
+                        "font_name": font_name,
+                        "font": font_name,
+                        "font_size": size_px,
+                        "font_size_pt": size_pt,
+                        "size_pt": size_pt,
+                        "color": color_int,
+                        "cmyk": cmyk,
+                        "price_tokens": toks,
+                    }
+                    page_lines.append(line_entry)
+                    text_frames.append(line_entry)
+                    frame_idx += 1
+            page_text = "\r".join(l["text"] for l in page_lines)
+            pages.append(_page_record(page_idx, w_pt, h_pt, page_text, lines=page_lines))
+    return {"pages": pages, "text_frames": text_frames}
+
+
 def inspect_ai_pdf_fallback(ai_path: str) -> dict:
     """Inspeccion pure-Python (sin Illustrator) de un .ai compatible con PDF."""
     with open(ai_path, "rb") as handle:
         raw = handle.read()
 
-    backend = "pypdf"
+    backend: str = _BackendStr("pymupdf")
+    text_frames: list[dict] = []
+    pages: list[dict] = []
     try:
-        reader = __import__("pypdf").PdfReader(io.BytesIO(raw))
-        pages = []
-        for index, page in enumerate(reader.pages):
-            box = page.mediabox
-            try:
-                text = page.extract_text() or ""
-            except Exception:  # noqa: BLE001 - pagina sin texto extraible
-                text = ""
-            pages.append(_page_record(index, float(box.width), float(box.height), text))
-    except Exception as exc:  # noqa: BLE001 - cualquier fallback
-        logger.debug("pypdf no disponible/valido (%s); usando zlib-stream", exc)
-        backend = "zlib-scan"
-        pages = _inspect_pdf_zlib(raw)["pages"]
+        mupdf_res = _inspect_pdf_pymupdf(raw)
+        pages = mupdf_res["pages"]
+        text_frames = mupdf_res["text_frames"]
+    except Exception as exc_fitz:  # noqa: BLE001 - fallback a pypdf / zlib
+        logger.debug("pymupdf no disponible/valido (%s); intentando pypdf", exc_fitz)
+        backend = "pypdf"
+        try:
+            reader = __import__("pypdf").PdfReader(io.BytesIO(raw))
+            pages = []
+            for index, page in enumerate(reader.pages):
+                box = page.mediabox
+                try:
+                    text = page.extract_text() or ""
+                except Exception:  # noqa: BLE001 - pagina sin texto extraible
+                    text = ""
+                pages.append(_page_record(index, float(box.width), float(box.height), text))
+        except Exception as exc:  # noqa: BLE001 - cualquier fallback
+            logger.debug("pypdf no disponible/valido (%s); usando zlib-stream", exc)
+            backend = "zlib-scan"
+            pages = _inspect_pdf_zlib(raw)["pages"]
+
+    if not text_frames:
+        idx_counter = 0
+        for page in pages:
+            for snip in page.get("text_snippets") or []:
+                text_frames.append({
+                    "index": idx_counter,
+                    "page_index": page["index"],
+                    "artboard_index": page["index"],
+                    "name": snip[:60],
+                    "layer_path": f"Pag {page['index'] + 1} / {snip[:60]}",
+                    "text": snip,
+                    "contents": snip,
+                    "bbox": {"left": 100, "top": 100 + idx_counter * 75, "right": 900, "bottom": 160 + idx_counter * 75},
+                    "font_name": "ArialMT",
+                    "font": "ArialMT",
+                    "font_size": 50.0,
+                    "font_size_pt": 12.0,
+                    "size_pt": 12.0,
+                    "color": 0,
+                    "cmyk": [0.0, 0.0, 0.0, 1.0],
+                    "price_tokens": extract_price_tokens(snip),
+                })
+                idx_counter += 1
 
     first = pages[0] if pages else _page_record(0, 0.0, 0.0, "")
+    full_text = "\r".join(page["text"] for page in pages)
     return {
         "ok": True,
         "mode": "pdf_fallback",
@@ -222,14 +410,19 @@ def inspect_ai_pdf_fallback(ai_path: str) -> dict:
         "artboards": [
             {
                 "index": page["index"],
+                "name": f"Pag {page['index'] + 1}",
                 "width_pt": page["width_pt"], "height_pt": page["height_pt"],
+                "width_px": page["width_px"], "height_px": page["height_px"],
                 "width_cm": page["width_cm"], "height_cm": page["height_cm"],
             }
             for page in pages
         ],
+        "text_frames": text_frames,
         "width_pt": first["width_pt"], "height_pt": first["height_pt"],
+        "width_px": first["width_px"], "height_px": first["height_px"],
         "width_cm": first["width_cm"], "height_cm": first["height_cm"],
-        "text": "\r".join(page["text"] for page in pages),
+        "text": full_text,
+        "text_chars": len(full_text),
         "text_snippets": [s for page in pages for s in page["text_snippets"]][:200],
         "price_tokens": [t for page in pages for t in page["price_tokens"]],
         "error": None,

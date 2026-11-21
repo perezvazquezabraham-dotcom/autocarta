@@ -32,11 +32,12 @@ from autocarta.blueprint.store import (_BOOL_FIELDS, _JSON_FIELDS, _SLOT_FIELDS)
 from autocarta.blueprint.tokens import extract_price_tokens, split_lines
 from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
+from autocarta.engines import illustrator_bridge
 from autocarta.exporter import icc_profiles as _icc
 from autocarta.inspector.tiff_psd_inspector import inspect_file
 from autocarta.pricing import RULES, round_price, to_decimal
 
-_SUPPORTED = (".psd", ".psb", ".tif", ".tiff")
+_SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _ANALYZE_SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _PAGE_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
 _GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer|precios|platos|texto|text)\s*\d*$", re.IGNORECASE)
@@ -45,6 +46,7 @@ _JUNK_LABEL_WORDS = frozenset({
     "mxn", "ml", "gr", "g", "kg", "oz", "lt", "l", "cc",
     "chico", "chica", "mediano", "mediana", "grande", "individual",
     "paquete", "copa", "botella", "sencillo", "sencilla", "doble",
+    "small", "sml", "medium", "large", "lrg",
 })
 _MATCH_THRESHOLD = 0.82
 
@@ -71,9 +73,9 @@ _ES_KEYWORDS_RE = re.compile(
 )
 
 _PRICE_LABEL_PATTERNS = (
-    ("chico", re.compile(r"\b(?:chico|chica|small)\b", re.IGNORECASE)),
+    ("chico", re.compile(r"\b(?:chico|chica|small|sml)\b", re.IGNORECASE)),
     ("mediano", re.compile(r"\b(?:mediano|mediana|medium)\b", re.IGNORECASE)),
-    ("grande", re.compile(r"\b(?:grande|grde|large)\b", re.IGNORECASE)),
+    ("grande", re.compile(r"\b(?:grande|grde|large|lrg)\b|^\s*l\s*$", re.IGNORECASE)),
     ("individual", re.compile(r"\b(?:individual|ind)\b", re.IGNORECASE)),
     ("paquete", re.compile(r"\b(?:hazlo\s+paquete|paquete|paq)\b", re.IGNORECASE)),
     ("copa", re.compile(r"\b(?:copa|glass)\b", re.IGNORECASE)),
@@ -82,8 +84,8 @@ _PRICE_LABEL_PATTERNS = (
     ("doble", re.compile(r"\b(?:doble|double)\b", re.IGNORECASE)),
 )
 _ALL_LABEL_WORDS_RE = re.compile(
-    r"\b(?:hazlo\s+paquete|chico|chica|small|mediano|mediana|medium|"
-    r"grande|grde|large|individual|ind|paquete|paq|copa|glass|"
+    r"\b(?:hazlo\s+paquete|chico|chica|small|sml|mediano|mediana|medium|"
+    r"grande|grde|large|lrg|individual|ind|paquete|paq|copa|glass|"
     r"botella|bot|bottle|sencillo|sencilla|single|doble|double)\b\.?",
     re.IGNORECASE,
 )
@@ -99,7 +101,7 @@ def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
         return True
     if len(tokens) >= 2:
         return True
-    stripped = re.sub(r"\+?\s*\$\s*[\d.,]+", " ", clean)
+    stripped = re.sub(r"\+?\s*[$€]\s*[\d.,]+|[\d.,]+\s*[$€]", " ", clean)
     words = [w.strip(".,;:/-()").lower() for w in stripped.split()]
     words = [w for w in words if any(ch.isalpha() for ch in w)]
     if not words:
@@ -131,8 +133,13 @@ def _price_value(value):
         if isinstance(value, (int, float, Decimal)):
             dec = Decimal(str(value))
         else:
-            txt = _clean(value).replace("$", "").replace("+", "")
-            txt = txt.replace(",", "").replace("MXN", "").strip()
+            txt = _clean(value).replace("$", "").replace("€", "").replace("+", "")
+            txt = re.sub(r"\s*\.\s*", ".", txt)
+            if re.search(r"^\d+,\d{1,2}$", txt.strip()):
+                txt = txt.replace(",", ".")
+            else:
+                txt = txt.replace(",", "")
+            txt = txt.replace("MXN", "").replace("USD", "").replace("EUR", "").strip()
             m = re.search(r"-?\d+(?:\.\d+)?", txt)
             if not m:
                 return None
@@ -224,9 +231,170 @@ def _infer_currency(file_path: str, inspect_result: dict | None = None) -> str:
     return "MXN"
 
 
+def _inspect_ai_as_design(file_path: str) -> dict:
+    """Inspecciona un archivo .ai en modo offline y lo adapta al esquema inspect_result."""
+    abs_path = os.path.abspath(str(file_path))
+    fname = os.path.basename(abs_path)
+    try:
+        ai_info = illustrator_bridge.inspect_ai_document(abs_path, use_illustrator=False)
+    except Exception as exc:
+        return {
+            "file": abs_path,
+            "filename": fname,
+            "format": "AI",
+            "width": 2480,
+            "height": 3508,
+            "dpi": 300.0,
+            "color_mode": "CMYK",
+            "layers": [],
+            "text_layers": [],
+            "groups": [{"name": "Pag 1", "path": "Pag 1", "visible": True, "effective_visible": True}],
+            "artboards": [],
+            "smart_objects": [],
+            "warnings": [],
+            "errors": [str(exc)],
+        }
+
+    if not ai_info.get("ok"):
+        return {
+            "file": abs_path,
+            "filename": fname,
+            "format": "AI",
+            "width": 2480,
+            "height": 3508,
+            "dpi": 300.0,
+            "color_mode": "CMYK",
+            "layers": [],
+            "text_layers": [],
+            "groups": [{"name": "Pag 1", "path": "Pag 1", "visible": True, "effective_visible": True}],
+            "artboards": [],
+            "smart_objects": [],
+            "warnings": [],
+            "errors": [str(ai_info.get("error") or "fallo inspeccion .ai")],
+        }
+
+    ai_pages = ai_info.get("pages") or []
+    first = ai_pages[0] if ai_pages else {}
+    doc_w = int(first.get("width_px") or round(float(first.get("width_pt") or 595.28) * 300.0 / 72.0)) or 2480
+    doc_h = int(first.get("height_px") or round(float(first.get("height_pt") or 841.89) * 300.0 / 72.0)) or 3508
+    groups: list[dict] = []
+    layers: list[dict] = []
+    layer_idx = 0
+
+    for p_idx, page in enumerate(ai_pages):
+        page_name = "Pag %d" % (p_idx + 1)
+        groups.append({
+            "name": page_name,
+            "path": page_name,
+            "visible": True,
+            "effective_visible": True,
+        })
+        page_lines = page.get("lines") or []
+        if not page_lines:
+            for s_idx, snip in enumerate(page.get("text_snippets") or []):
+                page_lines.append({
+                    "text": snip,
+                    "bbox": {
+                        "left": 100,
+                        "top": 100 + s_idx * 75,
+                        "right": 900,
+                        "bottom": 160 + s_idx * 75,
+                    },
+                    "font_name": "ArialMT",
+                    "font_size": 50.0,
+                    "cmyk": [0.0, 0.0, 0.0, 1.0],
+                })
+        seen_paths: dict[str, int] = {}
+        for ln in page_lines:
+            txt_clean = _clean(ln.get("text"))
+            if not txt_clean:
+                continue
+            raw_text = txt_clean + "\r"
+            bbox = dict(ln.get("bbox") or {"left": 100, "top": 100, "right": 500, "bottom": 160})
+            font_name = str(ln.get("font_name") or ln.get("font") or "ArialMT")
+            font_size = float(ln.get("font_size") or 50.0)
+            cmyk = list(ln.get("cmyk") or [0.0, 0.0, 0.0, 1.0])
+            while len(cmyk) < 4:
+                cmyk.append(0.0)
+            bold = any(k in font_name.lower() for k in ("bold", "black", "heavy", "extrabold"))
+            italic = any(k in font_name.lower() for k in ("italic", "oblique"))
+            base_name = txt_clean[:60]
+            base_path = "%s / %s" % (page_name, base_name)
+            cnt = seen_paths.get(base_path, 0)
+            seen_paths[base_path] = cnt + 1
+            layer_path = base_path if cnt == 0 else ("%s (%d)" % (base_path, cnt + 1))
+            tx = float(bbox.get("left", 0))
+            ty = float(bbox.get("top", 0))
+            style_runs = [{
+                "index": 0,
+                "start": 0,
+                "end": len(raw_text),
+                "substring": raw_text,
+                "font_name": font_name,
+                "font_size": font_size,
+                "leading": round(font_size * 1.2, 3),
+                "auto_leading": True,
+                "faux_bold": bold,
+                "faux_italic": italic,
+                "tracking": 0,
+                "fill_color": {
+                    "Type": 1,
+                    "Values": [1.0, float(cmyk[0]), float(cmyk[1]), float(cmyk[2]), float(cmyk[3])],
+                    "space": "CMYK",
+                },
+            }]
+            paragraph_runs = [{
+                "start": 0,
+                "end": len(raw_text),
+                "justification": "left",
+                "justification_code": 0,
+            }]
+            font_set = [{"Name": font_name, "Script": 0, "FontType": 1, "Synthetic": 0}]
+            layers.append({
+                "index": layer_idx,
+                "name": base_name,
+                "path": layer_path,
+                "visible": True,
+                "effective_visible": True,
+                "bbox": bbox,
+                "text": {
+                    "transform": [1.0, 0.0, 0.0, 1.0, tx, ty],
+                    "text": raw_text,
+                    "engine": {
+                        "style_runs": style_runs,
+                        "paragraph_runs": paragraph_runs,
+                        "font_set": font_set,
+                    },
+                },
+            })
+            layer_idx += 1
+
+    if not groups:
+        groups.append({"name": "Pag 1", "path": "Pag 1", "visible": True, "effective_visible": True})
+
+    return {
+        "file": abs_path,
+        "filename": fname,
+        "format": "AI",
+        "width": doc_w,
+        "height": doc_h,
+        "dpi": 300.0,
+        "color_mode": "CMYK",
+        "layers": layers,
+        "text_layers": list(layers),
+        "groups": groups,
+        "artboards": [],
+        "smart_objects": [],
+        "warnings": [],
+        "errors": [],
+    }
+
+
 def _detect_structure(inspect_result: dict | None) -> str:
     if not isinstance(inspect_result, dict):
         return "single_page"
+    if str(inspect_result.get("format") or "").upper() == "AI":
+        return "ai_artboards"
     if inspect_result.get("artboards"):
         return "artboards"
     groups = inspect_result.get("groups") or []
@@ -715,7 +883,8 @@ def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
     except Exception:
         icc_name = ""
     return {"path": bg_path, "width": new_w, "height": new_h,
-            "dpi": effective_dpi, "icc_name": icc_name}
+            "dpi": effective_dpi, "icc_name": icc_name,
+            "scale": total_scale}
 
 
 def _extract_preview_background(file_path: str, out_dir: str,
@@ -726,14 +895,265 @@ def _extract_preview_background(file_path: str, out_dir: str,
     return _save_preview_cmyk_tif(image, bg_path, dpi, base_scale, icc)
 
 
+def _rel_manifest_path(manifest_path: str, compiled_root) -> str:
+    abs_manifest = os.path.abspath(str(manifest_path))
+    if compiled_root:
+        abs_root = os.path.abspath(str(compiled_root))
+        try:
+            if os.path.commonpath([abs_root, abs_manifest]) == abs_root:
+                return os.path.relpath(abs_manifest, abs_root).replace("\\", "/")
+        except ValueError:
+            pass
+    return abs_manifest.replace("\\", "/")
+
+
+def _normalize_style_runs_for_manifest(runs: list | None, raw_text: str) -> list[dict]:
+    if not runs:
+        return [{
+            "index": 0,
+            "start": 0,
+            "end": len(raw_text),
+            "substring": raw_text,
+            "font_name": "ArialMT",
+            "font_size": 40.0,
+            "leading": 48.0,
+            "auto_leading": True,
+            "faux_bold": False,
+            "faux_italic": False,
+            "tracking": 0,
+            "fill_color": {"Type": 1, "Values": [1.0, 0.0, 0.0, 0.0, 1.0], "space": "CMYK"},
+        }]
+    out = []
+    for idx, r in enumerate(runs):
+        rc = dict(r)
+        rc.setdefault("index", idx)
+        rc.setdefault("start", 0)
+        rc.setdefault("end", len(raw_text))
+        rc.setdefault("font_name", "ArialMT")
+        rc.setdefault("font_size", 40.0)
+        fc = dict(rc.get("fill_color") or {})
+        vals = list(fc.get("Values") or [])
+        if len(vals) == 4:
+            # RGB [alpha, R, G, B] -> CMYK [alpha, C, M, Y, K]
+            rv, gv, bv = float(vals[1]), float(vals[2]), float(vals[3])
+            kv = 1.0 - max(rv, gv, bv)
+            if kv >= 1.0 - 1e-6:
+                cmyk_vals = [float(vals[0]), 0.0, 0.0, 0.0, 1.0]
+            else:
+                denom = 1.0 - kv
+                cmyk_vals = [
+                    float(vals[0]),
+                    round((1.0 - rv - kv) / denom, 4),
+                    round((1.0 - gv - kv) / denom, 4),
+                    round((1.0 - bv - kv) / denom, 4),
+                    round(kv, 4),
+                ]
+            fc["Values"] = cmyk_vals
+            fc["space"] = "CMYK"
+        elif len(vals) < 5:
+            fc["Values"] = [1.0, 0.0, 0.0, 0.0, 1.0]
+            fc["space"] = "CMYK"
+        rc["fill_color"] = fc
+        out.append(rc)
+    return out
+
+
+def _slot_manifest_dict(slot: dict) -> dict:
+    keep = (
+        "id", "slot_key", "page_name", "layer_index", "layer_path", "layer_name",
+        "layer_visible", "is_inline", "line_index", "token_start", "token_end",
+        "amount_start", "amount_end", "prefix", "original_token", "original_amount",
+        "suffix", "expected_line_context", "layer_text_sha256", "product_id",
+        "price_label", "confidence", "status", "matched_dish_text", "dish_layer_path",
+    )
+    return {k: slot.get(k) for k in keep}
+
+
+def _build_price_layers_for_page(
+    page_slots: list[dict],
+    layers_by_index: dict[int, dict],
+    bg_scale: float,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+) -> list[dict]:
+    if not page_slots:
+        return []
+    slots_by_layer: OrderedDict[int, list[dict]] = OrderedDict()
+    for s in page_slots:
+        li = s.get("layer_index")
+        if li is None:
+            continue
+        slots_by_layer.setdefault(int(li), []).append(s)
+
+    price_layers: list[dict] = []
+    for li, l_slots in slots_by_layer.items():
+        layer = layers_by_index.get(li)
+        if layer is None:
+            continue
+        t_obj = layer.get("text") or {}
+        eng = t_obj.get("engine") or {}
+        raw_text = str(t_obj.get("text") or "")
+        orig_bbox = layer.get("bbox") or {}
+        scaled_bbox = {
+            "top": int(round((float(orig_bbox.get("top", 0)) - offset_y) * bg_scale)),
+            "left": int(round((float(orig_bbox.get("left", 0)) - offset_x) * bg_scale)),
+            "bottom": int(round((float(orig_bbox.get("bottom", 0)) - offset_y) * bg_scale)),
+            "right": int(round((float(orig_bbox.get("right", 0)) - offset_x) * bg_scale)),
+        }
+        orig_tr = list(
+            t_obj.get("transform")
+            or [1.0, 0.0, 0.0, 1.0, float(orig_bbox.get("left", 0)), float(orig_bbox.get("top", 0))]
+        )
+        if len(orig_tr) < 6:
+            orig_tr = [1.0, 0.0, 0.0, 1.0, float(orig_bbox.get("left", 0)), float(orig_bbox.get("top", 0))]
+        scaled_tr = [
+            round(float(orig_tr[0]) * bg_scale, 6),
+            round(float(orig_tr[1]) * bg_scale, 6),
+            round(float(orig_tr[2]) * bg_scale, 6),
+            round(float(orig_tr[3]) * bg_scale, 6),
+            round((float(orig_tr[4]) - offset_x) * bg_scale, 4),
+            round((float(orig_tr[5]) - offset_y) * bg_scale, 4),
+        ]
+        style_runs = _normalize_style_runs_for_manifest(eng.get("style_runs"), raw_text)
+        paragraph_runs = list(
+            eng.get("paragraph_runs")
+            or [{"start": 0, "end": len(raw_text), "justification": "left", "justification_code": 0}]
+        )
+        font_set = list(eng.get("font_set") or [])
+        price_layers.append({
+            "layer_index": int(li),
+            "layer_path": layer.get("path"),
+            "layer_name": layer.get("name"),
+            "visible": True,
+            "effective_visible": True,
+            "composite_inpaint": True,
+            "bbox": scaled_bbox,
+            "transform": scaled_tr,
+            "text": raw_text,
+            "style_runs": style_runs,
+            "paragraph_runs": paragraph_runs,
+            "font_set": font_set,
+            "effects": layer.get("effects"),
+            "slots": [_slot_manifest_dict(s) for s in l_slots],
+        })
+    return price_layers
+
+
+def _rasterize_ai_preview_pages(file_path: str, out_dir: str, inspected: dict | None = None) -> list[dict]:
+    """Rasteriza cada pagina/artboard de un .ai en CMYK <= _PREVIEW_MAX_PX con perfil Coated FOGRA39."""
+    icc = _default_cmyk_icc()
+    infos: list[dict] = []
+    try:
+        import pymupdf  # type: ignore
+
+        with pymupdf.open(file_path) as doc:
+            for idx, page in enumerate(doc, start=1):
+                w_pt = max(1.0, float(page.rect.width))
+                h_pt = max(1.0, float(page.rect.height))
+                w_300 = w_pt * 300.0 / 72.0
+                h_300 = h_pt * 300.0 / 72.0
+                scale = min(1.0, float(_PREVIEW_MAX_PX) / max(w_300, h_300))
+                eff_dpi = 300.0 * scale
+                mat = pymupdf.Matrix(eff_dpi / 72.0, eff_dpi / 72.0)
+                pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csCMYK, alpha=False)
+                im = Image.frombytes("CMYK", (pix.width, pix.height), pix.samples)
+                bg_name = "pag_%02d_bg.tif" % idx
+                bg_path = os.path.join(out_dir, bg_name)
+                save_kwargs = {
+                    "format": "TIFF",
+                    "compression": "tiff_lzw",
+                    "dpi": (round(eff_dpi, 4), round(eff_dpi, 4)),
+                }
+                if icc:
+                    save_kwargs["icc_profile"] = bytes(icc)
+                im.save(bg_path, **save_kwargs)
+                try:
+                    icc_name = _icc.icc_name(bytes(icc)) if icc else ""
+                except Exception:
+                    icc_name = ""
+                infos.append({
+                    "path": bg_path,
+                    "width": pix.width,
+                    "height": pix.height,
+                    "dpi": round(eff_dpi, 4),
+                    "icc_name": icc_name,
+                    "scale": scale,
+                })
+    except Exception:
+        pass
+
+    if not infos:
+        w = int((inspected or {}).get("width") or 800)
+        h = int((inspected or {}).get("height") or 1000)
+        im = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
+        bg_path = os.path.join(out_dir, "pag_01_bg.tif")
+        infos.append(_save_preview_cmyk_tif(im, bg_path, 300.0, 1.0, icc))
+    return infos
+
+
 def _build_preview_manifest(compiled_root, template_id, file_path, template,
-                            meta: dict, inspected: dict | None = None) -> str | None:
+                            meta: dict, inspected: dict | None = None,
+                            prepared_slots: list | None = None) -> str | None:
     ext = os.path.splitext(file_path)[1].lower()
-    if ext not in (".tif", ".tiff", ".psd", ".psb"):
+    if ext not in (".tif", ".tiff", ".psd", ".psb", ".ai"):
         return None
     out_dir = os.path.join(os.path.abspath(str(compiled_root)),
                            _file_slug(file_path))
     os.makedirs(out_dir, exist_ok=True)
+
+    layers_by_index = {
+        int(l["index"]): l
+        for l in ((inspected or {}).get("layers") or [])
+        if l.get("index") is not None
+    }
+    all_slots = [s for s in (prepared_slots or []) if s.get("layer_index") is not None]
+
+    if ext == ".ai":
+        ai_infos = _rasterize_ai_preview_pages(file_path, out_dir, inspected=inspected)
+        manifest_pages = []
+        for idx, info in enumerate(ai_infos, start=1):
+            p_name = "Pag %d" % idx
+            if len(ai_infos) == 1:
+                p_slots = all_slots
+            else:
+                p_slots = [s for s in all_slots if s.get("page_name") == p_name]
+            p_layers = _build_price_layers_for_page(
+                p_slots, layers_by_index, float(info.get("scale") or 1.0)
+            )
+            manifest_pages.append({
+                "name": p_name,
+                "slug": "pag%d" % idx,
+                "background": os.path.basename(info["path"]),
+                "background_exists": True,
+                "background_info": {
+                    "width": info["width"], "height": info["height"],
+                    "dpi": info["dpi"], "color_mode": "CMYK",
+                    "icc_profile_name": info["icc_name"],
+                },
+                "price_layers": p_layers,
+            })
+        first_info = ai_infos[0]
+        manifest = {
+            "manifest_version": 1,
+            "generated_by": "autocarta.onboarding",
+            "template": {
+                "id": int(template_id),
+                "name": os.path.basename(file_path),
+                "brand_id": template.get("brand_id"),
+                "variant_id": template.get("variant_id"),
+                "menu_type": template.get("menu_type"),
+                "source_name": os.path.basename(file_path),
+            },
+            "width": first_info["width"], "height": first_info["height"],
+            "dpi": first_info["dpi"],
+            "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
+            "pages": manifest_pages,
+        }
+        manifest_path = os.path.join(out_dir, "manifest.json")
+        _write_manifest_atomic(manifest_path, manifest)
+        meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
+        meta["compiled_pages"] = len(manifest_pages)
+        return manifest_path
 
     artboards = [ab for ab in ((inspected or {}).get("artboards") or [])
                  if isinstance(ab.get("rect"), dict)]
@@ -759,8 +1179,20 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             info = _save_preview_cmyk_tif(crop_im, bg_path, dpi, base_scale, icc)
             if first_info is None:
                 first_info = info
+            ab_name = _clean(ab.get("name")) or ("Pag %d" % idx)
+            if len(artboards) == 1:
+                p_slots = all_slots
+            else:
+                p_slots = [s for s in all_slots if s.get("page_name") in (ab_name, "Pag %d" % idx)]
+            p_layers = _build_price_layers_for_page(
+                p_slots,
+                layers_by_index,
+                float(info.get("scale") or 1.0),
+                offset_x=float(rect.get("left", 0.0)),
+                offset_y=float(rect.get("top", 0.0)),
+            )
             manifest_pages.append({
-                "name": _clean(ab.get("name")) or ("Pag %d" % idx),
+                "name": ab_name,
                 "slug": "pag%d" % idx,
                 "rect": dict(rect),
                 "background": os.path.basename(info["path"]),
@@ -770,7 +1202,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "dpi": info["dpi"], "color_mode": "CMYK",
                     "icc_profile_name": info["icc_name"],
                 },
-                "price_layers": [],
+                "price_layers": p_layers,
             })
         manifest = {
             "manifest_version": 1,
@@ -790,11 +1222,14 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         }
         manifest_path = os.path.join(out_dir, "manifest.json")
         _write_manifest_atomic(manifest_path, manifest)
-        meta["compiled_manifest"] = manifest_path
+        meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
         meta["compiled_pages"] = len(manifest_pages)
         return manifest_path
 
     info = _extract_preview_background(file_path, out_dir, inspected=inspected)
+    p_layers = _build_price_layers_for_page(
+        all_slots, layers_by_index, float(info.get("scale") or 1.0)
+    )
     manifest = {
         "manifest_version": 1,
         "generated_by": "autocarta.onboarding",
@@ -817,18 +1252,19 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 "dpi": info["dpi"], "color_mode": "CMYK",
                 "icc_profile_name": info["icc_name"],
             },
-            "price_layers": [],
+            "price_layers": p_layers,
         }],
     }
     manifest_path = os.path.join(out_dir, "manifest.json")
     _write_manifest_atomic(manifest_path, manifest)
-    meta["compiled_manifest"] = manifest_path
+    meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
     meta["compiled_pages"] = 1
     return manifest_path
 
 
 def _attach_preview_manifest(compiled_root, template_id, file_path, template,
-                             meta: dict, inspected: dict | None = None) -> str | None:
+                             meta: dict, inspected: dict | None = None,
+                             prepared_slots: list | None = None) -> str | None:
     """Vincula (o crea) el paquete compilado del diseno recien importado."""
     if not compiled_root or not os.path.isdir(str(compiled_root)):
         return None
@@ -841,11 +1277,12 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
             tpl["id"] = int(template_id)
             data["template"] = tpl
             _write_manifest_atomic(path, data)
-            meta["compiled_manifest"] = path
+            meta["compiled_manifest"] = _rel_manifest_path(path, compiled_root)
             meta["compiled_pages"] = len(data.get("pages") or [])
             return path
     return _build_preview_manifest(compiled_root, template_id, file_path,
-                                   template, meta, inspected=inspected)
+                                   template, meta, inspected=inspected,
+                                   prepared_slots=prepared_slots)
 
 
 # --------------------------------------------------------------------------- #
@@ -938,6 +1375,179 @@ def _resolve_multi_price_line_dish(layer: dict, line_index: int, seg_before_0: s
     return "Platillo"
 
 
+_NON_DISH_PATH_SEG_RE = re.compile(
+    r"^(?:title|sub\s*title(?:\s*\d+)?|logo|info|phone|address|call(?:\s*copy)?|social\s*network)$",
+    re.IGNORECASE,
+)
+
+
+def _is_non_dish_layer_path(path: str) -> bool:
+    parts = [_clean(p) for p in (path or "").split(" / ")]
+    return any(_NON_DISH_PATH_SEG_RE.match(seg) for seg in parts[:-1] if seg)
+
+
+def _looks_like_description_line(text: str, font_name: str = "") -> bool:
+    clean = _clean(text)
+    if not clean:
+        return True
+    fn = (font_name or "").lower()
+    if ("italic" in fn or "oblique" in fn) and "bold" not in fn:
+        return True
+    low = clean.lower()
+    if ".." in low or "lorem ipsum" in low or "consectetur" in low or "adipiscing" in low:
+        return True
+    if low.startswith("with ") or low.startswith("chips +") or low.startswith("kids special"):
+        return True
+    if len(clean) > 48 or len(clean.split()) >= 7:
+        return True
+    return False
+
+
+def _resolve_single_price_slot_dish_and_label(
+    slot: dict,
+    layer: dict,
+    active_layers: list[dict],
+    layer_by_idx: dict[int, dict],
+    headings: list[dict],
+) -> tuple[str, str, str]:
+    """Resuelve (dish_name, dish_layer_path, price_label) para un slot de 1 precio."""
+    raw_dish = _clean(slot.get("matched_dish_text"))
+    dish_path = slot.get("dish_layer_path") or ""
+    plabel = _clean(slot.get("price_label")) or "default"
+
+    full_text = ((layer.get("text") or {}).get("text") or "")
+    lines = split_lines(full_text)
+    ln_idx = slot.get("line_index")
+    if isinstance(ln_idx, int) and 0 <= ln_idx < len(lines):
+        ls, le = lines[ln_idx]
+        line_text = full_text[ls:le]
+    else:
+        ls = 0
+        line_text = str(slot.get("expected_line_context") or full_text)
+
+    ts = max(0, int(slot.get("token_start") or 0) - ls)
+    te = max(ts, int(slot.get("token_end") or 0) - ls)
+    inline_rem = _clean(line_text[:ts] + " " + line_text[te:])
+    if inline_rem:
+        det_lbl = _detect_price_label(inline_rem)
+        if det_lbl:
+            plabel = det_lbl
+        stripped_inline = _strip_price_labels(inline_rem)
+        if stripped_inline and not _is_junk_text(stripped_inline):
+            return stripped_inline, (layer.get("path") or ""), plabel
+        # El texto inline era solo una etiqueta de tamano (ej. 'SML $8' o 'L $13.50')
+        raw_dish = ""
+        slot["is_inline"] = False
+
+    heading_texts = {_clean(h.get("text")).lower() for h in (headings or []) if h.get("text")}
+    p_bbox = layer.get("bbox") or {}
+    p_top = float(p_bbox.get("top") or 0.0)
+    p_bottom = float(p_bbox.get("bottom") or p_top)
+    p_cy = 0.5 * (p_top + p_bottom)
+    p_left = float(p_bbox.get("left") or 0.0)
+    p_parent = _matcher.parent_group(layer.get("path") or "")
+
+    if raw_dish and not _is_junk_text(raw_dish):
+        cleaned_raw = _strip_price_labels(raw_dish)
+        if cleaned_raw and not _is_junk_text(cleaned_raw):
+            # Verificar si raw_dish vino de una capa multi-linea valida o del mismo subgrupo
+            dish_layer = next(
+                (l for l in active_layers if l.get("path") == dish_path), None
+            )
+            if dish_layer is not None:
+                d_text = ((dish_layer.get("text") or {}).get("text") or "")
+                d_nonempty = [1 for s, e in split_lines(d_text) if d_text[s:e].strip()]
+                if len(d_nonempty) >= 2:
+                    return cleaned_raw, dish_path, plabel
+                d_bbox = dish_layer.get("bbox") or {}
+                d_cy = 0.5 * (float(d_bbox.get("top") or 0.0) + float(d_bbox.get("bottom") or 0.0))
+                d_parent = _matcher.parent_group(dish_path)
+                if (
+                    not _is_non_dish_layer_path(dish_path)
+                    and cleaned_raw.lower() not in heading_texts
+                    and (d_parent == p_parent or abs(d_cy - p_cy) <= 65.0)
+                ):
+                    return cleaned_raw, dish_path, plabel
+            elif not _is_non_dish_layer_path(dish_path) and cleaned_raw.lower() not in heading_texts:
+                return cleaned_raw, dish_path, plabel
+
+    # 1. Buscar en el mismo subgrupo de PSD (p. ej. 'Menu 01 / 01' o 'Back Side / Group 3')
+    if p_parent and " / " in p_parent:
+        siblings = []
+        for other in active_layers:
+            if other.get("index") == layer.get("index") or not other.get("text"):
+                continue
+            if _matcher.parent_group(other.get("path") or "") != p_parent:
+                continue
+            if _is_non_dish_layer_path(other.get("path") or ""):
+                continue
+            o_text = ((other.get("text") or {}).get("text") or "")
+            if extract_price_tokens(o_text):
+                continue
+            o_clean = _strip_price_labels(_clean(o_text))
+            if not o_clean or _is_junk_text(o_clean):
+                continue
+            runs = ((other.get("text") or {}).get("engine") or {}).get("style_runs") or []
+            r0 = runs[0] if runs else {}
+            fn = str(r0.get("font_name") or "")
+            sz = float(r0.get("font_size") or 0.0)
+            is_desc = _looks_like_description_line(o_clean, fn)
+            o_bbox = other.get("bbox") or {}
+            o_cy = 0.5 * (float(o_bbox.get("top") or 0.0) + float(o_bbox.get("bottom") or 0.0))
+            siblings.append((is_desc, -sz, abs(o_cy - p_cy), o_clean, other.get("path") or ""))
+        if siblings:
+            siblings.sort(key=lambda item: (item[0], item[1], item[2]))
+            return siblings[0][3], siblings[0][4], plabel
+
+    # 2. Buscar en la misma fila horizontal a la izquierda del precio (plantillas .ai / planas)
+    row_cands = []
+    for other in active_layers:
+        if other.get("index") == layer.get("index") or not other.get("text"):
+            continue
+        o_path = other.get("path") or ""
+        if _is_non_dish_layer_path(o_path):
+            continue
+        o_text = ((other.get("text") or {}).get("text") or "")
+        if extract_price_tokens(o_text):
+            continue
+        try:
+            orecs = _matcher.line_records(other)
+        except Exception:
+            orecs = []
+        if orecs and _matcher._is_heading_layer(other, orecs):
+            continue
+        o_clean = _strip_price_labels(_clean(o_text))
+        if not o_clean or _is_junk_text(o_clean) or o_clean.lower() in heading_texts:
+            continue
+        runs = ((other.get("text") or {}).get("engine") or {}).get("style_runs") or []
+        r0 = runs[0] if runs else {}
+        fn = str(r0.get("font_name") or "")
+        if _looks_like_description_line(o_clean, fn):
+            continue
+        o_bbox = other.get("bbox") or {}
+        o_left = float(o_bbox.get("left") or 0.0)
+        o_right = float(o_bbox.get("right") or o_left)
+        o_top = float(o_bbox.get("top") or 0.0)
+        o_bottom = float(o_bbox.get("bottom") or o_top)
+        o_cy = 0.5 * (o_top + o_bottom)
+        if p_left > 0 and o_left >= p_left + 10:
+            continue
+        dy = min(abs(o_top - p_top), abs(o_cy - p_cy))
+        if dy > 95.0:
+            continue
+        dx = max(0.0, p_left - o_right) if p_left >= o_left else 500.0
+        if dx > 1200.0:
+            continue
+        # Penalizar si hay otro bloque de columnas en medio (dx grande)
+        score = dy * 2.5 + dx * 0.15
+        row_cands.append((score, dy, dx, o_clean, o_path))
+    if row_cands:
+        row_cands.sort(key=lambda item: (item[0], item[1], item[2]))
+        return row_cands[0][3], row_cands[0][4], plabel
+
+    if raw_dish and not _is_junk_text(raw_dish):
+        return raw_dish, dish_path, plabel
+    return "", dish_path, plabel
 def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         category_name: str) -> tuple[list, list, list]:
     """Extrae (detections, sections, warnings) resolviendo lineas multi-precio."""
@@ -1032,9 +1642,16 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                     })
             else:
                 slot = line_slots[0]
-                dish = _clean(slot.get("matched_dish_text"))
+                layer = layer_by_idx.get(l_idx) or {}
+                dish, dish_path, plabel = _resolve_single_price_slot_dish_and_label(
+                    slot, layer, active, layer_by_idx, headings
+                )
                 if not dish:
                     continue
+                slot["matched_dish_text"] = dish
+                if dish_path:
+                    slot["dish_layer_path"] = dish_path
+                slot["price_label"] = plabel
                 used_paths.add(slot.get("layer_path"))
                 used_paths.add(slot.get("dish_layer_path"))
                 detections.append({
@@ -1045,7 +1662,7 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         headings, page_name),
                     "name": dish,
                     "price": _price_value(slot.get("original_amount")),
-                    "price_label": _clean(slot.get("price_label")) or "default",
+                    "price_label": plabel,
                     "slot": slot,
                     "multi_line": False,
                 })
@@ -1131,19 +1748,9 @@ def analyze_design_file(file_path) -> dict:
         return base_res
 
     if ext == ".ai":
-        base_res.update({
-            "ok": True,
-            "format": "AI",
-            "structure": "ai_artboards",
-            "pages_count": 1,
-            "pages": [{"name": "Pag 1", "slug": "pag1", "rect": None}],
-            "suggested_menu": _infer_menu_type(file_path, None),
-            "suggested_language": _infer_language(file_path, None),
-            "suggested_currency": _infer_currency(file_path, None),
-        })
-        return base_res
-
-    inspected = inspect_file(file_path)
+        inspected = _inspect_ai_as_design(file_path)
+    else:
+        inspected = inspect_file(file_path)
     warnings = [str(w) for w in (inspected.get("warnings") or [])]
     warnings.extend("inspector: %s" % w for w in (inspected.get("errors") or []))
     warnings.extend(_smart_object_warnings(inspected, file_path))
@@ -1182,6 +1789,12 @@ def analyze_design_file(file_path) -> dict:
     for w in det_warnings:
         if w not in warnings:
             warnings.append(w)
+
+    priced_vals = [det["price"] for det in detections if det["price"] is not None]
+    if priced_vals and all(p == Decimal("0") for p in priced_vals):
+        msg_zero = "Precios en $0.00 (plantilla placeholder)"
+        if msg_zero not in warnings:
+            warnings.append(msg_zero)
 
     unique_dishes = OrderedDict()
     for det in detections:
@@ -1415,7 +2028,8 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         "prices_created": 0, "slots_created": 0, "warnings": warnings, "dishes": [],
         "preview_manifest": None,
     }
-    if os.path.splitext(file_path)[1].lower() not in _SUPPORTED:
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in _SUPPORTED:
         warnings.append("extension no soportada: %s" % file_path)
         return result
 
@@ -1424,6 +2038,8 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
             inspected = inspected_cache["_inspected"]
         else:
             inspected = inspected_cache
+    elif ext == ".ai":
+        inspected = _inspect_ai_as_design(file_path)
     else:
         inspected = inspect_file(file_path)
 
@@ -1445,6 +2061,11 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
     )
     warnings.extend(det_warnings)
     warnings.extend(_smart_object_warnings(inspected, file_path))
+    priced_vals = [det["price"] for det in detections if det["price"] is not None]
+    if priced_vals and all(p == Decimal("0") for p in priced_vals):
+        msg_zero = "Precios en $0.00 (plantilla placeholder)"
+        if msg_zero not in warnings:
+            warnings.append(msg_zero)
 
     repo = CatalogRepository(db_path)
     try:
@@ -1614,7 +2235,8 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
             try:
                 preview_manifest = _attach_preview_manifest(
                     compiled_root, template_id, file_path, template,
-                    template["metadata_json"], inspected=inspected)
+                    template["metadata_json"], inspected=inspected,
+                    prepared_slots=prepared)
                 if preview_manifest:
                     conn.execute(
                         "UPDATE templates SET metadata_json=? WHERE id=?",

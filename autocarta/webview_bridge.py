@@ -271,16 +271,23 @@ class AutoCartaBridge:
         entries, seen = [], set()
 
         def add(path):
-            path = os.path.abspath(str(path))
-            if not path or path in seen or not os.path.isfile(path):
+            raw = str(path or "").strip()
+            if not raw:
+                return
+            candidates = [raw] if os.path.isabs(raw) else [
+                os.path.join(self.compiled_root, raw),
+                os.path.join(self.workspace_dir, raw),
+            ]
+            resolved = next((os.path.abspath(c) for c in candidates if os.path.isfile(c)), None)
+            if not resolved or resolved in seen:
                 return
             try:
-                with open(path, encoding="utf-8") as fh:
+                with open(resolved, encoding="utf-8") as fh:
                     data = json.load(fh)
             except (OSError, ValueError):
                 return
-            seen.add(path)
-            entries.append({"path": path, "manifest": data})
+            seen.add(resolved)
+            entries.append({"path": resolved, "manifest": data})
 
         repo = self._repo()
         try:
@@ -1752,6 +1759,7 @@ class AutoCartaBridge:
             pages_count = 0
             compiled_count = 0
             missing_compiled = []
+            detected_dpi = None
             for trow in tpl_rows:
                 tid = int(trow["id"])
                 path, manifest = self._find_manifest(tid)
@@ -1759,6 +1767,13 @@ class AutoCartaBridge:
                     missing_compiled.append(trow["name"])
                     continue
                 compiled_count += 1
+                if detected_dpi is None:
+                    raw_dpi = manifest.get("dpi")
+                    if raw_dpi:
+                        try:
+                            detected_dpi = int(round(float(raw_dpi)))
+                        except (TypeError, ValueError):
+                            pass
                 mpages = manifest.get("pages") or []
                 if wanted:
                     mpages = [
@@ -1868,7 +1883,7 @@ class AutoCartaBridge:
             "overflow_items": overflow_items,
             "active_links_groups_count": active_links,
             "icc_profile": icc_profile or "Coated FOGRA39",
-            "dpi": 300,
+            "dpi": detected_dpi or 300,
             "color_mode": "CMYK",
             "last_export_dir": (self._settings().get("ui_state") or {}).get("last_export_dir"),
             "warnings": pf_warnings,
@@ -2135,6 +2150,20 @@ class AutoCartaBridge:
                     "DELETE FROM blueprint_slots WHERE template_id=?",
                     (template_id,)).rowcount
                 conn.execute("DELETE FROM templates WHERE id=?", (template_id,))
+                # Si la plantilla no tenía slots y era la última de su (brand_id, menu_type),
+                # incluir también productos huérfanos sin slots de ese menú.
+                if remove_orphaned_products and not exclusive:
+                    rem_same = conn.execute(
+                        "SELECT 1 FROM templates WHERE brand_id=? AND menu_type=? LIMIT 1",
+                        (row["brand_id"], row["menu_type"]),
+                    ).fetchone()
+                    if not rem_same:
+                        exclusive = [int(r[0]) for r in conn.execute(
+                            "SELECT p.id FROM products p"
+                            " WHERE p.brand_id=? AND p.menu_type=?"
+                            " AND NOT EXISTS (SELECT 1 FROM blueprint_slots bs WHERE bs.product_id=p.id)",
+                            (row["brand_id"], row["menu_type"]),
+                        )]
                 deleted_products = 0
                 if remove_orphaned_products:
                     for product_id in exclusive:
@@ -2413,18 +2442,6 @@ class AutoCartaBridge:
     def import_new_design_file(self, file_path: str, brand_name: str | None = None,
                                category_name: str | None = None,
                                menu_type: str | None = None) -> dict:
-        if str(file_path or "").lower().endswith(".ai"):
-            from autocarta.engines import illustrator_bridge
-            info = illustrator_bridge.inspect_ai_document(file_path, use_illustrator=False)
-            return {
-                "ok": bool(info.get("ok", True)),
-                "format": "ai",
-                "file_path": file_path,
-                "artboards": info.get("artboards") or info.get("pages") or [],
-                "prices_detected": len(info.get("price_tokens") or []),
-                "illustrator_installed": bool(illustrator_bridge.find_illustrator_exe()),
-                "details": info,
-            }
         from autocarta import onboarding
         return onboarding.import_new_design_file(
             file_path, self.db_path,
@@ -2585,34 +2602,31 @@ class AutoCartaBridge:
                     str(entry["share_prices_with_menu"]).strip().lower()
                 )
 
-            if fpath.lower().endswith(".ai"):
-                res = self.import_new_design_file(
-                    fpath, brand_name=brand_name, category_name=primary_cat, menu_type=menu_type
-                )
-            else:
-                res = onboarding.import_new_design_file(
-                    fpath, self.db_path,
-                    brand_name=brand_name,
-                    category_name=primary_cat,
-                    menu_type=menu_type,
-                    compiled_root=self.compiled_root,
-                    inspected_cache=cache_by_path.get(fpath),
-                    extra_categories=extra_cats if not share_tid else None,
-                    language=language,
-                    currency=currency,
-                    share_prices_from_template_id=share_tid,
-                )
+            res = onboarding.import_new_design_file(
+                fpath, self.db_path,
+                brand_name=brand_name,
+                category_name=primary_cat,
+                menu_type=menu_type,
+                compiled_root=self.compiled_root,
+                inspected_cache=cache_by_path.get(fpath),
+                extra_categories=extra_cats if not share_tid else None,
+                language=language,
+                currency=currency,
+                share_prices_from_template_id=share_tid,
+            )
             results.append({"index": orig_idx, "file_name": os.path.basename(fpath), **res})
             warnings.extend(res.get("warnings") or [])
-            if res.get("ok"):
+            if res.get("ok") and res.get("template_id") is not None:
                 brand_code = brand_code or res.get("brand_code")
-                if not share_tid and res.get("template_id") and res.get("menu_type"):
+                if not share_tid and res.get("menu_type"):
                     imported_by_menu.setdefault(str(res["menu_type"]).lower(), res["template_id"])
                 total_dishes += int(res.get("dishes_created") or 0)
                 total_prices += int(res.get("prices_created") or 0)
                 total_slots += int(res.get("slots_created") or 0)
+                if not share_tid and int(res.get("prices_created") or 0) == 0 and int(res.get("slots_created") or 0) == 0:
+                    warnings.append("%s: 0 precios detectados (¿es portada?)" % os.path.basename(fpath))
 
-        ok_count = sum(1 for r in results if r.get("ok"))
+        ok_count = sum(1 for r in results if r.get("ok") and r.get("template_id") is not None)
         return {
             "ok": ok_count > 0,
             "brand_code": brand_code,
