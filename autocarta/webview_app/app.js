@@ -977,14 +977,24 @@
 
     loader.hidden = true;
 
-    if (res.ok && res.image_data_uri) {
-      img.src = res.image_data_uri;
+    const fontWarnEl = $("previewFontWarn");
+    if (res.ok && (res.image_data_uri || res.data_uri)) {
+      img.src = res.image_data_uri || res.data_uri;
       img.hidden = false;
-    } else if (res.ok && res.data_uri) {
-      img.src = res.data_uri;
-      img.hidden = false;
+      const fwarns = Array.isArray(res.font_warnings) ? res.font_warnings.filter(Boolean) : [];
+      if (fontWarnEl) {
+        if (fwarns.length) {
+          fontWarnEl.textContent = fwarns[0];
+          fontWarnEl.title = fwarns.join(" · ");
+          fontWarnEl.hidden = false;
+        } else {
+          fontWarnEl.hidden = true;
+          fontWarnEl.textContent = "";
+        }
+      }
     } else {
       img.hidden = true;
+      if (fontWarnEl) fontWarnEl.hidden = true;
       const msg = empty.querySelector("p");
       if (msg) msg.textContent = "Sin paquete compilado para esta plantilla.";
       empty.hidden = false;
@@ -2185,8 +2195,19 @@
         : `${overflowCount} posible(s) desbordamiento(s) tipográfico(s)`;
       badges.push(`<span class="preflight-badge is-warn" title="${escapeHtml(tip)}">${overflowCount} desborde(s)</span>`);
     }
+    const missingFonts = Array.isArray(res.missing_fonts) ? res.missing_fonts.filter(Boolean) : [];
+    if (missingFonts.length > 0) {
+      const fList = missingFonts.slice(0, 2).join(", ");
+      badges.push(
+        `<span class="preflight-badge is-err" title="Instala ${escapeHtml(missingFonts.join(", "))} en Windows antes de exportar a imprenta">Falta fuente: ${escapeHtml(fList)}</span>`
+      );
+    }
     const iccShort = shortIccLabel(res.icc_profile || icc);
-    badges.push(`<span class="preflight-badge">${Number(res.dpi) || 300} DPI ${escapeHtml(res.color_mode || "CMYK")} · ${escapeHtml(iccShort)}</span>`);
+    const realDpi = Number(res.dpi) || 300;
+    const dpiWarn = realDpi < 250;
+    badges.push(
+      `<span class="preflight-badge${dpiWarn ? " is-warn" : ""}" title="${dpiWarn ? "Vista rápida sin compilar en Photoshop (compila para 300 DPI de imprenta)" : "Resolución lista para imprenta"}">${realDpi} DPI ${escapeHtml(res.color_mode || "CMYK")} · ${escapeHtml(iccShort)}</span>`
+    );
     const movedLinks = Number(res.active_links_groups_count) || 0;
     if (movedLinks > 0) {
       badges.push(`<span class="preflight-badge">${movedLinks} Ligas movidas</span>`);

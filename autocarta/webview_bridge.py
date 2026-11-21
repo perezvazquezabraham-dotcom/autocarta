@@ -1622,9 +1622,23 @@ class AutoCartaBridge:
                     target_icc_profile=None
                     if _norm(icc_profile) in ("", "original", "none") else icc_profile,
                 )
-                report = SE.export_from_manifest(data, self.db_path, staging, opts)
-                reports.append(("standalone", trow, report))
-                files.extend(report.files)
+                try:
+                    report = SE.export_from_manifest(data, self.db_path, staging, opts)
+                    reports.append(("standalone", trow, report, data))
+                    files.extend(report.files)
+                except FileNotFoundError as fexc:
+                    raw_msg = str(fexc)
+                    if "fuente no instalada:" in raw_msg.lower():
+                        fname = raw_msg.split(":", 1)[-1].strip()
+                        errors.append(
+                            "Falta instalar la fuente '%s' en Windows para exportar '%s' con fidelidad de imprenta. "
+                            "Instálala (doble clic en su archivo .ttf/.otf) y vuelve a exportar."
+                            % (fname, trow["name"])
+                        )
+                    else:
+                        errors.append("%s: %s" % (trow["name"], raw_msg))
+                except Exception as texc:
+                    errors.append("%s: %s" % (trow["name"], texc))
         except Exception as exc:
             errors.append(str(exc))
 
@@ -1643,7 +1657,11 @@ class AutoCartaBridge:
                     "errors": errors, "warnings": warnings, "doctor": doc}
 
         qa_ok, qa_errors = True, []
-        for _engine, trow, report in reports:
+        for entry in reports:
+            _engine = entry[0]
+            trow = entry[1]
+            report = entry[2]
+            mdata = entry[3] if len(entry) > 3 else {}
             if _engine != "standalone":
                 continue
             jpgs = [f["path"] for f in report.files if f["type"] == "review_jpg"]
@@ -1652,6 +1670,12 @@ class AutoCartaBridge:
                 if not res["ok"]:
                     qa_ok = False
                     qa_errors.extend(res["errors"])
+            manifest_dpi = float(mdata.get("dpi") or 300.0)
+            if manifest_dpi < 250.0:
+                warnings.append(
+                    "%s: generado a ~%d DPI (vista rápida sin compilar en Photoshop; compila para 300 DPI de imprenta)"
+                    % (trow["name"], int(round(manifest_dpi)))
+                )
             for f in report.files:
                 if f["type"] == "print_pdf" and want_pdf:
                     expected_icc = None
@@ -1668,7 +1692,8 @@ class AutoCartaBridge:
                         elif "japan" in _norm(icc_profile):
                             expected_icc = "Japan"
                     res = PV.validate_pdf_cmyk(
-                        f["path"], report.pages, expected_dpi=300.0,
+                        f["path"], report.pages,
+                        expected_dpi=300.0 if manifest_dpi >= 250.0 else manifest_dpi,
                         expected_icc_contains=expected_icc)
                     if not res["ok"]:
                         qa_ok = False
@@ -1760,6 +1785,7 @@ class AutoCartaBridge:
             compiled_count = 0
             missing_compiled = []
             detected_dpi = None
+            used_price_fonts = []
             for trow in tpl_rows:
                 tid = int(trow["id"])
                 path, manifest = self._find_manifest(tid)
@@ -1781,6 +1807,12 @@ class AutoCartaBridge:
                         if _nslug(p.get("slug")) in wanted or _nslug(p.get("name")) in wanted
                     ]
                 pages_count += len(mpages)
+                for mp in mpages:
+                    for pl in (mp.get("price_layers") or []):
+                        for sr in (pl.get("style_runs") or []):
+                            fn = sr.get("font_name")
+                            if fn and fn not in used_price_fonts:
+                                used_price_fonts.append(fn)
 
             ph_tids = ",".join("?" for _ in tids)
             linked_pids = {
@@ -1862,9 +1894,20 @@ class AutoCartaBridge:
         except Exception:
             pass
 
+        missing_fonts = []
+        if used_price_fonts:
+            try:
+                from autocarta.inspector import fonts_check
+                fchk = fonts_check.check_fonts(used_price_fonts)
+                missing_fonts = list(fchk.get("missing") or [])
+            except Exception:
+                missing_fonts = []
+
         pf_warnings = []
         if missing_compiled:
             pf_warnings.append("Sin compilar: %s" % ", ".join(missing_compiled[:3]))
+        if missing_fonts:
+            pf_warnings.append("Fuentes sin instalar: %s" % ", ".join(missing_fonts[:3]))
         if unlinked_products:
             pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
         if overflow_count:
@@ -1875,6 +1918,7 @@ class AutoCartaBridge:
             "templates_count": len(tids),
             "compiled_templates": compiled_count,
             "missing_compiled_templates": missing_compiled,
+            "missing_fonts": missing_fonts,
             "pages_count": pages_count,
             "total_products": total_products,
             "changed_prices_count": changed_prices,

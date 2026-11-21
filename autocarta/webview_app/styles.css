@@ -2048,6 +2048,41 @@ body.links-active .specimen-img {
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* Aviso discreto de fuente faltante en vista previa interactiva */
+.preview-font-warn {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  z-index: 9;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(180, 83, 9, 0.92);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  box-shadow: var(--shadow-capsule);
+  pointer-events: none;
+}
+
+.preflight-badge.is-err {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+/* Responsivo para escalas DPI de Windows 125% / 150% (~1024px ancho efectivo) */
+@media (max-width: 1140px) {
+  .proofing-top-bar { padding: 10px 10px 4px; }
+  .capsule-top { max-width: 100%; padding: 3px 5px; gap: 4px; }
+  .capsule-left-group, .capsule-right-group { gap: 4px; }
+  .icc-select { width: 124px; padding: 0 20px 0 32px; font-size: 11px; }
+  .zoom-pill { min-width: 40px; padding: 0 6px; font-size: 11px; }
+  .guides-btn { padding: 0 7px; gap: 4px; font-size: 11px; }
+  .guides-btn svg { width: 13px; height: 13px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -14,7 +14,7 @@ import time
 
 import numpy as np
 import cv2
-import fitz
+import pymupdf as fitz
 from pypdf import PdfReader
 from PIL import Image, ImageCms, ImageDraw, ImageFont
 

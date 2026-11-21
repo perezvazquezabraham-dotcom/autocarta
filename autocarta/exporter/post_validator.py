@@ -10,7 +10,7 @@ import io
 import json
 import os
 
-import fitz
+import pymupdf as fitz
 import numpy as np
 from pypdf import PdfReader
 from PIL import Image, ImageCms
