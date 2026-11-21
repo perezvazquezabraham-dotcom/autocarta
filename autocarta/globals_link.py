@@ -345,7 +345,11 @@ def detect_global_complements(db_path, brand_code, category_code, menu_type=None
         prices_by_id = {row["id"]: row for row in prices}
         slot_sql = ("SELECT s.*, t.name AS template_name FROM blueprint_slots s"
                     " JOIN templates t ON t.id=s.template_id WHERE t.brand_id=?")
-        slots = conn.execute(slot_sql, (brand_id,)).fetchall()
+        slot_params = [brand_id]
+        if menu_type:
+            slot_sql += " AND t.menu_type=?"
+            slot_params.append(menu_type)
+        slots = conn.execute(slot_sql, slot_params).fetchall()
         slots_by_product = {}
         for slot in slots:
             if slot["product_id"]:

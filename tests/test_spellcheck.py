@@ -169,6 +169,39 @@ def test_batch_custom_name_key_and_extra_vocab():
     assert result["by_index"][1]["typo_count"] == 1
 
 
+def test_no_self_suggestions_and_mvp_culinary_vocab():
+    # Core words like "Roja" must never suggest themselves (bug caught in MVP E2E).
+    for clean in [
+        "Enchiladas Rojas",
+        "Salsa Roja",
+        "Torta de Milanesa",
+        "Molotes de Papa",
+        "Fajitas de Arrachera",
+        "Tlacoyos de Frijol",
+        "Picaditas de Salsa Verde",
+        "Gringa de Pastor",
+        "Costra de Queso",
+        "Cecina de Cholula",
+        "Cuetzalan",
+        "Poblana",
+    ]:
+        res = check_dish_name(clean)
+        assert _typo_flags(res) == [], (clean, res)
+        for flag in res["flags"]:
+            assert all(s.lower() != flag["word"].lower() for s in flag["suggestions"]), flag
+
+    # Real typos on MVP-style names must still be caught.
+    for bad, expected_stem in [
+        ("Salsa pobana", "poblana"),
+        ("Tacos de arracgera", "arrachera"),
+        ("CHILAQUELES VERDES", "chilaquiles"),
+    ]:
+        res = check_dish_name(bad)
+        typos = _typo_flags(res)
+        assert typos, (bad, res)
+        assert _plain(typos[0]["suggestions"][0]).startswith(expected_stem), (bad, typos)
+
+
 def test_clean_mvc_catalog_low_false_positive_rate_and_speed():
     if not DB_PATH.exists():
         pytest.skip("MVC catalog not present")

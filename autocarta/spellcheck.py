@@ -129,6 +129,9 @@ templado tibio horneado cocido hervido blanqueado salteado gratinado
 empanizado cremoso cremosa salado salada picante amargo ácido agrio
 aromático aromática artesanal orgánico orgánica vegetariana vegana dietética
 pequeño pequeña mediano grande
+torta tortas rojo roja rojos rojas molote molotes cholula fajita fajitas
+gringa gringas costra costras tlacoyo tlacoyos picadita picaditas cecina
+paq ind poblana poblanas cuetzalan xex
 """
 
 
@@ -158,27 +161,6 @@ _CANON = _canonical_map()
 _DICT_STRIPPED = frozenset(_CANON)
 
 
-def _accepted_forms():
-    forms = set(_DICT_STRIPPED)
-    for word in list(_DICT_STRIPPED):
-        forms.add(word + "s")
-        forms.add(word + "es")
-        if word.endswith("o"):
-            forms.add(word[:-1] + "a")
-            forms.add(word[:-1] + "as")
-        elif word.endswith("a"):
-            forms.add(word[:-1] + "o")
-            forms.add(word[:-1] + "os")
-        stem = word[:-1] if word.endswith("s") else word
-        for suffix in ("ito", "ita", "itos", "itas", "cito", "cita", "citos", "citas"):
-            forms.add(stem + suffix)
-            forms.add(word + suffix)
-    return frozenset(forms)
-
-
-_ACCEPTED = _accepted_forms()
-
-
 # High-confidence, very common culinary words eligible for fuzzy typo matching.
 _CORE_RAW = """
 omelette chilaquiles aguacate aguacates espinaca espinacas enfrijolada
@@ -200,13 +182,14 @@ bolillo bolillos telera baguette brioche muffin muffins galleta galletas
 croissant panino panini sándwich club hamburguesa hotcake hotcakes waffle
 crepa crepas fritata frittata quiche pasta pastas espagueti fetuccini
 fettuccini lasagna lasaña ravioli macarrón penne risotto paella mole
-poblano suiza verde roja blanca chipotle guajillo ancho pasilla habanero
+poblano poblana suiza verde roja blanca chipotle guajillo ancho pasilla habanero
 serrano jalapeño chile chiles ajillo ajo adobo adobada marinado relleno café
 espresso americano macchiato moka latte lattes té chai matcha tisana
 chocolate cacao horchata jamaica limonada naranjada refresco cerveza vino
 tequila mezcal pastel pasteles flan helado helados gelato brownie pay pie
 tarta strudel manzana dulce dulces casera casero natural fresco frescos
 ranchera mexicana española francesa griega cubano italiana
+molote molotes fajita fajitas tlacoyo tlacoyos picadita picaditas cecina
 """
 
 
@@ -226,6 +209,28 @@ for _k in _CORE:
     _CORE_BY_LEN.setdefault(len(_k), []).append(_k)
 for _bucket in _CORE_BY_LEN.values():
     _bucket.sort()
+
+
+def _accepted_forms():
+    base_words = set(_DICT_STRIPPED) | set(_CORE)
+    forms = set(base_words)
+    for word in list(base_words):
+        forms.add(word + "s")
+        forms.add(word + "es")
+        if word.endswith("o"):
+            forms.add(word[:-1] + "a")
+            forms.add(word[:-1] + "as")
+        elif word.endswith("a"):
+            forms.add(word[:-1] + "o")
+            forms.add(word[:-1] + "os")
+        stem = word[:-1] if word.endswith("s") else word
+        for suffix in ("ito", "ita", "itos", "itas", "cito", "cita", "citos", "citas"):
+            forms.add(stem + suffix)
+            forms.add(word + suffix)
+    return frozenset(forms)
+
+
+_ACCEPTED = _accepted_forms()
 
 
 # Frequent misspellings whose edit distance to the canonical form exceeds the
@@ -299,7 +304,7 @@ def _suggest_candidates(base: str, max_dist: int):
             if cand[0] != base[0]:
                 continue
             distance = _osa(base, cand, max_dist)
-            if distance <= max_dist:
+            if 0 < distance <= max_dist:
                 found.append((distance, _CORE[cand]))
 
     if not found and n > 1:
@@ -310,7 +315,7 @@ def _suggest_candidates(base: str, max_dist: int):
                 if len(cand) < 2 or cand[0] != second or cand[1] != first:
                     continue
                 distance = _osa(base, cand, max_dist)
-                if distance <= max_dist:
+                if 0 < distance <= max_dist:
                     found.append((distance, _CORE[cand]))
 
     found.sort(key=lambda item: (item[0], item[1]))
@@ -365,7 +370,13 @@ def _check_cached(text: str, extra: frozenset) -> dict:
             if len(closest) != 1 or len(base) < 6:
                 continue
 
-        suggestions = [_match_case(word, display) for _, display in candidates[:3]]
+        suggestions = [
+            _match_case(word, display)
+            for _, display in candidates[:3]
+            if display.lower() != word.lower()
+        ]
+        if not suggestions:
+            continue
         flags.append({
             "word": word,
             "start": match.start(),

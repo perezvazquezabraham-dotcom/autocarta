@@ -242,6 +242,34 @@ def test_inspector_style_smart_object_fields_are_detected(tmp_path):
     assert group["editable"] is True
 
 
+def test_menu_type_filter_prevents_cross_menu_slot_leakage(tmp_path):
+    """Complements from desayunos must not leak when querying menu_type='comidas'."""
+    db, _ = _build_catalog(tmp_path)
+    repo = CatalogRepository(db)
+    try:
+        brand_id = repo.conn.execute("SELECT id FROM brands WHERE code='MVC'").fetchone()[0]
+        variant_id = repo.conn.execute("SELECT id FROM variants WHERE brand_id=?", (brand_id,)).fetchone()[0]
+        cur = repo.conn.execute(
+            "INSERT INTO templates(brand_id,variant_id,menu_type,name,file_name,rel_path,"
+            "metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (brand_id, variant_id, "comidas", "Carta Comidas Pag 1.tif",
+             "Carta Comidas Pag 1.tif", None, "{}", "2026-01-01T00:00:00+00:00"))
+        comida_tpl = cur.lastrowid
+        row, _ = repo.get_or_create_product(brand_id, "comidas", "SOPAS", "sopa azteca", "SOPA AZTECA", None)
+        repo.insert_price(row["id"], variant_id, "default", current_price=95, raw_excel_price=95, final_price=95, active=1)
+        _add_slot(repo.conn, comida_tpl, "Pag 1", row["id"], "sopa azteca", "$", "$95", "95")
+    finally:
+        repo.close()
+
+    comidas = detect_global_complements(db, "MVC", "Puebla", menu_type="comidas")
+    assert comidas["ok"] is True
+    assert comidas["groups"] == [], f"Desayunos complements leaked into comidas: {comidas['groups']}"
+
+    desayunos = detect_global_complements(db, "MVC", "Puebla", menu_type="desayunos")
+    assert desayunos["ok"] is True
+    assert len(desayunos["groups"]) == 3
+
+
 def test_readonly_inspection_of_real_db_copy(tmp_path):
     if not os.path.isfile(REAL_DB):
         pytest.skip("mvc_bound.sqlite no disponible")
