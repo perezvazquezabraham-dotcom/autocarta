@@ -17,12 +17,13 @@ import shutil
 import sqlite3
 import time
 import unicodedata
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
-from autocarta import branding, doctor, preview_engine, workspace
+from autocarta import branding, doctor, links_model, preview_engine, workspace
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as IP
 from autocarta.pricing import DEFAULT_RULE, RULES, to_decimal
@@ -52,6 +53,73 @@ def _decimal(value, default=None):
         return Decimal(str(value).strip().replace("$", "").replace(",", ""))
     except (InvalidOperation, ValueError, TypeError):
         return default
+
+
+def _bbox_json(record):
+    try:
+        data = json.loads(record.get("bbox_json") or "{}")
+    except (ValueError, TypeError, AttributeError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _slot_visual_y(record):
+    """Y top-to-bottom del slot: bbox de calibracion o, si falta, line_index."""
+    line_index = record.get("line_index")
+    fallback = float(line_index) if line_index is not None else 0.0
+    bj = _bbox_json(record)
+    for key in ("line_y", "line_top"):
+        if bj.get(key) is not None:
+            try:
+                return float(bj[key])
+            except (TypeError, ValueError):
+                pass
+    layer = bj.get("layer_bbox") or {}
+    if layer.get("top") is not None:
+        try:
+            return float(layer["top"])
+        except (TypeError, ValueError):
+            pass
+    return fallback
+
+
+def _median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _norm_box(bbox, width, height):
+    """Caja top/left/bottom/right -> {x,y,w,h} normalizado 0..1."""
+    if not isinstance(bbox, dict) or not bbox:
+        return {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+    try:
+        left = float(bbox.get("left") or 0.0)
+        top = float(bbox.get("top") or 0.0)
+        right = float(bbox.get("right") if bbox.get("right") is not None else left)
+        bottom = float(bbox.get("bottom") if bbox.get("bottom") is not None else top)
+    except (TypeError, ValueError):
+        return {"x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0}
+    def clamp(value):
+        return round(min(1.0, max(0.0, value)), 6)
+    return {
+        "x": clamp(left / width), "y": clamp(top / height),
+        "w": clamp(max(0.0, right - left) / width),
+        "h": clamp(max(0.0, bottom - top) / height),
+    }
+
+
+def _bbox_deltas(pairs, attr):
+    ordered = sorted(pairs, key=lambda p: (p.line_index, p.slot_id))
+    tops = []
+    for pair in ordered:
+        bbox = getattr(pair, attr) or {}
+        if bbox.get("top") is not None:
+            try:
+                tops.append(float(bbox["top"]))
+            except (TypeError, ValueError):
+                pass
+    return [round(tops[i] - tops[i - 1], 4) for i in range(1, len(tops))]
 
 
 def _evaluate(value, base=None):
@@ -190,8 +258,15 @@ class AutoCartaBridge:
         return None, None
 
     def _page_map(self, repo, brand_id, menu=None):
-        """product_id -> {template_id, page_name} via blueprint_slots."""
-        sql = ("SELECT t.id AS template_id, bs.product_id, bs.page_name"
+        """product_id -> pagina + posicion visual real (arriba -> abajo).
+
+        ``blueprint_slots.line_index`` y el ``line_y`` de la calibracion guardan
+        el orden fisico del menu; el ORDER BY de la hoja es alfabetico y no
+        debe confundirse con el orden visual de la carta.
+        """
+        sql = ("SELECT t.id AS template_id, bs.product_id, bs.page_name,"
+               " bs.id AS slot_id, bs.slot_key, bs.line_index, bs.layer_index,"
+               " bs.bbox_json"
                " FROM blueprint_slots bs JOIN templates t ON t.id=bs.template_id"
                " WHERE bs.product_id IS NOT NULL AND (t.brand_id=? OR t.brand_id IS NULL)")
         params = [brand_id]
@@ -199,10 +274,37 @@ class AutoCartaBridge:
             sql += " AND t.menu_type=?"
             params.append(menu)
         sql += " ORDER BY t.id, bs.id"
+        rows = [dict(r) for r in repo.conn.execute(sql, params)]
+
+        per_page = {}
+        for row in rows:
+            per_page.setdefault((row["template_id"], row["page_name"]), []).append(row)
+        rank = {}
+        for slots in per_page.values():
+            def sort_key(slot):
+                line = slot["line_index"]
+                return (_slot_visual_y(slot),
+                        float(line) if line is not None else float("inf"),
+                        int(slot["slot_id"]))
+            for order, slot in enumerate(sorted(slots, key=sort_key), start=1):
+                rank[int(slot["slot_id"])] = order
+
         mapping = {}
-        for row in repo.conn.execute(sql, params):
-            mapping.setdefault(row["product_id"], {"template_id": row["template_id"],
-                                                   "page_name": row["page_name"]})
+        for row in rows:
+            product_id = row["product_id"]
+            if product_id in mapping:
+                continue
+            line = row["line_index"]
+            mapping[product_id] = {
+                "template_id": row["template_id"],
+                "page_name": row["page_name"],
+                "slot_id": int(row["slot_id"]),
+                "slot_key": row["slot_key"],
+                "slot_line_index": int(line) if line is not None else None,
+                "visual_y": _slot_visual_y(row),
+                "visual_order": rank[int(row["slot_id"])],
+                "layer_index": row["layer_index"],
+            }
         return mapping
 
     def _serialize(self, record, price_map, page_map, variant_code):
@@ -212,6 +314,8 @@ class AutoCartaBridge:
         if final is not None and compare is not None:
             delta = str(_decimal(final, Decimal("0")) - compare)
         page = page_map.get(record["product_id"]) or {}
+        slot_line_index = page.get("slot_line_index")
+        visual_y = page.get("visual_y")
         return {
             "row_index": None,
             "product_price_id": record["product_price_id"],
@@ -225,6 +329,9 @@ class AutoCartaBridge:
             "menu_type": record["menu_type"],
             "page_name": page.get("page_name"),
             "template_id": page.get("template_id"),
+            "slot_line_index": slot_line_index,
+            "visual_y": visual_y if visual_y is not None else slot_line_index,
+            "visual_order": page.get("visual_order"),
             "base_price": record["current_price"],
             "active_price": final,
             "compare_price": None if compare is None else str(compare),
@@ -626,6 +733,262 @@ class AutoCartaBridge:
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
         return preview_engine.get_page_guides(path, page_slug)
+
+    # ------------------------------------------------------------------ #
+    # Ligas plato <-> precio (Fase D)                                      #
+    # ------------------------------------------------------------------ #
+    def _link_page_info(self, template_id, page_slug):
+        _path, manifest = self._find_manifest(template_id)
+        if _path is None:
+            raise ValueError("plantilla sin paquete compilado: %s" % template_id)
+        wanted = _norm(page_slug)
+        wanted_digits = "".join(ch for ch in wanted if ch.isdigit())
+        page = None
+        for candidate in manifest.get("pages") or []:
+            names = [candidate.get("slug"), candidate.get("name")]
+            if any(_norm(name) == wanted for name in names if name):
+                page = candidate
+                break
+        if page is None and wanted_digits:
+            for candidate in manifest.get("pages") or []:
+                digits = "".join(ch for ch in str(candidate.get("name") or "")
+                                 if ch.isdigit())
+                if digits == wanted_digits:
+                    page = candidate
+                    break
+        if page is None:
+            raise ValueError("pagina no encontrada: %s" % page_slug)
+        return manifest, page
+
+    @staticmethod
+    def _link_slot_info(conn, slot_ids):
+        if not slot_ids:
+            return {}
+        marks = ",".join("?" for _ in slot_ids)
+        rows = conn.execute(
+            "SELECT bs.id, bs.product_id, bs.line_index, bs.bbox_json,"
+            " p.display_name FROM blueprint_slots bs"
+            " LEFT JOIN products p ON p.id=bs.product_id"
+            " WHERE bs.id IN (%s)" % marks, list(slot_ids)).fetchall()
+        return {int(row["id"]): {"product_id": row["product_id"],
+                                 "display_name": row["display_name"],
+                                 "line_index": row["line_index"],
+                                 "bbox_json": row["bbox_json"]}
+                for row in rows}
+
+    @staticmethod
+    def _enrich_link_group(group, slot_info):
+        """Da geometria por linea a una liga recien construida del manifest."""
+        ys = []
+        for pair in group.pairs:
+            record = slot_info.get(int(pair.slot_id)) or {}
+            bj = _bbox_json(record)
+            layer = bj.get("layer_bbox") or pair.price_bbox or {}
+            line_y = bj.get("line_y")
+            if line_y is None:
+                line_y = bj.get("line_top")
+            if line_y is None and layer.get("top") is not None:
+                line_y = float(layer["top"]) + float(pair.line_index) * 75.0
+            if line_y is None:
+                line_y = float(pair.line_index) * 75.0
+            try:
+                ys.append(float(line_y))
+            except (TypeError, ValueError):
+                ys.append(float(pair.line_index) * 75.0)
+        ordered_ys = sorted(ys)
+        diffs = [ordered_ys[i] - ordered_ys[i - 1]
+                 for i in range(1, len(ordered_ys)) if ordered_ys[i] > ordered_ys[i - 1]]
+        half = (_median(diffs) if diffs else 75.0) / 2.0
+
+        pairs = []
+        for pair, line_y in zip(group.pairs, ys):
+            record = slot_info.get(int(pair.slot_id)) or {}
+            layer = _bbox_json(record).get("layer_bbox") or pair.price_bbox or {}
+            try:
+                left = float(layer.get("left") or 0.0)
+                right = float(layer.get("right") if layer.get("right") is not None
+                              else left + 100.0)
+            except (TypeError, ValueError):
+                left, right = 0.0, 100.0
+            price_bbox = {"top": round(line_y - half, 2),
+                          "bottom": round(line_y + half, 2),
+                          "left": left, "right": right}
+            dish_left = max(0.0, left - max(600.0, (right - left) * 8.0))
+            dish_bbox = {"top": price_bbox["top"], "bottom": price_bbox["bottom"],
+                         "left": dish_left, "right": left}
+            pairs.append(replace(pair, dish_bbox=dish_bbox, price_bbox=price_bbox))
+
+        price_base = [float(d) for d in (group.price_baseline_deltas or [])]
+        dish_base = [float(d) for d in (group.dish_baseline_deltas or [])]
+        return replace(
+            group, pairs=pairs,
+            price_baseline_deltas=price_base if any(price_base)
+            else _bbox_deltas(pairs, "price_bbox"),
+            dish_baseline_deltas=dish_base if any(dish_base)
+            else _bbox_deltas(pairs, "dish_bbox"),
+        )
+
+    def _effective_link_groups(self, template_id, page_slug):
+        manifest, page = self._link_page_info(template_id, page_slug)
+        tid = int((manifest.get("template") or {}).get("id") or template_id)
+        slug = str(page.get("slug") or page.get("name") or page_slug)
+        built = [replace(group, template_id=tid, page_slug=slug)
+                 for group in links_model.build_link_groups_from_manifest(page)]
+        slot_ids = [pair.slot_id for group in built for pair in group.pairs]
+        repo = self._repo()
+        try:
+            slot_info = self._link_slot_info(repo.conn, slot_ids)
+            saved = {group.group_id: group
+                     for group in links_model.load_link_groups(repo.conn, tid, slug)}
+        finally:
+            repo.close()
+        groups = [saved.get(group.group_id) or self._enrich_link_group(group, slot_info)
+                  for group in built]
+        return manifest, page, groups, slot_info
+
+    @staticmethod
+    def _link_group_by_id(groups, group_id):
+        needle = str(group_id)
+        return next((group for group in groups if str(group.group_id) == needle), None)
+
+    def _serialize_link_payload(self, manifest, page, groups, slot_info):
+        background_info = page.get("background_info") or {}
+        width = int(manifest.get("width") or background_info.get("width") or 1)
+        height = int(manifest.get("height") or background_info.get("height") or 1)
+        payload_groups, all_collisions = [], []
+        head_dx = head_dy = head_spacing = 0.0
+        for index, group in enumerate(groups):
+            collisions = links_model.detect_collisions(group)
+            all_collisions.extend(collisions)
+            pairs = []
+            for pair in sorted(group.pairs, key=lambda p: (p.line_index, p.slot_id)):
+                record = slot_info.get(int(pair.slot_id)) or {}
+                top = float(pair.price_bbox.get("top") or 0.0) if pair.price_bbox else 0.0
+                bottom = top
+                if pair.price_bbox and pair.price_bbox.get("bottom") is not None:
+                    bottom = float(pair.price_bbox["bottom"])
+                pairs.append({
+                    "slot_id": pair.slot_id,
+                    "product_id": record.get("product_id"),
+                    "display_name": record.get("display_name") or pair.dish_label,
+                    "line_index": pair.line_index,
+                    "locked": bool(pair.locked),
+                    "dish_box": _norm_box(pair.dish_bbox, width, height),
+                    "price_box": _norm_box(pair.price_bbox, width, height),
+                    "baseline_y": round(((top + bottom) / 2.0) / height, 6),
+                    "dx_offset": round(float(pair.dx_offset), 4),
+                    "dy_offset": round(float(pair.dy_offset), 4),
+                    "dish_layer_index": pair.dish_layer_index,
+                    "price_layer_index": pair.price_layer_index,
+                })
+            dx = float(group.pairs[0].dx_offset) if group.pairs else 0.0
+            dy = float(group.pairs[0].dy_offset) if group.pairs else 0.0
+            spacing = float(group.spacing_delta_px or 0.0)
+            if index == 0:
+                head_dx, head_dy, head_spacing = dx, dy, spacing
+            payload_groups.append({
+                "group_id": group.group_id,
+                "template_id": group.template_id,
+                "page_slug": group.page_slug,
+                "dx": round(dx, 4), "dy": round(dy, 4),
+                "spacing_delta_px": round(spacing, 4),
+                "dish_baseline_deltas": list(group.dish_baseline_deltas),
+                "price_baseline_deltas": list(group.price_baseline_deltas),
+                "collisions": collisions,
+                "pairs": pairs,
+                "count": len(pairs),
+            })
+        return {
+            "ok": True,
+            "template_id": int((manifest.get("template") or {}).get("id") or 0),
+            "page_slug": page.get("slug") or page.get("name"),
+            "page_name": page.get("name"),
+            "width": width, "height": height,
+            "dx": round(head_dx, 4), "dy": round(head_dy, 4),
+            "spacing_delta_px": round(head_spacing, 4),
+            "collisions": all_collisions,
+            "groups": payload_groups,
+            "link_groups": payload_groups,
+            "count": len(payload_groups),
+        }
+
+    @_guard
+    def get_page_link_groups(self, template_id, page_slug: str) -> dict:
+        """Ligas de una pagina con cajas normalizadas para el overlay JS."""
+        manifest, page, groups, slot_info = self._effective_link_groups(
+            template_id, page_slug)
+        return self._serialize_link_payload(manifest, page, groups, slot_info)
+
+    @_guard
+    def move_link_group(self, template_id, page_slug: str, group_id: str,
+                        delta_x_px: float = 0.0, delta_y_px: float = 0.0,
+                        move_price_with_x: bool = True) -> dict:
+        """Mueve plato y precio juntos; ``delta_x_price`` liga la columna."""
+        _manifest, _page, groups, _slot_info = self._effective_link_groups(
+            template_id, page_slug)
+        group = self._link_group_by_id(groups, group_id)
+        if group is None:
+            return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
+        dx, dy = float(delta_x_px), float(delta_y_px)
+        for pair in list(group.pairs):
+            group = links_model.apply_linked_move(
+                group, pair.slot_id, delta_y=dy,
+                delta_x_price=dx if move_price_with_x else 0.0)
+        if dx:
+            moved = []
+            for pair in group.pairs:
+                dish = dict(pair.dish_bbox)
+                for key in ("left", "right"):
+                    if key in dish:
+                        dish[key] = float(dish[key]) + dx
+                moved.append(replace(pair, dish_bbox=dish))
+            group = replace(group, pairs=moved)
+        repo = self._repo()
+        try:
+            links_model.save_link_group(repo.conn, group)
+        finally:
+            repo.close()
+        return self.get_page_link_groups(template_id, page_slug)
+
+    @_guard
+    def adjust_link_group_spacing(self, template_id, page_slug: str, group_id: str,
+                                  delta_spacing_px: float = 0.0) -> dict:
+        """Distribuye ``k * delta`` en las lineas k de ambas columnas (0 drift)."""
+        _manifest, _page, groups, _slot_info = self._effective_link_groups(
+            template_id, page_slug)
+        group = self._link_group_by_id(groups, group_id)
+        if group is None:
+            return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
+        result = links_model.apply_group_spacing(group, float(delta_spacing_px))
+        repo = self._repo()
+        try:
+            links_model.save_link_group(repo.conn, result["group"])
+        finally:
+            repo.close()
+        payload = self.get_page_link_groups(template_id, page_slug)
+        payload["spacing_result"] = {key: value for key, value in result.items()
+                                     if key != "group"}
+        return payload
+
+    @_guard
+    def reset_link_group(self, template_id, page_slug: str, group_id: str) -> dict:
+        """Borra el override guardado y devuelve la liga en su estado original."""
+        _manifest, _page, groups, _slot_info = self._effective_link_groups(
+            template_id, page_slug)
+        group = self._link_group_by_id(groups, group_id)
+        if group is None:
+            return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
+        repo = self._repo()
+        try:
+            links_model.ensure_links_table(repo.conn)
+            repo.conn.execute(
+                "DELETE FROM price_link_groups WHERE template_id=? AND page_slug=?"
+                " AND group_id=?",
+                (int(group.template_id), group.page_slug, str(group_id)))
+            repo.conn.commit()
+        finally:
+            repo.close()
+        return self.get_page_link_groups(template_id, page_slug)
 
     # ------------------------------------------------------------------ #
     # Export (solo formato; el motor interno es invisible al usuario)     #

@@ -9,7 +9,7 @@
 <body data-view="preview">
   <div id="app" class="app-shell">
     <!-- ================================================================
-         FRANJA SUPERIOR 1: Marca + Categorías (solo Vista Previa) + Modos
+         FRANJA SUPERIOR 1: Marca | Categorías (centradas) | Modos
          ================================================================ -->
     <header class="topbar">
       <div class="topbar-left">
@@ -19,12 +19,13 @@
         </div>
 
         <label class="select-pill brand-select-wrap" aria-label="Marca activa">
-          <span class="status-dot"></span>
           <select id="brandSelect" class="native-select"></select>
           <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </label>
+      </div>
 
-        <!-- Categorías dinámicas de la marca activa (solo visibles en Vista Previa) -->
+      <!-- Categorías dinámicas de la marca activa (separadas con aire, solo Vista Previa) -->
+      <div class="topbar-center">
         <nav id="categoryPills" class="category-pills preview-only" aria-label="Categorías de la marca"></nav>
       </div>
 
@@ -43,24 +44,16 @@
     </header>
 
     <!-- ================================================================
-         FRANJA SUPERIOR 2: Menús (única vez, sin duplicar) + Herramientas
+         FRANJA SUPERIOR 2: Menús (única vez) + Herramientas
          ================================================================ -->
     <div class="subbar">
       <div class="subbar-left">
         <nav id="menuPills" class="menu-pills" aria-label="Menús de la marca"></nav>
       </div>
 
-      <!-- Contexto derecho en Vista Previa -->
+      <!-- Contexto derecho en Vista Previa (limpio: sin Importar ni Sistema OK) -->
       <div class="subbar-right preview-only">
         <span id="pageSpecsLabel" class="spec-meta">21.5 × 30 cm · 300 DPI · CMYK</span>
-        <button type="button" id="btnOpenImportPreview" class="ghost-btn">
-          <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>Importar</span>
-        </button>
-        <button type="button" id="btnDoctorStatus" class="doctor-pill" title="Diagnóstico y espacio de trabajo">
-          <span class="doctor-dot" id="doctorDot"></span>
-          <span id="doctorLabel">Sistema OK</span>
-        </button>
       </div>
 
       <!-- Cinta compacta en Hoja de Cálculo -->
@@ -143,14 +136,20 @@
 
         <!-- Pie alineado exactamente al eje izquierdo -->
         <footer class="editor-footer">
-          <div id="lastEditSummary" class="last-edit-summary">Selecciona un precio para editar en vivo.</div>
-          <div class="currency-note">MXN · Sin decimales</div>
+          <div id="lastEditSummary" class="last-edit-summary">Alt + Rueda: Zoom · Espacio + Clic: Mover vista</div>
+          <div class="footer-right-tools">
+            <span class="currency-note">MXN · Sin decimales</span>
+            <button type="button" id="btnDoctorStatus" class="footer-doctor-btn" title="Diagnóstico y respaldos">
+              <span class="doctor-dot" id="doctorDot"></span>
+              <span id="doctorLabel">Diagnóstico</span>
+            </button>
+          </div>
         </footer>
       </section>
 
       <!-- Panel derecho: Mesa de prueba impresa (Light-Table) -->
       <section class="proofing-pane">
-        <!-- Cápsula flotante superior: ICC (izquierda del zoom) → Zoom → Guías (derecha) -->
+        <!-- Cápsula flotante superior: ICC compacto → Zoom 100% (estilo Photoshop) | Ligas (candado) + Guías -->
         <div class="proofing-top-bar">
           <div class="floating-capsule capsule-top">
             <div class="capsule-left-group">
@@ -160,17 +159,31 @@
                 <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </label>
 
-              <div class="zoom-controls" aria-label="Control de zoom">
-                <button type="button" id="btnZoomOut" class="zoom-btn" title="Alejar">−</button>
-                <button type="button" id="btnZoomReset" class="zoom-readout" title="Restablecer 100%">100%</button>
-                <button type="button" id="btnZoomIn" class="zoom-btn" title="Acercar">+</button>
-              </div>
+              <button type="button" id="btnZoomReset" class="zoom-pill" title="Zoom (Alt + Rueda para acercar/alejar, Espacio + Arrastrar para mover; clic para restablecer 100%)">100%</button>
             </div>
 
-            <button type="button" id="btnGuides" class="guides-btn" aria-pressed="false">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M5.5 2V14M10.5 2V14M2 5.5H14M2 10.5H14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-              <span>Guías</span>
-            </button>
+            <div class="capsule-right-group">
+              <button type="button" id="btnLinksUnlock" class="guides-btn" aria-pressed="false" title="Desbloquear para mover platillo y precio en liga (X/Y y espaciado proporcional)">
+                <svg id="linksLockIcon" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7" stroke="currentColor" stroke-width="1.4"/></svg>
+                <span id="linksLockLabel">Ligas</span>
+              </button>
+              <button type="button" id="btnGuides" class="guides-btn" aria-pressed="false">
+                <svg viewBox="0 0 16 16" fill="none"><path d="M5.5 2V14M10.5 2V14M2 5.5H14M2 10.5H14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                <span>Guías</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Barra contextual de Ligas (aparece solo cuando el candado está desbloqueado) -->
+        <div id="linksHud" class="links-hud" hidden>
+          <span class="links-hud-title">🔓 Edición de ligas activa</span>
+          <span class="links-hud-hint">Arrastra un platillo en X/Y (precio enlazado en Y) o ajusta el espaciado proporcional:</span>
+          <div class="links-hud-controls">
+            <button type="button" id="btnSpaceMinus" class="hud-btn" title="Reducir espacio proporcional entre renglones">↕ −2 px</button>
+            <span id="linksSpacingVal" class="hud-readout">0 px</span>
+            <button type="button" id="btnSpacePlus" class="hud-btn" title="Aumentar espacio proporcional entre renglones">↕ +2 px</button>
+            <button type="button" id="btnLinksReset" class="hud-btn hud-reset" title="Restaurar posiciones originales">Restaurar</button>
           </div>
         </div>
 
@@ -184,6 +197,7 @@
             <div class="specimen-paper" id="specimenPaper">
               <img id="previewImage" class="specimen-img" alt="Vista previa de la carta" />
               <div id="guidesOverlay" class="guides-overlay" hidden></div>
+              <div id="linksOverlay" class="links-overlay"></div>
               <div id="previewLoader" class="preview-loader" hidden>
                 <span class="spinner"></span>
               </div>
@@ -195,16 +209,14 @@
           </div>
         </div>
 
-        <!-- Dos cápsulas flotantes inferiores separadas y compactas: Páginas | Exportar -->
+        <!-- Dos controles inferiores separados: cápsula compacta de Páginas | botón Exportar puro (sin marco blanco) -->
         <div class="proofing-bottom-bar">
           <div class="floating-capsule capsule-pages" id="pagePaginator" aria-label="Páginas de la carta"></div>
 
-          <div class="floating-capsule capsule-export">
-            <button type="button" id="btnOpenExportPreview" class="primary-btn export-trigger">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Exportar</span>
-            </button>
-          </div>
+          <button type="button" id="btnOpenExportPreview" class="primary-btn floating-export-btn">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Exportar</span>
+          </button>
         </div>
       </section>
     </main>

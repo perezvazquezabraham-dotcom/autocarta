@@ -22,6 +22,11 @@
     activeIcc: "Coated FOGRA39",
     guidesEnabled: false,
     guidesData: null,
+    linksUnlocked: false,
+    linkGroups: [],
+    selectedProductId: null,
+    selectedGroupId: null,
+    spaceHeld: false,
     zoom: 1.0,
     panX: 0,
     panY: 0,
@@ -164,17 +169,39 @@
   function renderDoctorBadge(doc) {
     const dot = $("doctorDot");
     const lbl = $("doctorLabel");
-    if (!doc) return;
+    const btn = $("btnDoctorStatus");
+    if (!doc || !dot || !lbl) return;
     dot.classList.remove("is-warn", "is-err");
+    if (btn) btn.classList.remove("has-alert");
     if (doc.ok && !(doc.warnings && doc.warnings.length)) {
-      lbl.textContent = "Sistema OK";
+      lbl.textContent = "Diagnóstico";
     } else if (doc.ok) {
       dot.classList.add("is-warn");
       lbl.textContent = `${doc.warnings.length} aviso(s)`;
     } else {
       dot.classList.add("is-err");
-      lbl.textContent = "Revisar sistema";
+      if (btn) btn.classList.add("has-alert");
+      lbl.textContent = "Revisar";
     }
+  }
+
+  function highlightTypoWords(name, spell) {
+    const raw = String(name || "");
+    if (!spell || !spell.has_issues || !(spell.flags && spell.flags.length)) {
+      return escapeHtml(raw);
+    }
+    const flags = [...spell.flags].sort((a, b) => a.start - b.start);
+    let out = "";
+    let cursor = 0;
+    for (const f of flags) {
+      if (f.start >= cursor && f.end <= raw.length) {
+        out += escapeHtml(raw.slice(cursor, f.start));
+        out += `<mark class="typo-word">${escapeHtml(raw.slice(f.start, f.end))}</mark>`;
+        cursor = f.end;
+      }
+    }
+    out += escapeHtml(raw.slice(cursor));
+    return out;
   }
 
   function shortIccLabel(name) {
@@ -554,6 +581,173 @@
     if (state.guidesEnabled) {
       await loadAndRenderGuides();
     }
+    await loadAndRenderLinks();
+  }
+
+  async function loadAndRenderLinks() {
+    const overlay = $("linksOverlay");
+    if (!overlay || !state.activeTemplate || !state.activePage) {
+      if (overlay) overlay.innerHTML = "";
+      return;
+    }
+    const res = await api("get_page_link_groups", state.activeTemplate.id, state.activePage.slug);
+    if (!res.ok) {
+      state.linkGroups = [];
+      overlay.innerHTML = "";
+      return;
+    }
+    state.linkGroups = res.groups || [];
+    if (!state.selectedGroupId && state.linkGroups.length) {
+      state.selectedGroupId = state.linkGroups[0].group_id;
+    }
+    renderLinksOverlay();
+  }
+
+  function renderLinksOverlay() {
+    const overlay = $("linksOverlay");
+    if (!overlay) return;
+    overlay.innerHTML = "";
+    overlay.classList.toggle("is-unlocked", state.linksUnlocked);
+
+    const activeGroup = state.linkGroups.find((g) => g.group_id === state.selectedGroupId) || state.linkGroups[0] || null;
+    if (activeGroup && $("linksSpacingVal")) {
+      const sp = Math.round(Number(activeGroup.spacing_delta_px || 0));
+      $("linksSpacingVal").textContent = `${sp >= 0 ? "+" : ""}${sp} px`;
+    }
+
+    for (const group of state.linkGroups) {
+      const pairs = group.pairs || [];
+      pairs.forEach((pair, pIdx) => {
+        const dBox = pair.dish_box || {};
+        const pBox = pair.price_box || {};
+        const minX = Math.min(dBox.x ?? 0.1, pBox.x ?? 0.6);
+        const maxX = Math.max((dBox.x ?? 0.1) + (dBox.w ?? 0.4), (pBox.x ?? 0.6) + (pBox.w ?? 0.15));
+        const topY = Math.min(dBox.y ?? (pair.baseline_y - 0.015), pBox.y ?? (pair.baseline_y - 0.015));
+        const height = Math.max(dBox.h ?? 0.025, pBox.h ?? 0.025, 0.024);
+        const isSel = state.selectedProductId !== null && pair.product_id === state.selectedProductId;
+
+        const hit = document.createElement("div");
+        hit.className = "link-row-hit" + (isSel ? " is-selected" : "");
+        hit.style.left = `${Math.max(0, minX * 100)}%`;
+        hit.style.top = `${Math.max(0, topY * 100)}%`;
+        hit.style.width = `${Math.min(100, Math.max(8, (maxX - minX) * 100))}%`;
+        hit.style.height = `${Math.min(100, height * 100)}%`;
+        hit.title = state.linksUnlocked
+          ? `${pair.display_name || "Platillo"} — Arrastra para mover en liga (X/Y)`
+          : `${pair.display_name || "Platillo"} — Clic para enfocar guías`;
+
+        hit.addEventListener("mousedown", (ev) => {
+          if (state.spaceHeld) return; // Espacio reserva arrastre de lienzo
+          ev.stopPropagation();
+          selectProductRow(pair.product_id, group.group_id);
+          if (!state.linksUnlocked) return;
+          startLinkDrag(ev, group);
+        });
+        overlay.appendChild(hit);
+
+        // Guía horizontal exacta en la línea base del platillo seleccionado
+        if (isSel && typeof pair.baseline_y === "number") {
+          const line = document.createElement("div");
+          line.className = "link-baseline-guide";
+          line.style.top = `${pair.baseline_y * 100}%`;
+          overlay.appendChild(line);
+        }
+
+        // Manejador de espaciado proporcional entre renglón 1 y renglón 2 cuando está desbloqueado
+        if (state.linksUnlocked && pIdx === 0 && pairs.length >= 2) {
+          const y1 = pair.baseline_y ?? (topY + height);
+          const y2 = pairs[1].baseline_y ?? (y1 + 0.03);
+          const handle = document.createElement("div");
+          handle.className = "link-spacing-handle";
+          handle.style.top = `${((y1 + y2) / 2) * 100}%`;
+          handle.textContent = "↕ Espaciado";
+          handle.title = "Arrastra verticalmente para ajustar el espacio proporcional de todo el bloque";
+          handle.addEventListener("mousedown", (ev) => {
+            if (state.spaceHeld) return;
+            ev.stopPropagation();
+            state.selectedGroupId = group.group_id;
+            startSpacingDrag(ev, group);
+          });
+          overlay.appendChild(handle);
+        }
+      });
+    }
+  }
+
+  function selectProductRow(productId, groupId = null) {
+    state.selectedProductId = productId;
+    if (groupId) state.selectedGroupId = groupId;
+    document.querySelectorAll("#previewTableBody tr[data-pid]").forEach((tr) => {
+      tr.classList.toggle("is-row-selected", Number(tr.dataset.pid) === Number(productId));
+    });
+    renderLinksOverlay();
+  }
+
+  function startLinkDrag(ev, group) {
+    const paper = $("specimenPaper");
+    const rect = paper.getBoundingClientRect();
+    const startX = ev.clientX;
+    const startY = ev.clientY;
+    const pageW = group.page_width || (state.activePage && state.activePage.width) || 2953;
+    const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
+
+    const onUp = async (upEv) => {
+      window.removeEventListener("mouseup", onUp);
+      const dxScreen = upEv.clientX - startX;
+      const dyScreen = upEv.clientY - startY;
+      if (Math.abs(dxScreen) < 3 && Math.abs(dyScreen) < 3) return;
+      const dxPx = Math.round((dxScreen / Math.max(1, rect.width)) * pageW);
+      const dyPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
+      const res = await api(
+        "move_link_group",
+        state.activeTemplate.id,
+        state.activePage.slug,
+        group.group_id,
+        dxPx,
+        dyPx,
+        true
+      );
+      if (res.ok) {
+        toast(`Liga movida (${dxPx >= 0 ? "+" : ""}${dxPx} px X, ${dyPx >= 0 ? "+" : ""}${dyPx} px Y)`);
+        await renderLiveProof();
+      } else {
+        toast(res.error || "No se pudo mover la liga", true);
+      }
+    };
+    window.addEventListener("mouseup", onUp);
+  }
+
+  function startSpacingDrag(ev, group) {
+    const paper = $("specimenPaper");
+    const rect = paper.getBoundingClientRect();
+    const startY = ev.clientY;
+    const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
+
+    const onUp = async (upEv) => {
+      window.removeEventListener("mouseup", onUp);
+      const dyScreen = upEv.clientY - startY;
+      if (Math.abs(dyScreen) < 3) return;
+      const deltaPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
+      await nudgeGroupSpacing(group.group_id, deltaPx);
+    };
+    window.addEventListener("mouseup", onUp);
+  }
+
+  async function nudgeGroupSpacing(groupId, deltaPx) {
+    if (!state.activeTemplate || !state.activePage || !groupId) return;
+    const res = await api(
+      "adjust_link_group_spacing",
+      state.activeTemplate.id,
+      state.activePage.slug,
+      groupId,
+      deltaPx
+    );
+    if (res.ok) {
+      toast(`Espaciado proporcional ajustado (${deltaPx >= 0 ? "+" : ""}${deltaPx} px)`);
+      await renderLiveProof();
+    } else {
+      toast(res.error || "No se pudo ajustar el espaciado", true);
+    }
   }
 
   async function loadAndRenderGuides() {
@@ -600,13 +794,19 @@
     const catName = state.activeCategory ? (state.activeCategory.name || state.activeCategory.code) : "";
     $("previewPriceColHeader").textContent = `Precio ${catName}`;
 
-    // Filtrar filas: excluir complementos enlazados y (si la página activa tiene filas) enfocarlas
+    // Filtrar filas: excluir complementos enlazados y ordenar en el orden visual exacto de la página (arriba → abajo)
     const nonGlobal = state.previewRows.filter((r) => !state.excludedGlobalIds.has(r.product_id));
     let pageRows = nonGlobal;
     if (state.activePage && state.activePage.name) {
       const matched = nonGlobal.filter((r) => r.page_name && r.page_name.toLowerCase() === state.activePage.name.toLowerCase());
       if (matched.length) pageRows = matched;
     }
+    pageRows = [...pageRows].sort((a, b) => {
+      const oa = a.visual_order !== undefined && a.visual_order !== null ? Number(a.visual_order) : 999999;
+      const ob = b.visual_order !== undefined && b.visual_order !== null ? Number(b.visual_order) : 999999;
+      if (oa !== ob) return oa - ob;
+      return (a.row_index ?? 0) - (b.row_index ?? 0);
+    });
 
     // Encabezado limpio (sección principal de la página activa)
     const sections = [...new Set(pageRows.map((r) => r.section).filter(Boolean))];
@@ -636,14 +836,16 @@
       const spell = state.spellFlags[row.product_id];
 
       const tr = document.createElement("tr");
+      tr.dataset.pid = String(row.product_id);
+      if (state.selectedProductId === row.product_id) tr.classList.add("is-row-selected");
       tr.innerHTML = `
         <td class="row-idx">${String(idx).padStart(2, "0")}</td>
         <td>
           <div class="dish-cell">
             <div class="dish-line">
-              <span class="dish-name">${escapeHtml(row.display_name)}</span>
+              <span class="dish-name">${highlightTypoWords(row.display_name, spell)}</span>
               ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
-              ${spell && spell.has_issues ? `<button type="button" class="pill-badge badge-spell" data-spell-pid="${row.product_id}">Ortografía</button>` : ""}
+              ${spell && spell.has_issues ? `<button type="button" class="pill-badge badge-spell" data-spell-pid="${row.product_id}">⚠ Ortografía</button>` : ""}
             </div>
           </div>
         </td>
@@ -656,6 +858,11 @@
           </div>
         </td>
       `;
+
+      tr.addEventListener("click", (ev) => {
+        if (ev.target.closest("[data-spell-pid]")) return;
+        selectProductRow(row.product_id);
+      });
 
       const spellBtn = tr.querySelector("[data-spell-pid]");
       if (spellBtn && spell) {
@@ -799,9 +1006,9 @@
         <td class="col-num">${rIdx + 1}</td>
         <td class="col-dish-sheet">
           <div class="dish-flex-row">
-            <span class="dish-name">${escapeHtml(row.display_name)}</span>
+            <span class="dish-name">${highlightTypoWords(row.display_name, spell)}</span>
             ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
-            ${spell && spell.has_issues ? `<button type="button" class="pill-badge badge-spell" data-spell-pid="${row.product_id}">Ortografía</button>` : ""}
+            ${spell && spell.has_issues ? `<button type="button" class="pill-badge badge-spell" data-spell-pid="${row.product_id}">⚠ Ortografía</button>` : ""}
             ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : ""}
           </div>
         </td>
@@ -1012,23 +1219,19 @@
     }
   });
 
-  // ---------- Zoom & Pan en Vista Previa ----------
+  // ---------- Zoom & Pan estilo Photoshop (Alt+Scroll, Space+Drag) ----------
   function applyZoomTransform() {
     const frame = $("specimenFrame");
-    const stage = $("proofingStage");
     if (state.zoom <= 1.0) {
       state.panX = 0;
       state.panY = 0;
-      stage.classList.remove("is-zoomed");
-    } else {
-      stage.classList.add("is-zoomed");
     }
     frame.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
     $("btnZoomReset").textContent = `${Math.round(state.zoom * 100)}%`;
   }
 
   function setZoom(next) {
-    state.zoom = Math.max(0.5, Math.min(3.0, Math.round(next * 100) / 100));
+    state.zoom = Math.max(0.5, Math.min(3.5, Math.round(next * 100) / 100));
     applyZoomTransform();
   }
 
@@ -1150,22 +1353,38 @@
       await renderLiveProof();
     });
 
-    // Zoom controls + wheel zoom + drag pan
-    $("btnZoomOut").addEventListener("click", () => setZoom(state.zoom - 0.15));
-    $("btnZoomIn").addEventListener("click", () => setZoom(state.zoom + 0.15));
+    // Zoom estilo Photoshop: clic en 100% restablece; Alt + Rueda acerca/aleja; Espacio + Clic mueve
     $("btnZoomReset").addEventListener("click", () => setZoom(1.0));
 
     const stage = $("proofingStage");
     stage.addEventListener("wheel", (e) => {
+      if (!e.altKey) return;
       e.preventDefault();
       setZoom(state.zoom + (e.deltaY < 0 ? 0.12 : -0.12));
     }, { passive: false });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && state.view === "preview") {
+        const tag = document.activeElement && document.activeElement.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        e.preventDefault();
+        state.spaceHeld = true;
+        stage.classList.add("is-space-pan");
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "Space") {
+        state.spaceHeld = false;
+        stage.classList.remove("is-space-pan");
+      }
+    });
 
     let dragging = false;
     let dragStartX = 0;
     let dragStartY = 0;
     stage.addEventListener("mousedown", (e) => {
-      if (state.zoom <= 1.0) return;
+      if (e.button !== 0 || !state.spaceHeld) return;
+      e.preventDefault();
       dragging = true;
       dragStartX = e.clientX - state.panX;
       dragStartY = e.clientY - state.panY;
@@ -1183,6 +1402,27 @@
       dragging = false;
       stage.classList.remove("is-dragging");
       $("specimenFrame").classList.remove("is-dragging");
+    });
+
+    // Candado de Ligas (desbloquear movimiento X/Y + espaciado proporcional)
+    $("btnLinksUnlock").addEventListener("click", () => {
+      state.linksUnlocked = !state.linksUnlocked;
+      $("btnLinksUnlock").classList.toggle("is-active", state.linksUnlocked);
+      $("btnLinksUnlock").setAttribute("aria-pressed", state.linksUnlocked ? "true" : "false");
+      $("linksLockLabel").textContent = state.linksUnlocked ? "Mover" : "Ligas";
+      $("linksHud").hidden = !state.linksUnlocked;
+      renderLinksOverlay();
+    });
+    $("btnSpaceMinus").addEventListener("click", () => nudgeGroupSpacing(state.selectedGroupId || (state.linkGroups[0] && state.linkGroups[0].group_id), -2));
+    $("btnSpacePlus").addEventListener("click", () => nudgeGroupSpacing(state.selectedGroupId || (state.linkGroups[0] && state.linkGroups[0].group_id), 2));
+    $("btnLinksReset").addEventListener("click", async () => {
+      const gid = state.selectedGroupId || (state.linkGroups[0] && state.linkGroups[0].group_id);
+      if (!gid || !state.activeTemplate || !state.activePage) return;
+      const res = await api("reset_link_group", state.activeTemplate.id, state.activePage.slug, gid);
+      if (res.ok) {
+        toast("Posiciones originales restauradas");
+        await renderLiveProof();
+      }
     });
 
     // Guías toggle
@@ -1222,9 +1462,9 @@
     });
     $("btnRunExport").addEventListener("click", runExport);
 
-    // Import modal triggers & tabs
+    // Import modal triggers & tabs (Importar vive en Hoja de Cálculo)
     const openImport = () => { openModal("importModal"); };
-    $("btnOpenImportPreview").addEventListener("click", openImport);
+    if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", openImport);
     $("btnOpenImportSheet").addEventListener("click", openImport);
     $("btnEmptyImport").addEventListener("click", () => {
       openImport();

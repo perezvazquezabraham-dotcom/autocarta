@@ -11,9 +11,11 @@ cada fila/slot para sincronizar la hoja de precios con la carta.
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import json
 import os
+import sqlite3
 import threading
 import time
 from decimal import Decimal
@@ -21,6 +23,7 @@ from decimal import Decimal
 import numpy as np
 from PIL import Image
 
+from autocarta import links_model
 from autocarta.blueprint.store import BlueprintStore
 from autocarta.blueprint.validator import plan_updates
 from autocarta.exporter import icc_profiles as IP
@@ -261,6 +264,70 @@ def _plan(manifest_path: str, manifest: dict, page: dict, db_path: str,
     return plan_updates({"template": tpl, "slots": slots}, prices, {"layers": layers})
 
 
+def _saved_link_calibration(manifest: dict, page: dict, db_path: str) -> dict:
+    """Overrides de ligas guardados, indexados por layer_index de precio."""
+    template_id = (manifest.get("template") or {}).get("id")
+    slug = page.get("slug") or page.get("name")
+    if template_id is None or not slug:
+        return {}
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='price_link_groups'"
+        ).fetchone()
+        if not exists:
+            return {}
+        groups = links_model.load_link_groups(conn, int(template_id), str(slug))
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+    out = {}
+    for group in groups:
+        if not group.pairs:
+            continue
+        pair = group.pairs[0]
+        out[int(pair.price_layer_index)] = {
+            "dx": float(pair.dx_offset or 0.0),
+            "dy": float(pair.dy_offset or 0.0),
+            "baseline_deltas": [float(d) for d in (group.price_baseline_deltas or [])],
+        }
+    return out
+
+
+def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
+                                  page_slug: str):
+    """Clona el manifest en memoria y aplica las ligas guardadas al preview.
+
+    Nunca muta el manifest en cache: cada render trabaja sobre una copia.
+    """
+    overrides = _saved_link_calibration(manifest, page, db_path)
+    if not overrides:
+        return manifest, page
+    manifest = copy.deepcopy(manifest)
+    page = _page(manifest, page_slug) or page
+    for layer in page.get("price_layers") or []:
+        delta = overrides.get(int(layer.get("layer_index")))
+        if delta is None:
+            continue
+        cal = dict(layer.get("calibration") or {})
+        dx, dy = delta["dx"], delta["dy"]
+        if dx:
+            for key in ("left_dx", "center_dx", "right_dx"):
+                if key in cal:
+                    cal[key] = float(cal[key]) + dx
+            if not any(key in cal for key in ("left_dx", "center_dx", "right_dx")):
+                cal["left_dx"] = dx
+        if dy or "first_baseline_dy" in cal:
+            cal["first_baseline_dy"] = float(cal.get("first_baseline_dy") or 0.0) + dy
+        if delta["baseline_deltas"]:
+            cal["baseline_deltas"] = delta["baseline_deltas"]
+        layer["calibration"] = cal
+    return manifest, page
+
+
 def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         page_slug: str, price_overrides: dict | None = None,
                         highlight_changes: bool = False,
@@ -280,6 +347,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         page = _page(manifest, page_slug)
         if page is None:
             return {"ok": False, "error": "pagina no encontrada: %s" % page_slug}
+        manifest, page = _apply_saved_link_calibration(manifest, page, db_path, page_slug)
         bg_path = _bg_path(manifest_path, manifest, page)
         if not os.path.isfile(bg_path):
             return {"ok": False, "error": "fondo compilado faltante: %s" % bg_path}
