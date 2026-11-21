@@ -135,14 +135,14 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   overflow: hidden;
 }
 
-/* Top Bar 1 — Distribución equilibrada en 3 zonas con aire real */
+/* Top Bar 1 — Ley de Proximidad: Logo (24px) AutoCarta (24px) [Marca + Categorías juntas] | Modos */
 .topbar {
   height: 54px;
   padding: 0 var(--gutter-x);
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  display: flex;
   align-items: center;
-  gap: 20px;
+  justify-content: space-between;
+  gap: 24px;
   background: var(--surface-canvas);
   border-bottom: 1px solid var(--border-hairline);
   flex-shrink: 0;
@@ -151,13 +151,7 @@ body[data-view="sheet"] .preview-only { display: none !important; }
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 22px;
-  min-width: 0;
-}
-.topbar-center {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  gap: 24px;
   min-width: 0;
 }
 .topbar-right {
@@ -165,7 +159,28 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   align-items: center;
   justify-content: flex-end;
   gap: 12px;
+  flex-shrink: 0;
+}
+
+/* Grupo cohesivo: Marca + sus Categorías dependientes */
+.brand-context-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-hairline);
   min-width: 0;
+}
+.brand-context-group .select-pill {
+  height: 28px;
+  border-color: var(--border-strong);
+  background: var(--surface-white);
+}
+.brand-context-group .cat-pill {
+  height: 28px;
+  padding: 0 11px;
 }
 
 .brand-lockup {
@@ -355,8 +370,13 @@ body[data-view="sheet"] .preview-only { display: none !important; }
 
 .spec-meta {
   font-family: var(--font-header);
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--ink-muted);
+}
+.shortcut-hint {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  margin-right: 6px;
 }
 
 /* Botones comunes */
@@ -433,11 +453,24 @@ body[data-view="sheet"] .preview-only { display: none !important; }
 .doctor-dot.is-warn { background: var(--brand-accent); }
 .doctor-dot.is-err { background: var(--danger); }
 
-/* Cinta Hoja de Cálculo */
-.ribbon-group, .ribbon-right {
+/* Cinta Hoja de Cálculo con 3 secciones claramente separadas */
+.ribbon-group {
   display: flex;
   align-items: center;
   gap: 6px;
+  padding-right: 16px;
+  margin-right: 4px;
+  border-right: 1px solid var(--border-hairline);
+}
+.ribbon-search-io {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+.io-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .tool-btn {
   height: 30px;
@@ -665,12 +698,13 @@ body[data-view="sheet"] .preview-only { display: none !important; }
 }
 .preview-table thead th:last-child,
 .preview-table tbody td:last-child {
-  padding-right: var(--gutter-x);
+  padding-left: 16px;
+  padding-right: 16px;
 }
 
 .preview-table .col-idx { width: 52px; }
 .preview-table .col-price {
-  width: 112px;
+  width: 124px;
   text-align: center;
   background: var(--brand-primary-tint);
   color: var(--brand-primary-ink);
@@ -759,10 +793,14 @@ body[data-view="sheet"] .preview-only { display: none !important; }
 .typo-word {
   background: #FFEDD5;
   color: #9A3412;
-  padding: 0 3px;
+  padding: 1px 4px;
   border-radius: 4px;
   text-decoration: underline wavy #EA580C;
   text-underline-offset: 2px;
+  cursor: help;
+}
+.typo-word:hover {
+  background: #FED7AA;
 }
 
 /* Input de precio puntual — compacto y centrado sin espacio muerto */
@@ -1216,13 +1254,27 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   box-shadow: inset 0 0 0 1px rgba(67, 105, 91, 0.35);
 }
 
-.capsule-export {
-  padding: 4px;
-}
-.export-trigger {
-  height: 28px;
-  padding: 0 14px;
+.page-ellipsis {
+  min-width: 24px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-header);
   font-size: 12px;
+  color: var(--ink-muted);
+}
+.page-ellipsis:hover { background: var(--surface-muted); color: var(--ink-primary); }
+.page-jump-pop {
+  position: fixed;
+  z-index: 65;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background: var(--surface-white);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
 }
 
 /* ==========================================================================
@@ -1248,19 +1300,22 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   flex-shrink: 0;
 }
 .cell-ref-box {
-  min-width: 64px;
+  width: 44px;
   height: 26px;
-  padding: 0 8px;
+  padding: 0;
   border-radius: 6px;
   background: var(--surface-white);
   border: 1px solid var(--border-strong);
   font-family: var(--font-header);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  text-align: center;
+  line-height: 1;
   color: var(--brand-primary-ink);
+  flex-shrink: 0;
 }
 .fx-label {
   font-family: var(--font-header);
@@ -1303,11 +1358,18 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   flex: 1;
   overflow: auto;
   min-height: 0;
+  padding-left: var(--gutter-x);
+  padding-right: var(--gutter-x);
+  background: var(--surface-canvas);
 }
 .sheet-table {
   width: 100%;
   border-collapse: collapse;
+  table-layout: fixed;
   font-size: 13px;
+  background: var(--surface-white);
+  border-left: 1px solid var(--border-hairline);
+  border-right: 1px solid var(--border-hairline);
 }
 .sheet-table thead th {
   position: sticky;
@@ -1325,17 +1387,24 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   white-space: nowrap;
 }
 .sheet-table thead th.col-num {
-  width: 48px;
-  padding-left: var(--gutter-x);
-  text-align: left;
+  width: 44px;
+  padding: 0;
+  text-align: center;
 }
 .sheet-table thead th.col-dish-sheet {
   text-align: left;
-  min-width: 310px;
+  width: 42%;
 }
 .sheet-table thead th.col-locked {
   background: var(--surface-locked);
   color: var(--ink-secondary);
+  width: 13%;
+}
+.sheet-table thead th.col-cat-sheet {
+  width: 14%;
+}
+.sheet-table thead th.col-var-sheet {
+  width: 12%;
 }
 .sheet-table thead th.col-active-cat {
   background: var(--brand-primary-tint);
@@ -1360,8 +1429,9 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   user-select: none;
 }
 .sheet-table tbody td.col-num {
-  padding-left: var(--gutter-x);
-  text-align: left;
+  width: 44px;
+  padding: 0;
+  text-align: center;
   font-family: var(--font-header);
   font-size: 11px;
   color: var(--ink-muted);
@@ -1370,12 +1440,14 @@ body[data-view="sheet"] .preview-only { display: none !important; }
 .sheet-table tbody td.col-dish-sheet {
   text-align: left;
   background: var(--surface-white);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Fila separadora de sección a todo lo ancho (A..G combinada) */
 .sheet-table tbody tr.sheet-section-row td {
   height: 32px;
-  padding: 0 var(--gutter-x);
+  padding: 0 12px;
   text-align: left;
   background: var(--surface-section);
   border-top: 1px solid var(--border-strong);

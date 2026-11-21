@@ -38,6 +38,7 @@
     excludedGlobalIds: new Set(),
     sheetRows: [], // filas consolidadas multi-categoría
     spellFlags: {}, // product_id -> spellcheck result
+    ignoredSpellIds: new Set(),
 
     // Sheet selection
     selStart: null, // {rowIdx, colCode}
@@ -185,9 +186,9 @@
     }
   }
 
-  function highlightTypoWords(name, spell) {
+  function highlightTypoWords(name, spell, productId) {
     const raw = String(name || "");
-    if (!spell || !spell.has_issues || !(spell.flags && spell.flags.length)) {
+    if (!spell || !spell.has_issues || !(spell.flags && spell.flags.length) || state.ignoredSpellIds.has(productId)) {
       return escapeHtml(raw);
     }
     const flags = [...spell.flags].sort((a, b) => a.start - b.start);
@@ -196,7 +197,8 @@
     for (const f of flags) {
       if (f.start >= cursor && f.end <= raw.length) {
         out += escapeHtml(raw.slice(cursor, f.start));
-        out += `<mark class="typo-word">${escapeHtml(raw.slice(f.start, f.end))}</mark>`;
+        const sug = (f.suggestions || []).join(", ");
+        out += `<mark class="typo-word" data-spell-pid="${productId}" title="Posible falta de ortografía${sug ? ` · Sugerencia: ${escapeHtml(sug)}` : ""} (clic para ver opciones)">${escapeHtml(raw.slice(f.start, f.end))}</mark>`;
         cursor = f.end;
       }
     }
@@ -514,7 +516,8 @@
     lbl.textContent = "Pág.";
     bar.appendChild(lbl);
 
-    if (!state.pages.length) {
+    const total = state.pages.length;
+    if (!total) {
       const empty = document.createElement("span");
       empty.className = "pages-label";
       empty.textContent = "—";
@@ -522,23 +525,78 @@
       return;
     }
 
-    for (const p of state.pages) {
+    const activeIdx = Math.max(0, state.pages.findIndex((p) => state.activePage && p.slug === state.activePage.slug && p.template_id === state.activePage.template_id));
+
+    const goToPage = async (p) => {
+      state.activePage = p;
+      if (p.template_id) {
+        state.activeTemplate = state.templates.find((t) => t.id === p.template_id) || state.activeTemplate;
+      }
+      renderPagePaginator();
+      renderPreviewTable();
+      await renderLiveProof();
+    };
+
+    const makePageBtn = (p) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "page-btn" + (state.activePage && state.activePage.slug === p.slug ? " is-active" : "");
+      const isAct = state.activePage && state.activePage.slug === p.slug && state.activePage.template_id === p.template_id;
+      btn.className = "page-btn" + (isAct ? " is-active" : "");
       const numMatch = String(p.name || p.index).match(/\d+/);
       btn.textContent = numMatch ? numMatch[0].padStart(2, "0") : String(p.index).padStart(2, "0");
       btn.title = p.name || `Página ${p.index}`;
-      btn.addEventListener("click", async () => {
-        state.activePage = p;
-        if (p.template_id) {
-          state.activeTemplate = state.templates.find((t) => t.id === p.template_id) || state.activeTemplate;
+      btn.addEventListener("click", () => goToPage(p));
+      return btn;
+    };
+
+    const makeEllipsisBtn = () => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "page-ellipsis";
+      btn.textContent = "…";
+      btn.title = "Ver todas las páginas";
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.querySelectorAll(".page-jump-pop").forEach((n) => n.remove());
+        const pop = document.createElement("div");
+        pop.className = "page-jump-pop";
+        for (const p of state.pages) {
+          const b = makePageBtn(p);
+          b.addEventListener("click", () => pop.remove());
+          pop.appendChild(b);
         }
-        renderPagePaginator();
-        renderPreviewTable();
-        await renderLiveProof();
+        document.body.appendChild(pop);
+        const r = btn.getBoundingClientRect();
+        pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 190, r.left - 60))}px`;
+        pop.style.top = `${Math.max(12, r.top - pop.offsetHeight - 8)}px`;
+        const closePop = (e) => {
+          if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener("click", closePop); }
+        };
+        setTimeout(() => document.addEventListener("click", closePop), 0);
       });
-      bar.appendChild(btn);
+      return btn;
+    };
+
+    // Estilo Google: máximo 5 páginas visibles + "…" + última página
+    if (total <= 6) {
+      for (const p of state.pages) bar.appendChild(makePageBtn(p));
+      return;
+    }
+
+    if (activeIdx < 4) {
+      for (let i = 0; i < 5; i++) bar.appendChild(makePageBtn(state.pages[i]));
+      bar.appendChild(makeEllipsisBtn());
+      bar.appendChild(makePageBtn(state.pages[total - 1]));
+    } else if (activeIdx >= total - 4) {
+      bar.appendChild(makePageBtn(state.pages[0]));
+      bar.appendChild(makeEllipsisBtn());
+      for (let i = total - 5; i < total; i++) bar.appendChild(makePageBtn(state.pages[i]));
+    } else {
+      bar.appendChild(makePageBtn(state.pages[0]));
+      bar.appendChild(makeEllipsisBtn());
+      for (let i = activeIdx - 1; i <= activeIdx + 1; i++) bar.appendChild(makePageBtn(state.pages[i]));
+      bar.appendChild(makeEllipsisBtn());
+      bar.appendChild(makePageBtn(state.pages[total - 1]));
     }
   }
 
@@ -843,9 +901,8 @@
         <td>
           <div class="dish-cell">
             <div class="dish-line">
-              <span class="dish-name">${highlightTypoWords(row.display_name, spell)}</span>
+              <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
               ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
-              ${spell && spell.has_issues ? `<button type="button" class="pill-badge badge-spell" data-spell-pid="${row.product_id}">⚠ Ortografía</button>` : ""}
             </div>
           </div>
         </td>
@@ -864,9 +921,12 @@
         selectProductRow(row.product_id);
       });
 
-      const spellBtn = tr.querySelector("[data-spell-pid]");
-      if (spellBtn && spell) {
-        spellBtn.addEventListener("click", (ev) => showSpellPopover(ev.currentTarget, spell));
+      const spellMarks = tr.querySelectorAll("[data-spell-pid]");
+      if (spellMarks.length && spell) {
+        spellMarks.forEach((el) => {
+          el.addEventListener("mouseenter", (ev) => showSpellPopover(ev.currentTarget, spell, row.product_id));
+          el.addEventListener("click", (ev) => { ev.stopPropagation(); showSpellPopover(ev.currentTarget, spell, row.product_id); });
+        });
       }
 
       const input = tr.querySelector(".price-input");
@@ -979,10 +1039,10 @@
     cats.forEach((c, i) => {
       const letter = colLetter(2 + i);
       const isAct = state.activeCategory && c.code === state.activeCategory.code;
-      headHtml += `<th class="${isAct ? "col-active-cat" : ""}">${letter} · ${escapeHtml(c.name || c.code)}</th>`;
+      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}">${letter} · ${escapeHtml(c.name || c.code)}</th>`;
     });
     const varLetter = colLetter(2 + cats.length);
-    headHtml += `<th>${varLetter} · Variación</th></tr>`;
+    headHtml += `<th class="col-var-sheet">${varLetter} · Variación</th></tr>`;
     thead.innerHTML = headHtml;
 
     tbody.innerHTML = "";
@@ -1006,9 +1066,8 @@
         <td class="col-num">${rIdx + 1}</td>
         <td class="col-dish-sheet">
           <div class="dish-flex-row">
-            <span class="dish-name">${highlightTypoWords(row.display_name, spell)}</span>
+            <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
             ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
-            ${spell && spell.has_issues ? `<button type="button" class="pill-badge badge-spell" data-spell-pid="${row.product_id}">⚠ Ortografía</button>` : ""}
             ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : ""}
           </div>
         </td>
@@ -1048,9 +1107,12 @@
 
       tr.innerHTML = html;
 
-      const spellBtn = tr.querySelector("[data-spell-pid]");
-      if (spellBtn && spell) {
-        spellBtn.addEventListener("click", (ev) => showSpellPopover(ev.currentTarget, spell));
+      const spellMarks = tr.querySelectorAll("[data-spell-pid]");
+      if (spellMarks.length && spell) {
+        spellMarks.forEach((el) => {
+          el.addEventListener("mouseenter", (ev) => showSpellPopover(ev.currentTarget, spell, row.product_id));
+          el.addEventListener("click", (ev) => { ev.stopPropagation(); showSpellPopover(ev.currentTarget, spell, row.product_id); });
+        });
       }
 
       tr.querySelectorAll("td.cell-editable").forEach((td) => {
@@ -1195,21 +1257,41 @@
     }
   }
 
-  // ---------- Spellcheck Popover ----------
-  function showSpellPopover(anchorEl, spell) {
+  // ---------- Spellcheck Popover (al pasar cursor o clic en palabra subrayada) ----------
+  function showSpellPopover(anchorEl, spell, productId) {
     const pop = $("spellPopover");
     const rect = anchorEl.getBoundingClientRect();
     const flags = spell.flags || [];
     pop.innerHTML = flags.map((f) => `
-      <div class="spell-popover-title">${f.severity === "accent" ? "Acento sugerido" : "Posible error"}: "${escapeHtml(f.word)}"</div>
+      <div class="spell-popover-title">${f.severity === "accent" ? "Acento faltante" : "Falta de ortografía"}: "${escapeHtml(f.word)}"</div>
+      <div class="muted-note" style="margin-bottom:6px">Revisa o corrige antes de exportar la carta.</div>
       <div class="spell-sug-list">
         ${(f.suggestions || []).map((s) => `<span class="spell-sug-chip">${escapeHtml(s)}</span>`).join("") || "<span class='muted-note'>Sin sugerencias</span>"}
       </div>
-    `).join("<hr class='modal-divider'/>");
+    `).join("<hr class='modal-divider'/>") + `
+      <div style="margin-top:8px;display:flex;justify-content:flex-end">
+        <button type="button" class="ghost-btn" id="btnIgnoreSpell">Ignorar aviso</button>
+      </div>
+    `;
 
-    pop.style.left = `${Math.min(window.innerWidth - 240, rect.left)}px`;
-    pop.style.top = `${Math.min(window.innerHeight - 140, rect.bottom + 6)}px`;
+    pop.querySelector("#btnIgnoreSpell").addEventListener("click", () => {
+      state.ignoredSpellIds.add(productId);
+      pop.hidden = true;
+      if (state.view === "sheet") renderSheetGrid();
+      else renderPreviewTable();
+    });
+
+    pop.style.left = `${Math.min(window.innerWidth - 260, rect.left)}px`;
+    pop.style.top = `${Math.min(window.innerHeight - 160, rect.bottom + 6)}px`;
     pop.hidden = false;
+  }
+
+  function unresolvedSpellingCount() {
+    let n = 0;
+    for (const [pid, res] of Object.entries(state.spellFlags || {})) {
+      if (res && res.has_issues && !state.ignoredSpellIds.has(Number(pid))) n += 1;
+    }
+    return n;
   }
 
   document.addEventListener("click", (e) => {
@@ -1452,9 +1534,16 @@
       bd.addEventListener("click", (e) => { if (e.target === bd) bd.hidden = true; });
     });
 
-    // Export modal triggers
-    $("btnOpenExportPreview").addEventListener("click", () => openModal("exportModal"));
-    $("btnOpenExportSheet").addEventListener("click", () => openModal("exportModal"));
+    // Export modal triggers (avisa si hay faltas de ortografía sin revisar)
+    const openExportGuarded = () => {
+      const pending = unresolvedSpellingCount();
+      if (pending > 0) {
+        toast(`Hay ${pending} palabra(s) subrayada(s) por ortografía. Revísalas o ignóralas antes de exportar.`, true);
+      }
+      openModal("exportModal");
+    };
+    $("btnOpenExportPreview").addEventListener("click", openExportGuarded);
+    $("btnOpenExportSheet").addEventListener("click", openExportGuarded);
     document.querySelectorAll('input[name="exportScope"]').forEach((r) => {
       r.addEventListener("change", () => {
         $("pageRangeRow").hidden = r.value !== "page_range" || !r.checked;
@@ -1634,7 +1723,9 @@
       const on = state.roundingRule === "psychological_mvc";
       state.roundingRule = on ? "none" : "psychological_mvc";
       $("btnRounding").classList.toggle("is-toggled", !on);
-      $("sheetRuleLabel").textContent = !on ? "MXN · Redondeo MVC" : "MXN · Exacto";
+      if ($("sheetRuleLabel")) {
+        $("sheetRuleLabel").textContent = !on ? "MXN · Redondeo MVC" : "MXN · Exacto";
+      }
     });
 
     $("btnUndo").addEventListener("click", async () => {
