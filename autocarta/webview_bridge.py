@@ -433,6 +433,29 @@ class AutoCartaBridge:
                 "icc_profiles": profiles, "profiles": profiles}
 
     @_guard
+    def rename_product(self, product_id: int, new_name: str) -> dict:
+        """Actualiza el nombre de un platillo (p. ej. al aceptar una corrección ortográfica)."""
+        cleaned = str(new_name or "").strip()
+        if not cleaned:
+            return {"ok": False, "error": "El nombre del platillo no puede estar vacío"}
+        repo = self._repo()
+        try:
+            row = repo.conn.execute(
+                "SELECT id, display_name FROM products WHERE id=?", (int(product_id),)
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "error": f"Platillo inexistente: {product_id}"}
+            old_name = row["display_name"]
+            repo.conn.execute(
+                "UPDATE products SET display_name=?, canonical_name=?, updated_at=datetime('now') WHERE id=?",
+                (cleaned, cleaned, int(product_id)),
+            )
+            repo.conn.commit()
+            return {"ok": True, "product_id": int(product_id), "old_name": old_name, "new_name": cleaned}
+        finally:
+            repo.close()
+
+    @_guard
     def list_sheet_rows(self, brand_code: str, category_code: str, menu: str | None = None,
                         compare_category_code: str | None = None,
                         query: str | None = None) -> dict:
@@ -851,31 +874,50 @@ class AutoCartaBridge:
         needle = str(group_id)
         return next((group for group in groups if str(group.group_id) == needle), None)
 
-    def _serialize_link_payload(self, manifest, page, groups, slot_info):
+    def _serialize_link_payload(self, manifest, page, groups, slot_info,
+                                geometry=None, dish_columns=None):
         background_info = page.get("background_info") or {}
         width = int(manifest.get("width") or background_info.get("width") or 1)
         height = int(manifest.get("height") or background_info.get("height") or 1)
+        geometry, dish_columns = geometry or {}, dish_columns or {}
         payload_groups, all_collisions = [], []
         head_dx = head_dy = head_spacing = 0.0
         for index, group in enumerate(groups):
             collisions = links_model.detect_collisions(group)
             all_collisions.extend(collisions)
+            group_dx = float(group.pairs[0].dx_offset) if group.pairs else 0.0
             pairs = []
             for pair in sorted(group.pairs, key=lambda p: (p.line_index, p.slot_id)):
                 record = slot_info.get(int(pair.slot_id)) or {}
-                top = float(pair.price_bbox.get("top") or 0.0) if pair.price_bbox else 0.0
-                bottom = top
-                if pair.price_bbox and pair.price_bbox.get("bottom") is not None:
-                    bottom = float(pair.price_bbox["bottom"])
+                geom = geometry.get(int(pair.price_layer_index)) or {}
+                y_k = (geom.get("baselines") or {}).get(int(pair.line_index))
+                font_px = float(geom.get("font_px") or 0.0)
+                if y_k is None or font_px <= 0:
+                    top = float(pair.price_bbox.get("top") or 0.0) if pair.price_bbox else 0.0
+                    bottom = top
+                    if pair.price_bbox and pair.price_bbox.get("bottom") is not None:
+                        bottom = float(pair.price_bbox["bottom"])
+                    y_k, box_top, box_bottom = (top + bottom) / 2.0, top, bottom
+                else:
+                    box_top = y_k - 0.88 * font_px
+                    box_bottom = box_top + 1.15 * font_px
+                price_x = dict(pair.price_bbox or {})
+                dish_x = dict(pair.dish_bbox or {})
+                measured = dish_columns.get(int(pair.price_layer_index))
+                if measured:
+                    dish_x["left"] = measured[0] + group_dx
+                    dish_x["right"] = measured[1] + group_dx
+                price_box = dict(price_x, top=box_top, bottom=box_bottom)
+                dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
                 pairs.append({
                     "slot_id": pair.slot_id,
                     "product_id": record.get("product_id"),
                     "display_name": record.get("display_name") or pair.dish_label,
                     "line_index": pair.line_index,
                     "locked": bool(pair.locked),
-                    "dish_box": _norm_box(pair.dish_bbox, width, height),
-                    "price_box": _norm_box(pair.price_bbox, width, height),
-                    "baseline_y": round(((top + bottom) / 2.0) / height, 6),
+                    "dish_box": _norm_box(dish_box, width, height),
+                    "price_box": _norm_box(price_box, width, height),
+                    "baseline_y": round(float(y_k) / height, 6),
                     "dx_offset": round(float(pair.dx_offset), 4),
                     "dy_offset": round(float(pair.dy_offset), 4),
                     "dish_layer_index": pair.dish_layer_index,
@@ -917,7 +959,13 @@ class AutoCartaBridge:
         """Ligas de una pagina con cajas normalizadas para el overlay JS."""
         manifest, page, groups, slot_info = self._effective_link_groups(
             template_id, page_slug)
-        return self._serialize_link_payload(manifest, page, groups, slot_info)
+        path, _manifest = self._find_manifest(template_id)
+        geometry = preview_engine.page_price_geometry(
+            manifest, page, self.db_path, page_slug)
+        dish_columns = preview_engine.page_dish_columns(
+            path, manifest, page, self.db_path) if path else {}
+        return self._serialize_link_payload(
+            manifest, page, groups, slot_info, geometry, dish_columns)
 
     @_guard
     def move_link_group(self, template_id, page_slug: str, group_id: str,

@@ -41,6 +41,20 @@ def _decode(result: dict) -> np.ndarray:
     return np.asarray(Image.open(io.BytesIO(raw)).convert("RGB")).astype(np.int16)
 
 
+def _ink_centroid(img: np.ndarray, x0: int, x1: int, y0: float, y1: float,
+                  threshold: float = 120.0):
+    """Centroide Y y numero de pixeles de tinta oscura dentro de una ventana."""
+    ya, yb = max(0, int(y0)), min(img.shape[0], int(y1))
+    if yb <= ya or x1 <= x0:
+        return None, 0
+    mask = img[ya:yb, x0:x1].mean(axis=2) < threshold
+    counts = mask.sum(axis=1).astype(float)
+    rows = np.nonzero(counts)[0]
+    if rows.size == 0:
+        return None, 0
+    return float((rows * counts[rows]).sum() / counts[rows].sum() + ya), int(mask.sum())
+
+
 @unittest.skipUnless(os.path.isfile(ORIG_DB) and os.path.isfile(MANIFEST),
                      "faltan mvc_bound.sqlite o compiled_all/desayunos_1_4")
 class TestLinksBridge(unittest.TestCase):
@@ -175,6 +189,74 @@ class TestLinksBridge(unittest.TestCase):
         self.assertEqual(self._saved_count(), 1)
         changed_img = self._render()
         self.assertGreater(int(np.abs(changed_img - baseline_img).max()), 8)
+
+    def test_selection_boxes_match_rendered_ink_rows(self):
+        """Cada caja envuelve la tinta real: filas 0/1 no solapadas y ordenadas."""
+        img = self._render()
+        height_px, width_px = img.shape[:2]
+        rows = [self._pair(self.base, "PANADERÍA"),
+                self._pair(self.base, "MUFFIN DE LA CASA")]
+        centres = []
+        for pair in rows:
+            box = pair["price_box"]
+            top = box["y"] * height_px
+            h = box["h"] * height_px
+            x0 = int(pair["dish_box"]["x"] * width_px)
+            x1 = int((pair["dish_box"]["x"] + pair["dish_box"]["w"]) * width_px)
+            cy, count = _ink_centroid(img, x0, x1, top - 12, top + h + 12)
+            self.assertIsNotNone(cy, "sin tinta de plato en %s" % pair["display_name"])
+            self.assertGreater(count, 100)
+            self.assertLess(abs(cy - (top + h / 2.0)), 10.0)
+            self.assertLess(box["y"], pair["baseline_y"])
+            self.assertLess(pair["baseline_y"], box["y"] + box["h"])
+            centres.append(cy)
+        self.assertLess(centres[0], centres[1])
+        top0 = rows[0]["price_box"]["y"]
+        bottom0 = top0 + rows[0]["price_box"]["h"]
+        top1 = rows[1]["price_box"]["y"]
+        self.assertLess(top0, top1)
+        self.assertLess(bottom0, top1)
+
+    def test_dish_text_moves_together_with_price_after_move_and_spacing(self):
+        """El plato rasterizado se reestampa con el mismo dx/dy que su precio."""
+        baseline = self._render()
+        height_px, width_px = baseline.shape[:2]
+        self.bridge.move_link_group(
+            TEMPLATE_ID, PAGE_SLUG, self.group_id,
+            delta_x_px=0, delta_y_px=80)
+        self.bridge.adjust_link_group_spacing(
+            TEMPLATE_ID, PAGE_SLUG, self.group_id, delta_spacing_px=15)
+        after = self.bridge.get_page_link_groups(TEMPLATE_ID, PAGE_SLUG)
+        changed = self._render()
+
+        for name in ("PANADERÍA", "MUFFIN DE LA CASA"):
+            before_pair = self._pair(self.base, name)
+            after_pair = self._pair(after, name)
+            old_line = before_pair["baseline_y"] * height_px
+            new_line = after_pair["baseline_y"] * height_px
+            shift = new_line - old_line
+            self.assertGreater(shift, 5.0)
+
+            for box_name in ("dish_box", "price_box"):
+                box = before_pair[box_name]
+                x0 = int(box["x"] * width_px)
+                x1 = int((box["x"] + box["w"]) * width_px)
+                cy0, n0 = _ink_centroid(baseline, x0, x1, old_line - 20, old_line + 6)
+                cy1, n1 = _ink_centroid(changed, x0, x1, new_line - 20, new_line + 6)
+                self.assertIsNotNone(cy0, "sin tinta inicial en %s" % box_name)
+                self.assertIsNotNone(cy1, "sin tinta movida en %s" % box_name)
+                self.assertGreater(n0, 100)
+                self.assertLess(abs((cy1 - cy0) - shift), 5.0)
+
+        first = self._pair(self.base, "PANADERÍA")
+        dish = first["dish_box"]
+        dx0 = int(dish["x"] * width_px)
+        dx1 = int((dish["x"] + dish["w"]) * width_px)
+        old_line = first["baseline_y"] * height_px
+        _, cleaned = _ink_centroid(changed, dx0, dx1, old_line - 18, old_line - 2)
+        _, original = _ink_centroid(baseline, dx0, dx1, old_line - 18, old_line - 2)
+        self.assertGreater(original, 100)
+        self.assertLess(cleaned, 0.2 * original)
 
     def test_reset_link_group_restores_defaults_and_preview(self):
         baseline_img = self._render()

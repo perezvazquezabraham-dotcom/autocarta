@@ -54,34 +54,36 @@
         <span id="pageSpecsLabel" class="spec-meta">21.5 × 30 cm · 300 DPI · CMYK</span>
       </div>
 
-      <!-- Cinta compacta en Hoja de Cálculo con secciones claramente separadas -->
+      <!-- Cinta compacta en Hoja de Cálculo: [Edición + Buscar] | [Importar + Exportar] -->
       <div class="subbar-right sheet-only">
         <div class="ribbon-group">
           <button type="button" id="btnAutosuma" class="tool-btn" title="Autosuma sobre la selección">Σ Autosuma</button>
           <button type="button" id="btnPercent" class="tool-btn" title="Ajuste porcentual sobre la selección">% Porcentaje</button>
-          <button type="button" id="btnPlus" class="tool-btn icon-only" title="Sumar monto fijo">+</button>
-          <button type="button" id="btnMinus" class="tool-btn icon-only" title="Restar monto fijo">−</button>
+          <button type="button" id="btnPlus" class="tool-btn icon-only" title="Sumar monto fijo" aria-label="Sumar">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
+          <button type="button" id="btnMinus" class="tool-btn icon-only" title="Restar monto fijo" aria-label="Restar">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8H12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          </button>
           <button type="button" id="btnRounding" class="tool-btn is-toggled" title="Redondeo psicológico MVC">Redondeo MVC</button>
           <button type="button" id="btnUndo" class="tool-btn icon-only" title="Deshacer último lote (Ctrl+Z)">
             <svg viewBox="0 0 16 16" fill="none"><path d="M4.5 6.5H10.5C12.2 6.5 13.5 7.8 13.5 9.5C13.5 11.2 12.2 12.5 10.5 12.5H7.5M4.5 6.5L7.2 3.8M4.5 6.5L7.2 9.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-        </div>
-
-        <div class="ribbon-search-io">
           <div class="search-box">
             <svg viewBox="0 0 16 16" fill="none"><circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 10.8L13.8 13.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <input type="search" id="sheetSearch" placeholder="Buscar platillo…" autocomplete="off" />
           </div>
-          <div class="io-group">
-            <button type="button" id="btnOpenImportSheet" class="secondary-btn">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Importar</span>
-            </button>
-            <button type="button" id="btnOpenExportSheet" class="primary-btn">
-              <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Exportar</span>
-            </button>
-          </div>
+        </div>
+
+        <div class="io-group">
+          <button type="button" id="btnOpenImportSheet" class="secondary-btn">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Importar</span>
+          </button>
+          <button type="button" id="btnOpenExportSheet" class="primary-btn">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Exportar</span>
+          </button>
         </div>
       </div>
     </div>
@@ -162,7 +164,7 @@
 
             <div class="capsule-right-group">
               <button type="button" id="btnLinksUnlock" class="guides-btn" aria-pressed="false" title="Desbloquear para mover platillo y precio en liga (X/Y y espaciado proporcional)">
-                <svg id="linksLockIcon" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7" stroke="currentColor" stroke-width="1.4"/></svg>
+                <svg id="linksLockIcon" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path id="linksLockShackle" d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
                 <span id="linksLockLabel">Ligas</span>
               </button>
               <button type="button" id="btnGuides" class="guides-btn" aria-pressed="false">
@@ -173,15 +175,19 @@
           </div>
         </div>
 
-        <!-- Barra contextual de Ligas (aparece solo cuando el candado está desbloqueado) -->
+        <!-- Barra contextual compacta de Ligas (sin emoji, estilo trazado + scrubby DaVinci/PS) -->
         <div id="linksHud" class="links-hud" hidden>
-          <span class="links-hud-title">🔓 Edición de ligas activa</span>
-          <span class="links-hud-hint">Arrastra un platillo en X/Y (precio enlazado en Y) o ajusta el espaciado proporcional:</span>
+          <div class="links-hud-left">
+            <svg class="hud-lock-svg" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.1 2.7 10 3.3 10.3 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span class="links-hud-title">Modo mover</span>
+          </div>
           <div class="links-hud-controls">
-            <button type="button" id="btnSpaceMinus" class="hud-btn" title="Reducir espacio proporcional entre renglones">↕ −2 px</button>
-            <span id="linksSpacingVal" class="hud-readout">0 px</span>
-            <button type="button" id="btnSpacePlus" class="hud-btn" title="Aumentar espacio proporcional entre renglones">↕ +2 px</button>
-            <button type="button" id="btnLinksReset" class="hud-btn hud-reset" title="Restaurar posiciones originales">Restaurar</button>
+            <div id="spacingScrub" class="scrub-pill" title="Mantén clic izquierdo y arrastra hacia los lados o arriba/abajo para ajustar el espaciado proporcional">
+              <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V13.5M8 2.5L5.5 5M8 2.5L10.5 5M8 13.5L5.5 11M8 13.5L10.5 11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Espaciado</span>
+              <strong id="linksSpacingVal" class="hud-readout">0 px</strong>
+            </div>
+            <button type="button" id="btnLinksReset" class="hud-btn hud-reset" disabled title="Restaurar posiciones originales">Restaurar</button>
           </div>
         </div>
 
@@ -223,10 +229,12 @@
          VISTA 2: HOJA DE CÁLCULO (EXCEL / CAMBIOS MASIVOS)
          ================================================================ -->
     <main id="sheetWorkspace" class="workspace-sheet" hidden>
-      <!-- Barra de fórmulas fx -->
+      <!-- Barra de fórmulas fx alineada exactamente con la columna # (76px) -->
       <div class="formula-bar">
-        <div class="cell-ref-box" id="formulaRefBox">C1</div>
-        <div class="fx-label">fx</div>
+        <div class="formula-left-rail">
+          <div class="cell-ref-box" id="formulaRefBox">C1</div>
+          <div class="fx-label">fx</div>
+        </div>
         <input type="text" id="formulaInput" class="formula-input" placeholder="Escribe un precio o fórmula (ej. =B1*1.12, +10%, -5) y pulsa Enter…" autocomplete="off" />
         <div id="formulaPreviewBadge" class="formula-preview-badge" hidden></div>
         <div id="selectionSummaryInline" class="selection-inline"></div>

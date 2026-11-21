@@ -76,12 +76,23 @@
   // ---------- UI Utilities ----------
   const $ = (id) => document.getElementById(id);
 
-  function toast(msg, isErr = false) {
+  function toast(msg, isErr = false, dedupeKey = null) {
+    const stack = $("toastStack");
+    if (!stack) return;
+    if (dedupeKey) {
+      const existing = stack.querySelector(`[data-toast-key="${dedupeKey}"]`);
+      if (existing) existing.remove();
+    }
+    // Máximo 3 notificaciones visibles simultáneamente
+    while (stack.children.length >= 3) {
+      stack.firstElementChild.remove();
+    }
     const el = document.createElement("div");
     el.className = "toast" + (isErr ? " is-err" : "");
+    if (dedupeKey) el.dataset.toastKey = dedupeKey;
     el.textContent = msg;
-    $("toastStack").appendChild(el);
-    setTimeout(() => el.remove(), 3400);
+    stack.appendChild(el);
+    setTimeout(() => { if (el.parentNode) el.remove(); }, 3000);
   }
 
   function formatMoney(val) {
@@ -258,6 +269,7 @@
 
   // ---------- Brand / Category / Menu Selection ----------
   async function selectBrand(brandCode, preserveMenu = false) {
+    exitLinksMode();
     const brand = state.brands.find((b) => b.code === brandCode) || state.brands[0];
     if (!brand) return;
     state.activeBrand = brand;
@@ -326,6 +338,7 @@
   }
 
   async function selectCategory(catCode) {
+    exitLinksMode();
     const cat = state.categories.find((c) => c.code === catCode);
     if (!cat) return;
     state.activeCategory = cat;
@@ -335,6 +348,7 @@
   }
 
   async function selectMenu(menu) {
+    exitLinksMode();
     state.activeMenu = menu;
     renderMenuPills();
     await refreshActiveContext();
@@ -528,6 +542,7 @@
     const activeIdx = Math.max(0, state.pages.findIndex((p) => state.activePage && p.slug === state.activePage.slug && p.template_id === state.activePage.template_id));
 
     const goToPage = async (p) => {
+      exitLinksMode();
       state.activePage = p;
       if (p.template_id) {
         state.activeTemplate = state.templates.find((t) => t.id === p.template_id) || state.activeTemplate;
@@ -661,16 +676,56 @@
     renderLinksOverlay();
   }
 
+  const LOCK_SHACKLE_CLOSED = "M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7";
+  const LOCK_SHACKLE_OPEN = "M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.1 2.7 10 3.3 10.3 4.2";
+
+  function setLinksMode(unlocked) {
+    state.linksUnlocked = !!unlocked;
+    const btn = $("btnLinksUnlock");
+    if (btn) {
+      btn.classList.toggle("is-active", state.linksUnlocked);
+      btn.setAttribute("aria-pressed", state.linksUnlocked ? "true" : "false");
+    }
+    if ($("linksLockShackle")) {
+      $("linksLockShackle").setAttribute("d", state.linksUnlocked ? LOCK_SHACKLE_OPEN : LOCK_SHACKLE_CLOSED);
+    }
+    if ($("linksLockLabel")) {
+      $("linksLockLabel").textContent = state.linksUnlocked ? "Mover" : "Ligas";
+    }
+    if ($("linksHud")) {
+      $("linksHud").hidden = !state.linksUnlocked;
+    }
+    renderLinksOverlay();
+  }
+
+  function exitLinksMode() {
+    if (state.linksUnlocked) setLinksMode(false);
+  }
+
+  function activeLinkGroup() {
+    return state.linkGroups.find((g) => g.group_id === state.selectedGroupId) || state.linkGroups[0] || null;
+  }
+
+  function hasLinkModifications(group) {
+    if (!group) return false;
+    return Math.abs(Number(group.dx || 0)) > 0.5
+      || Math.abs(Number(group.dy || 0)) > 0.5
+      || Math.abs(Number(group.spacing_delta_px || 0)) > 0.5;
+  }
+
   function renderLinksOverlay() {
     const overlay = $("linksOverlay");
     if (!overlay) return;
     overlay.innerHTML = "";
     overlay.classList.toggle("is-unlocked", state.linksUnlocked);
 
-    const activeGroup = state.linkGroups.find((g) => g.group_id === state.selectedGroupId) || state.linkGroups[0] || null;
-    if (activeGroup && $("linksSpacingVal")) {
-      const sp = Math.round(Number(activeGroup.spacing_delta_px || 0));
+    const activeGroup = activeLinkGroup();
+    if ($("linksSpacingVal")) {
+      const sp = Math.round(Number((activeGroup && activeGroup.spacing_delta_px) || 0));
       $("linksSpacingVal").textContent = `${sp >= 0 ? "+" : ""}${sp} px`;
+    }
+    if ($("btnLinksReset")) {
+      $("btnLinksReset").disabled = !hasLinkModifications(activeGroup);
     }
 
     for (const group of state.linkGroups) {
@@ -681,7 +736,7 @@
         const minX = Math.min(dBox.x ?? 0.1, pBox.x ?? 0.6);
         const maxX = Math.max((dBox.x ?? 0.1) + (dBox.w ?? 0.4), (pBox.x ?? 0.6) + (pBox.w ?? 0.15));
         const topY = Math.min(dBox.y ?? (pair.baseline_y - 0.015), pBox.y ?? (pair.baseline_y - 0.015));
-        const height = Math.max(dBox.h ?? 0.025, pBox.h ?? 0.025, 0.024);
+        const height = Math.max(dBox.h ?? 0.022, pBox.h ?? 0.022, 0.018);
         const isSel = state.selectedProductId !== null && pair.product_id === state.selectedProductId;
 
         const hit = document.createElement("div");
@@ -691,11 +746,11 @@
         hit.style.width = `${Math.min(100, Math.max(8, (maxX - minX) * 100))}%`;
         hit.style.height = `${Math.min(100, height * 100)}%`;
         hit.title = state.linksUnlocked
-          ? `${pair.display_name || "Platillo"} — Arrastra para mover en liga (X/Y)`
-          : `${pair.display_name || "Platillo"} — Clic para enfocar guías`;
+          ? `${pair.display_name || "Platillo"} — Arrastra para mover producto y precio juntos`
+          : `${pair.display_name || "Platillo"} — Clic para enfocar`;
 
         hit.addEventListener("mousedown", (ev) => {
-          if (state.spaceHeld) return; // Espacio reserva arrastre de lienzo
+          if (state.spaceHeld) return;
           ev.stopPropagation();
           selectProductRow(pair.product_id, group.group_id);
           if (!state.linksUnlocked) return;
@@ -703,7 +758,6 @@
         });
         overlay.appendChild(hit);
 
-        // Guía horizontal exacta en la línea base del platillo seleccionado
         if (isSel && typeof pair.baseline_y === "number") {
           const line = document.createElement("div");
           line.className = "link-baseline-guide";
@@ -711,15 +765,15 @@
           overlay.appendChild(line);
         }
 
-        // Manejador de espaciado proporcional entre renglón 1 y renglón 2 cuando está desbloqueado
+        // Manejador discreto al borde derecho entre renglón 1 y 2 (nunca tapa texto)
         if (state.linksUnlocked && pIdx === 0 && pairs.length >= 2) {
           const y1 = pair.baseline_y ?? (topY + height);
           const y2 = pairs[1].baseline_y ?? (y1 + 0.03);
           const handle = document.createElement("div");
           handle.className = "link-spacing-handle";
           handle.style.top = `${((y1 + y2) / 2) * 100}%`;
-          handle.textContent = "↕ Espaciado";
-          handle.title = "Arrastra verticalmente para ajustar el espacio proporcional de todo el bloque";
+          handle.textContent = "↕";
+          handle.title = "Mantén presionado y arrastra verticalmente para ajustar el espaciado proporcional";
           handle.addEventListener("mousedown", (ev) => {
             if (state.spaceHeld) return;
             ev.stopPropagation();
@@ -766,10 +820,10 @@
         true
       );
       if (res.ok) {
-        toast(`Liga movida (${dxPx >= 0 ? "+" : ""}${dxPx} px X, ${dyPx >= 0 ? "+" : ""}${dyPx} px Y)`);
+        toast(`Liga movida (${dxPx >= 0 ? "+" : ""}${dxPx} px X, ${dyPx >= 0 ? "+" : ""}${dyPx} px Y)`, false, "links_move");
         await renderLiveProof();
       } else {
-        toast(res.error || "No se pudo mover la liga", true);
+        toast(res.error || "No se pudo mover la liga", true, "links_move");
       }
     };
     window.addEventListener("mouseup", onUp);
@@ -792,7 +846,7 @@
   }
 
   async function nudgeGroupSpacing(groupId, deltaPx) {
-    if (!state.activeTemplate || !state.activePage || !groupId) return;
+    if (!state.activeTemplate || !state.activePage || !groupId || !deltaPx) return;
     const res = await api(
       "adjust_link_group_spacing",
       state.activeTemplate.id,
@@ -801,10 +855,10 @@
       deltaPx
     );
     if (res.ok) {
-      toast(`Espaciado proporcional ajustado (${deltaPx >= 0 ? "+" : ""}${deltaPx} px)`);
+      toast(`Espaciado ajustado (${deltaPx >= 0 ? "+" : ""}${deltaPx} px)`, false, "links_spacing");
       await renderLiveProof();
     } else {
-      toast(res.error || "No se pudo ajustar el espaciado", true);
+      toast(res.error || "No se pudo ajustar el espaciado", true, "links_spacing");
     }
   }
 
@@ -1199,38 +1253,60 @@
     `;
   }
 
-  function startInlineSheetEdit(td) {
+  function startInlineSheetEdit(td, initialChar = null) {
     const ppid = Number(td.dataset.ppid || 0);
     if (!ppid || td.classList.contains("cell-editing")) return;
     const r = Number(td.dataset.r);
+    const c = Number(td.dataset.c);
     const cat = td.dataset.cat;
     const entry = state.sheetRows[r].pricesByCat[cat];
     const origVal = parseNumeric(entry && entry.active_price);
+    const seedVal = initialChar !== null ? initialChar : (origVal !== null ? String(origVal) : "");
 
     td.classList.add("cell-editing");
-    td.innerHTML = `<input type="text" class="sheet-inline-input" value="${origVal !== null ? origVal : ""}" />`;
+    td.innerHTML = `<input type="text" class="sheet-inline-input" value="${escapeHtml(seedVal)}" />`;
     const input = td.querySelector("input");
     input.focus();
-    input.select();
+    if (initialChar === null) {
+      input.select();
+    } else {
+      const len = input.value.length;
+      input.setSelectionRange(len, len);
+    }
 
-    const finish = async (commit) => {
+    let finished = false;
+    const finish = async (commit, moveNextRow = false, moveNextCol = false) => {
+      if (finished) return;
+      finished = true;
       const val = input.value.trim();
       td.classList.remove("cell-editing");
       if (commit && val && parseNumeric(val) !== origVal) {
         const res = await api("edit_cell", ppid, val, state.roundingRule);
         if (res.ok) {
           entry.active_price = res.new_price;
-          toast(`Guardado: ${formatMoney(res.new_price)}`);
+          toast(`Guardado: ${formatMoney(res.new_price)}`, false, "cell_save");
         } else {
-          toast(res.error || "Fórmula o número inválido", true);
+          toast(res.error || "Fórmula o número inválido", true, "cell_save");
         }
       }
       renderSheetGrid();
+      if (moveNextRow && r + 1 < state.sheetRows.length) {
+        state.selStart = { r: r + 1, c };
+        state.selEnd = { r: r + 1, c };
+      } else if (moveNextCol && c + 1 < state.categories.length) {
+        state.selStart = { r, c: c + 1 };
+        state.selEnd = { r, c: c + 1 };
+      } else {
+        state.selStart = { r, c };
+        state.selEnd = { r, c };
+      }
+      updateSheetSelectionVisuals();
     };
 
     input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") finish(true);
-      if (e.key === "Escape") finish(false);
+      if (e.key === "Enter") { e.preventDefault(); finish(true, true, false); }
+      else if (e.key === "Tab") { e.preventDefault(); finish(true, false, true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
     });
     input.addEventListener("blur", () => finish(true));
   }
@@ -1257,22 +1333,74 @@
     }
   }
 
-  // ---------- Spellcheck Popover (al pasar cursor o clic en palabra subrayada) ----------
+  // ---------- Spellcheck Popover (clic en sugerencia corrige el nombre en BD; prioriza palabras reales de la carta) ----------
+  function catalogWordSet() {
+    const counts = new Map();
+    const pool = [...(state.previewRows || []), ...(state.sheetRows || [])];
+    for (const r of pool) {
+      const words = String(r.display_name || "").match(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{3,}/g) || [];
+      for (const w of words) {
+        const norm = w.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+        counts.set(norm, (counts.get(norm) || 0) + 1);
+      }
+    }
+    return counts;
+  }
+
   function showSpellPopover(anchorEl, spell, productId) {
     const pop = $("spellPopover");
     const rect = anchorEl.getBoundingClientRect();
     const flags = spell.flags || [];
-    pop.innerHTML = flags.map((f) => `
-      <div class="spell-popover-title">${f.severity === "accent" ? "Acento faltante" : "Falta de ortografía"}: "${escapeHtml(f.word)}"</div>
-      <div class="muted-note" style="margin-bottom:6px">Revisa o corrige antes de exportar la carta.</div>
-      <div class="spell-sug-list">
-        ${(f.suggestions || []).map((s) => `<span class="spell-sug-chip">${escapeHtml(s)}</span>`).join("") || "<span class='muted-note'>Sin sugerencias</span>"}
-      </div>
-    `).join("<hr class='modal-divider'/>") + `
+    const catWords = catalogWordSet();
+
+    pop.innerHTML = flags.map((f, fIdx) => {
+      // Filtrar/priorizar sugerencias que realmente existen en platillos de la carta
+      const allSugs = f.suggestions || [];
+      const inMenuSugs = allSugs.filter((s) => {
+        const n = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+        return (catWords.get(n) || 0) >= 1;
+      });
+      const shownSugs = inMenuSugs;
+      return `
+        <div class="spell-popover-title">${f.severity === "accent" ? "Acento faltante" : "Falta de ortografía"}: "${escapeHtml(f.word)}"</div>
+        <div class="muted-note" style="margin-bottom:6px">${shownSugs.length ? "Coincidencia encontrada en esta carta (clic para corregir):" : "Revisa o ignora antes de exportar."}</div>
+        <div class="spell-sug-list">
+          ${shownSugs.map((s) => `<button type="button" class="spell-sug-chip" data-apply-sug="${escapeHtml(s)}" data-flag-idx="${fIdx}">${escapeHtml(s)}</button>`).join("")}
+        </div>
+      `;
+    }).join("<hr class='modal-divider'/>") + `
       <div style="margin-top:8px;display:flex;justify-content:flex-end">
         <button type="button" class="ghost-btn" id="btnIgnoreSpell">Ignorar aviso</button>
       </div>
     `;
+
+    pop.querySelectorAll("[data-apply-sug]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const replacement = btn.dataset.applySug;
+        const flag = flags[Number(btn.dataset.flagIdx)];
+        if (!flag) return;
+        const origRow = (state.sheetRows || []).find((r) => r.product_id === productId)
+          || (state.previewRows || []).find((r) => r.product_id === productId);
+        if (!origRow) return;
+        const oldName = String(origRow.display_name || "");
+        const newName = oldName.slice(0, flag.start) + replacement + oldName.slice(flag.end);
+        const res = await api("rename_product", productId, newName);
+        if (res.ok) {
+          origRow.display_name = newName;
+          const other = (state.previewRows || []).find((r) => r.product_id === productId);
+          if (other) other.display_name = newName;
+          const otherS = (state.sheetRows || []).find((r) => r.product_id === productId);
+          if (otherS) otherS.display_name = newName;
+          delete state.spellFlags[productId];
+          pop.hidden = true;
+          toast(`Corregido: ${newName}`, false, "spell_fix");
+          if (state.view === "sheet") renderSheetGrid();
+          else renderPreviewTable();
+        } else {
+          toast(res.error || "No se pudo guardar el cambio de nombre", true, "spell_fix");
+        }
+      });
+    });
 
     pop.querySelector("#btnIgnoreSpell").addEventListener("click", () => {
       state.ignoredSpellIds.add(productId);
@@ -1301,19 +1429,41 @@
     }
   });
 
-  // ---------- Zoom & Pan estilo Photoshop (Alt+Scroll, Space+Drag) ----------
+  // ---------- Zoom & Pan estilo Photoshop (hacia el cursor + scroll cámara) ----------
+  function clampPan() {
+    const stage = $("proofingStage");
+    if (!stage) return;
+    const maxPanX = Math.max(120, stage.clientWidth * 0.65 * state.zoom);
+    const maxPanY = Math.max(180, stage.clientHeight * 0.75 * state.zoom);
+    state.panX = Math.max(-maxPanX, Math.min(maxPanX, state.panX));
+    state.panY = Math.max(-maxPanY, Math.min(maxPanY, state.panY));
+  }
+
   function applyZoomTransform() {
     const frame = $("specimenFrame");
-    if (state.zoom <= 1.0) {
-      state.panX = 0;
-      state.panY = 0;
-    }
+    if (!frame) return;
+    clampPan();
     frame.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
     $("btnZoomReset").textContent = `${Math.round(state.zoom * 100)}%`;
   }
 
-  function setZoom(next) {
-    state.zoom = Math.max(0.5, Math.min(3.5, Math.round(next * 100) / 100));
+  function setZoom(next, focalClientX = null, focalClientY = null) {
+    const prev = state.zoom;
+    const clamped = Math.max(0.5, Math.min(3.5, Math.round(next * 100) / 100));
+    if (clamped === prev) return;
+    if (focalClientX !== null && focalClientY !== null) {
+      const stage = $("proofingStage");
+      const rect = stage.getBoundingClientRect();
+      const cx = focalClientX - (rect.left + rect.width / 2);
+      const cy = focalClientY - (rect.top + rect.height / 2);
+      const ratio = clamped / prev;
+      state.panX = cx - (cx - state.panX) * ratio;
+      state.panY = cy - (cy - state.panY) * ratio;
+    } else if (clamped === 1.0) {
+      state.panX = 0;
+      state.panY = 0;
+    }
+    state.zoom = clamped;
     applyZoomTransform();
   }
 
@@ -1402,11 +1552,12 @@
 
   // ---------- Event Wiring ----------
   function bindEvents() {
-    // View switcher
+    // View switcher (siempre sale del modo mover al cambiar de vista)
     document.querySelectorAll("[data-switch-view]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const next = btn.dataset.switchView;
         if (next === state.view) return;
+        exitLinksMode();
         state.view = next;
         document.body.dataset.view = next;
         document.querySelectorAll("[data-switch-view]").forEach((b) => {
@@ -1435,14 +1586,28 @@
       await renderLiveProof();
     });
 
-    // Zoom estilo Photoshop: clic en 100% restablece; Alt + Rueda acerca/aleja; Espacio + Clic mueve
-    $("btnZoomReset").addEventListener("click", () => setZoom(1.0));
+    // Zoom estilo Photoshop: clic en 100% restablece; Alt + Rueda acerca hacia el cursor;
+    // Rueda normal mueve la cámara arriba/abajo (Shift + Rueda izquierda/derecha); Espacio + Clic mueve libre.
+    $("btnZoomReset").addEventListener("click", () => {
+      state.panX = 0;
+      state.panY = 0;
+      setZoom(1.0);
+    });
 
     const stage = $("proofingStage");
     stage.addEventListener("wheel", (e) => {
-      if (!e.altKey) return;
       e.preventDefault();
-      setZoom(state.zoom + (e.deltaY < 0 ? 0.12 : -0.12));
+      if (e.altKey) {
+        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+        setZoom(state.zoom * factor, e.clientX, e.clientY);
+      } else if (e.shiftKey) {
+        state.panX -= e.deltaY * 0.7;
+        applyZoomTransform();
+      } else {
+        state.panY -= e.deltaY * 0.7;
+        state.panX -= e.deltaX * 0.7;
+        applyZoomTransform();
+      }
     }, { passive: false });
 
     window.addEventListener("keydown", (e) => {
@@ -1486,23 +1651,57 @@
       $("specimenFrame").classList.remove("is-dragging");
     });
 
-    // Candado de Ligas (desbloquear movimiento X/Y + espaciado proporcional)
+    // Candado de Ligas (alterna ícono cerrado ↔ abierto)
     $("btnLinksUnlock").addEventListener("click", () => {
-      state.linksUnlocked = !state.linksUnlocked;
-      $("btnLinksUnlock").classList.toggle("is-active", state.linksUnlocked);
-      $("btnLinksUnlock").setAttribute("aria-pressed", state.linksUnlocked ? "true" : "false");
-      $("linksLockLabel").textContent = state.linksUnlocked ? "Mover" : "Ligas";
-      $("linksHud").hidden = !state.linksUnlocked;
-      renderLinksOverlay();
+      setLinksMode(!state.linksUnlocked);
     });
-    $("btnSpaceMinus").addEventListener("click", () => nudgeGroupSpacing(state.selectedGroupId || (state.linkGroups[0] && state.linkGroups[0].group_id), -2));
-    $("btnSpacePlus").addEventListener("click", () => nudgeGroupSpacing(state.selectedGroupId || (state.linkGroups[0] && state.linkGroups[0].group_id), 2));
+
+    // Control scrubby estilo DaVinci / Photoshop para Espaciado (mantener clic + arrastrar)
+    const scrub = $("spacingScrub");
+    if (scrub) {
+      scrub.addEventListener("mousedown", (ev) => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        const grp = activeLinkGroup();
+        if (!grp) return;
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const baseSpacing = Math.round(Number(grp.spacing_delta_px || 0));
+        let pendingDelta = 0;
+        scrub.classList.add("is-scrubbing");
+
+        const onMove = (mEv) => {
+          const dx = mEv.clientX - startX;
+          const dy = startY - mEv.clientY; // subir mouse aumenta, bajar reduce
+          const dominant = Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+          pendingDelta = Math.round(dominant / 4);
+          const previewVal = baseSpacing + pendingDelta;
+          if ($("linksSpacingVal")) {
+            $("linksSpacingVal").textContent = `${previewVal >= 0 ? "+" : ""}${previewVal} px`;
+          }
+        };
+        const onUp = async () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          scrub.classList.remove("is-scrubbing");
+          if (pendingDelta !== 0) {
+            await nudgeGroupSpacing(grp.group_id, pendingDelta);
+          } else {
+            renderLinksOverlay();
+          }
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+    }
+
     $("btnLinksReset").addEventListener("click", async () => {
-      const gid = state.selectedGroupId || (state.linkGroups[0] && state.linkGroups[0].group_id);
-      if (!gid || !state.activeTemplate || !state.activePage) return;
-      const res = await api("reset_link_group", state.activeTemplate.id, state.activePage.slug, gid);
+      const grp = activeLinkGroup();
+      if (!grp || !hasLinkModifications(grp) || !state.activeTemplate || !state.activePage) return;
+      $("btnLinksReset").disabled = true;
+      const res = await api("reset_link_group", state.activeTemplate.id, state.activePage.slug, grp.group_id);
       if (res.ok) {
-        toast("Posiciones originales restauradas");
+        toast("Posiciones originales restauradas", false, "links_reset");
         await renderLiveProof();
       }
     });
@@ -1719,13 +1918,35 @@
     });
 
     // Sheet Ribbon tools
-    $("btnRounding").addEventListener("click", () => {
-      const on = state.roundingRule === "psychological_mvc";
-      state.roundingRule = on ? "none" : "psychological_mvc";
-      $("btnRounding").classList.toggle("is-toggled", !on);
-      if ($("sheetRuleLabel")) {
-        $("sheetRuleLabel").textContent = !on ? "MXN · Redondeo MVC" : "MXN · Exacto";
+    $("btnRounding").addEventListener("click", async () => {
+      const nextOn = state.roundingRule !== "psychological_mvc";
+      state.roundingRule = nextOn ? "psychological_mvc" : "none";
+      $("btnRounding").classList.toggle("is-toggled", nextOn);
+      if (nextOn && state.selectedCells.length) {
+        let changed = 0;
+        for (const cell of state.selectedCells) {
+          const cur = parseNumeric(cell.entry && cell.entry.active_price);
+          if (cur === null) continue;
+          const res = await api("edit_cell", cell.product_price_id, String(cur), "psychological_mvc");
+          if (res.ok && String(res.new_price) !== String(cell.entry.active_price)) {
+            cell.entry.active_price = res.new_price;
+            changed += 1;
+          }
+        }
+        if (changed) {
+          renderSheetGrid();
+          updateSheetSelectionVisuals();
+          toast(`Redondeo MVC aplicado a ${changed} celda(s)`, false, "rounding");
+          return;
+        }
       }
+      toast(
+        nextOn
+          ? "Redondeo MVC activado (aplica en nuevas fórmulas o celdas seleccionadas)"
+          : "Redondeo MVC desactivado (precios exactos)",
+        false,
+        "rounding"
+      );
     });
 
     $("btnUndo").addEventListener("click", async () => {
@@ -1770,6 +1991,50 @@
     $("sheetSearch").addEventListener("input", () => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => loadMultiCategorySheet(), 180);
+    });
+
+    // Teclado tipo Excel en Hoja de Cálculo: escribir directo sin doble clic + flechas
+    document.addEventListener("keydown", (e) => {
+      if (state.view !== "sheet") return;
+      if (document.querySelector(".modal-backdrop:not([hidden])")) return;
+      const activeEl = document.activeElement;
+      if (activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.tagName === "SELECT")) return;
+      if (!state.selStart) return;
+
+      const { r, c } = state.selStart;
+      if (e.key === "ArrowDown" && r + 1 < state.sheetRows.length) {
+        e.preventDefault();
+        state.selStart = state.selEnd = { r: r + 1, c };
+        updateSheetSelectionVisuals();
+        return;
+      }
+      if (e.key === "ArrowUp" && r > 0) {
+        e.preventDefault();
+        state.selStart = state.selEnd = { r: r - 1, c };
+        updateSheetSelectionVisuals();
+        return;
+      }
+      if (e.key === "ArrowRight" && c + 1 < state.categories.length) {
+        e.preventDefault();
+        state.selStart = state.selEnd = { r, c: c + 1 };
+        updateSheetSelectionVisuals();
+        return;
+      }
+      if (e.key === "ArrowLeft" && c > 0) {
+        e.preventDefault();
+        state.selStart = state.selEnd = { r, c: c - 1 };
+        updateSheetSelectionVisuals();
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (/^[0-9=+\-.]$/.test(e.key) || e.key === "F2" || e.key === "Enter")) {
+        const td = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${r}"][data-c="${c}"]`);
+        if (td) {
+          e.preventDefault();
+          const seed = (e.key === "F2" || e.key === "Enter") ? null : e.key;
+          startInlineSheetEdit(td, seed);
+        }
+      }
     });
 
     // Ctrl+V directo en Hoja de Cálculo abre pegado inteligente con preview
