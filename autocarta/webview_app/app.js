@@ -55,8 +55,13 @@
     extraCats: [],
     analysisJobId: null,
 
-    // Quick filter de la hoja: all | edited | spell | unlinked
+    // Quick filter de la hoja: all | edited | spell | overflow | unlinked
     sheetFilter: "all",
+
+    // Controles Pro
+    overflowFlags: {}, // product_price_id -> item de desbordamiento
+    showOriginal: false,
+    highlightChanges: false,
   };
 
   // ---------- Async sequencing (descarta respuestas obsoletas) ----------
@@ -343,6 +348,33 @@
     return out;
   }
 
+  // ---------- Detector visual de desbordamiento tipográfico ----------
+  function overflowBadgeHtml(ppid) {
+    const item = state.overflowFlags[ppid];
+    if (!item) return "";
+    const isErr = String(item.severity || "").toLowerCase() === "error";
+    const reason = item.reason || "Posible desbordamiento tipográfico";
+    return `<span class="overflow-badge ${isErr ? "is-err" : "is-warn"}" title="${escapeHtml(reason)}">Desborde</span>`;
+  }
+
+  async function loadOverflowFlags() {
+    if (!state.activeBrand || !state.activeCategory) {
+      state.overflowFlags = {};
+      return;
+    }
+    const res = await api(
+      "check_price_overflows",
+      state.activeBrand.code,
+      state.activeCategory.code,
+      state.activeMenu
+    );
+    state.overflowFlags = res && res.ok ? (res.by_product_price_id || {}) : {};
+    const active = document.activeElement;
+    if (active && (active.classList.contains("price-input") || active.classList.contains("sheet-inline-input"))) return;
+    if (state.view === "preview") renderPreviewTable();
+    else renderSheetGrid();
+  }
+
   function shortIccLabel(name) {
     return String(name || "").replace(/\s*\(ISO [^)]+\)/i, "").trim();
   }
@@ -592,6 +624,9 @@
     } else {
       await loadMultiCategorySheet();
     }
+
+    // 4. Badges de desbordamiento en segundo plano (no bloquea el render)
+    loadOverflowFlags();
   }
 
   // ---------- Globals (Complementos enlazados) ----------
@@ -926,14 +961,17 @@
       if (seq === proofSeq) loader.hidden = false;
     }, 120);
 
-    const res = await api(
-      "render_preview",
+    const args = [
       state.activeTemplate.id,
       state.activeCategory.code,
       state.activePage.slug,
-      false,
-      state.activeIcc
-    );
+    ];
+    if (state.highlightChanges || state.showOriginal) {
+      args.push(state.highlightChanges, state.activeIcc, state.showOriginal);
+    } else {
+      args.push(false, state.activeIcc);
+    }
+    const res = await api("render_preview", ...args);
     clearTimeout(loaderTimer);
     if (seq !== proofSeq) return;
 
@@ -1284,6 +1322,7 @@
               <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
               ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
               ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
+              ${overflowBadgeHtml(row.product_price_id)}
             </div>
           </div>
         </td>
@@ -1336,6 +1375,7 @@
             setTimeout(() => input.classList.remove("is-flash"), 750);
             updateLastEditBar(row, res.old_price, res.new_price);
             await renderLiveProof();
+            loadOverflowFlags();
           } else {
             toast(res.error || "Precio inválido", true);
             input.value = formatMoney(row.active_price);
@@ -1417,6 +1457,9 @@
       const spell = state.spellFlags[row.product_id];
       return !!(spell && spell.has_issues && !state.ignoredSpellIds.has(row.product_id));
     }
+    if (filter === "overflow") {
+      return entries.some((e) => e && state.overflowFlags[e.product_price_id]);
+    }
     if (filter === "unlinked") {
       return entries.some((e) => !e.page_name);
     }
@@ -1474,6 +1517,9 @@
       const tr = document.createElement("tr");
       const spell = state.spellFlags[row.product_id];
       const pageShort = row.page_name ? row.page_name.replace(/pag\s*/i, "P.") : "";
+      const flaggedEntry = cats
+        .map((c) => row.pricesByCat[c.code])
+        .find((e) => e && state.overflowFlags[e.product_price_id]);
 
       let html = `
         <td class="col-num">${rIdx + 1}</td>
@@ -1482,6 +1528,7 @@
             <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
             ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
             ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
+            ${flaggedEntry ? overflowBadgeHtml(flaggedEntry.product_price_id) : ""}
             ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : ""}
           </div>
         </td>
@@ -1655,6 +1702,7 @@
         }
       }
       renderSheetGrid();
+      loadOverflowFlags();
       if (moveNextRow && r + 1 < state.sheetRows.length) {
         state.selStart = { r: r + 1, c };
         state.selEnd = { r: r + 1, c };
@@ -1712,6 +1760,7 @@
         toast(`Aplicado a ${applied} celda(s) en un solo lote`);
         renderSheetGrid();
         updateSheetSelectionVisuals();
+        loadOverflowFlags();
         return;
       }
     }
@@ -1732,6 +1781,7 @@
       toast(`Aplicado a ${okCount} celda(s)`);
       renderSheetGrid();
       updateSheetSelectionVisuals();
+      loadOverflowFlags();
     } else {
       toast(lastError || "No se pudo aplicar la fórmula", true);
     }
@@ -1768,6 +1818,7 @@
       const changed = results.reduce((acc, n) => acc + n, 0);
       renderSheetGrid();
       updateSheetSelectionVisuals();
+      loadOverflowFlags();
       if (changed) toast(`Restauradas ${changed} celda(s) a su precio base`, false, "cell_reset");
     });
   }
@@ -1829,6 +1880,7 @@
       toast(`Rellenado hacia abajo en ${applied} celda(s)`, false, "fill_down");
       renderSheetGrid();
       updateSheetSelectionVisuals();
+      loadOverflowFlags();
     };
 
     (async () => {
@@ -1933,6 +1985,7 @@
           toast(`Corregido: ${newName}`, false, "spell_fix");
           if (state.view === "sheet") renderSheetGrid();
           else renderPreviewTable();
+          loadOverflowFlags();
         } else {
           toast(res.error || "No se pudo guardar el cambio de nombre", true, "spell_fix");
         }
@@ -2121,6 +2174,17 @@
     badges.push(`<span class="preflight-badge">${Number(res.changed_prices_count) || 0} precios cambiados</span>`);
     const unlinked = Number(res.unlinked_products_count) || 0;
     badges.push(`<span class="preflight-badge${unlinked > 0 ? " is-warn" : ""}">${unlinked} sin vínculo</span>`);
+    const overflowCount = Number(res.overflow_count) || 0;
+    if (overflowCount > 0) {
+      const reasons = (Array.isArray(res.overflow_items) ? res.overflow_items : [])
+        .map((it) => it && it.reason)
+        .filter(Boolean)
+        .slice(0, 3);
+      const tip = reasons.length
+        ? reasons.join(" · ")
+        : `${overflowCount} posible(s) desbordamiento(s) tipográfico(s)`;
+      badges.push(`<span class="preflight-badge is-warn" title="${escapeHtml(tip)}">${overflowCount} desborde(s)</span>`);
+    }
     const iccShort = shortIccLabel(res.icc_profile || icc);
     badges.push(`<span class="preflight-badge">${Number(res.dpi) || 300} DPI ${escapeHtml(res.color_mode || "CMYK")} · ${escapeHtml(iccShort)}</span>`);
     const movedLinks = Number(res.active_links_groups_count) || 0;
@@ -2180,6 +2244,7 @@
         jpg: wantJpg,
         pdf_cmyk: wantPdf,
         tif_editable: wantTif,
+        include_changes_xlsx: Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked),
         page_slugs: pageSlugs,
         output_dir: chosenOutputDir,
         open_folder: true,
@@ -2214,6 +2279,7 @@
 
   async function openDoctorModal() {
     openModal("doctorModal");
+    loadSnapshotsList();
     $("doctorReportBox").textContent = "Ejecutando diagnóstico…";
     const res = await api("run_doctor");
     if (!res.ok) {
@@ -2229,6 +2295,98 @@
       ${warns.map((w) => `<div style="color:var(--warn);margin-top:4px">• ${escapeHtml(w)}</div>`).join("")}
     `;
   }
+
+  // ---------- Versiones con nombre (snapshots) ----------
+  function snapshotDateLabel(iso) {
+    return String(iso || "").replace("T", " ").slice(0, 16);
+  }
+
+  async function loadSnapshotsList() {
+    const list = $("snapshotsList");
+    if (!list) return;
+    list.innerHTML = `<div class="snapshots-empty">Cargando versiones…</div>`;
+    const res = await api("list_named_snapshots");
+    if (!res || !res.ok) {
+      list.innerHTML = `<div class="snapshots-empty">No se pudieron cargar las versiones.</div>`;
+      return;
+    }
+    const items = res.items || [];
+    if (!items.length) {
+      list.innerHTML = `<div class="snapshots-empty">Aún no hay versiones guardadas.</div>`;
+      return;
+    }
+    list.innerHTML = "";
+    for (const snap of items) {
+      const row = document.createElement("div");
+      row.className = "snapshot-row";
+      row.innerHTML = `
+        <div class="snapshot-meta">
+          <span class="snapshot-name">${escapeHtml(snap.name || snap.id)}</span>
+          <span class="snapshot-sub">${escapeHtml(snapshotDateLabel(snap.created_at))} · ${Number(snap.size_kb) || 0} KB</span>
+        </div>
+        <button type="button" class="snapshot-btn" data-snap-restore="${escapeHtml(snap.id)}">Restaurar</button>
+        <button type="button" class="snapshot-del" data-snap-del="${escapeHtml(snap.id)}" title="Eliminar versión" aria-label="Eliminar versión">×</button>
+      `;
+      const restoreBtn = row.querySelector("[data-snap-restore]");
+      restoreBtn.addEventListener("click", async () => {
+        if (!armConfirm(restoreBtn, "¿Confirmar?")) return;
+        restoreBtn.disabled = true;
+        const r = await api("restore_named_snapshot", snap.id);
+        restoreBtn.disabled = false;
+        if (!r || !r.ok) {
+          toast((r && r.error) || "No se pudo restaurar la versión", true);
+          return;
+        }
+        toast(`Versión restaurada: ${snap.name || snap.id}`, false, "snap_restore");
+        await loadBootstrap();
+        await loadSnapshotsList();
+      });
+      const delBtn = row.querySelector("[data-snap-del]");
+      delBtn.addEventListener("click", async () => {
+        const r = await api("delete_named_snapshot", snap.id);
+        if (!r || !r.ok) {
+          toast((r && r.error) || "No se pudo eliminar la versión", true);
+          return;
+        }
+        toast("Versión eliminada");
+        await loadSnapshotsList();
+      });
+      list.appendChild(row);
+    }
+  }
+
+  async function saveSnapshotVersion() {
+    const input = $("snapNameInput");
+    const name = input ? input.value.trim() : "";
+    if (!name) {
+      toast("Escribe un nombre para la versión", true);
+      return;
+    }
+    const btn = $("btnSaveSnapshot");
+    if (btn) btn.disabled = true;
+    const res = await api("save_named_snapshot", name, "");
+    if (btn) btn.disabled = false;
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudo guardar la versión", true);
+      return;
+    }
+    if (input) input.value = "";
+    toast(`Versión guardada: ${name}`, false, "snap_save");
+    await loadSnapshotsList();
+  }
+
+  // ---------- Comparador antes/después ----------
+  async function setShowOriginal(on) {
+    const next = !!on;
+    if (state.showOriginal === next) return;
+    state.showOriginal = next;
+    const pill = $("originalPill");
+    if (pill) pill.hidden = !next;
+    const btn = $("btnCompareOriginal");
+    if (btn) btn.classList.toggle("is-active", next);
+    if (state.view === "preview") await renderLiveProof();
+  }
+
 
   // ---------- Nueva tarifa / sucursal / canal ----------
   function openVariantModal() {
@@ -2863,6 +3021,43 @@
       await loadAndRenderGuides();
     });
 
+    // Comparador original (mantener presionado) + resaltar cambios en vivo
+    const btnCompare = $("btnCompareOriginal");
+    if (btnCompare) {
+      btnCompare.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        setShowOriginal(true);
+      });
+      ["mouseup", "mouseleave"].forEach((ev) =>
+        btnCompare.addEventListener(ev, () => setShowOriginal(false))
+      );
+    }
+    window.addEventListener("mouseup", () => { if (state.showOriginal) setShowOriginal(false); });
+    window.addEventListener("blur", () => { if (state.showOriginal) setShowOriginal(false); });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code !== "Backslash" || state.view !== "preview") return;
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (document.querySelector(".modal-backdrop:not([hidden])")) return;
+      e.preventDefault();
+      setShowOriginal(true);
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.code === "Backslash") setShowOriginal(false);
+    });
+
+    const btnHighlight = $("btnToggleHighlight");
+    if (btnHighlight) {
+      btnHighlight.addEventListener("click", async () => {
+        state.highlightChanges = !state.highlightChanges;
+        btnHighlight.classList.toggle("is-active", state.highlightChanges);
+        btnHighlight.setAttribute("aria-pressed", state.highlightChanges ? "true" : "false");
+        if (state.view === "preview") await renderLiveProof();
+      });
+    }
+
     // Complementos enlazados drawer
     $("btnToggleGlobals").addEventListener("click", () => {
       const open = $("globalsDrawer").hidden;
@@ -3119,6 +3314,7 @@
         if (changed) {
           renderSheetGrid();
           updateSheetSelectionVisuals();
+          loadOverflowFlags();
           toast(`Redondeo MVC aplicado a ${changed} celda(s)`, false, "rounding");
           return;
         }
@@ -3363,6 +3559,10 @@
 
     // Doctor modal actions
     $("btnDoctorStatus").addEventListener("click", openDoctorModal);
+    $("btnSaveSnapshot").addEventListener("click", saveSnapshotVersion);
+    $("snapNameInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); saveSnapshotVersion(); }
+    });
     $("btnRebindMasters").addEventListener("click", async () => {
       const f = await api("pick_folder");
       if (!f.ok || !f.path) return;
