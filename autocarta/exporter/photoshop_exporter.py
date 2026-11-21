@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from decimal import Decimal
 
 from autocarta.blueprint import validator
 from autocarta.blueprint.store import BlueprintStore
 from autocarta.blueprint.validator import plan_updates
+from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
 from autocarta.engines import photoshop_bridge as PB
 from autocarta.engines.text_edit import adjust_ranges
@@ -99,11 +101,13 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         "clean_legacy_groups": True,
     }
     acts.update(actions or {})
+    source_by_index = {l["index"]: l for l in inspect_result.get("layers") or []}
     layers = []
     edit_paths = set()
     for upd in plan.get("ready_updates") or []:
         path = upd["layer_path"]
         edit_paths.add(path)
+        src = source_by_index.get(upd["layer_index"]) or {}
         layers.append({
             "id": "layer_%d" % upd["layer_index"],
             "page_name": path.split(" / ")[0],
@@ -111,6 +115,7 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
             "layer_name": upd.get("layer_name"),
             "match_text": upd["match_text"],
             "new_text": upd["new_text"],
+            "expected_visible": bool(src.get("visible", True)),
             "replacements": [{"start": r["start"], "end": r["end"],
                               "old": r["old"], "new": r["new"]}
                              for r in upd["replacements"]],
@@ -174,6 +179,112 @@ def _fmt_sig(run: dict) -> dict:
     """Firma de formato sin identidad de fuente (la fuente se valida aparte)."""
     return {k: v for k, v in run.items()
             if k not in _RUN_POS and k not in ("font_name", "font_index")}
+
+
+_LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
+
+
+def _is_legacy_path(path: str, group: bool = False) -> bool:
+    parts = (path or "").split(" / ")
+    ancestors = parts if group else parts[:-1]
+    return any(_LEGACY_RE.search(p) for p in ancestors)
+
+
+def _bbox_center(bbox: dict):
+    return ((bbox.get("left", 0) + bbox.get("right", 0)) / 2.0,
+            (bbox.get("top", 0) + bbox.get("bottom", 0)) / 2.0)
+
+
+def _match_parity_layer(old: dict, new_layers: list, resolved: dict,
+                        source_layers: list):
+    """Capa editable equivalente a una del maestro (incluye capas editadas)."""
+    li = old.get("index")
+    if li in resolved:
+        return resolved[li]
+    path = old.get("path") or ""
+    hits = [l for l in new_layers if (l.get("path") or "") == path]
+    if len(hits) == 1:
+        return hits[0]
+    want = _norm_cr(((old.get("text") or {}).get("text")) or "")
+    parent = _parent_path(path)
+    cands = [l for l in new_layers
+             if _parent_path(l.get("path") or "") == parent
+             and _norm_cr(((l.get("text") or {}).get("text")) or "") == want]
+    if len(cands) == 1:
+        return cands[0]
+    if len(cands) > 1:
+        rank = _occurrence_rank(source_layers, path, li)
+        if rank is not None and rank < len(cands):
+            return cands[rank]
+    if old.get("bbox") and cands:
+        oc = _bbox_center(old["bbox"])
+        best, best_d = None, 1e18
+        for cand in cands:
+            if not cand.get("bbox"):
+                continue
+            cc = _bbox_center(cand["bbox"])
+            d = max(abs(cc[0] - oc[0]), abs(cc[1] - oc[1]))
+            if d < best_d:
+                best, best_d = cand, d
+        if best is not None and best_d <= 40:
+            return best
+    return None
+
+
+def _visibility_problems(source_inspect: dict, new: dict, resolved: dict):
+    """Paridad 1:1 de bits `visible` maestro vs editable (capas y subgrupos).
+
+    Cualquier flip (True->False o False->True) en una capa de texto no legacy
+    o en un subgrupo dentro de pagina es un fallo de visibilidad.
+    """
+    failures, flips = [], []
+    source_layers = source_inspect.get("layers") or []
+    new_layers = [l for l in new.get("layers") or []
+                  if not _is_legacy_path(l.get("path") or "")]
+    checked = 0
+    for old in source_layers:
+        if not old.get("text") or _is_legacy_path(old.get("path") or ""):
+            continue
+        checked += 1
+        matched = _match_parity_layer(old, new_layers, resolved, source_layers)
+        ov = bool(old.get("visible", True))
+        nv = bool(matched.get("visible", True)) if matched is not None else False
+        if matched is None:
+            if ov:
+                flips.append({"kind": "disappeared", "path": old.get("path"),
+                              "master_visible": True, "editable_visible": False})
+                failures.append(
+                    "visibilidad: la capa '%s' desaparecio (True->False, no existe en el editable)"
+                    % old.get("path"))
+            continue
+        if ov != nv:
+            kind = "disappeared" if ov else "ghost"
+            flips.append({"kind": kind, "path": old.get("path"),
+                          "saved_path": matched.get("path"),
+                          "master_visible": ov, "editable_visible": nv})
+            failures.append(
+                "visibilidad: la capa '%s' flipo %s->%s en el editable"
+                % (old.get("path"), ov, nv))
+
+    new_groups = {g.get("path"): g for g in new.get("groups") or []}
+    groups_checked = 0
+    for old in source_inspect.get("groups") or []:
+        path = old.get("path") or ""
+        if " / " not in path or _is_legacy_path(path, group=True):
+            continue
+        new_g = new_groups.get(path)
+        if new_g is None:
+            continue
+        groups_checked += 1
+        ov = bool(old.get("visible", True))
+        nv = bool(new_g.get("visible", True))
+        if ov != nv:
+            flips.append({"kind": "group_flip", "path": path,
+                          "master_visible": ov, "editable_visible": nv})
+            failures.append(
+                "visibilidad: el subgrupo '%s' flipo %s->%s en el editable"
+                % (path, ov, nv))
+    return failures, flips, checked, groups_checked
 
 
 def _resolve_layer(new_layers: list, path: str, layer_index=None, expected_text=None,
@@ -286,6 +397,11 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
     problems.extend("fuente: %r" % v for v in font_violations)
     problems.extend("fallback MyriadPro-Regular: %r" % v for v in myriad_fallbacks)
 
+    # 1b) paridad 1:1 de visibilidad (capas de texto + subgrupos dentro de pagina)
+    vis_failures, vis_flips, vis_checked, groups_checked = _visibility_problems(
+        source_inspect, new, resolved_by_index)
+    problems.extend(vis_failures)
+
     # 2) TODOS los slots vinculados elegibles: precio 2027 en su capa exacta.
     # Un slot bloqueado (p. ej. STYLERUN_BOUNDARY_CROSS) NO se aplica: se verifica
     # que conserve su monto original, no el precio 2027 (0 cambios a ciegas).
@@ -296,6 +412,7 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
                 applied_ids.add(r["slot_id"])
     price_details = []
     verified = 0
+    groups = source_inspect.get("groups") or []
     for slot in blueprint.get("slots") or []:
         if slot.get("status") not in validator.ELIGIBLE or not slot.get("product_id"):
             continue
@@ -304,7 +421,12 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
             price = db_prices.get(slot["product_id"])
         if price is None:
             continue
-        if slot.get("id") in applied_ids:
+        li = slot["layer_index"]
+        hidden = not is_layer_active_in_page(source_by_index.get(li) or {}, groups)
+        if hidden:
+            # capa oculta: se ignoro por completo; debe conservar su monto original
+            expected = slot["original_amount"]
+        elif slot.get("id") in applied_ids:
             expected = validator._format_amount(price, slot["original_amount"])
         else:
             expected = slot["original_amount"]
@@ -338,6 +460,7 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
             "layer_index": li, "product_id": slot["product_id"],
             "original_amount": slot["original_amount"], "expected_amount": expected,
             "changed": expected != slot["original_amount"], "verified": ok,
+            "hidden": hidden,
         })
 
     bound = len(price_details)
@@ -354,6 +477,9 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
                   "violations": font_violations,
                   "futura_75_bold_runs": futura75_runs,
                   "edited_layers_checked": layers_checked},
+        "visibility": {"ok": not vis_failures, "layers_checked": vis_checked,
+                       "groups_checked": groups_checked, "flips": vis_flips},
+        "hidden_skipped": plan.get("hidden_skipped") or [],
         "renamed_layers": renamed_layers,
         "inspect_stats": new.get("stats"),
     }

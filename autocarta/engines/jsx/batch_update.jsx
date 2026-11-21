@@ -757,8 +757,10 @@ try {
     }
 
     // pre-localizacion de capas de precio por pagina (para fondos congelados)
-    // 1 spec por capa fisica: TODAS las capas de precio se ocultan al congelar
-    // (incluidas las que comparten ruta con otra).
+    // 1 spec por capa fisica: TODAS las capas de precio ACTIVAS se ocultan al
+    // congelar (incluidas las que comparten ruta con otra). NUNCA se lee
+    // pl.visible aqui: con el grupo "Pag X" oculto el DOM devuelve la
+    // visibilidad EFECTIVA (false); el bit real llega en expected_visible.
     var PRICE = {};
     var usedPrice = [];
     for (i = 0; i < pages.length; i++) {
@@ -769,7 +771,7 @@ try {
             var pl = findLayerByPathAndText(doc, specs[j].layer_path, specs[j].match_text, usedPrice);
             if (!pl) { throw new Error("capa de precio no encontrada: " + specs[j].layer_path); }
             usedPrice.push(pl);
-            arr.push({ layer: pl, vis: pl.visible });
+            arr.push({ layer: pl, expected: (specs[j].expected_visible !== false) });
         }
         PRICE[pg.name] = arr;
     }
@@ -793,10 +795,14 @@ try {
             pg = pages[i];
             showOnlyPage(doc, pg.name);
             var plArr = PRICE[pg.name];
-            for (j = 0; j < plArr.length; j++) { plArr[j].layer.visible = false; }
+            for (j = 0; j < plArr.length; j++) {
+                if (plArr[j].expected) { plArr[j].layer.visible = false; }
+            }
             var bgPath = COMPILED_DIR + "/" + pg.slug + "_bg_cmyk.tif";
             saveFlatTiff(doc, bgPath);
-            for (j = 0; j < plArr.length; j++) { plArr[j].layer.visible = plArr[j].vis; }
+            for (j = 0; j < plArr.length; j++) {
+                if (plArr[j].expected) { plArr[j].layer.visible = true; }
+            }
             RESULT.compiled_pages.push({ page: pg.name, slug: pg.slug, background: bgPath });
             log("fondo congelado " + pg.name + " ok (" + plArr.length + " capas precio ocultas)");
         }
@@ -808,9 +814,18 @@ try {
         var tEdit = nowS();
         for (i = 0; i < JOB.layers.length; i++) {
             var jl = JOB.layers[i];
+            // Jamás editar/activar una capa oculta: capa fantasma garantizada.
+            if (jl.expected_visible === false) {
+                RESULT.notes.push("capa oculta no editada: " + jl.id + " (" + jl.layer_path + ")");
+                log("omitida capa oculta " + jl.id);
+                continue;
+            }
             if (jl.page_name) { setPageVisible(doc, jl.page_name, true); }
             doc.activeLayer = LY[jl.id];
             var rec = editTextLayerAM(jl);
+            // doc.activeLayer puede volver visible una capa oculta: se impone el
+            // bit real del PSD (nunca se confia en el DOM).
+            try { LY[jl.id].visible = (jl.expected_visible !== false); } catch (eVis) {}
             RESULT.edit_log.push(rec);
             RESULT.edited_layers.push(jl.id);
             log("editada " + jl.id + " -> " + rec.text_after.replace(/\r/g, "|"));

@@ -409,45 +409,10 @@ def _ink_at(gray, bbox):
 
 def check_page_visual_parity(orig_cmyk, flat_cmyk, visible_slot_bboxes,
                              edited_layer_bboxes, shadow_margin=40):
-    """Chequeo puro de paridad visual por pagina.
-
-    (a) Ningun slot visible puede perder toda su tinta (precio desaparecido).
-    (b) Ningun pixel fuera de las capas editadas (+shadow_margin) puede cambiar
-        (capa oculta que se volvio visible / solapamiento fantasma).
-    """
-    orig = _as_gray(orig_cmyk)
-    flat = _as_gray(flat_cmyk)
-    if orig.shape != flat.shape:
-        return {"ok": False, "unexpected_pixels": 0,
-                "failures": ["paridad visual: orig %s != flat %s" % (orig.shape, flat.shape)]}
-
-    failures = []
-    for i, bbox in enumerate(visible_slot_bboxes):
-        o_ink = _ink_at(orig, bbox)
-        f_ink = _ink_at(flat, bbox)
-        if o_ink >= 0.02 and f_ink < max(0.005, 0.2 * o_ink):
-            failures.append(
-                "slot %d bbox %s perdio toda su tinta (contraste %.3f -> %.3f): precio desaparecido"
-                % (i, _norm_bbox(bbox), o_ink, f_ink))
-
-    allowed = np.zeros(orig.shape, dtype=bool)
-    for bbox in edited_layer_bboxes:
-        t, l, b, r = _bbox_slice(orig.shape, bbox)
-        t = max(0, t - shadow_margin)
-        l = max(0, l - shadow_margin)
-        b = min(orig.shape[0], b + shadow_margin)
-        r = min(orig.shape[1], r + shadow_margin)
-        allowed[t:b, l:r] = True
-    changed = np.abs(orig - flat) > 24
-    unexpected = changed & ~allowed
-    n_unexpected = int(unexpected.sum())
-    if n_unexpected > max(50, int(0.0002 * orig.size)):
-        ys, xs = np.nonzero(unexpected)
-        failures.append(
-            "cambio inesperado fuera de las capas editadas en (%d,%d)-(%d,%d): %d px "
-            "(capa oculta visible / solapamiento fantasma)"
-            % (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()), n_unexpected))
-    return {"ok": not failures, "unexpected_pixels": n_unexpected, "failures": failures}
+    """Delegado a la implementacion unica de ``post_validator``."""
+    return PV.validate_page_visual_parity(
+        orig_cmyk, flat_cmyk, visible_slot_bboxes, edited_layer_bboxes,
+        shadow_margin=shadow_margin)
 
 
 def _load_lum(path):

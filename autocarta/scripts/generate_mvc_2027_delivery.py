@@ -288,13 +288,26 @@ def carta_dir(c, vname):
 
 
 def ensure_editable_moved(c, vname, out_dir, editable_name):
+    """Mueve/copia el TIFF editable al Drive de forma idempotente y atomica.
+
+    Siempre escribe a una ruta temporal y hace ``os.replace(tmp, final)``, aun
+    cuando ``final`` ya existe: nunca queda un .tif obsoleto de una corrida
+    anterior.
+    """
     final = os.path.join(carta_dir(c, vname), editable_name)
-    if not os.path.exists(final):
-        tmp_path = os.path.join(out_dir, editable_name)
-        if not os.path.exists(tmp_path):
-            raise RuntimeError("editable no encontrado: %s" % tmp_path)
-        os.makedirs(os.path.dirname(final), exist_ok=True)
-        os.replace(tmp_path, final)
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    src = os.path.join(out_dir, editable_name)
+    if not os.path.exists(src):
+        if os.path.exists(final):
+            return final
+        raise RuntimeError("editable no encontrado: %s" % src)
+    tmp_path = final + ".tmp"
+    shutil.copyfile(src, tmp_path)
+    os.replace(tmp_path, final)
+    try:
+        os.remove(src)
+    except OSError:
+        pass
     return final
 
 
@@ -511,7 +524,7 @@ def compile_check(data):
             raise RuntimeError("manifest %s: paginas != esperadas" % c["slug"])
         bgs = []
         for p in manifest["pages"]:
-            bg = p["background_path"]
+            bg = p.get("background_path") or os.path.join(cdir, p.get("background") or "")
             if not os.path.exists(bg):
                 raise RuntimeError("fondo faltante: %s" % bg)
             v = PV.validate_tiff_cmyk(bg, 300.0, None)

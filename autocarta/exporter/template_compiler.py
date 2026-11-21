@@ -17,6 +17,7 @@ import re
 
 from autocarta.engines import photoshop_bridge as PB
 from autocarta.inspector.tiff_psd_inspector import inspect_file
+from autocarta.blueprint.visibility import is_layer_active_in_page
 
 BATCH_JSX = os.path.join(PB.JSX_DIR, "batch_update.jsx")
 
@@ -61,14 +62,17 @@ def _layer_by_path(inspect_result: dict, path: str):
 
 
 def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> list:
-    """Capas de precio del blueprint en una pagina (1 spec por capa fisica).
+    """Capas de precio ACTIVAS del blueprint en una pagina (1 spec por capa fisica).
 
     Dedupe por ``layer_index`` (no por ruta): varias capas pueden compartir
     ruta (p. ej. 4 capas "$125"); cada una necesita su spec para ocultarse al
     congelar el fondo y para llevar sus propios slots en el manifest.
+    Las capas ocultas (``is_layer_active_in_page`` falso) se excluyen: jamas se
+    ocultan, activan ni renderizan.
     Orden ascendente por indice = orden del inspector (bottom-to-top).
     """
     layers_by_index = {l["index"]: l for l in inspect_result.get("layers") or []}
+    groups = inspect_result.get("groups") or []
     specs, seen = [], set()
     for slot in blueprint.get("slots") or []:
         page = slot.get("page_name") or (slot.get("layer_path") or "").split(" / ")[0]
@@ -78,7 +82,7 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
         if li in seen:
             continue
         layer = layers_by_index.get(li)
-        if layer is None:
+        if layer is None or not is_layer_active_in_page(layer, groups):
             continue
         seen.add(li)
         specs.append({
@@ -86,6 +90,7 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
             "layer_name": slot.get("layer_name"),
             "layer_index": li,
             "match_text": (layer.get("text") or {}).get("text"),
+            "expected_visible": True,
         })
     specs.sort(key=lambda s: s["layer_index"])
     return specs
@@ -165,6 +170,95 @@ def _background_info(path: str, fallback: dict) -> dict:
                 ("width", "height", "dpi", "color_mode", "icc_profile_name", "icc_profile_bytes")}
 
 
+def _load_cmyk(path: str):
+    import numpy as np
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    with Image.open(path) as im:
+        im.load()
+        if im.mode != "CMYK":
+            raise ValueError("no CMYK: %s (%s)" % (path, im.mode))
+        return np.asarray(im).copy()
+
+
+def _row_bands(on_rows, expected: int) -> list:
+    """Agrupa filas con tinta en bandas (lineas) y fusiona hasta `expected`."""
+    bands, start = [], None
+    for i, lit in enumerate(on_rows):
+        if lit and start is None:
+            start = i
+        elif not lit and start is not None:
+            bands.append([start, i])
+            start = None
+    if start is not None:
+        bands.append([start, len(on_rows)])
+    bands = [b for b in bands if b[1] - b[0] >= 2]
+    while len(bands) > expected:
+        gaps = [bands[k + 1][0] - bands[k][1] for k in range(len(bands) - 1)]
+        k = gaps.index(min(gaps))
+        bands[k][1] = bands[k + 1][1]
+        del bands[k + 1]
+    return bands
+
+
+def calibrate_layer_baselines(orig_cmyk: str, bg_cmyk: str, price_layers: list,
+                              threshold: int = 24) -> dict:
+    """Mide la linea base real por capa de precio multi-linea (diff orig - bg).
+
+    ``orig_cmyk`` = render de la pagina con los precios; ``bg_cmyk`` = el mismo
+    render con las capas activas ocultas. La tinta del diff aisla cada linea.
+
+    Devuelve ``{layer_index: {"first_baseline_dy": float,
+    "baseline_deltas": [float, ...]}}``; las capas que no casan con el numero
+    de lineas (o con medidas absurdas) se omiten y conservan el modelo generico.
+    """
+    import numpy as np
+    try:
+        orig, bg = _load_cmyk(orig_cmyk), _load_cmyk(bg_cmyk)
+    except Exception:
+        return {}
+    if orig.shape != bg.shape:
+        return {}
+    diff = np.maximum(orig, bg) - np.minimum(orig, bg)
+    mask = diff.max(axis=2) > threshold
+    del diff
+    out = {}
+    for L in price_layers or []:
+        text = L.get("text") or ""
+        n_lines = len([ln for ln in text.split("\r") if ln])
+        bbox, tr = L.get("bbox"), L.get("transform")
+        if n_lines < 2 or not bbox or not tr or len(tr) < 6:
+            continue
+        top = max(0, int(bbox.get("top", 0)))
+        left = max(0, int(bbox.get("left", 0)))
+        bottom = min(mask.shape[0], int(bbox.get("bottom", 0)))
+        right = min(mask.shape[1], int(bbox.get("right", 0)))
+        if bottom <= top or right <= left:
+            continue
+        rows = mask[top:bottom, left:right].any(axis=1)
+        bands = _row_bands(rows, n_lines)
+        if len(bands) != n_lines:
+            continue
+        bottoms = [top + b[1] - 1 for b in bands]
+        size = 0.0
+        for r in L.get("style_runs") or []:
+            size = float(r.get("font_size") or 0.0)
+            if size > 0:
+                break
+        ty = float(tr[5])
+        first_dy = bottoms[0] - ty
+        deltas = [float(bottoms[k] - bottoms[k - 1]) for k in range(1, len(bottoms))]
+        # rango amplio: los menus intercalan lineas vacias (saltos de 3-5 cuerpos)
+        if size > 0 and (not 0 < first_dy < 4.0 * size
+                         or any(not 0.2 * size < d < 8.0 * size for d in deltas)):
+            continue
+        out[L.get("layer_index")] = {
+            "first_baseline_dy": round(first_dy, 1),
+            "baseline_deltas": [round(d, 1) for d in deltas],
+        }
+    return out
+
+
 def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: dict,
                                              backgrounds_dir: str,
                                              font_map: dict | None = None) -> dict:
@@ -173,6 +267,12 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
     ``backgrounds_dir`` contiene ``<slug>_bg_cmyk.tif`` por pagina. Si un fondo
     no puede inspeccionarse (p. ej. pruebas unitarias con archivos dummy), se
     heredan los metadatos del documento fuente.
+
+    El manifest es 100% portable: ``background`` es relativo al propio
+    manifest y no se guardan rutas absolutas de la maquina (``source``,
+    ``compiled_dir``, ``background_path`` ni ``template.file_path``).
+    Si existe ``<slug>_orig_cmyk.tif`` junto al fondo, se auto-calibran las
+    lineas base reales de cada capa multi-linea (diff orig - bg).
     """
     backgrounds_dir = os.path.abspath(backgrounds_dir)
     tpl = blueprint.get("template") or {}
@@ -195,6 +295,7 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
         slug = page_slug(name)
         bg_name = slug + "_bg_cmyk.tif"
         bg_path = os.path.join(backgrounds_dir, bg_name)
+        orig_path = os.path.join(backgrounds_dir, slug + "_orig_cmyk.tif")
         price_layers = []
         for spec in price_layer_specs(inspect_result, blueprint, name):
             layer = layers_by_index.get(spec["layer_index"])
@@ -219,28 +320,33 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
                 "ancestor_group_effects": layer.get("ancestor_group_effects"),
                 "slots": [_slot_manifest_entry(s) for s in slots_by_index.get(layer["index"], [])],
             })
+        if os.path.exists(orig_path) and os.path.exists(bg_path):
+            calibration = calibrate_layer_baselines(orig_path, bg_path, price_layers)
+            for pl in price_layers:
+                cal = calibration.get(pl["layer_index"])
+                if cal:
+                    pl["calibration"] = cal
         pages.append({
             "name": name,
             "slug": slug,
             "background": bg_name,
-            "background_path": PB.fwd(bg_path),
             "background_exists": os.path.exists(bg_path),
             "background_info": _background_info(bg_path, fallback),
             "price_layers": price_layers,
         })
 
+    template = {k: tpl.get(k) for k in
+                ("id", "name", "brand_id", "variant_id", "menu_type")}
+    template["source_name"] = os.path.basename(inspect_result.get("file") or tpl.get("file_path") or "")
     return {
         "manifest_version": 1,
         "generated_by": "autocarta.exporter.template_compiler",
-        "template": {k: tpl.get(k) for k in
-                     ("id", "name", "file_path", "brand_id", "variant_id", "menu_type")},
-        "source": PB.fwd(inspect_result["file"]),
+        "template": template,
         "width": fallback["width"],
         "height": fallback["height"],
         "dpi": fallback["dpi"],
         "color_mode": fallback["color_mode"],
         "icc_profile_name": fallback["icc_profile_name"],
-        "compiled_dir": PB.fwd(backgrounds_dir),
         "fonts_used": inspect_result.get("fonts_used") or {},
         "font_map": font_map or {},
         "pages": pages,

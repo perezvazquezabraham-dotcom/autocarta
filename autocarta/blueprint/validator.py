@@ -18,6 +18,7 @@ import hashlib
 from decimal import Decimal
 
 from .tokens import split_lines
+from .visibility import is_layer_active_in_page
 
 ELIGIBLE = ("auto_matched", "confirmed")
 
@@ -111,13 +112,24 @@ def plan_updates(blueprint: dict, db_prices: dict, inspect_result: dict) -> dict
 
     ``db_prices``: {(product_id, price_label): precio} o {product_id: precio}.
     Devuelve ``ready_updates`` (por capa, con replacements start/end/old/new),
-    ``unchanged``, ``blocked`` y ``unconfirmed``.
+    ``unchanged``, ``blocked``, ``unconfirmed`` y ``hidden_skipped`` (slots en
+    capas ocultas: ignorados por completo, jamas editados).
     """
-    ready, unchanged, blocked, unconfirmed = [], [], [], []
+    ready, unchanged, blocked, unconfirmed, hidden_skipped = [], [], [], [], []
+    groups = inspect_result.get("groups") or []
     by_layer = {}
     for slot in blueprint["slots"]:
         v = validate_slot(slot, inspect_result)
         sid = slot.get("id") or slot.get("slot_key")
+        layer, _how = _find_layer(slot, inspect_result)
+        if layer is not None and not is_layer_active_in_page(layer, groups):
+            hidden_skipped.append({
+                "slot_id": sid, "slot_key": slot["slot_key"],
+                "layer_index": slot.get("layer_index"),
+                "layer_path": slot.get("layer_path"),
+                "product_id": slot.get("product_id"),
+                "reason": "hidden_layer"})
+            continue
         if v["code"] == "UNCONFIRMED_SLOT":
             unconfirmed.append({"slot_id": sid, "slot_key": slot["slot_key"],
                                 "status": slot["status"],
@@ -165,4 +177,5 @@ def plan_updates(blueprint: dict, db_prices: dict, inspect_result: dict) -> dict
                       "match_text": text, "new_text": new_text,
                       "replacements": reps})
     return {"ready_updates": ready, "unchanged": unchanged,
-            "blocked": blocked, "unconfirmed": unconfirmed}
+            "blocked": blocked, "unconfirmed": unconfirmed,
+            "hidden_skipped": hidden_skipped}

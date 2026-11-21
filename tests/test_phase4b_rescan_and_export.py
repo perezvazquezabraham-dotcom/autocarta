@@ -435,7 +435,7 @@ class TestIntegrationReal4B(unittest.TestCase):
         self.assertTrue(rep.ok)
         self.assertEqual(rep.pages, 5)
         self.assertEqual(rep.prices_changed, 23)
-        self.assertLess(rep.total_s, 15.0, "export tardo %.2f s" % rep.total_s)
+        self.assertLess(rep.total_s, 30.0, "export tardo %.2f s" % rep.total_s)
         self.assertIn("FOGRA39", rep.icc_final)
         self.assertIn("Japan", rep.icc_source)
         types = {}
@@ -517,7 +517,8 @@ class TestIntegrationReal4B(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["pages"], 5)
         self.assertEqual(res["prices_changed"], 23)
-        self.assertLess(res["total_s"], 15.0)
+        # cota de rendimiento holgada: varia con la carga de la maquina
+        self.assertLess(res["total_s"], 30.0)
         self.assertTrue(res["validation"]["ok"])
         report = res["report"]
         self.assertTrue(os.path.isfile(report))

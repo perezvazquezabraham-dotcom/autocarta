@@ -798,17 +798,26 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     plan = plan_updates({"slots": slots}, prices, inspect_result)
     ready_by_index = {u["layer_index"]: u for u in plan["ready_updates"]}
 
-    src_base = os.path.basename(manifest.get("source") or tpl.get("file_path") or "")
-    compiled_dir = manifest.get("compiled_dir") or (
-        os.path.dirname(os.path.abspath(manifest_path))
-        if isinstance(manifest_path, str) else "")
+    src_base = os.path.basename(manifest.get("source") or tpl.get("file_path")
+                                or tpl.get("source_name") or "")
+    if isinstance(manifest_path, str):
+        base_dir = os.path.dirname(os.path.abspath(manifest_path))
+    else:
+        base_dir = manifest.get("compiled_dir") or ""
+    compiled_dir = base_dir or manifest.get("compiled_dir") or ""
     legacy_pages = []
     for page in pages:
-        bg = page.get("background_path") or os.path.join(
-            compiled_dir, page.get("background") or "")
+        bg = None
+        if page.get("background") and base_dir:
+            cand = os.path.join(base_dir, page["background"])
+            if os.path.isfile(cand):
+                bg = cand
+        if bg is None:
+            bg = page.get("background_path") or os.path.join(
+                compiled_dir, page.get("background") or "")
         layers = []
         for L in page.get("price_layers") or []:
-            if L.get("visible") is False:
+            if L.get("visible") is False or L.get("expected_visible") is False:
                 continue
             u = ready_by_index.get(L.get("layer_index")) or {}
             d = {"id": L.get("layer_path"), "index": L.get("layer_index"),
