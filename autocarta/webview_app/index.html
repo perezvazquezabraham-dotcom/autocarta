@@ -204,12 +204,8 @@
                 <svg viewBox="0 0 16 16" fill="none"><rect x="2" y="3" width="12" height="10" rx="1.6" stroke="currentColor" stroke-width="1.3"/><path d="M8 3V13" stroke="currentColor" stroke-width="1.3"/></svg>
                 <span>Orig.</span>
               </button>
-              <button type="button" id="btnToggleHighlight" class="guides-btn icon-only-compact" aria-pressed="false" title="Resaltar precios editados en la vista previa">
-                <svg viewBox="0 0 16 16" fill="none"><path d="M4.5 2.5H11.5L13 9.5C11.6 11 9.8 11.6 8 11.6C6.2 11.6 4.4 11 3 9.5L4.5 2.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 11.6V13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-              </button>
-              <button type="button" id="btnLinksUnlock" class="guides-btn" aria-pressed="false" title="Desbloquear para mover platillo y precio en liga (X/Y y espaciado proporcional)">
+              <button type="button" id="btnLinksUnlock" class="guides-btn icon-only-compact" aria-pressed="false" aria-label="Desbloquear para mover platillos y precios en la vista previa" title="Desbloquear para mover platillos y precios en la vista previa">
                 <svg id="linksLockIcon" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path id="linksLockShackle" d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-                <span id="linksLockLabel">Ligas</span>
               </button>
               <button type="button" id="btnGuides" class="guides-btn" aria-pressed="false">
                 <svg viewBox="0 0 16 16" fill="none"><path d="M5.5 2V14M10.5 2V14M2 5.5H14M2 10.5H14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
@@ -258,6 +254,9 @@
             </div>
           </div>
         </div>
+
+        <!-- Aviso discreto de resolución de trabajo vs exportación -->
+        <p class="proofing-hd-note">Vista previa rápida de trabajo · Al exportar se genera en alta definición (300 DPI CMYK).</p>
 
         <!-- Dos controles inferiores separados: cápsula compacta de Páginas | botón Exportar puro (sin marco blanco) -->
         <div class="proofing-bottom-bar">
@@ -682,6 +681,7 @@
   <!-- Notificaciones Toast -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
+  <script src="vendor/motion.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

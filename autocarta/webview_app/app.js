@@ -61,7 +61,6 @@
     // Controles Pro
     overflowFlags: {}, // product_price_id -> item de desbordamiento
     showOriginal: false,
-    highlightChanges: false,
     previewSplitPct: 47,
   };
 
@@ -86,23 +85,64 @@
     return true;
   }
 
-  // ---------- PinUI Motion: Liquid Tabs + Magnetic Selection List (~10% más sutil) ----------
-  const PSEL_PULL = 2.0;    // mitad del gap (3.5px) + 0.25px solape por lado
-  const PSEL_RECOIL = 0.38; // rebote sutil al contacto (más discreto que 0.5px)
-  const PSEL_TEASE = 0.65;  // atracción magnética ligera al pasar el puntero
-  const PSEL_SNAP_MS = 290;
-  const PSEL_CONTACT_MS = 155;
+  // ---------- PinUI Motion (motion.dev offline: spring physics reales) ----------
+  const PSEL_PULL = 2.1;      // mitad del gap (3.5px) + solape limpio sin línea
+  const PSEL_RECOIL = 0.42;   // rebote táctil al contacto (~10% más sutil)
+  const PSEL_TEASE = 0.68;    // atracción magnética al pasar el puntero
+  const PSEL_SNAP_S = 0.32;   // duración snap PinUI
+  const PSEL_CONTACT_S = PSEL_SNAP_S * 0.55;
   const rowMotionMap = new WeakMap();
+  const activeLiquidAnims = { pill: [], menu: [] };
+  const liquidState = {
+    pill: { x: null, w: null, wrapW: 0 },
+    menu: { x: null, w: null, ux: null, uw: null, navW: 0 },
+  };
   let lastMenuKeysSig = "";
   let lastPreviewCtxSig = "";
   let pendingMenuDir = 0;
 
+  function motionLib() {
+    return window.Motion && typeof window.Motion.animate === "function" ? window.Motion : null;
+  }
+
+  function currentTranslateX(el, fallback = 0) {
+    if (!el) return fallback;
+    try {
+      const tf = getComputedStyle(el).transform;
+      if (!tf || tf === "none") return fallback;
+      const m = new DOMMatrixReadOnly(tf);
+      return Number.isFinite(m.m41) ? m.m41 : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function stopAnim(ctrl) {
+    if (!ctrl) return;
+    try {
+      if (typeof ctrl.stop === "function") ctrl.stop();
+      else if (typeof ctrl.cancel === "function") ctrl.cancel();
+    } catch (_) {}
+  }
+
   function prefersReducedMotion() {
-    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    // En Windows, desactivar "Animar ventanas al minimizar" (MinAnimate=0) activa
+    // prefers-reduced-motion:reduce en WebView2 y apaga todas las micro-interacciones.
+    // Solo desactivamos animaciones si se indica explícitamente en body[data-reduced-motion="true"].
+    return document.body && document.body.dataset.reducedMotion === "true";
   }
 
   function triggerDirectionalSlide(el, dir) {
     if (!el || !dir || prefersReducedMotion()) return;
+    const M = motionLib();
+    if (M) {
+      M.animate(
+        el,
+        { opacity: [0.35, 1], x: [dir * 16, 0] },
+        { type: "spring", visualDuration: 0.38, bounce: 0 }
+      );
+      return;
+    }
     el.classList.remove("is-tab-slide-left", "is-tab-slide-right");
     void el.offsetWidth;
     el.classList.add(dir > 0 ? "is-tab-slide-right" : "is-tab-slide-left");
@@ -118,17 +158,34 @@
     const w = activeBtn.offsetWidth;
     const x = activeBtn.offsetLeft;
     if (!w) return;
-    const instant = !animate || prefersReducedMotion() || !wrap.classList.contains("has-liquid-ready");
-    if (instant) wrap.classList.add("is-instant");
-    lead.style.width = `${w}px`;
-    lead.style.transform = `translate3d(${x}px, 0, 0)`;
-    trail.style.width = `${w}px`;
-    trail.style.transform = `translate3d(${x}px, 0, 0)`;
+
+    const prev = liquidState.pill;
+    const M = motionLib();
+    const instant = !animate || prefersReducedMotion() || prev.x === null || !M;
+
+    activeLiquidAnims.pill.forEach(stopAnim);
+    activeLiquidAnims.pill = [];
     wrap.classList.add("has-liquid-ready");
+
     if (instant) {
-      void wrap.offsetWidth;
-      wrap.classList.remove("is-instant");
+      lead.style.width = `${w}px`;
+      lead.style.transform = `translateX(${x}px)`;
+      trail.style.width = `${w}px`;
+      trail.style.transform = `translateX(${x}px)`;
+    } else {
+      const fromLeadX = currentTranslateX(lead, prev.x);
+      const fromTrailX = currentTranslateX(trail, prev.x);
+      const fromLeadW = lead.getBoundingClientRect().width || prev.w;
+      const fromTrailW = trail.getBoundingClientRect().width || prev.w;
+      // Física spring real de PinUI Liquid Tabs (doble gota lead + trail dentro del filtro goo)
+      activeLiquidAnims.pill.push(
+        M.animate(lead, { x: [fromLeadX, x], width: [`${fromLeadW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.48, bounce: 0.16 }),
+        M.animate(trail, { x: [fromTrailX, x], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.62, bounce: 0.06, delay: 0.05 })
+      );
     }
+    prev.x = x;
+    prev.w = w;
+    prev.wrapW = wrap.offsetWidth;
   }
 
   function syncLiquidMenuTabs(animate = true) {
@@ -144,23 +201,45 @@
     const w = btnRect.width;
     const x = btnRect.left - navRect.left;
     if (!w) return;
-    const instant = !animate || prefersReducedMotion() || !nav.classList.contains("has-liquid-ready");
-    if (instant) nav.classList.add("is-instant");
-    // Compensamos el offset -2px de .liquid-folder-surface
-    const bx = x + 2;
-    blob.style.width = `${w}px`;
-    blob.style.transform = `translate3d(${bx}px, 0, 0)`;
-    trail.style.width = `${w}px`;
-    trail.style.transform = `translate3d(${bx}px, 0, 0)`;
-    const uw = Math.max(22, Math.min(52, Math.round(w * 0.48)));
+
+    const bx = x + 2; // compensa el inset horizontal -2px de .liquid-folder-surface
+    const uw = Math.max(22, Math.min(54, Math.round(w * 0.50)));
     const ux = x + (w - uw) / 2;
-    underline.style.width = `${uw}px`;
-    underline.style.transform = `translate3d(${ux}px, 0, 0)`;
+
+    const prev = liquidState.menu;
+    const M = motionLib();
+    const instant = !animate || prefersReducedMotion() || prev.x === null || !M;
+
+    activeLiquidAnims.menu.forEach(stopAnim);
+    activeLiquidAnims.menu = [];
     nav.classList.add("has-liquid-ready");
+
     if (instant) {
-      void nav.offsetWidth;
-      nav.classList.remove("is-instant");
+      blob.style.width = `${w}px`;
+      blob.style.transform = `translateX(${bx}px)`;
+      trail.style.width = `${w}px`;
+      trail.style.transform = `translateX(${bx}px)`;
+      underline.style.width = `${uw}px`;
+      underline.style.transform = `translateX(${ux}px)`;
+    } else {
+      const fromBlobX = currentTranslateX(blob, prev.x);
+      const fromTrailX = currentTranslateX(trail, prev.x);
+      const fromBlobW = blob.getBoundingClientRect().width || prev.w;
+      const fromTrailW = trail.getBoundingClientRect().width || prev.w;
+      const fromUx = currentTranslateX(underline, prev.ux);
+      const fromUw = underline.getBoundingClientRect().width || prev.uw;
+      // Física spring exacta de PinUI Liquid Tabs (visualDuration: 0.55, bounce: 0.14)
+      activeLiquidAnims.menu.push(
+        M.animate(blob, { x: [fromBlobX, bx], width: [`${fromBlobW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.55, bounce: 0.14 }),
+        M.animate(trail, { x: [fromTrailX, bx], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.68, bounce: 0.05, delay: 0.045 }),
+        M.animate(underline, { x: [fromUx, ux], width: [`${fromUw}px`, `${uw}px`] }, { type: "spring", visualDuration: 0.55, bounce: 0.14 })
+      );
     }
+    prev.x = bx;
+    prev.w = w;
+    prev.ux = ux;
+    prev.uw = uw;
+    prev.navW = navRect.width;
   }
 
   // ---------- Divisor horizontal arrastrable (Vista Previa personalizable) ----------
@@ -287,19 +366,23 @@
   }
 
   function setupLiquidObservers() {
-    const resync = () => {
-      syncLiquidPillTabs(false);
-      syncLiquidMenuTabs(false);
+    const resyncIfResized = (force = false) => {
+      const seg = $("viewSegmented");
+      if (seg && (force || Math.abs(seg.offsetWidth - liquidState.pill.wrapW) > 2)) {
+        syncLiquidPillTabs(false);
+      }
+      const mp = $("menuPills");
+      if (mp) {
+        const w = mp.getBoundingClientRect().width;
+        if (force || Math.abs(w - liquidState.menu.navW) > 2) {
+          syncLiquidMenuTabs(false);
+        }
+      }
     };
-    requestAnimationFrame(resync);
-    window.addEventListener("resize", resync);
+    requestAnimationFrame(() => resyncIfResized(true));
+    window.addEventListener("resize", () => resyncIfResized(true));
     if (document.fonts && document.fonts.ready) {
-      document.fonts.ready.then(resync).catch(() => {});
-    }
-    if (typeof ResizeObserver === "function") {
-      const ro = new ResizeObserver(resync);
-      if ($("viewSegmented")) ro.observe($("viewSegmented"));
-      if ($("menuPills")) ro.observe($("menuPills"));
+      document.fonts.ready.then(() => resyncIfResized(true)).catch(() => {});
     }
   }
 
@@ -321,20 +404,28 @@
   function getRowMotionState(tr) {
     let st = rowMotionMap.get(tr);
     if (!st) {
-      st = { on: false, swatchAnim: null, labelAnim: null, fillAnim: null, dotAnim: null, hoverAnims: [] };
+      st = {
+        on: false,
+        clip: { l: 0, r: 100 },
+        swatchAnim: null,
+        labelAnim: null,
+        fillAnim: null,
+        dotAnim: null,
+        hoverAnims: [],
+      };
       rowMotionMap.set(tr, st);
     }
     return st;
   }
 
   function clearRowAnims(st) {
-    cancelAnim(st.swatchAnim);
-    cancelAnim(st.labelAnim);
-    cancelAnim(st.fillAnim);
-    cancelAnim(st.dotAnim);
+    stopAnim(st.swatchAnim);
+    stopAnim(st.labelAnim);
+    stopAnim(st.fillAnim);
+    stopAnim(st.dotAnim);
     st.swatchAnim = st.labelAnim = st.fillAnim = st.dotAnim = null;
     if (st.hoverAnims && st.hoverAnims.length) {
-      st.hoverAnims.forEach(cancelAnim);
+      st.hoverAnims.forEach(stopAnim);
       st.hoverAnims = [];
     }
   }
@@ -348,8 +439,10 @@
     tr.classList.toggle("is-row-selected", isOn);
     el.label.classList.remove("is-hover");
 
-    if (instant || prefersReducedMotion() || !el.swatch.animate) {
+    const M = motionLib();
+    if (instant || prefersReducedMotion() || !M) {
       clearRowAnims(st);
+      st.clip = isOn ? { l: 0, r: 0 } : { l: 0, r: 100 };
       el.swatch.style.transform = isOn ? `translateX(${PSEL_PULL}px)` : "translateX(0px)";
       el.label.style.transform = isOn ? `translateX(${-PSEL_PULL}px)` : "translateX(0px)";
       el.fill.style.clipPath = isOn ? "inset(0% 0% 0% 0%)" : "inset(0% 100% 0% 0%)";
@@ -358,83 +451,45 @@
     }
     if (prevOn === isOn) return;
 
-    const curSwatchTf = getComputedStyle(el.swatch).transform;
-    const curLabelTf = getComputedStyle(el.label).transform;
     clearRowAnims(st);
 
+    const snapT = { type: "spring", stiffness: 620, damping: 21 };
+    const releaseT = { type: "spring", stiffness: 520, damping: 19, delay: 0.11 };
+    const popT = { type: "spring", stiffness: 600, damping: 18 };
+    const fillT = { duration: 0.38, ease: [0.32, 0.72, 0, 1] };
+
     if (isOn) {
-      // Mitades aceleran una hacia otra, rebote mínimo al contacto y asentamiento
-      st.swatchAnim = el.swatch.animate([
-        { transform: curSwatchTf && curSwatchTf !== "none" ? curSwatchTf : "translateX(0px)", offset: 0, easing: "cubic-bezier(0.55, 0, 1, 0.45)" },
-        { transform: `translateX(${PSEL_PULL}px)`, offset: 0.55, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-        { transform: `translateX(${PSEL_PULL - PSEL_RECOIL}px)`, offset: 0.76, easing: "cubic-bezier(0.45, 0, 0.55, 1)" },
-        { transform: `translateX(${PSEL_PULL}px)`, offset: 1 },
-      ], { duration: PSEL_SNAP_MS, fill: "both" });
-      st.swatchAnim.onfinish = () => {
-        if (st.on) el.swatch.style.transform = `translateX(${PSEL_PULL}px)`;
-      };
-
-      st.labelAnim = el.label.animate([
-        { transform: curLabelTf && curLabelTf !== "none" ? curLabelTf : "translateX(0px)", offset: 0, easing: "cubic-bezier(0.55, 0, 1, 0.45)" },
-        { transform: `translateX(${-PSEL_PULL}px)`, offset: 0.55, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-        { transform: `translateX(${-PSEL_PULL + PSEL_RECOIL}px)`, offset: 0.76, easing: "cubic-bezier(0.45, 0, 0.55, 1)" },
-        { transform: `translateX(${-PSEL_PULL}px)`, offset: 1 },
-      ], { duration: PSEL_SNAP_MS, fill: "both" });
-      st.labelAnim.onfinish = () => {
-        if (st.on) el.label.style.transform = `translateX(${-PSEL_PULL}px)`;
-      };
-
-      // Relleno entra barriendo de izquierda a derecha en el instante exacto del contacto (sin flash previo)
-      el.fill.style.clipPath = "inset(0% 100% 0% 0%)";
-      st.fillAnim = el.fill.animate([
-        { clipPath: "inset(0% 100% 0% 0%)" },
-        { clipPath: "inset(0% 0% 0% 0%)" },
-      ], { duration: 340, delay: PSEL_CONTACT_MS, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "both" });
-      st.fillAnim.onfinish = () => {
-        if (st.on) el.fill.style.clipPath = "inset(0% 0% 0% 0%)";
-      };
-
-      if (el.dot) {
-        st.dotAnim = el.dot.animate([
-          { transform: "scale(0.45)" },
-          { transform: "scale(1.12)", offset: 0.62 },
-          { transform: "scale(1)" },
-        ], { duration: 250, delay: PSEL_CONTACT_MS, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
-      }
+      const curSwX = currentTranslateX(el.swatch, 0);
+      const curLbX = currentTranslateX(el.label, 0);
+      st.swatchAnim = M.animate(el.swatch, { x: [curSwX, PSEL_PULL] }, snapT);
+      st.labelAnim = M.animate(el.label, { x: [curLbX, -PSEL_PULL] }, snapT);
     } else {
-      // Al deseleccionar: el relleno sale por la derecha, luego las mitades se separan
-      st.fillAnim = el.fill.animate([
-        { clipPath: "inset(0% 0% 0% 0%)" },
-        { clipPath: "inset(0% 0% 0% 100%)" },
-      ], { duration: 270, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "both" });
-      st.fillAnim.onfinish = () => {
-        if (!st.on) el.fill.style.clipPath = "inset(0% 100% 0% 0%)";
-      };
+      const curSwX = currentTranslateX(el.swatch, PSEL_PULL);
+      const curLbX = currentTranslateX(el.label, -PSEL_PULL);
+      st.swatchAnim = M.animate(el.swatch, { x: [curSwX, 0] }, releaseT);
+      st.labelAnim = M.animate(el.label, { x: [curLbX, 0] }, releaseT);
+    }
 
-      st.swatchAnim = el.swatch.animate([
-        { transform: `translateX(${PSEL_PULL}px)` },
-        { transform: "translateX(-0.35px)", offset: 0.72 },
-        { transform: "translateX(0px)" },
-      ], { duration: 290, delay: 90, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
-      st.swatchAnim.onfinish = () => {
-        if (!st.on) el.swatch.style.transform = "translateX(0px)";
-      };
+    // Barrido direccional interrumpible (PinUI): entra por la izquierda al contacto, sale por la derecha al soltar
+    const lead = isOn ? PSEL_CONTACT_S : 0;
+    if (isOn && st.clip.l >= 99) st.clip = { l: 0, r: 100 };
+    const from = { l: st.clip.l, r: st.clip.r };
+    const to = isOn ? { l: 0, r: 0 } : { l: 100, r: 0 };
+    st.fillAnim = M.animate(0, 1, {
+      ...fillT,
+      delay: lead,
+      onUpdate: (p) => {
+        st.clip = { l: from.l + (to.l - from.l) * p, r: from.r + (to.r - from.r) * p };
+        el.fill.style.clipPath = `inset(0% ${st.clip.r.toFixed(2)}% 0% ${st.clip.l.toFixed(2)}%)`;
+      },
+    });
 
-      st.labelAnim = el.label.animate([
-        { transform: `translateX(${-PSEL_PULL}px)` },
-        { transform: "translateX(0.35px)", offset: 0.72 },
-        { transform: "translateX(0px)" },
-      ], { duration: 290, delay: 90, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
-      st.labelAnim.onfinish = () => {
-        if (!st.on) el.label.style.transform = "translateX(0px)";
-      };
-
-      if (el.dot) {
-        st.dotAnim = el.dot.animate([
-          { transform: "scale(0.82)" },
-          { transform: "scale(1)" },
-        ], { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
-      }
+    if (el.dot) {
+      st.dotAnim = M.animate(
+        el.dot,
+        { scale: isOn ? [0.35, 1] : [0.72, 1] },
+        isOn ? { ...popT, delay: lead } : popT
+      );
     }
   }
 
@@ -442,29 +497,56 @@
     const el = getRowParts(tr);
     if (!el.swatch || !el.label) return;
     const st = getRowMotionState(tr);
-    const runHover = (swX, lbX, dotScale, dur) => {
-      st.hoverAnims.forEach(cancelAnim);
-      st.hoverAnims = [];
-      if (!el.swatch.animate) return;
-      st.hoverAnims.push(
-        el.swatch.animate([{ transform: `translateX(${swX}px)` }], { duration: dur, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }),
-        el.label.animate([{ transform: `translateX(${lbX}px)` }], { duration: dur, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }),
-      );
-      if (el.dot) {
-        st.hoverAnims.push(
-          el.dot.animate([{ transform: `scale(${dotScale})` }], { duration: Math.max(140, dur - 15), easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }),
-        );
-      }
-    };
+    const teaseT = { type: "spring", stiffness: 380, damping: 24 };
+    const popT = { type: "spring", stiffness: 600, damping: 18 };
+    const softT = { type: "spring", stiffness: 500, damping: 32 };
+
     tr.addEventListener("pointerenter", () => {
-      if (prefersReducedMotion() || st.on) return;
-      el.label.classList.add("is-hover");
-      runHover(PSEL_TEASE, -PSEL_TEASE, 1.12, 180);
+      if (prefersReducedMotion()) return;
+      const M = motionLib();
+      if (!st.on) {
+        el.label.classList.add("is-hover");
+        if (M) {
+          st.hoverAnims.forEach(stopAnim);
+          st.hoverAnims = [
+            M.animate(el.swatch, { x: PSEL_TEASE }, teaseT),
+            M.animate(el.label, { x: -PSEL_TEASE }, teaseT),
+          ];
+          if (el.dot) st.hoverAnims.push(M.animate(el.dot, { scale: 1.16 }, popT));
+        }
+      }
     });
     tr.addEventListener("pointerleave", () => {
       el.label.classList.remove("is-hover");
-      if (prefersReducedMotion() || st.on) return;
-      runHover(0, 0, 1, 190);
+      if (prefersReducedMotion()) return;
+      const M = motionLib();
+      if (!M) return;
+      st.hoverAnims.forEach(stopAnim);
+      st.hoverAnims = [];
+      if (!st.on) {
+        st.hoverAnims.push(
+          M.animate(el.swatch, { x: 0, scale: 1 }, teaseT),
+          M.animate(el.label, { x: 0, scale: 1 }, teaseT),
+        );
+        if (el.dot) st.hoverAnims.push(M.animate(el.dot, { scale: 1 }, popT));
+      } else {
+        st.hoverAnims.push(
+          M.animate(el.swatch, { scale: 1 }, softT),
+          M.animate(el.label, { scale: 1 }, softT),
+        );
+      }
+    });
+    tr.addEventListener("pointerdown", (ev) => {
+      if (prefersReducedMotion() || ev.target.closest("input, [data-spell-pid]")) return;
+      const M = motionLib();
+      if (!M) return;
+      M.animate([el.swatch, el.label], { scale: 0.985 }, softT);
+    });
+    tr.addEventListener("pointerup", () => {
+      if (prefersReducedMotion()) return;
+      const M = motionLib();
+      if (!M) return;
+      M.animate([el.swatch, el.label], { scale: 1 }, softT);
     });
   }
 
@@ -927,9 +1009,11 @@
     if (!state.menus.length) {
       nav.innerHTML = "";
       lastMenuKeysSig = "";
+      liquidState.menu.x = null;
       nav.classList.remove("has-liquid-ready");
     } else if (sig !== lastMenuKeysSig || !nav.querySelector(".liquid-folder-row")) {
       lastMenuKeysSig = sig;
+      liquidState.menu.x = null;
       nav.classList.remove("has-liquid-ready");
       nav.innerHTML = `
         <div class="liquid-folder-strip" aria-hidden="true"></div>
@@ -1004,7 +1088,9 @@
     renderMenuPills(true);
     await refreshActiveContext();
     if (pendingMenuDir) {
-      triggerDirectionalSlide(state.view === "sheet" ? $("sheetTableBody") : $("previewTableBody"), pendingMenuDir);
+      if (state.view === "sheet") {
+        triggerDirectionalSlide($("sheetTableBody"), pendingMenuDir);
+      }
       pendingMenuDir = 0;
     }
     scheduleUiStateSave();
@@ -1408,8 +1494,8 @@
       state.activeCategory.code,
       state.activePage.slug,
     ];
-    if (state.highlightChanges || state.showOriginal) {
-      args.push(state.highlightChanges, state.activeIcc, state.showOriginal);
+    if (state.showOriginal) {
+      args.push(false, state.activeIcc, true);
     } else {
       args.push(false, state.activeIcc);
     }
@@ -1479,12 +1565,21 @@
     if (btn) {
       btn.classList.toggle("is-active", state.linksUnlocked);
       btn.setAttribute("aria-pressed", state.linksUnlocked ? "true" : "false");
+      const tip = state.linksUnlocked
+        ? "Bloquear posiciones en la vista previa"
+        : "Desbloquear para mover platillos y precios en la vista previa";
+      btn.title = tip;
+      btn.setAttribute("aria-label", tip);
     }
+    const lockIcon = $("linksLockIcon");
     if ($("linksLockShackle")) {
       $("linksLockShackle").setAttribute("d", state.linksUnlocked ? LOCK_SHACKLE_OPEN : LOCK_SHACKLE_CLOSED);
     }
-    if ($("linksLockLabel")) {
-      $("linksLockLabel").textContent = state.linksUnlocked ? "Mover" : "Ligas";
+    if (lockIcon && !prefersReducedMotion()) {
+      const M = motionLib();
+      if (M) {
+        M.animate(lockIcon, { scale: [0.82, 1.12, 1] }, { type: "spring", stiffness: 520, damping: 18 });
+      }
     }
     if ($("linksHud")) {
       $("linksHud").hidden = !state.linksUnlocked;
@@ -1857,12 +1952,28 @@
       }
 
       tbody.appendChild(tr);
+    }
 
-      if (shouldStagger && idx <= 12 && tr.animate) {
-        tr.animate([
-          { opacity: 0.15, transform: "translateX(-7px)" },
-          { opacity: 1, transform: "translateX(0px)" },
-        ], { duration: 210, delay: (idx - 1) * 20, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" });
+    // Entrada escalonada real con Motion.dev (Selection List + dirección Liquid Tabs)
+    if (shouldStagger) {
+      const M = motionLib();
+      const enteredRows = Array.from(tbody.querySelectorAll("tr[data-pid]")).slice(0, 14);
+      if (M && enteredRows.length) {
+        const swatches = enteredRows.map((r) => r.querySelector(".psel-swatch")).filter(Boolean);
+        const startX = pendingMenuDir ? pendingMenuDir * 16 : -11;
+        const delayFn = typeof M.stagger === "function" ? M.stagger(0.036, { startDelay: 0.02 }) : 0;
+        M.animate(
+          enteredRows,
+          { opacity: [0, 1], x: [startX, 0], filter: ["blur(3px)", "blur(0px)"] },
+          { type: "spring", stiffness: 310, damping: 26, delay: delayFn }
+        );
+        if (swatches.length) {
+          M.animate(
+            swatches,
+            { scale: [0.52, 1] },
+            { type: "spring", stiffness: 420, damping: 20, delay: delayFn }
+          );
+        }
       }
     }
   }
@@ -3347,7 +3458,6 @@
         $("previewWorkspace").hidden = next !== "preview";
         $("sheetWorkspace").hidden = next !== "sheet";
         triggerDirectionalSlide(next === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
-        requestAnimationFrame(() => syncLiquidMenuTabs(false));
         if (next === "sheet") {
           await loadMultiCategorySheet();
         } else {
@@ -3542,16 +3652,6 @@
     window.addEventListener("keyup", (e) => {
       if (e.code === "Backslash") setShowOriginal(false);
     });
-
-    const btnHighlight = $("btnToggleHighlight");
-    if (btnHighlight) {
-      btnHighlight.addEventListener("click", async () => {
-        state.highlightChanges = !state.highlightChanges;
-        btnHighlight.classList.toggle("is-active", state.highlightChanges);
-        btnHighlight.setAttribute("aria-pressed", state.highlightChanges ? "true" : "false");
-        if (state.view === "preview") await renderLiveProof();
-      });
-    }
 
     // Complementos enlazados drawer
     $("btnToggleGlobals").addEventListener("click", () => {
