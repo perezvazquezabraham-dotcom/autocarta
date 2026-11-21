@@ -171,6 +171,49 @@ def _line_masks(chars: list, max_size: float):
             baseline_y, pad_x, boxes)
 
 
+def _first_line_ink(lines: list, offsets: list, idx: int, sr: list, pr: list,
+                    scale: float, size_ratio: float) -> dict | None:
+    """Extremos tight de la tinta de la linea (relativos a baseline/lapiz)."""
+    chars, _adv, max_size, just = _line_layout(lines[idx], offsets[idx], sr, pr,
+                                               scale, size_ratio)
+    mask, _seg, adv, baseline_y, pad_x, _boxes = _line_masks(chars, max_size)
+    ink = mask > 0.5
+    rows = np.nonzero(ink.any(axis=1))[0]
+    cols = np.nonzero(ink.any(axis=0))[0]
+    if rows.size == 0 or cols.size == 0:
+        return None
+    return {
+        "top": int(rows.min()) - baseline_y,
+        "bottom": int(rows.max()) + 1 - baseline_y,
+        "minx": int(cols.min()) - pad_x,
+        "maxx": int(cols.max()) + 1 - pad_x,
+        "adv": adv,
+        "just": just,
+    }
+
+
+def _fallback_first_dy(lines: list, offsets: list, idx: int, sr: list, pr: list,
+                       scale: float, size_ratio: float, first_size: float,
+                       ty: float, bb: dict) -> float:
+    """Baseline sin calibracion: punto = ``ty``; caja = glifo tope en ``bbox.top``.
+
+    El modelo antiguo (``0.7325 * size``) solo valia para texto de caja; en texto
+    de punto (``ty`` ya es la baseline) desplazaba ~45 px hacia abajo.
+    """
+    top = bb.get("top") if bb else None
+    if top is None:
+        return 0.7325 * first_size
+    if (ty - float(top)) >= 0.45 * first_size:
+        return 0.0
+    try:
+        m = _first_line_ink(lines, offsets, idx, sr, pr, scale, size_ratio)
+        if m:
+            return -float(m["top"])
+    except Exception:
+        pass
+    return 0.9 * first_size
+
+
 def _shadow_params(layer: dict, cal: dict) -> dict | None:
     fx = layer.get("effects") or {}
     if fx.get("masterFXSwitch") is False:
@@ -230,9 +273,19 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     non_empty = [i for i, ln in enumerate(lines) if ln != ""]
     if not non_empty:
         return []
+    # lineas que el raster del maestro realmente compone (texto que desborda)
+    rendered_lines = cal.get("rendered_lines")
+    if rendered_lines:
+        non_empty = non_empty[:int(rendered_lines)]
+        if not non_empty:
+            return []
     first_run = _run_at(sr, offsets[non_empty[0]])
     first_size = float(first_run["font_size"]) * size_ratio * scale
-    y0 = ty + float(cal.get("first_baseline_dy", 0.7325 * first_size))
+    first_dy = cal.get("first_baseline_dy")
+    if first_dy is None:
+        first_dy = _fallback_first_dy(lines, offsets, non_empty[0], sr, pr,
+                                      scale, size_ratio, first_size, ty, bb)
+    y0 = ty + float(first_dy)
 
     deltas = cal.get("baseline_deltas")
     baselines = {}
@@ -830,6 +883,14 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                  "new_text": u.get("new_text") or L.get("text") or ""}
             cal = L.get("calibration") or _MANIFEST_CALIBRATION.get(
                 (src_base, L.get("layer_index")))
+            edited = any(str(r.get("old")) != str(r.get("new"))
+                         for r in u.get("replacements") or [])
+            if cal and edited and cal.get("rerender"):
+                # Photoshop recompone con la fuente instalada: glifos nominales
+                merged = {k: cal[k] for k in ("baseline_deltas", "rendered_lines",
+                                              "drop_shadow") if k in cal}
+                merged.update(cal["rerender"])
+                cal = merged
             if cal:
                 d["calibration"] = cal
                 if cal.get("size_ratio"):

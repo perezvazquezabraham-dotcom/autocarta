@@ -208,6 +208,116 @@ class TestCalibrationAndPortability(unittest.TestCase):
         self.assertEqual(cal[7]["first_baseline_dy"], 19.0)
         self.assertEqual(cal[7]["baseline_deltas"], [30.0, 30.0])
 
+    def _layer_for_calibration(self, index, text, ty, size, bbox, just="left"):
+        return {
+            "layer_index": index, "bbox": bbox,
+            "transform": [1, 0, 0, 1, 60.0, float(ty)],
+            "text": text,
+            "style_runs": [{"index": 0, "start": 0, "end": len(text),
+                            "font_name": "Futura-Bold", "font_size": size,
+                            "tracking": 0, "leading": size * 1.2,
+                            "auto_leading": True,
+                            "fill_color": {"Values": [1.0, 0.85, 0.75, 0.9, 0.6],
+                                           "space": "CMYK"}}],
+            "paragraph_runs": [{"index": 0, "start": 0, "end": len(text),
+                                "justification": just, "justification_code": 0}],
+        }
+
+    def _draw(self, layer, first_dy, deltas, size=50.0):
+        arr = np.zeros((520, 760, 4), dtype=np.uint8)
+        flat = {k: v for k, v in layer.items() if k != "text"}
+        flat.update({"match_text": layer["text"], "new_text": layer["text"],
+                     "replacements": [], "calibration": {
+                         "size_ratio": 1.0, "first_baseline_dy": first_dy,
+                         "baseline_deltas": deltas, "anchor": "left",
+                         "left_dx": 0.0}})
+        SE.render_layer(arr, flat, 1.0)
+        return arr
+
+    def _save_pair(self, tmp, arr, name):
+        orig = os.path.join(tmp, name + "_orig.tif")
+        bg = os.path.join(tmp, name + "_bg.tif")
+        Image.fromarray(arr, mode="CMYK").save(orig, dpi=(300, 300))
+        Image.fromarray(np.zeros_like(arr), mode="CMYK").save(bg, dpi=(300, 300))
+        return orig, bg
+
+    @staticmethod
+    def _ink_bbox(arr):
+        ys, xs = np.nonzero(arr.max(axis=2) > 8)
+        return {"top": int(ys.min()), "left": int(xs.min()),
+                "bottom": int(ys.max()) + 1, "right": int(xs.max()) + 1}
+
+    def _font_available(self):
+        try:
+            SE.resolve_font_path("Futura-Bold")
+        except FileNotFoundError:
+            self.skipTest("Futura-Bold no instalada")
+
+    def test_calibrate_single_line_point_text(self):
+        self._font_available()
+        text, baseline = "$125\r", 130.0
+        probe = self._layer_for_calibration(
+            5, text, baseline, 50.0,
+            {"top": 0, "left": 0, "bottom": 520, "right": 760})
+        arr = self._draw(probe, 0.0, [])
+        bbox = self._ink_bbox(arr)
+        layer = self._layer_for_calibration(5, text, baseline, 50.0, bbox)
+        arr = self._draw(layer, 0.0, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            orig, bg = self._save_pair(tmp, arr, "point")
+            cal = TC.calibrate_layer_baselines(orig, bg, [layer])
+        self.assertIn(5, cal)
+        c = cal[5]
+        self.assertLessEqual(abs(c["first_baseline_dy"]), 1.5)
+        self.assertLessEqual(abs(c["size_ratio"] - 1.0), 0.03)
+        self.assertLessEqual(abs(c.get("left_dx", 0.0)), 1.5)
+        self.assertEqual(c["baseline_deltas"], [])
+        self.assertEqual(c["rerender"]["first_baseline_dy"], 0.0)
+
+    def test_calibrate_multiline_box_text(self):
+        self._font_available()
+        text, size, y0 = "$10\r\r$20\r\r$30\r", 50.0, 120.0
+        probe = self._layer_for_calibration(
+            7, text, 0.0, size,
+            {"top": 0, "left": 0, "bottom": 520, "right": 760})
+        first = self._draw(probe, y0, [120.0, 120.0])
+        bbox = self._ink_bbox(first)
+        ty = float(bbox["top"])
+        layer = self._layer_for_calibration(7, text, ty, size, bbox)
+        arr = self._draw(layer, y0 - ty, [120.0, 120.0])
+        with tempfile.TemporaryDirectory() as tmp:
+            orig, bg = self._save_pair(tmp, arr, "box")
+            cal = TC.calibrate_layer_baselines(orig, bg, [layer])
+        self.assertIn(7, cal)
+        c = cal[7]
+        self.assertLessEqual(abs(c["first_baseline_dy"] - (y0 - ty)), 2.0)
+        self.assertEqual(len(c["baseline_deltas"]), 2)
+        for d in c["baseline_deltas"]:
+            self.assertLessEqual(abs(d - 120.0), 2.0)
+        self.assertLessEqual(abs(c["size_ratio"] - 1.0), 0.04)
+        self.assertLessEqual(abs(c.get("left_dx", 0.0)), 1.5)
+        self.assertGreater(c["rerender"]["first_baseline_dy"], 0.0)
+
+    def test_uncalibrated_point_text_uses_ty_as_baseline(self):
+        self._font_available()
+        layer = self._layer_for_calibration(
+            9, "$125\r", 130.0, 50.0,
+            {"top": 80, "left": 60, "bottom": 145, "right": 220})
+        flat = {k: v for k, v in layer.items() if k != "text"}
+        flat.update({"match_text": layer["text"], "new_text": layer["text"],
+                     "replacements": []})
+        arr = np.zeros((520, 760, 4), dtype=np.uint8)
+        SE.render_layer(arr, flat, 1.0)
+        ys, _xs = np.nonzero(arr.max(axis=2) > 8)
+        run = layer["style_runs"][0]
+        line0 = layer["text"].split("\r")[0]
+        ink = SE._first_line_ink([line0], [0], 0,
+                                 [{"from": 0, "to": len(line0), **run}],
+                                 [{"from": 0, "to": len(line0),
+                                   **layer["paragraph_runs"][0]}], 1.0, 1.0)
+        baseline = int(ys.max()) + 1 - ink["bottom"]
+        self.assertLessEqual(abs(baseline - 130), 2)
+
     def _manifest_in_tmp(self, tmp, name="pag1_bg_cmyk.tif", with_legacy=False):
         layer = _layer(0, "Pag 1 / $100", "100")
         insp = dict(_meta(), layers=[layer], text_layers=[layer],

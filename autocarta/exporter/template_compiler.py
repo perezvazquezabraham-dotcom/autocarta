@@ -201,16 +201,101 @@ def _row_bands(on_rows, expected: int) -> list:
     return bands
 
 
+def _text_lines(text: str):
+    lines = (text or "").split("\r")
+    offsets, pos = [], 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln) + 1
+    return lines, offsets, [i for i, ln in enumerate(lines) if ln]
+
+
+def _calib_runs(layer: dict):
+    # runs sin rango (fixtures antiguas) se omiten: se usa el modelo de respaldo
+    sr = [{"from": r["start"], "to": r["end"], **r}
+          for r in layer.get("style_runs") or []
+          if "start" in r and "end" in r]
+    pr = [{"from": r["start"], "to": r["end"], **r}
+          for r in layer.get("paragraph_runs") or []
+          if "start" in r and "end" in r]
+    return sr, pr
+
+
+def _line_ink_metrics(line: str, ls: int, sr: list, pr: list,
+                      scale: float, size_ratio: float):
+    """Metricas tight de la tinta real de una linea (alpha del render, no caja
+    del glifo), relativas a la baseline y al origen del lapiz."""
+    import numpy as np
+    from autocarta.exporter import standalone_exporter as SE
+    chars, _adv, max_size, just = SE._line_layout(line, ls, sr, pr, scale, size_ratio)
+    mask, _seg, adv, baseline_y, pad_x, _boxes = SE._line_masks(chars, max_size)
+    ink = mask > 0.5
+    rows = np.nonzero(ink.any(axis=1))[0]
+    cols = np.nonzero(ink.any(axis=0))[0]
+    if rows.size == 0 or cols.size == 0:
+        return None
+    return {
+        "adv": adv,
+        "just": just,
+        "top": int(rows.min()) - baseline_y,
+        "bottom": int(rows.max()) + 1 - baseline_y,
+        "minx": int(cols.min()) - pad_x,
+        "maxx": int(cols.max()) + 1 - pad_x,
+    }
+
+
+def _fit_size_ratio(line: str, ls: int, sr: list, pr: list, scale: float,
+                    obs_h: float, lo: float = 0.85, hi: float = 1.25):
+    """Ajusta ``size_ratio`` para que la altura tight FreeType == tinta real."""
+    if not sr or obs_h <= 0:
+        return None, None
+
+    def measure(r):
+        try:
+            return _line_ink_metrics(line, ls, sr, pr, scale, r)
+        except Exception:
+            return None
+
+    base = measure(1.0)
+    if not base or base["bottom"] <= base["top"]:
+        return None, None
+    ratio = min(hi, max(lo, obs_h / float(base["bottom"] - base["top"])))
+    cur = measure(ratio)
+    for _ in range(4):
+        if not cur or cur["bottom"] <= cur["top"]:
+            break
+        h = cur["bottom"] - cur["top"]
+        if h == obs_h:
+            break
+        ratio = min(hi, max(lo, ratio * obs_h / float(h)))
+        cur = measure(ratio)
+    return round(ratio, 4), cur
+
+
 def calibrate_layer_baselines(orig_cmyk: str, bg_cmyk: str, price_layers: list,
                               threshold: int = 24) -> dict:
-    """Mide la linea base real por capa de precio multi-linea (diff orig - bg).
+    """Auto-calibra TODA capa de precio activa (1..N lineas) contra el raster real.
 
     ``orig_cmyk`` = render de la pagina con los precios; ``bg_cmyk`` = el mismo
-    render con las capas activas ocultas. La tinta del diff aisla cada linea.
+    render con las capas activas ocultas. La tinta del diff aisla cada linea
+    (se umbraliza alto para descartar el halo del DropShadow) y se ajusta:
 
-    Devuelve ``{layer_index: {"first_baseline_dy": float,
-    "baseline_deltas": [float, ...]}}``; las capas que no casan con el numero
-    de lineas (o con medidas absurdas) se omiten y conservan el modelo generico.
+    * ``size_ratio``: altura tight FreeType == altura de tinta medida (el raster
+      original suele ser ~12 % mas alto que la Futura instalada).
+    * ``first_baseline_dy``: baseline real de la linea 0 relativa a ``transform``
+      (descontando el descenso FreeType exacto de sus glifos).
+    * ``baseline_deltas``: separacion entre baselines consecutivas (lineas vacias
+      incluidas, como en el raster).
+    * ``anchor`` + ``left_dx``/``center_dx``/``right_dx``: ancla horizontal segun
+      la justificacion, medida contra los bordes de tinta.
+
+    ``rerender`` guarda el modelo equivalente cuando Photoshop vuelve a componer
+    la capa con la fuente instalada (texto cambiado): mismo tamano nominal,
+    glifos mas bajos y baseline derivada del bbox. ``rendered_lines`` recorta
+    lineas que el raster del maestro no muestra (texto que desborda la caja).
+
+    Devuelve ``{layer_index: calibracion}``; si no hay fuente/metricas o medidas
+    absurdas, la capa se omite y conserva el modelo generico.
     """
     import numpy as np
     try:
@@ -220,42 +305,116 @@ def calibrate_layer_baselines(orig_cmyk: str, bg_cmyk: str, price_layers: list,
     if orig.shape != bg.shape:
         return {}
     diff = np.maximum(orig, bg) - np.minimum(orig, bg)
-    mask = diff.max(axis=2) > threshold
+    dmax = diff.max(axis=2)
     del diff
     out = {}
+    pad = 2
     for L in price_layers or []:
         text = L.get("text") or ""
-        n_lines = len([ln for ln in text.split("\r") if ln])
+        lines, offsets, non_empty = _text_lines(text)
+        n_lines = len(non_empty)
         bbox, tr = L.get("bbox"), L.get("transform")
-        if n_lines < 2 or not bbox or not tr or len(tr) < 6:
+        if n_lines < 1 or not bbox or not tr or len(tr) < 6:
             continue
-        top = max(0, int(bbox.get("top", 0)))
-        left = max(0, int(bbox.get("left", 0)))
-        bottom = min(mask.shape[0], int(bbox.get("bottom", 0)))
-        right = min(mask.shape[1], int(bbox.get("right", 0)))
+        top = max(0, int(bbox.get("top", 0)) - pad)
+        left = max(0, int(bbox.get("left", 0)) - pad)
+        bottom = min(dmax.shape[0], int(bbox.get("bottom", 0)) + pad)
+        right = min(dmax.shape[1], int(bbox.get("right", 0)) + pad)
         if bottom <= top or right <= left:
             continue
-        rows = mask[top:bottom, left:right].any(axis=1)
+        region = dmax[top:bottom, left:right]
+        positive = region[region > threshold]
+        if positive.size < 20:
+            continue
+        # alto umbral: mide el nucleo del glifo, no la pluma del DropShadow
+        core = max(threshold, int(round(0.6 * float(np.percentile(positive, 99)))))
+        mask = region > core
+        rows = mask.any(axis=1)
         bands = _row_bands(rows, n_lines)
-        if len(bands) != n_lines:
+        if not bands:
             continue
-        bottoms = [top + b[1] - 1 for b in bands]
-        size = 0.0
-        for r in L.get("style_runs") or []:
-            size = float(r.get("font_size") or 0.0)
-            if size > 0:
+        obs = [(top + b[0], top + b[1] - 1) for b in bands]
+        used = non_empty[:len(bands)] if len(bands) < n_lines else non_empty
+        sr, pr = _calib_runs(L)
+        scale = float(np.hypot(tr[0], tr[1])) or 1.0
+        tx, ty = float(tr[4]), float(tr[5])
+        obs_h = obs[0][1] - obs[0][0] + 1
+        ratio, m0 = _fit_size_ratio(lines[used[0]], offsets[used[0]], sr, pr,
+                                    scale, obs_h)
+        if ratio is None or m0 is None:
+            # sin metricas: modelo antiguo (baseline = fondo de tinta)
+            bottoms = [b[1] for b in obs]
+            out[L.get("layer_index")] = {
+                "first_baseline_dy": round(float(bottoms[0] - ty), 2),
+                "baseline_deltas": [round(float(bottoms[k] - bottoms[k - 1]), 2)
+                                    for k in range(1, len(bottoms))],
+            }
+            continue
+        baselines, metas = [], []
+        for k, li in enumerate(used):
+            try:
+                mt = _line_ink_metrics(lines[li], offsets[li], sr, pr, scale, ratio)
+            except Exception:
+                mt = None
+            if not mt:
                 break
-        ty = float(tr[5])
-        first_dy = bottoms[0] - ty
-        deltas = [float(bottoms[k] - bottoms[k - 1]) for k in range(1, len(bottoms))]
-        # rango amplio: los menus intercalan lineas vacias (saltos de 3-5 cuerpos)
-        if size > 0 and (not 0 < first_dy < 4.0 * size
-                         or any(not 0.2 * size < d < 8.0 * size for d in deltas)):
+            baselines.append(obs[k][1] + 1 - mt["bottom"])
+            metas.append(mt)
+        if len(baselines) != len(used):
             continue
-        out[L.get("layer_index")] = {
-            "first_baseline_dy": round(first_dy, 1),
-            "baseline_deltas": [round(d, 1) for d in deltas],
+        first_dy = baselines[0] - ty
+        deltas = [baselines[k] - baselines[k - 1] for k in range(1, len(baselines))]
+        nominal = float(next((r.get("font_size") for r in L.get("style_runs") or []
+                              if r.get("font_size")), 0.0)) * scale
+        if nominal > 0 and (not -2.0 * nominal < first_dy < 6.0 * nominal
+                            or any(not 0.2 * nominal < d < 8.0 * nominal
+                                   for d in deltas)):
+            continue
+        # bordes horizontales de la linea 0 (dentro de su banda)
+        band0 = mask[bands[0][0]:bands[0][1], :]
+        cols = np.nonzero(band0.any(axis=0))[0]
+        if cols.size == 0:
+            continue
+        obs_left, obs_right = left + int(cols.min()), left + int(cols.max())
+        justs = {m["just"] for m in metas}
+        just = m0["just"] if len(justs) == 1 else None
+        gcx = (m0["minx"] + m0["maxx"]) / 2.0
+        cal = {
+            "size_ratio": ratio,
+            "first_baseline_dy": round(float(first_dy), 2),
+            "baseline_deltas": [round(float(d), 2) for d in deltas],
         }
+        obs_cx = (obs_left + obs_right) / 2.0
+        if just == "center":
+            cal["anchor"] = "center"
+            cal["center_dx"] = round(obs_cx - tx + m0["adv"] / 2.0 - gcx, 2)
+        elif just == "right":
+            cal["anchor"] = "right"
+            cal["right_dx"] = round(obs_left - tx - m0["minx"] + m0["adv"], 2)
+        elif just == "left":
+            cal["anchor"] = "left"
+            dx = obs_left - tx - m0["minx"]
+            # una sola linea con ancho de fuente distinto: centra la tinta para
+            # no dejar el centroide desplazado media diferencia de ancho
+            if (len(used) == 1
+                    and abs((m0["maxx"] - m0["minx"]) - (obs_right - obs_left + 1)) > 1.5):
+                dx = obs_cx - tx - gcx
+            cal["left_dx"] = round(dx, 2)
+        if len(used) < n_lines:
+            cal["rendered_lines"] = len(used)
+        # modelo para re-render en Photoshop (fuente instalada, tamano nominal).
+        # Photoshop coloca la primera baseline del texto de caja a 0.7325 cuerpos
+        # del borde superior del marco; el punto ya tiene la baseline en `ty`.
+        box_text = bool(bbox.get("top") is not None
+                        and (ty - float(bbox["top"])) < 0.45 * nominal)
+        rer_dy = 0.7325 * nominal if box_text else 0.0
+        cal["rerender"] = {
+            "size_ratio": 1.0,
+            "first_baseline_dy": round(float(rer_dy), 2),
+        }
+        if "rendered_lines" in cal:
+            cal["rerender"]["rendered_lines"] = cal["rendered_lines"]
+        out[L.get("layer_index")] = cal
     return out
 
 
