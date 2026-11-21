@@ -23,10 +23,10 @@ from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
-from autocarta import branding, doctor, links_model, preview_engine, workspace
+from autocarta import branding, doctor, links_model, preview_engine, spreadsheet, workspace
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as IP
-from autocarta.pricing import DEFAULT_RULE, RULES, to_decimal
+from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
 
 
 def _guard(func):
@@ -53,6 +53,20 @@ def _decimal(value, default=None):
         return Decimal(str(value).strip().replace("$", "").replace(",", ""))
     except (InvalidOperation, ValueError, TypeError):
         return default
+
+
+def _fmt_price(value) -> str:
+    text = format(to_decimal(value), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _delta_pct(new, old):
+    old = _decimal(old)
+    if old is None or old == 0:
+        return None
+    return _fmt_price((_decimal(new) - old) / old * Decimal(100))
 
 
 def _bbox_json(record):
@@ -446,12 +460,16 @@ class AutoCartaBridge:
             if row is None:
                 return {"ok": False, "error": f"Platillo inexistente: {product_id}"}
             old_name = row["display_name"]
+            batch_id = repo.create_batch(
+                "rename", f"Renombrar platillo: {old_name} → {cleaned}",
+                {"product_id": int(product_id), "old_name": old_name, "new_name": cleaned})
             repo.conn.execute(
                 "UPDATE products SET display_name=?, canonical_name=?, updated_at=datetime('now') WHERE id=?",
                 (cleaned, cleaned, int(product_id)),
             )
             repo.conn.commit()
-            return {"ok": True, "product_id": int(product_id), "old_name": old_name, "new_name": cleaned}
+            return {"ok": True, "batch_id": batch_id, "product_id": int(product_id),
+                    "old_name": old_name, "new_name": cleaned}
         finally:
             repo.close()
 
@@ -545,6 +563,183 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
+    def _bulk_rows(self, repo, price_ids):
+        ids = []
+        for value in price_ids or []:
+            try:
+                pid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if pid not in ids:
+                ids.append(pid)
+        rows = {}
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            for row in repo.conn.execute(
+                    "SELECT * FROM product_prices WHERE id IN (%s)" % marks, ids):
+                rows[int(row["id"])] = row
+        return ids, rows
+
+    @_guard
+    def bulk_edit_cells(self, product_price_ids: list, value_or_formula,
+                        rule: str | None = None) -> dict:
+        if rule is not None and rule not in RULES:
+            return {"ok": False, "error": "regla de redondeo desconocida: %s" % rule}
+        is_round = value_or_formula is None or str(value_or_formula).strip() == "__round__"
+        effective_rule = rule or (DEFAULT_RULE if is_round else "none")
+        repo = self._repo()
+        try:
+            ids, rows = self._bulk_rows(repo, product_price_ids)
+            items, errors = [], []
+            for pid in ids:
+                row = rows.get(pid)
+                if row is None:
+                    errors.append({"product_price_id": pid, "error": "precio inexistente"})
+                    continue
+                base = _decimal(row["final_price"])
+                if base is None:
+                    base = _decimal(row["current_price"])
+                if base is None:
+                    errors.append({"product_price_id": pid, "error": "precio vacio"})
+                    continue
+                try:
+                    if is_round:
+                        new_price = round_price(base, effective_rule)
+                    else:
+                        new_price = _evaluate(value_or_formula, base)
+                        if new_price < 0:
+                            raise ValueError("el precio no puede ser negativo")
+                        new_price = round_price(new_price, effective_rule)
+                except Exception as exc:
+                    errors.append({"product_price_id": pid, "error": str(exc)})
+                    continue
+                if new_price != base:
+                    items.append({"product_price_id": pid, "old_price": _fmt_price(base),
+                                  "new_price": _fmt_price(new_price)})
+            batch_id = None
+            if items:
+                repo.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    batch_id = repo.create_batch(
+                        "bulk_edit", "Edicion masiva de %d celdas" % len(items),
+                        {"product_price_ids": [i["product_price_id"] for i in items],
+                         "value": str(value_or_formula), "rule": effective_rule})
+                    for item in items:
+                        pid = item["product_price_id"]
+                        before = dict(rows[pid])
+                        repo.update_price(pid, final_price=Decimal(item["new_price"]))
+                        after = dict(repo.conn.execute(
+                            "SELECT * FROM product_prices WHERE id=?", (pid,)).fetchone())
+                        repo.record_history(batch_id, pid, before, after,
+                                            "increased"
+                                            if Decimal(item["new_price"]) > Decimal(item["old_price"])
+                                            else "decreased")
+                    repo.conn.commit()
+                except Exception:
+                    repo.conn.rollback()
+                    raise
+            return {"ok": True, "batch_id": batch_id, "applied": len(ids) - len(errors),
+                    "changed": len(items), "items": items, "errors": errors}
+        finally:
+            repo.close()
+
+    @_guard
+    def fill_down_cells(self, source_expr: str, target_price_ids: list,
+                        rule: str | None = None) -> dict:
+        if rule is not None and rule not in RULES:
+            return {"ok": False, "error": "regla de redondeo desconocida: %s" % rule}
+        effective_rule = rule or "none"
+        repo = self._repo()
+        try:
+            ids, rows = self._bulk_rows(repo, target_price_ids)
+            missing = [pid for pid in ids if pid not in rows]
+            target_rows = []
+            for position, pid in enumerate(pid for pid in ids if pid in rows):
+                row = rows[pid]
+                price = _decimal(row["final_price"])
+                if price is None:
+                    price = _decimal(row["current_price"])
+                target_rows.append({
+                    "row_index": position, "product_price_id": pid,
+                    "final_price": None if price is None else _fmt_price(price),
+                    "current_price": row["current_price"],
+                    "base_price": row["current_price"],
+                })
+            plan = spreadsheet.plan_fill_down(source_expr, target_rows, 0, None,
+                                              effective_rule)
+            items = []
+            errors = []
+            for failure in plan["errors"]:
+                idx = failure.get("row_index")
+                pid = target_rows[idx]["product_price_id"] \
+                    if isinstance(idx, int) and 0 <= idx < len(target_rows) else None
+                errors.append({"product_price_id": pid, "error": failure.get("error")})
+            for pid in missing:
+                errors.append({"product_price_id": pid, "error": "precio inexistente"})
+            for item in plan["items"]:
+                if not item["valid"]:
+                    continue
+                if Decimal(item["new_price"]) == Decimal(item["old_price"]):
+                    continue
+                items.append({"product_price_id": item["product_price_id"],
+                              "old_price": _fmt_price(item["old_price"]),
+                              "new_price": _fmt_price(item["new_price"]),
+                              "formula": item["formula"]})
+            batch_id = None
+            if items:
+                repo.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    batch_id = repo.create_batch(
+                        "fill_down", "Rellenar hacia abajo (%d celdas)" % len(items),
+                        {"source_expr": source_expr, "rule": effective_rule,
+                         "product_price_ids": [i["product_price_id"] for i in items]})
+                    for item in items:
+                        pid = item["product_price_id"]
+                        before = dict(rows[pid])
+                        repo.update_price(pid, final_price=Decimal(item["new_price"]))
+                        after = dict(repo.conn.execute(
+                            "SELECT * FROM product_prices WHERE id=?", (pid,)).fetchone())
+                        repo.record_history(batch_id, pid, before, after,
+                                            "increased"
+                                            if Decimal(item["new_price"]) > Decimal(item["old_price"])
+                                            else "decreased")
+                    repo.conn.commit()
+                except Exception:
+                    repo.conn.rollback()
+                    raise
+            return {"ok": True, "batch_id": batch_id,
+                    "applied": sum(1 for item in plan["items"] if item["valid"]),
+                    "items": items, "errors": errors}
+        finally:
+            repo.close()
+
+    @_guard
+    def preview_formula_live(self, expr: str, base_price, current_price=None,
+                             rule: str | None = None) -> dict:
+        if rule is not None and rule not in RULES:
+            return {"ok": False, "value": None, "formatted": None, "delta": None,
+                    "delta_pct": None, "error": "regla de redondeo desconocida: %s" % rule}
+        base = _decimal(base_price)
+        reference = _decimal(current_price) if current_price is not None else base
+        if base is None:
+            return {"ok": False, "value": None, "formatted": None, "delta": None,
+                    "delta_pct": None, "error": "precio base invalido"}
+        context = {"current_price": _fmt_price(base), "base_price": _fmt_price(base),
+                   "active_price": _fmt_price(base), "final_price": _fmt_price(base)}
+        effective_rule = rule or "none"
+        result = spreadsheet.evaluate_formula(expr, context, [context], effective_rule)
+        if not result.get("ok"):
+            return {"ok": False, "value": None, "formatted": None, "delta": None,
+                    "delta_pct": None, "error": result.get("error")}
+        value = result["value"]
+        if effective_rule != "none":
+            value = round_price(value, effective_rule)
+        delta = None if reference is None else value - reference
+        return {"ok": True, "value": _fmt_price(value), "formatted": _fmt_price(value),
+                "delta": None if delta is None else _fmt_price(delta),
+                "delta_pct": None if reference is None else _delta_pct(value, reference),
+                "error": None}
+
     @_guard
     def preview_paste(self, raw_text: str, brand_code: str, category_code: str,
                       menu: str | None = None, start_row: int = 0) -> dict:
@@ -553,6 +748,37 @@ class AutoCartaBridge:
             return rows
         items = rows["rows"]
         start = max(0, int(start_row or 0))
+        raw_lines = [line for line in str(raw_text or "").splitlines() if line.strip()]
+        if any("\t" in line for line in raw_lines):
+            target_rows = [dict(item, final_price=item["active_price"],
+                                current_price=item["base_price"]) for item in items]
+            plan = spreadsheet.plan_clipboard_paste(raw_text, target_rows, start)
+            by_id = {int(item["product_price_id"]): item for item in items}
+            matches, errors = [], []
+            for item in plan["matched"]:
+                source = by_id.get(int(item["product_price_id"])) or {}
+                matches.append({
+                    "row_index": source.get("row_index"),
+                    "product_price_id": int(item["product_price_id"]),
+                    "product_id": source.get("product_id"),
+                    "display_name": item.get("display_name") or source.get("display_name"),
+                    "old_price": _fmt_price(item["old_price"]),
+                    "new_price": _fmt_price(item["new_price"]),
+                    "delta": _fmt_price(item["delta"]),
+                    "match_type": item.get("match_type"),
+                    "valid": True,
+                })
+            for item in plan["unmatched"]:
+                matches.append({"row_index": None, "product_price_id": None,
+                                "display_name": item.get("name"),
+                                "valid": False, "error": item.get("reason")})
+                errors.append("%s: %s" % (item.get("name") or "fila", item.get("reason")))
+            for warning in plan["warnings"]:
+                errors.append(warning)
+            return {"ok": True, "count": len(matches),
+                    "valid_count": sum(1 for m in matches if m.get("valid")),
+                    "matches": matches, "errors": errors,
+                    "mode": plan["mode"], "warnings": plan["warnings"]}
         matches, errors = [], []
         line_no = 0
         for raw in str(raw_text or "").splitlines():
@@ -673,15 +899,120 @@ class AutoCartaBridge:
         repo = self._repo()
         try:
             row = repo.conn.execute(
-                "SELECT id FROM change_batches WHERE rolled_back_at IS NULL"
+                "SELECT * FROM change_batches WHERE rolled_back_at IS NULL"
                 " AND source_type!='rollback' ORDER BY id DESC LIMIT 1").fetchone()
             if row is None:
                 return {"ok": True, "rolled_back": None,
                         "message": "No hay cambios pendientes de revertir"}
             batch_id = int(row["id"])
+            if row["source_type"] == "rename":
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except (ValueError, TypeError):
+                    meta = {}
+                pid = int(meta.get("product_id"))
+                old_name = meta.get("old_name")
+                repo.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    repo.conn.execute(
+                        "UPDATE products SET display_name=?, canonical_name=?,"
+                        " updated_at=datetime('now') WHERE id=?", (old_name, old_name, pid))
+                    repo.create_batch("rollback", f"Rollback del batch {batch_id}",
+                                      {"rolled_back_batch_id": batch_id, "kind": "rename",
+                                       "product_id": pid, "old_name": old_name,
+                                       "new_name": meta.get("new_name")})
+                    repo.conn.execute(
+                        "UPDATE change_batches SET rolled_back_at=datetime('now') WHERE id=?",
+                        (batch_id,))
+                    repo.conn.commit()
+                except Exception:
+                    repo.conn.rollback()
+                    raise
+                return {"ok": True, "rolled_back": batch_id, "kind": "rename",
+                        "product_id": pid, "restored_name": old_name}
             rollback_id = repo.rollback_batch(batch_id)
             return {"ok": True, "rolled_back": batch_id,
-                    "rollback_batch_id": rollback_id}
+                    "rollback_batch_id": rollback_id, "kind": "prices"}
+        finally:
+            repo.close()
+
+    @_guard
+    def redo_last_batch(self) -> dict:
+        repo = self._repo()
+        try:
+            row = repo.conn.execute(
+                "SELECT * FROM change_batches WHERE rolled_back_at IS NOT NULL"
+                " AND source_type!='rollback'"
+                " ORDER BY datetime(rolled_back_at) DESC, id DESC LIMIT 1").fetchone()
+            if row is None:
+                return {"ok": True, "redone": None,
+                        "message": "No hay cambios para rehacer"}
+            newer = repo.conn.execute(
+                "SELECT 1 FROM change_batches WHERE id>? AND source_type!='rollback'"
+                " AND rolled_back_at IS NULL LIMIT 1", (int(row["id"]),)).fetchone()
+            if newer is not None:
+                return {"ok": True, "redone": None,
+                        "message": "No hay cambios para rehacer"}
+            batch_id = int(row["id"])
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (ValueError, TypeError):
+                meta = {}
+            if row["source_type"] == "rename":
+                pid = int(meta.get("product_id"))
+                new_name = meta.get("new_name")
+                cur = repo.conn.execute(
+                    "UPDATE products SET display_name=?, canonical_name=?,"
+                    " updated_at=datetime('now') WHERE id=?", (new_name, new_name, pid))
+                if cur.rowcount == 0:
+                    repo.conn.rollback()
+                    return {"ok": False, "error": f"Platillo inexistente: {pid}"}
+                repo.conn.execute(
+                    "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?", (batch_id,))
+                repo.conn.commit()
+                return {"ok": True, "redone": batch_id, "kind": "rename",
+                        "product_id": pid, "new_name": new_name}
+
+            entries = repo.conn.execute(
+                "SELECT * FROM price_history WHERE batch_id=? ORDER BY id",
+                (batch_id,)).fetchall()
+            repo.conn.execute("BEGIN IMMEDIATE")
+            count = 0
+            try:
+                for entry in entries:
+                    after = json.loads(entry["after_state"]) if entry["after_state"] else None
+                    if not after:
+                        continue
+                    pid = entry["product_price_id"]
+                    exists = repo.conn.execute(
+                        "SELECT id FROM product_prices WHERE id=?", (pid,)).fetchone()
+                    if exists:
+                        repo.conn.execute(
+                            "UPDATE product_prices SET final_price=?, active_in_variant=?,"
+                            " updated_at=? WHERE id=?",
+                            (after.get("final_price"), after.get("active_in_variant"),
+                             after.get("updated_at") or datetime.now().isoformat(timespec="seconds"),
+                             pid))
+                    else:
+                        repo.conn.execute(
+                            "INSERT INTO product_prices(id,product_id,variant_id,price_label,"
+                            "current_price,raw_excel_price,final_price,cost_amount,cost_pct,"
+                            "increment_pct,active_in_variant,updated_at)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (pid, after["product_id"], after["variant_id"],
+                             after["price_label"], after["current_price"],
+                             after["raw_excel_price"], after["final_price"],
+                             after["cost_amount"], after["cost_pct"],
+                             after["increment_pct"], after["active_in_variant"],
+                             after["updated_at"]))
+                    count += 1
+                repo.conn.execute(
+                    "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?", (batch_id,))
+                repo.conn.commit()
+            except Exception:
+                repo.conn.rollback()
+                raise
+            return {"ok": True, "redone": batch_id, "kind": "prices", "count": count}
         finally:
             repo.close()
 
@@ -1070,16 +1401,29 @@ class AutoCartaBridge:
             brand = self._brand(repo, repo.conn.execute(
                 "SELECT code FROM brands WHERE id=?",
                 (tpl_rows[0]["brand_id"],)).fetchone()["code"])
-            variant = self._variant(repo, tpl_rows[0]["brand_id"], category_code)
-            if variant is None:
-                return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+            tpl_variants = {}
+            for trow in tpl_rows:
+                variant = self._variant(repo, trow["brand_id"], category_code)
+                if variant is None:
+                    return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+                tpl_variants[int(trow["id"])] = variant
+            brand_codes = sorted({r["code"] for r in repo.conn.execute(
+                "SELECT code FROM brands WHERE id IN (%s)"
+                % ",".join("?" for _ in tpl_rows),
+                [r["brand_id"] for r in tpl_rows])})
         finally:
             repo.close()
+
+        warnings = []
+        if len(brand_codes) > 1:
+            warnings.append("Las plantillas pertenecen a marcas distintas: %s"
+                            % ", ".join(brand_codes))
 
         try:
             doc = doctor.run_doctor(self.workspace_dir, db_path=self.db_path)
         except Exception as exc:
             doc = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
+        warnings.extend(doc.get("warnings") or [])
 
         if want_editable and ps_pids():
             return {"ok": False, "error": "Cierra Photoshop antes de exportar el TIFF editable"}
@@ -1098,6 +1442,11 @@ class AutoCartaBridge:
             out_dir = os.path.join(self.exports_root, "%s_%d" % (base_name, suffix))
         staging = out_dir + ".tmp"
         os.makedirs(staging, exist_ok=True)
+
+        wanted_slugs = formats.get("page_slugs")
+        wanted_set = {str(s).strip().lower() for s in wanted_slugs if str(s).strip()} \
+            if isinstance(wanted_slugs, (list, tuple)) and wanted_slugs else set()
+        slug_check, pages_matched = False, False
 
         t0 = time.perf_counter()
         files, errors, reports = [], [], []
@@ -1118,7 +1467,8 @@ class AutoCartaBridge:
                         self.compiled_root, _slug(trow["name"]))
                     report = PE.export_updated_tiff(
                         master["path"], self.db_path, tid, staging,
-                        compiled_dir=compiled_dir, variant_id=variant["id"],
+                        compiled_dir=compiled_dir,
+                        variant_id=tpl_variants[tid]["id"],
                         actions={"compile_backgrounds": True,
                                  "save_editable_tiff": True,
                                  "clean_legacy_groups": True,
@@ -1135,17 +1485,20 @@ class AutoCartaBridge:
                 data = json.loads(json.dumps(manifest))
                 base = os.path.dirname(path)
                 data["compiled_dir"] = base
-                data.setdefault("template", {})["variant_id"] = variant["id"]
-                wanted_slugs = formats.get("page_slugs")
-                if isinstance(wanted_slugs, (list, tuple)) and wanted_slugs:
-                    wanted_set = {str(s).strip().lower() for s in wanted_slugs if s}
+                data.setdefault("template", {})["variant_id"] = tpl_variants[tid]["id"]
+                if wanted_set:
+                    slug_check = True
                     filtered_pages = [
                         p for p in (data.get("pages") or [])
                         if str(p.get("slug") or "").strip().lower() in wanted_set
                         or str(p.get("name") or "").strip().lower() in wanted_set
                     ]
-                    if filtered_pages:
-                        data["pages"] = filtered_pages
+                    if not filtered_pages:
+                        warnings.append("%s: ninguna página coincide con el rango seleccionado"
+                                        % trow["name"])
+                        continue
+                    data["pages"] = filtered_pages
+                    pages_matched = True
                 for page in data.get("pages") or []:
                     bg = page.get("background") or page.get("background_path") or ""
                     page["background_path"] = bg if os.path.isabs(str(bg)) \
@@ -1166,12 +1519,19 @@ class AutoCartaBridge:
         except Exception as exc:
             errors.append(str(exc))
 
+        if slug_check and not pages_matched:
+            shutil.rmtree(staging, ignore_errors=True)
+            return {"ok": False, "error": "Ninguna página coincide con el rango seleccionado",
+                    "out_dir": None, "files": [], "qa_ok": False,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "errors": errors, "warnings": warnings, "doctor": doc}
+
         if errors and not files:
             shutil.rmtree(staging, ignore_errors=True)
             return {"ok": False, "error": "; ".join(errors), "out_dir": None,
                     "files": [], "qa_ok": False,
                     "elapsed_s": round(time.perf_counter() - t0, 3),
-                    "errors": errors, "doctor": doc}
+                    "errors": errors, "warnings": warnings, "doctor": doc}
 
         qa_ok, qa_errors = True, []
         for _engine, trow, report in reports:
@@ -1231,9 +1591,11 @@ class AutoCartaBridge:
 
         return {"ok": qa_ok and not errors, "out_dir": out_dir, "files": file_list,
                 "qa_ok": qa_ok, "elapsed_s": round(time.perf_counter() - t0, 3),
-                "errors": errors, "doctor": {"ok": doc.get("ok"),
-                                             "errors": doc.get("errors"),
-                                             "warnings": doc.get("warnings")}}
+                "errors": errors, "warnings": warnings,
+                "brand_codes": brand_codes,
+                "doctor": {"ok": doc.get("ok"),
+                           "errors": doc.get("errors"),
+                           "warnings": doc.get("warnings")}}
 
     # ------------------------------------------------------------------ #
     # Diagnostico / respaldo / pickers                                    #

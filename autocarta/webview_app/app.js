@@ -51,7 +51,58 @@
     pickedXlsxPath: null,
     pendingXlsxAction: null,
     pickedDesignPath: null,
+
+    // Quick filter de la hoja: all | edited | spell | unlinked
+    sheetFilter: "all",
   };
+
+  // ---------- Async sequencing (descarta respuestas obsoletas) ----------
+  let proofSeq = 0;
+  let linksSeq = 0;
+  let guidesSeq = 0;
+
+  // ---------- Pop de páginas (un solo listener vivo) ----------
+  let activeJumpPop = null;
+  let activeJumpPopClose = null;
+
+  function closeJumpPop() {
+    if (!activeJumpPop) return false;
+    document.removeEventListener("click", activeJumpPopClose);
+    activeJumpPop.remove();
+    activeJumpPop = null;
+    activeJumpPopClose = null;
+    return true;
+  }
+
+  // Finaliza drags aunque el puntero/ventana se suelte fuera del WebView2.
+  function attachDragTerminators(onUp, onCancel) {
+    let finished = false;
+    const cleanup = () => {
+      window.removeEventListener("mouseup", handleUp);
+      window.removeEventListener("blur", handleCancel);
+      document.removeEventListener("mouseleave", handleCancel);
+    };
+    const handleUp = (ev) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      try {
+        const p = onUp(ev);
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch (_e) { /* drag terminado */ }
+    };
+    const handleCancel = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (onCancel) {
+        try { onCancel(); } catch (_e) { /* drag cancelado */ }
+      }
+    };
+    window.addEventListener("mouseup", handleUp);
+    window.addEventListener("blur", handleCancel);
+    document.addEventListener("mouseleave", handleCancel);
+  }
 
   // ---------- Bridge Helper ----------
   function hasBridge() {
@@ -173,9 +224,18 @@
     renderBrandSelect();
 
     const firstBrand = res.active_brand || state.brands[0] || null;
-    if (firstBrand) {
-      await selectBrand(firstBrand.code, false);
+    if (!firstBrand || !state.templates.length) {
+      const empty = $("previewEmpty");
+      const msg = empty && empty.querySelector("p");
+      $("previewLoader").hidden = true;
+      $("previewImage").hidden = true;
+      $("activePageHeading").textContent = "Sin carta";
+      $("editorStats").innerHTML = "";
+      if (msg) msg.textContent = "Aún no hay carta cargada. Importa un diseño para empezar.";
+      if (empty) empty.hidden = false;
+      return;
     }
+    await selectBrand(firstBrand.code, false);
   }
 
   function renderDoctorBadge(doc) {
@@ -572,21 +632,27 @@
       btn.title = "Ver todas las páginas";
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        document.querySelectorAll(".page-jump-pop").forEach((n) => n.remove());
+        closeJumpPop();
         const pop = document.createElement("div");
         pop.className = "page-jump-pop";
         for (const p of state.pages) {
           const b = makePageBtn(p);
-          b.addEventListener("click", () => pop.remove());
+          b.addEventListener("click", () => closeJumpPop());
           pop.appendChild(b);
         }
         document.body.appendChild(pop);
         const r = btn.getBoundingClientRect();
-        pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 190, r.left - 60))}px`;
-        pop.style.top = `${Math.max(12, r.top - pop.offsetHeight - 8)}px`;
+        const w = pop.offsetWidth || 190;
+        const h = pop.offsetHeight || 160;
+        const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left - 60));
+        const top = Math.max(8, Math.min(window.innerHeight - h - 8, r.top - h - 8));
+        pop.style.left = `${left}px`;
+        pop.style.top = `${top}px`;
         const closePop = (e) => {
-          if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener("click", closePop); }
+          if (!pop.contains(e.target)) closeJumpPop();
         };
+        activeJumpPop = pop;
+        activeJumpPopClose = closePop;
         setTimeout(() => document.addEventListener("click", closePop), 0);
       });
       return btn;
@@ -616,19 +682,28 @@
   }
 
   async function renderLiveProof() {
+    const seq = ++proofSeq;
     const img = $("previewImage");
     const loader = $("previewLoader");
     const empty = $("previewEmpty");
 
     if (!state.activeTemplate || !state.activePage || !state.activeCategory) {
+      if (seq !== proofSeq) return;
       img.hidden = true;
+      const msg = empty.querySelector("p");
+      if (msg) msg.textContent = "Sin paquete compilado para esta plantilla.";
       empty.hidden = false;
       loader.hidden = true;
       return;
     }
 
+    // Mantiene visible la imagen anterior; el loader solo aparece si tarda >120 ms.
     empty.hidden = true;
-    loader.hidden = false;
+    loader.hidden = true;
+    const loaderTimer = setTimeout(() => {
+      if (seq === proofSeq) loader.hidden = false;
+    }, 120);
+
     const res = await api(
       "render_preview",
       state.activeTemplate.id,
@@ -637,6 +712,9 @@
       false,
       state.activeIcc
     );
+    clearTimeout(loaderTimer);
+    if (seq !== proofSeq) return;
+
     loader.hidden = true;
 
     if (res.ok && res.image_data_uri) {
@@ -647,6 +725,8 @@
       img.hidden = false;
     } else {
       img.hidden = true;
+      const msg = empty.querySelector("p");
+      if (msg) msg.textContent = "Sin paquete compilado para esta plantilla.";
       empty.hidden = false;
       if (res.error) toast(res.error, true);
     }
@@ -658,12 +738,14 @@
   }
 
   async function loadAndRenderLinks() {
+    const seq = ++linksSeq;
     const overlay = $("linksOverlay");
     if (!overlay || !state.activeTemplate || !state.activePage) {
-      if (overlay) overlay.innerHTML = "";
+      if (seq === linksSeq && overlay) overlay.innerHTML = "";
       return;
     }
     const res = await api("get_page_link_groups", state.activeTemplate.id, state.activePage.slug);
+    if (seq !== linksSeq) return;
     if (!res.ok) {
       state.linkGroups = [];
       overlay.innerHTML = "";
@@ -695,6 +777,7 @@
     if ($("linksHud")) {
       $("linksHud").hidden = !state.linksUnlocked;
     }
+    document.body.classList.toggle("links-active", state.linksUnlocked);
     renderLinksOverlay();
   }
 
@@ -804,7 +887,6 @@
     const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
 
     const onUp = async (upEv) => {
-      window.removeEventListener("mouseup", onUp);
       const dxScreen = upEv.clientX - startX;
       const dyScreen = upEv.clientY - startY;
       if (Math.abs(dxScreen) < 3 && Math.abs(dyScreen) < 3) return;
@@ -826,7 +908,7 @@
         toast(res.error || "No se pudo mover la liga", true, "links_move");
       }
     };
-    window.addEventListener("mouseup", onUp);
+    attachDragTerminators(onUp);
   }
 
   function startSpacingDrag(ev, group) {
@@ -836,13 +918,12 @@
     const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
 
     const onUp = async (upEv) => {
-      window.removeEventListener("mouseup", onUp);
       const dyScreen = upEv.clientY - startY;
       if (Math.abs(dyScreen) < 3) return;
       const deltaPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
       await nudgeGroupSpacing(group.group_id, deltaPx);
     };
-    window.addEventListener("mouseup", onUp);
+    attachDragTerminators(onUp);
   }
 
   async function nudgeGroupSpacing(groupId, deltaPx) {
@@ -863,13 +944,17 @@
   }
 
   async function loadAndRenderGuides() {
+    const seq = ++guidesSeq;
     const overlay = $("guidesOverlay");
     if (!state.guidesEnabled || !state.activeTemplate || !state.activePage) {
-      overlay.hidden = true;
-      overlay.innerHTML = "";
+      if (seq === guidesSeq) {
+        overlay.hidden = true;
+        overlay.innerHTML = "";
+      }
       return;
     }
     const res = await api("get_guides", state.activeTemplate.id, state.activePage.slug);
+    if (seq !== guidesSeq) return;
     if (!res.ok) {
       overlay.hidden = true;
       return;
@@ -910,8 +995,17 @@
     const nonGlobal = state.previewRows.filter((r) => !state.excludedGlobalIds.has(r.product_id));
     let pageRows = nonGlobal;
     if (state.activePage && state.activePage.name) {
-      const matched = nonGlobal.filter((r) => r.page_name && r.page_name.toLowerCase() === state.activePage.name.toLowerCase());
-      if (matched.length) pageRows = matched;
+      // Sin fallback: una página vacía debe verse vacía (nunca toda la carta).
+      pageRows = nonGlobal.filter((r) => r.page_name && r.page_name.toLowerCase() === state.activePage.name.toLowerCase());
+      if (!pageRows.length) {
+        $("activePageHeading").textContent = state.activePage.name;
+        $("editorStats").innerHTML = `<span>0 platillos</span>`;
+        const emptyTr = document.createElement("tr");
+        emptyTr.className = "is-empty-row";
+        emptyTr.innerHTML = `<td colspan="3" class="empty-row-cell">Sin platillos vinculados en esta página</td>`;
+        tbody.appendChild(emptyTr);
+        return;
+      }
     }
     pageRows = [...pageRows].sort((a, b) => {
       const oa = a.visual_order !== undefined && a.visual_order !== null ? Number(a.visual_order) : 999999;
@@ -1078,7 +1172,27 @@
     renderSheetGrid();
   }
 
+  function rowMatchesSheetFilter(row) {
+    const filter = state.sheetFilter || "all";
+    if (filter === "all") return true;
+    const entries = Object.values(row.pricesByCat || {});
+    if (filter === "edited") {
+      return entries.some((e) => parseNumeric(e.active_price) !== parseNumeric(e.base_price));
+    }
+    if (filter === "spell") {
+      const spell = state.spellFlags[row.product_id];
+      return !!(spell && spell.has_issues && !state.ignoredSpellIds.has(row.product_id));
+    }
+    if (filter === "unlinked") {
+      return entries.some((e) => !e.page_name);
+    }
+    return true;
+  }
+
   function renderSheetGrid() {
+    const wrap = $("sheetGridWrap");
+    const scrollTop = wrap ? wrap.scrollTop : 0;
+    const scrollLeft = wrap ? wrap.scrollLeft : 0;
     const thead = $("sheetTableHead");
     const tbody = $("sheetTableBody");
     const cats = state.categories;
@@ -1102,7 +1216,18 @@
     tbody.innerHTML = "";
     let lastSection = null;
 
+    const visibleRows = [];
     state.sheetRows.forEach((row, rIdx) => {
+      if (rowMatchesSheetFilter(row)) visibleRows.push({ row, rIdx });
+    });
+
+    if (!visibleRows.length) {
+      tbody.innerHTML = `<tr class="sheet-section-row"><td colspan="${totalCols}">Sin platillos que coincidan con el filtro</td></tr>`;
+      if (wrap) { wrap.scrollTop = scrollTop; wrap.scrollLeft = scrollLeft; }
+      return;
+    }
+
+    visibleRows.forEach(({ row, rIdx }) => {
       // Fila divisoria combinada de A hasta última columna por cada sección
       if (row.section !== lastSection) {
         lastSection = row.section;
@@ -1177,6 +1302,11 @@
 
       tbody.appendChild(tr);
     });
+
+    if (wrap) {
+      wrap.scrollTop = scrollTop;
+      wrap.scrollLeft = scrollLeft;
+    }
   }
 
   let isSelectingSheet = false;
@@ -1311,25 +1441,197 @@
     input.addEventListener("blur", () => finish(true));
   }
 
+  function bridgeApi() {
+    return (window.pywebview && window.pywebview.api) || null;
+  }
+
+  function applyBulkItemsTo(cells, items) {
+    if (!Array.isArray(items)) return 0;
+    const byId = new Map(cells.map((c) => [Number(c.product_price_id), c]));
+    let applied = 0;
+    for (const item of items) {
+      const cell = byId.get(Number(item.product_price_id));
+      if (cell && item.new_price !== undefined && item.new_price !== null) {
+        cell.entry.active_price = item.new_price;
+        applied += 1;
+      }
+    }
+    return applied;
+  }
+
   async function applyFormulaToSelection(expr) {
     if (!state.selectedCells.length) {
       toast("Selecciona una o más celdas editables primero", true);
       return;
     }
+    const cells = state.selectedCells.slice();
+    const ids = cells.map((c) => c.product_price_id);
+    const bridge = bridgeApi();
+
+    if (bridge && typeof bridge.bulk_edit_cells === "function") {
+      const bulkRes = await api("bulk_edit_cells", ids, expr, state.roundingRule);
+      if (bulkRes.ok) {
+        applyBulkItemsTo(cells, bulkRes.items);
+        $("formulaPreviewBadge").hidden = true;
+        const applied = bulkRes.applied != null ? bulkRes.applied : ids.length;
+        toast(`Aplicado a ${applied} celda(s) en un solo lote`);
+        renderSheetGrid();
+        updateSheetSelectionVisuals();
+        return;
+      }
+    }
+
     let okCount = 0;
-    for (const cell of state.selectedCells) {
+    let lastError = null;
+    for (const cell of cells) {
       const res = await api("edit_cell", cell.product_price_id, expr, state.roundingRule);
       if (res.ok) {
         cell.entry.active_price = res.new_price;
         okCount += 1;
+      } else {
+        lastError = res.error || lastError;
       }
     }
     if (okCount) {
+      $("formulaPreviewBadge").hidden = true;
       toast(`Aplicado a ${okCount} celda(s)`);
       renderSheetGrid();
       updateSheetSelectionVisuals();
     } else {
-      toast("No se pudo aplicar la fórmula", true);
+      toast(lastError || "No se pudo aplicar la fórmula", true);
+    }
+  }
+
+  function selectActiveColumn() {
+    if (!state.sheetRows.length) return;
+    const c = state.selStart ? state.selStart.c : 0;
+    state.selStart = { r: 0, c };
+    state.selEnd = { r: state.sheetRows.length - 1, c };
+    updateSheetSelectionVisuals();
+  }
+
+  function resetSelectedCells() {
+    if (!state.selectedCells.length) return;
+    const cells = state.selectedCells.slice();
+    const jobs = [];
+    for (const cell of cells) {
+      const base = parseNumeric(cell.entry && cell.entry.base_price);
+      if (base === null) continue;
+      jobs.push(api("edit_cell", cell.product_price_id, String(base), "none").then((res) => {
+        if (res.ok) {
+          cell.entry.active_price = res.new_price;
+          return 1;
+        }
+        return 0;
+      }));
+    }
+    if (!jobs.length) {
+      toast("La celda no tiene precio base para restaurar", true);
+      return;
+    }
+    Promise.all(jobs).then((results) => {
+      const changed = results.reduce((acc, n) => acc + n, 0);
+      renderSheetGrid();
+      updateSheetSelectionVisuals();
+      if (changed) toast(`Restauradas ${changed} celda(s) a su precio base`, false, "cell_reset");
+    });
+  }
+
+  function selectionRectangle() {
+    if (!state.selStart) return null;
+    const end = state.selEnd || state.selStart;
+    return {
+      rMin: Math.min(state.selStart.r, end.r),
+      rMax: Math.max(state.selStart.r, end.r),
+      cMin: Math.min(state.selStart.c, end.c),
+      cMax: Math.max(state.selStart.c, end.c),
+    };
+  }
+
+  function selectionToTsv() {
+    const rect = selectionRectangle();
+    if (!rect || !state.selectedCells.length) return "";
+    const map = new Map(state.selectedCells.map((c) => [`${c.r}:${c.c}`, c]));
+    const lines = [];
+    for (let r = rect.rMin; r <= rect.rMax; r++) {
+      const cells = [];
+      for (let c = rect.cMin; c <= rect.cMax; c++) {
+        const cell = map.get(`${r}:${c}`);
+        const num = cell ? parseNumeric(cell.entry && cell.entry.active_price) : null;
+        cells.push(num === null ? "" : String(num));
+      }
+      lines.push(cells.join("\t"));
+    }
+    return lines.join("\n");
+  }
+
+  function fillDownSelection() {
+    const rect = selectionRectangle();
+    if (!rect) return;
+    const c = state.selStart.c;
+    const cat = state.categories[c];
+    if (!cat) return;
+    const targetCells = [];
+    for (let r = rect.rMin; r <= rect.rMax; r++) {
+      const row = state.sheetRows[r];
+      const entry = row && row.pricesByCat[cat.code];
+      if (!entry || !entry.product_price_id) continue;
+      targetCells.push({ r, c, catCode: cat.code, product_price_id: Number(entry.product_price_id), row, entry });
+    }
+    if (!targetCells.length) return;
+
+    const sourceEntry = targetCells[0].entry;
+    const sourceNum = parseNumeric(sourceEntry && (sourceEntry.active_price ?? sourceEntry.base_price));
+    if (sourceNum === null) {
+      toast("La celda superior no tiene precio para rellenar", true);
+      return;
+    }
+    const sourceExpr = String(sourceNum);
+    const ids = targetCells.map((cell) => cell.product_price_id);
+    const bridge = bridgeApi();
+
+    const finish = (applied) => {
+      toast(`Rellenado hacia abajo en ${applied} celda(s)`, false, "fill_down");
+      renderSheetGrid();
+      updateSheetSelectionVisuals();
+    };
+
+    (async () => {
+      if (bridge && typeof bridge.fill_down_cells === "function") {
+        const res = await api("fill_down_cells", sourceExpr, ids, state.roundingRule);
+        if (res.ok) { applyBulkItemsTo(targetCells, res.items); finish(res.applied != null ? res.applied : ids.length); return; }
+      }
+      if (bridge && typeof bridge.bulk_edit_cells === "function") {
+        const res = await api("bulk_edit_cells", ids, sourceExpr, state.roundingRule);
+        if (res.ok) { applyBulkItemsTo(targetCells, res.items); finish(res.applied != null ? res.applied : ids.length); return; }
+      }
+      let okCount = 0;
+      for (const cell of targetCells) {
+        const res = await api("edit_cell", cell.product_price_id, sourceExpr, state.roundingRule);
+        if (res.ok) { cell.entry.active_price = res.new_price; okCount += 1; }
+      }
+      if (okCount) finish(okCount);
+      else toast("No se pudo rellenar hacia abajo", true);
+    })();
+  }
+
+  async function runUndo() {
+    const res = await api("undo_last_batch");
+    if (res.ok && res.rolled_back) {
+      toast(`Lote #${res.rolled_back} revertido`);
+      await refreshActiveContext();
+    } else {
+      toast(res.message || res.error || "Sin cambios para revertir");
+    }
+  }
+
+  async function runRedo() {
+    const res = await api("redo_last_batch");
+    if (res.ok && res.redone) {
+      toast(`Lote #${res.redone} rehecho`);
+      await refreshActiveContext();
+    } else {
+      toast(res.message || res.error || "Sin cambios para rehacer");
     }
   }
 
@@ -1409,9 +1711,14 @@
       else renderPreviewTable();
     });
 
-    pop.style.left = `${Math.min(window.innerWidth - 260, rect.left)}px`;
-    pop.style.top = `${Math.min(window.innerHeight - 160, rect.bottom + 6)}px`;
     pop.hidden = false;
+    const w = pop.offsetWidth;
+    const h = pop.offsetHeight;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left));
+    let top = rect.bottom + 6;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, rect.top - h - 6);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
   }
 
   function unresolvedSpellingCount() {
@@ -1420,6 +1727,32 @@
       if (res && res.has_issues && !state.ignoredSpellIds.has(Number(pid))) n += 1;
     }
     return n;
+  }
+
+  function updateExportSpellingGate() {
+    const pending = unresolvedSpellingCount();
+    const box = $("exportSpellWarning");
+    const btn = $("btnRunExport");
+    const chk = $("expConfirmSpelling");
+    if (!box || !btn) return;
+    if (pending > 0) {
+      box.hidden = false;
+      const text = $("exportSpellWarningText");
+      if (text) text.textContent = `Hay ${pending} palabra(s) con avisos de ortografía sin revisar.`;
+      if (chk) chk.checked = false;
+      btn.disabled = true;
+    } else {
+      box.hidden = true;
+      if (chk) chk.checked = false;
+      btn.disabled = false;
+    }
+  }
+
+  function refreshExportGateAfterRun() {
+    const btn = $("btnRunExport");
+    const chk = $("expConfirmSpelling");
+    if (!btn) return;
+    btn.disabled = unresolvedSpellingCount() > 0 && !(chk && chk.checked);
   }
 
   document.addEventListener("click", (e) => {
@@ -1479,6 +1812,10 @@
       toast("Selecciona al menos un formato (JPG, PDF o TIF)", true);
       return;
     }
+    if (unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked) {
+      toast("Confirma la exportación con avisos de ortografía o corrige las palabras marcadas.", true);
+      return;
+    }
 
     const scope = document.querySelector('input[name="exportScope"]:checked').value;
     const catCode = $("expCategorySelect").value || (state.activeCategory && state.activeCategory.code);
@@ -1517,7 +1854,7 @@
     );
 
     $("exportProgressFill").style.width = "100%";
-    $("btnRunExport").disabled = false;
+    refreshExportGateAfterRun();
 
     const box = $("exportResultBox");
     box.hidden = false;
@@ -1619,12 +1956,14 @@
         stage.classList.add("is-space-pan");
       }
     });
+    const releaseSpacePan = () => {
+      state.spaceHeld = false;
+      stage.classList.remove("is-space-pan");
+    };
     window.addEventListener("keyup", (e) => {
-      if (e.code === "Space") {
-        state.spaceHeld = false;
-        stage.classList.remove("is-space-pan");
-      }
+      if (e.code === "Space") releaseSpacePan();
     });
+    window.addEventListener("blur", releaseSpacePan);
 
     let dragging = false;
     let dragStartX = 0;
@@ -1644,12 +1983,15 @@
       state.panY = e.clientY - dragStartY;
       applyZoomTransform();
     });
-    window.addEventListener("mouseup", () => {
+    const stopPan = () => {
       if (!dragging) return;
       dragging = false;
       stage.classList.remove("is-dragging");
       $("specimenFrame").classList.remove("is-dragging");
-    });
+    };
+    window.addEventListener("mouseup", stopPan);
+    window.addEventListener("blur", stopPan);
+    document.addEventListener("mouseleave", stopPan);
 
     // Candado de Ligas (alterna ícono cerrado ↔ abierto)
     $("btnLinksUnlock").addEventListener("click", () => {
@@ -1680,9 +2022,9 @@
             $("linksSpacingVal").textContent = `${previewVal >= 0 ? "+" : ""}${previewVal} px`;
           }
         };
+        const stopMove = () => window.removeEventListener("mousemove", onMove);
         const onUp = async () => {
-          window.removeEventListener("mousemove", onMove);
-          window.removeEventListener("mouseup", onUp);
+          stopMove();
           scrub.classList.remove("is-scrubbing");
           if (pendingDelta !== 0) {
             await nudgeGroupSpacing(grp.group_id, pendingDelta);
@@ -1690,8 +2032,13 @@
             renderLinksOverlay();
           }
         };
+        const onCancel = () => {
+          stopMove();
+          scrub.classList.remove("is-scrubbing");
+          renderLinksOverlay();
+        };
         window.addEventListener("mousemove", onMove);
-        window.addEventListener("mouseup", onUp);
+        attachDragTerminators(onUp, onCancel);
       });
     }
 
@@ -1735,14 +2082,14 @@
 
     // Export modal triggers (avisa si hay faltas de ortografía sin revisar)
     const openExportGuarded = () => {
-      const pending = unresolvedSpellingCount();
-      if (pending > 0) {
-        toast(`Hay ${pending} palabra(s) subrayada(s) por ortografía. Revísalas o ignóralas antes de exportar.`, true);
-      }
       openModal("exportModal");
+      updateExportSpellingGate();
     };
     $("btnOpenExportPreview").addEventListener("click", openExportGuarded);
     $("btnOpenExportSheet").addEventListener("click", openExportGuarded);
+    $("expConfirmSpelling").addEventListener("change", () => {
+      $("btnRunExport").disabled = unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked;
+    });
     document.querySelectorAll('input[name="exportScope"]').forEach((r) => {
       r.addEventListener("change", () => {
         $("pageRangeRow").hidden = r.value !== "page_range" || !r.checked;
@@ -1771,18 +2118,29 @@
       b.addEventListener("click", () => switchImportTab(b.dataset.importTab));
     });
 
-    // Import Tab 1: Paste
+    // Import Tab 1: Paste (respeta la celda y categoría seleccionadas en la hoja)
     $("btnPreviewPaste").addEventListener("click", async () => {
       const raw = $("pasteTextarea").value;
       if (!raw.trim() || !state.activeBrand || !state.activeCategory) return;
-      const res = await api("preview_paste", raw, state.activeBrand.code, state.activeCategory.code, state.activeMenu, 0);
+      const sel = state.selStart;
+      const targetCat = (sel && state.categories[sel.c]) || state.activeCategory;
+      const startRow = sel ? sel.r : 0;
+      const res = await api(
+        "preview_paste",
+        raw,
+        state.activeBrand.code,
+        targetCat.code,
+        state.activeMenu,
+        startRow
+      );
       const list = $("pastePreviewList");
       if (!res.ok) {
         toast(res.error || "No se pudo previsualizar el pegado", true);
         return;
       }
       state.pendingPasteMatches = (res.matches || []).filter((m) => m.valid !== false);
-      $("pasteStats").textContent = `${state.pendingPasteMatches.length} cambio(s) listos`;
+      const catName = targetCat.name || targetCat.code;
+      $("pasteStats").textContent = `${state.pendingPasteMatches.length} cambio(s) · ${catName} desde fila ${startRow + 1}`;
       list.innerHTML = state.pendingPasteMatches.map((m) => `
         <div class="diff-row">
           <span>${escapeHtml(m.display_name)}</span>
@@ -1923,14 +2281,25 @@
       state.roundingRule = nextOn ? "psychological_mvc" : "none";
       $("btnRounding").classList.toggle("is-toggled", nextOn);
       if (nextOn && state.selectedCells.length) {
+        const cells = state.selectedCells.slice();
+        const ids = cells.map((c) => c.product_price_id);
+        const bridge = bridgeApi();
         let changed = 0;
-        for (const cell of state.selectedCells) {
-          const cur = parseNumeric(cell.entry && cell.entry.active_price);
-          if (cur === null) continue;
-          const res = await api("edit_cell", cell.product_price_id, String(cur), "psychological_mvc");
-          if (res.ok && String(res.new_price) !== String(cell.entry.active_price)) {
-            cell.entry.active_price = res.new_price;
-            changed += 1;
+        if (bridge && typeof bridge.bulk_edit_cells === "function") {
+          const res = await api("bulk_edit_cells", ids, "__round__", "psychological_mvc");
+          if (res.ok) {
+            applyBulkItemsTo(cells, res.items);
+            changed = res.changed != null ? res.changed : 0;
+          }
+        } else {
+          for (const cell of cells) {
+            const cur = parseNumeric(cell.entry && cell.entry.active_price);
+            if (cur === null) continue;
+            const res = await api("edit_cell", cell.product_price_id, String(cur), "psychological_mvc");
+            if (res.ok && String(res.new_price) !== String(cell.entry.active_price)) {
+              cell.entry.active_price = res.new_price;
+              changed += 1;
+            }
           }
         }
         if (changed) {
@@ -1949,15 +2318,8 @@
       );
     });
 
-    $("btnUndo").addEventListener("click", async () => {
-      const res = await api("undo_last_batch");
-      if (res.ok && res.rolled_back) {
-        toast(`Lote #${res.rolled_back} revertido`);
-        await refreshActiveContext();
-      } else {
-        toast(res.message || res.error || "Sin cambios para revertir");
-      }
-    });
+    $("btnUndo").addEventListener("click", runUndo);
+    $("btnRedo").addEventListener("click", runRedo);
 
     $("btnPercent").addEventListener("click", () => {
       $("formulaInput").value = "+10%";
@@ -1987,54 +2349,188 @@
       }
     });
 
+    // Vista previa en vivo del resultado antes de Enter (P2-2)
+    let formulaPreviewTimer = null;
+    $("formulaInput").addEventListener("input", () => {
+      clearTimeout(formulaPreviewTimer);
+      const badge = $("formulaPreviewBadge");
+      const expr = $("formulaInput").value.trim();
+      const bridge = bridgeApi();
+      if (!expr || !state.selectedCells.length || !bridge || typeof bridge.preview_formula_live !== "function") {
+        badge.hidden = true;
+        return;
+      }
+      formulaPreviewTimer = setTimeout(async () => {
+        const cell = state.selectedCells[0];
+        const base = parseNumeric(cell.entry && cell.entry.active_price);
+        const res = await api("preview_formula_live", expr, base, base, state.roundingRule);
+        if (!res.ok) { badge.hidden = true; return; }
+        const pct = res.delta_pct != null ? Number(res.delta_pct) : null;
+        const sign = pct != null && pct >= 0 ? "+" : "";
+        badge.textContent = `→ ${formatMoney(res.value)}${pct != null ? ` (${sign}${pct.toFixed(1)}%)` : ""}`;
+        badge.hidden = false;
+      }, 80);
+    });
+
+    // Filtros rápidos de la hoja (Todos · Editados · Ortografía · Sin vínculo)
+    document.querySelectorAll("[data-sheet-filter]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        state.sheetFilter = chip.dataset.sheetFilter || "all";
+        document.querySelectorAll("[data-sheet-filter]").forEach((b) => b.classList.toggle("is-active", b === chip));
+        renderSheetGrid();
+      });
+    });
+
     let searchTimer = null;
     $("sheetSearch").addEventListener("input", () => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => loadMultiCategorySheet(), 180);
     });
 
+    // Atajos globales por prioridad: popover → page-jump → modal → Modo mover; luego Undo/Redo.
+    document.addEventListener("keydown", async (e) => {
+      if (e.key === "Escape") {
+        const spell = $("spellPopover");
+        if (spell && !spell.hidden) {
+          spell.hidden = true;
+          e.preventDefault();
+          return;
+        }
+        if (closeJumpPop()) {
+          e.preventDefault();
+          return;
+        }
+        const modal = document.querySelector(".modal-backdrop:not([hidden])");
+        if (modal) {
+          modal.hidden = true;
+          e.preventDefault();
+          return;
+        }
+        if (state.linksUnlocked) {
+          exitLinksMode();
+          e.preventDefault();
+          return;
+        }
+        return;
+      }
+
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const el = document.activeElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;
+      const k = String(e.key || "").toLowerCase();
+      if (k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        await runUndo();
+        return;
+      }
+      if (k === "y" || (k === "z" && e.shiftKey)) {
+        e.preventDefault();
+        await runRedo();
+      }
+    }, true);
+
     // Teclado tipo Excel en Hoja de Cálculo: escribir directo sin doble clic + flechas
     document.addEventListener("keydown", (e) => {
       if (state.view !== "sheet") return;
       if (document.querySelector(".modal-backdrop:not([hidden])")) return;
       const activeEl = document.activeElement;
-      if (activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.tagName === "SELECT")) return;
-      if (!state.selStart) return;
+      const typing = !!activeEl && (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.tagName === "SELECT");
+      const searchFocused = typing && activeEl.id === "sheetSearch";
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key;
 
+      if (mod && !e.altKey && String(key).toLowerCase() === "f") {
+        e.preventDefault();
+        $("sheetSearch").focus();
+        $("sheetSearch").select();
+        return;
+      }
+
+      // En inputs reales se respeta la escritura nativa; los atajos de rejilla
+      // siguen funcionando cuando el foco está en el buscador vacío de la hoja.
+      if (typing && !searchFocused) return;
+      if (searchFocused && activeEl.value) return;
+
+      if (mod && !e.altKey) {
+        const k = String(key).toLowerCase();
+        if (k === "a" && !e.shiftKey) {
+          e.preventDefault();
+          selectActiveColumn();
+          return;
+        }
+        if (k === "d") {
+          e.preventDefault();
+          fillDownSelection();
+          return;
+        }
+        if (k === "c" || k === "v") return; // copy/paste global serializa la selección
+      }
+
+      if (!state.selStart) return;
       const { r, c } = state.selStart;
-      if (e.key === "ArrowDown" && r + 1 < state.sheetRows.length) {
+
+      if (key === "Delete" || key === "Backspace") {
+        e.preventDefault();
+        resetSelectedCells();
+        return;
+      }
+
+      if (key === "Enter" && !mod) {
+        e.preventDefault();
+        if (r + 1 < state.sheetRows.length) {
+          state.selStart = state.selEnd = { r: r + 1, c };
+          updateSheetSelectionVisuals();
+        }
+        return;
+      }
+
+      if (!mod && !e.altKey && key === "ArrowDown" && r + 1 < state.sheetRows.length) {
         e.preventDefault();
         state.selStart = state.selEnd = { r: r + 1, c };
         updateSheetSelectionVisuals();
         return;
       }
-      if (e.key === "ArrowUp" && r > 0) {
+      if (!mod && key === "ArrowUp" && r > 0) {
         e.preventDefault();
         state.selStart = state.selEnd = { r: r - 1, c };
         updateSheetSelectionVisuals();
         return;
       }
-      if (e.key === "ArrowRight" && c + 1 < state.categories.length) {
+      if (!mod && key === "ArrowRight" && c + 1 < state.categories.length) {
         e.preventDefault();
         state.selStart = state.selEnd = { r, c: c + 1 };
         updateSheetSelectionVisuals();
         return;
       }
-      if (e.key === "ArrowLeft" && c > 0) {
+      if (!mod && key === "ArrowLeft" && c > 0) {
         e.preventDefault();
         state.selStart = state.selEnd = { r, c: c - 1 };
         updateSheetSelectionVisuals();
         return;
       }
 
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && (/^[0-9=+\-.]$/.test(e.key) || e.key === "F2" || e.key === "Enter")) {
+      if (!mod && !e.altKey && (key === "F2" || /^[0-9=+\-.]$/.test(key))) {
         const td = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${r}"][data-c="${c}"]`);
         if (td) {
           e.preventDefault();
-          const seed = (e.key === "F2" || e.key === "Enter") ? null : e.key;
-          startInlineSheetEdit(td, seed);
+          startInlineSheetEdit(td, key === "F2" ? null : key);
         }
       }
+    });
+
+    // Ctrl/Cmd+C: selección de celdas como TSV limpio (tabs + saltos de línea).
+    document.addEventListener("copy", (e) => {
+      if (state.view !== "sheet") return;
+      const el = document.activeElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+        if (el.id !== "sheetSearch" || el.value) return;
+      }
+      if (!state.selectedCells.length) return;
+      const text = selectionToTsv();
+      if (!text) return;
+      e.preventDefault();
+      if (e.clipboardData) e.clipboardData.setData("text/plain", text);
+      toast(`Copiadas ${state.selectedCells.length} celda(s)`, false, "copy_cells");
     });
 
     // Ctrl+V directo en Hoja de Cálculo abre pegado inteligente con preview
