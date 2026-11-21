@@ -85,6 +85,265 @@
     return true;
   }
 
+  // ---------- PinUI Motion: Liquid Tabs + Magnetic Selection List (~10% más sutil) ----------
+  const PSEL_PULL = 2.0;    // mitad del gap (3.5px) + 0.25px solape por lado
+  const PSEL_RECOIL = 0.38; // rebote sutil al contacto (más discreto que 0.5px)
+  const PSEL_TEASE = 0.65;  // atracción magnética ligera al pasar el puntero
+  const PSEL_SNAP_MS = 290;
+  const PSEL_CONTACT_MS = 155;
+  const rowMotionMap = new WeakMap();
+  let lastMenuKeysSig = "";
+  let lastPreviewCtxSig = "";
+  let pendingMenuDir = 0;
+
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function triggerDirectionalSlide(el, dir) {
+    if (!el || !dir || prefersReducedMotion()) return;
+    el.classList.remove("is-tab-slide-left", "is-tab-slide-right");
+    void el.offsetWidth;
+    el.classList.add(dir > 0 ? "is-tab-slide-right" : "is-tab-slide-left");
+  }
+
+  function syncLiquidPillTabs(animate = true) {
+    const wrap = $("viewSegmented");
+    if (!wrap) return;
+    const activeBtn = wrap.querySelector(".seg-btn.is-active");
+    const lead = wrap.querySelector(".liquid-pill-blob.is-lead");
+    const trail = wrap.querySelector(".liquid-pill-blob.is-trail");
+    if (!activeBtn || !lead || !trail) return;
+    const w = activeBtn.offsetWidth;
+    const x = activeBtn.offsetLeft;
+    if (!w) return;
+    const instant = !animate || prefersReducedMotion() || !wrap.classList.contains("has-liquid-ready");
+    if (instant) wrap.classList.add("is-instant");
+    lead.style.width = `${w}px`;
+    lead.style.transform = `translate3d(${x}px, 0, 0)`;
+    trail.style.width = `${w}px`;
+    trail.style.transform = `translate3d(${x}px, 0, 0)`;
+    wrap.classList.add("has-liquid-ready");
+    if (instant) {
+      void wrap.offsetWidth;
+      wrap.classList.remove("is-instant");
+    }
+  }
+
+  function syncLiquidMenuTabs(animate = true) {
+    const nav = $("menuPills");
+    if (!nav) return;
+    const activeBtn = nav.querySelector(".menu-pill.is-active");
+    const blob = nav.querySelector(".liquid-folder-blob");
+    const trail = nav.querySelector(".liquid-folder-blob-trail");
+    const underline = nav.querySelector(".liquid-folder-underline");
+    if (!activeBtn || !blob || !trail || !underline) return;
+    const navRect = nav.getBoundingClientRect();
+    const btnRect = activeBtn.getBoundingClientRect();
+    const w = btnRect.width;
+    const x = btnRect.left - navRect.left;
+    if (!w) return;
+    const instant = !animate || prefersReducedMotion() || !nav.classList.contains("has-liquid-ready");
+    if (instant) nav.classList.add("is-instant");
+    // Compensamos el offset -2px de .liquid-folder-surface
+    const bx = x + 2;
+    blob.style.width = `${w}px`;
+    blob.style.transform = `translate3d(${bx}px, 0, 0)`;
+    trail.style.width = `${w}px`;
+    trail.style.transform = `translate3d(${bx}px, 0, 0)`;
+    const uw = Math.max(22, Math.min(52, Math.round(w * 0.48)));
+    const ux = x + (w - uw) / 2;
+    underline.style.width = `${uw}px`;
+    underline.style.transform = `translate3d(${ux}px, 0, 0)`;
+    nav.classList.add("has-liquid-ready");
+    if (instant) {
+      void nav.offsetWidth;
+      nav.classList.remove("is-instant");
+    }
+  }
+
+  function setupLiquidObservers() {
+    const resync = () => {
+      syncLiquidPillTabs(false);
+      syncLiquidMenuTabs(false);
+    };
+    requestAnimationFrame(resync);
+    window.addEventListener("resize", resync);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(resync).catch(() => {});
+    }
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(resync);
+      if ($("viewSegmented")) ro.observe($("viewSegmented"));
+      if ($("menuPills")) ro.observe($("menuPills"));
+    }
+  }
+
+  function getRowParts(tr) {
+    return {
+      swatch: tr.querySelector(".psel-swatch"),
+      dot: tr.querySelector(".psel-dot"),
+      label: tr.querySelector(".psel-label"),
+      fill: tr.querySelector(".psel-fill"),
+    };
+  }
+
+  function cancelAnim(anim) {
+    if (anim) {
+      try { anim.cancel(); } catch (_) {}
+    }
+  }
+
+  function getRowMotionState(tr) {
+    let st = rowMotionMap.get(tr);
+    if (!st) {
+      st = { on: false, swatchAnim: null, labelAnim: null, fillAnim: null, dotAnim: null, hoverAnims: [] };
+      rowMotionMap.set(tr, st);
+    }
+    return st;
+  }
+
+  function clearRowAnims(st) {
+    cancelAnim(st.swatchAnim);
+    cancelAnim(st.labelAnim);
+    cancelAnim(st.fillAnim);
+    cancelAnim(st.dotAnim);
+    st.swatchAnim = st.labelAnim = st.fillAnim = st.dotAnim = null;
+    if (st.hoverAnims && st.hoverAnims.length) {
+      st.hoverAnims.forEach(cancelAnim);
+      st.hoverAnims = [];
+    }
+  }
+
+  function applySelectionRow(tr, isOn, instant = false) {
+    const el = getRowParts(tr);
+    if (!el.swatch || !el.label || !el.fill) return;
+    const st = getRowMotionState(tr);
+    const prevOn = st.on;
+    st.on = isOn;
+    tr.classList.toggle("is-row-selected", isOn);
+    el.label.classList.remove("is-hover");
+
+    if (instant || prefersReducedMotion() || !el.swatch.animate) {
+      clearRowAnims(st);
+      el.swatch.style.transform = isOn ? `translateX(${PSEL_PULL}px)` : "translateX(0px)";
+      el.label.style.transform = isOn ? `translateX(${-PSEL_PULL}px)` : "translateX(0px)";
+      el.fill.style.clipPath = isOn ? "inset(0% 0% 0% 0%)" : "inset(0% 100% 0% 0%)";
+      if (el.dot) el.dot.style.transform = "scale(1)";
+      return;
+    }
+    if (prevOn === isOn) return;
+
+    const curSwatchTf = getComputedStyle(el.swatch).transform;
+    const curLabelTf = getComputedStyle(el.label).transform;
+    clearRowAnims(st);
+
+    if (isOn) {
+      // Mitades aceleran una hacia otra, rebote mínimo al contacto y asentamiento
+      st.swatchAnim = el.swatch.animate([
+        { transform: curSwatchTf && curSwatchTf !== "none" ? curSwatchTf : "translateX(0px)", offset: 0, easing: "cubic-bezier(0.55, 0, 1, 0.45)" },
+        { transform: `translateX(${PSEL_PULL}px)`, offset: 0.55, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        { transform: `translateX(${PSEL_PULL - PSEL_RECOIL}px)`, offset: 0.76, easing: "cubic-bezier(0.45, 0, 0.55, 1)" },
+        { transform: `translateX(${PSEL_PULL}px)`, offset: 1 },
+      ], { duration: PSEL_SNAP_MS, fill: "both" });
+      st.swatchAnim.onfinish = () => {
+        if (st.on) el.swatch.style.transform = `translateX(${PSEL_PULL}px)`;
+      };
+
+      st.labelAnim = el.label.animate([
+        { transform: curLabelTf && curLabelTf !== "none" ? curLabelTf : "translateX(0px)", offset: 0, easing: "cubic-bezier(0.55, 0, 1, 0.45)" },
+        { transform: `translateX(${-PSEL_PULL}px)`, offset: 0.55, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        { transform: `translateX(${-PSEL_PULL + PSEL_RECOIL}px)`, offset: 0.76, easing: "cubic-bezier(0.45, 0, 0.55, 1)" },
+        { transform: `translateX(${-PSEL_PULL}px)`, offset: 1 },
+      ], { duration: PSEL_SNAP_MS, fill: "both" });
+      st.labelAnim.onfinish = () => {
+        if (st.on) el.label.style.transform = `translateX(${-PSEL_PULL}px)`;
+      };
+
+      // Relleno entra barriendo de izquierda a derecha en el instante exacto del contacto (sin flash previo)
+      el.fill.style.clipPath = "inset(0% 100% 0% 0%)";
+      st.fillAnim = el.fill.animate([
+        { clipPath: "inset(0% 100% 0% 0%)" },
+        { clipPath: "inset(0% 0% 0% 0%)" },
+      ], { duration: 340, delay: PSEL_CONTACT_MS, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "both" });
+      st.fillAnim.onfinish = () => {
+        if (st.on) el.fill.style.clipPath = "inset(0% 0% 0% 0%)";
+      };
+
+      if (el.dot) {
+        st.dotAnim = el.dot.animate([
+          { transform: "scale(0.45)" },
+          { transform: "scale(1.12)", offset: 0.62 },
+          { transform: "scale(1)" },
+        ], { duration: 250, delay: PSEL_CONTACT_MS, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
+      }
+    } else {
+      // Al deseleccionar: el relleno sale por la derecha, luego las mitades se separan
+      st.fillAnim = el.fill.animate([
+        { clipPath: "inset(0% 0% 0% 0%)" },
+        { clipPath: "inset(0% 0% 0% 100%)" },
+      ], { duration: 270, easing: "cubic-bezier(0.32, 0.72, 0, 1)", fill: "both" });
+      st.fillAnim.onfinish = () => {
+        if (!st.on) el.fill.style.clipPath = "inset(0% 100% 0% 0%)";
+      };
+
+      st.swatchAnim = el.swatch.animate([
+        { transform: `translateX(${PSEL_PULL}px)` },
+        { transform: "translateX(-0.35px)", offset: 0.72 },
+        { transform: "translateX(0px)" },
+      ], { duration: 290, delay: 90, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
+      st.swatchAnim.onfinish = () => {
+        if (!st.on) el.swatch.style.transform = "translateX(0px)";
+      };
+
+      st.labelAnim = el.label.animate([
+        { transform: `translateX(${-PSEL_PULL}px)` },
+        { transform: "translateX(0.35px)", offset: 0.72 },
+        { transform: "translateX(0px)" },
+      ], { duration: 290, delay: 90, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
+      st.labelAnim.onfinish = () => {
+        if (!st.on) el.label.style.transform = "translateX(0px)";
+      };
+
+      if (el.dot) {
+        st.dotAnim = el.dot.animate([
+          { transform: "scale(0.82)" },
+          { transform: "scale(1)" },
+        ], { duration: 190, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" });
+      }
+    }
+  }
+
+  function bindSelectionRowHover(tr) {
+    const el = getRowParts(tr);
+    if (!el.swatch || !el.label) return;
+    const st = getRowMotionState(tr);
+    const runHover = (swX, lbX, dotScale, dur) => {
+      st.hoverAnims.forEach(cancelAnim);
+      st.hoverAnims = [];
+      if (!el.swatch.animate) return;
+      st.hoverAnims.push(
+        el.swatch.animate([{ transform: `translateX(${swX}px)` }], { duration: dur, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }),
+        el.label.animate([{ transform: `translateX(${lbX}px)` }], { duration: dur, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }),
+      );
+      if (el.dot) {
+        st.hoverAnims.push(
+          el.dot.animate([{ transform: `scale(${dotScale})` }], { duration: Math.max(140, dur - 15), easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }),
+        );
+      }
+    };
+    tr.addEventListener("pointerenter", () => {
+      if (prefersReducedMotion() || st.on) return;
+      el.label.classList.add("is-hover");
+      runHover(PSEL_TEASE, -PSEL_TEASE, 1.12, 180);
+    });
+    tr.addEventListener("pointerleave", () => {
+      el.label.classList.remove("is-hover");
+      if (prefersReducedMotion() || st.on) return;
+      runHover(0, 0, 1, 190);
+    });
+  }
+
   // Finaliza drags aunque el puntero/ventana se suelte fuera del WebView2.
   function attachDragTerminators(onUp, onCancel) {
     let finished = false;
@@ -531,17 +790,63 @@
     }
   }
 
-  function renderMenuPills() {
+  function renderMenuPills(animate = false) {
     const nav = $("menuPills");
-    nav.innerHTML = "";
-    for (const m of state.menus) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "menu-pill" + (state.activeMenu === m ? " is-active" : "");
-      btn.textContent = prettyMenu(m);
-      btn.addEventListener("click", () => selectMenu(m));
-      nav.appendChild(btn);
+    const sig = state.menus.join("|");
+    nav.classList.toggle("is-empty", !state.menus.length);
+
+    if (!state.menus.length) {
+      nav.innerHTML = "";
+      lastMenuKeysSig = "";
+      nav.classList.remove("has-liquid-ready");
+    } else if (sig !== lastMenuKeysSig || !nav.querySelector(".liquid-folder-row")) {
+      lastMenuKeysSig = sig;
+      nav.classList.remove("has-liquid-ready");
+      nav.innerHTML = `
+        <div class="liquid-folder-strip" aria-hidden="true"></div>
+        <div class="liquid-folder-surface" aria-hidden="true">
+          <div class="liquid-folder-goo">
+            <div class="liquid-folder-base"></div>
+            <div class="liquid-folder-blob-trail"></div>
+            <div class="liquid-folder-blob"></div>
+          </div>
+        </div>
+        <span class="liquid-folder-underline" aria-hidden="true"></span>
+        <div class="liquid-folder-row" role="tablist" aria-label="Menús de la marca"></div>
+      `;
+      const row = nav.querySelector(".liquid-folder-row");
+      state.menus.forEach((m, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("role", "tab");
+        const isActive = state.activeMenu === m;
+        btn.className = "menu-pill" + (isActive ? " is-active" : "");
+        btn.dataset.menuKey = m;
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+        btn.textContent = prettyMenu(m);
+        btn.addEventListener("click", () => selectMenu(m));
+        btn.addEventListener("keydown", (e) => {
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+          e.preventDefault();
+          const step = e.key === "ArrowRight" ? 1 : -1;
+          const nextIdx = (idx + step + state.menus.length) % state.menus.length;
+          const nextMenu = state.menus[nextIdx];
+          selectMenu(nextMenu);
+          const nextBtn = row.querySelectorAll(".menu-pill")[nextIdx];
+          if (nextBtn) nextBtn.focus();
+        });
+        row.appendChild(btn);
+      });
+      requestAnimationFrame(() => syncLiquidMenuTabs(false));
+    } else {
+      nav.querySelectorAll(".menu-pill").forEach((btn) => {
+        const isActive = btn.dataset.menuKey === state.activeMenu;
+        btn.classList.toggle("is-active", isActive);
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      });
+      syncLiquidMenuTabs(animate);
     }
+
     $("expActiveMenuName").textContent = prettyMenu(state.activeMenu);
     const allLabel = $("expAllMenusLabel");
     if (allLabel) {
@@ -561,10 +866,18 @@
   }
 
   async function selectMenu(menu) {
+    if (menu === state.activeMenu) return;
     exitLinksMode();
+    const prevIdx = state.menus.indexOf(state.activeMenu);
+    const nextIdx = state.menus.indexOf(menu);
+    pendingMenuDir = prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 0;
     state.activeMenu = menu;
-    renderMenuPills();
+    renderMenuPills(true);
     await refreshActiveContext();
+    if (pendingMenuDir) {
+      triggerDirectionalSlide(state.view === "sheet" ? $("sheetTableBody") : $("previewTableBody"), pendingMenuDir);
+      pendingMenuDir = 0;
+    }
     scheduleUiStateSave();
   }
 
@@ -1143,7 +1456,8 @@
     state.selectedProductId = productId;
     if (groupId) state.selectedGroupId = groupId;
     document.querySelectorAll("#previewTableBody tr[data-pid]").forEach((tr) => {
-      tr.classList.toggle("is-row-selected", Number(tr.dataset.pid) === Number(productId));
+      const isOn = Number(tr.dataset.pid) === Number(productId);
+      applySelectionRow(tr, isOn, false);
     });
     renderLinksOverlay();
   }
@@ -1307,6 +1621,14 @@
 
     let lastSection = sections.length > 1 ? null : (sections[0] || null);
     let idx = 0;
+    const ctxSig = [
+      state.activeBrand ? state.activeBrand.code : "",
+      state.activeCategory ? state.activeCategory.code : "",
+      state.activeMenu || "",
+      state.activePage ? (state.activePage.slug || state.activePage.name || "") : "",
+    ].join("|");
+    const shouldStagger = ctxSig !== lastPreviewCtxSig && !prefersReducedMotion();
+    lastPreviewCtxSig = ctxSig;
 
     for (const row of pageRows) {
       if (sections.length > 1 && row.section && row.section !== lastSection) {
@@ -1323,20 +1645,27 @@
 
       const tr = document.createElement("tr");
       tr.dataset.pid = String(row.product_id);
-      if (state.selectedProductId === row.product_id) tr.classList.add("is-row-selected");
       tr.innerHTML = `
-        <td class="row-idx">${String(idx).padStart(2, "0")}</td>
-        <td>
-          <div class="dish-cell">
-            <div class="dish-line">
-              <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
-              ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
-              ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
-              ${overflowBadgeHtml(row.product_price_id)}
+        <td class="col-idx-cell">
+          <span class="psel-swatch">
+            <span class="psel-dot" aria-hidden="true"></span>
+            <span class="row-idx">${String(idx).padStart(2, "0")}</span>
+          </span>
+        </td>
+        <td class="col-dish-cell">
+          <div class="psel-label">
+            <span class="psel-fill" aria-hidden="true"></span>
+            <div class="dish-cell">
+              <div class="dish-line">
+                <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
+                ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
+                ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
+                ${overflowBadgeHtml(row.product_price_id)}
+              </div>
             </div>
           </div>
         </td>
-        <td>
+        <td class="col-price-cell">
           <div class="price-input-wrap">
             ${!row.page_name
               ? `<span class="pill-badge badge-unlinked">Sin vínculo</span>`
@@ -1345,6 +1674,11 @@
           </div>
         </td>
       `;
+
+      bindSelectionRowHover(tr);
+      if (state.selectedProductId === row.product_id) {
+        applySelectionRow(tr, true, true);
+      }
 
       tr.addEventListener("click", (ev) => {
         if (ev.target.closest("[data-spell-pid]")) return;
@@ -1394,6 +1728,13 @@
       }
 
       tbody.appendChild(tr);
+
+      if (shouldStagger && idx <= 12 && tr.animate) {
+        tr.animate([
+          { opacity: 0.15, transform: "translateX(-7px)" },
+          { opacity: 1, transform: "translateX(0px)" },
+        ], { duration: 210, delay: (idx - 1) * 20, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" });
+      }
     }
   }
 
@@ -2864,6 +3205,7 @@
       btn.addEventListener("click", async () => {
         const next = btn.dataset.switchView;
         if (next === state.view) return;
+        const dir = next === "sheet" ? 1 : -1;
         exitLinksMode();
         state.view = next;
         document.body.dataset.view = next;
@@ -2872,8 +3214,11 @@
           b.classList.toggle("is-active", active);
           b.setAttribute("aria-selected", active ? "true" : "false");
         });
+        syncLiquidPillTabs(true);
         $("previewWorkspace").hidden = next !== "preview";
         $("sheetWorkspace").hidden = next !== "sheet";
+        triggerDirectionalSlide(next === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
+        requestAnimationFrame(() => syncLiquidMenuTabs(false));
         if (next === "sheet") {
           await loadMultiCategorySheet();
         } else {
@@ -3605,6 +3950,7 @@
 
   // ---------- Init ----------
   bindEvents();
+  setupLiquidObservers();
   window.addEventListener("pywebviewready", () => { loadBootstrap(); });
   // Fallback si ya estaba listo al cargar DOM
   if (hasBridge()) {

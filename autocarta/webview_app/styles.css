@@ -281,16 +281,67 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   box-shadow: inset 0 0 0 1px rgba(67, 105, 91, 0.24);
 }
 
-/* Segmented view switcher (Verde Plaza unificado) */
+/* SVG defs ocultos (sin display:none para que Chromium/WebView2 evalúe filtros) */
+.liquid-svg-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Segmented view switcher — PinUI Liquid Pill Tabs (Verde Plaza unificado) */
 .view-segmented {
+  position: relative;
   display: inline-flex;
   padding: 3px;
   border-radius: var(--radius-pill);
   background: var(--surface-muted);
   border: 1px solid var(--border-hairline);
   gap: 2px;
+  isolation: isolate;
+}
+.liquid-pill-surface {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+.liquid-pill-goo {
+  position: absolute;
+  inset: 0;
+  filter: url(#acLiquidPillGoo);
+}
+.liquid-pill-blob {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  height: 28px;
+  width: 0;
+  border-radius: var(--radius-pill);
+  background: var(--brand-primary);
+  opacity: 0;
+  will-change: transform, width;
+}
+.view-segmented.has-liquid-ready .liquid-pill-blob {
+  opacity: 1;
+}
+.liquid-pill-blob.is-lead {
+  transition: transform 330ms cubic-bezier(0.22, 1.09, 0.36, 1),
+              width 330ms cubic-bezier(0.22, 1.09, 0.36, 1);
+}
+.liquid-pill-blob.is-trail {
+  transition: transform 420ms cubic-bezier(0.32, 0.72, 0, 1) 44ms,
+              width 420ms cubic-bezier(0.32, 0.72, 0, 1) 44ms;
+}
+.view-segmented.is-instant .liquid-pill-blob {
+  transition: none !important;
 }
 .seg-btn {
+  position: relative;
+  z-index: 2;
   height: 28px;
   padding: 0 13px;
   border-radius: var(--radius-pill);
@@ -301,9 +352,16 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: none;
+  transition: color 220ms var(--ease-out);
 }
-.seg-btn svg { width: 14px; height: 14px; }
+.seg-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.seg-btn svg {
+  width: 14px;
+  height: 14px;
+  transition: color 220ms var(--ease-out);
+}
 .seg-btn:not(.is-active),
 .seg-btn:not(.is-active) span,
 .seg-btn:not(.is-active) svg {
@@ -319,13 +377,17 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   color: #FFFFFF !important;
   box-shadow: 0 1px 3px rgba(23, 33, 29, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
+.view-segmented.has-liquid-ready .seg-btn.is-active {
+  background: transparent !important;
+  box-shadow: none !important;
+}
 .seg-btn.is-active span,
 .seg-btn.is-active svg {
   color: #FFFFFF !important;
 }
 
 /* ==========================================================================
-   FRANJA SUPERIOR 2: Menús (única vez) + Cinta contextual
+   FRANJA SUPERIOR 2: Menús (PinUI Liquid Folder Tabs) + Cinta contextual
    ========================================================================== */
 .subbar {
   height: 46px;
@@ -345,23 +407,131 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   gap: 10px;
   min-width: 0;
 }
+.subbar-left {
+  align-self: stretch;
+  align-items: flex-end;
+}
 
 .menu-pills {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  height: 39px;
+  margin-bottom: -1px;
+  isolation: isolate;
+}
+.menu-pills.is-empty {
+  display: none;
+}
+.liquid-folder-strip {
+  position: absolute;
+  inset: 0 0 1px 0;
+  border-radius: 11px 11px 0 0;
+  background: #ECE8DF;
+  border: 1px solid var(--border-hairline);
+  border-bottom: none;
+  pointer-events: none;
+  z-index: 0;
+}
+.liquid-folder-surface {
+  position: absolute;
+  inset: 0 -2px -2px -2px;
+  border-radius: 11px 11px 0 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+  filter: drop-shadow(0 -1px 2px rgba(23, 33, 29, 0.045));
+}
+.liquid-folder-goo {
+  position: absolute;
+  inset: 0;
+  filter: url(#acLiquidFolderGoo);
+}
+.liquid-folder-base {
+  position: absolute;
+  left: -10px;
+  right: -10px;
+  bottom: -6px;
+  height: 9px;
+  background: var(--surface-canvas);
+}
+.liquid-folder-blob,
+.liquid-folder-blob-trail {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  bottom: -6px;
+  width: 0;
+  border-radius: 9px 9px 0 0;
+  background: var(--surface-canvas);
+  opacity: 0;
+  will-change: transform, width;
+}
+.liquid-folder-blob-trail {
+  top: 7px;
+  transition: transform 460ms cubic-bezier(0.32, 0.72, 0, 1) 36ms,
+              width 460ms cubic-bezier(0.32, 0.72, 0, 1) 36ms;
+}
+.liquid-folder-blob {
+  transition: transform 410ms cubic-bezier(0.22, 1.08, 0.36, 1),
+              width 410ms cubic-bezier(0.22, 1.08, 0.36, 1);
+}
+.menu-pills.has-liquid-ready .liquid-folder-blob,
+.menu-pills.has-liquid-ready .liquid-folder-blob-trail {
+  opacity: 1;
+}
+.menu-pills.is-instant .liquid-folder-blob,
+.menu-pills.is-instant .liquid-folder-blob-trail,
+.menu-pills.is-instant .liquid-folder-underline {
+  transition: none !important;
+}
+.liquid-folder-underline {
+  position: absolute;
+  bottom: 5px;
+  left: 0;
+  height: 2.5px;
+  width: 0;
+  border-radius: 999px;
+  background: var(--brand-primary);
+  pointer-events: none;
+  z-index: 3;
+  opacity: 0;
+  will-change: transform, width;
+  transition: transform 410ms cubic-bezier(0.22, 1.08, 0.36, 1),
+              width 410ms cubic-bezier(0.22, 1.08, 0.36, 1),
+              opacity 180ms ease;
+}
+.menu-pills.has-liquid-ready .liquid-folder-underline {
+  opacity: 1;
+}
+.liquid-folder-row {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: stretch;
+  padding: 0 3px;
 }
 .menu-pill {
-  height: 28px;
-  padding: 0 12px;
-  border-radius: var(--radius-pill);
+  position: relative;
+  height: 39px;
+  padding: 0 15px 3px;
+  border-radius: 10px 10px 0 0;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--ink-secondary);
   text-transform: capitalize;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  transition: color 240ms var(--ease-out);
+}
+.menu-pill:active:not(:disabled) {
+  transform: none;
 }
 .menu-pill:hover {
-  background: var(--surface-muted);
+  background: transparent;
   color: var(--ink-primary);
 }
 .menu-pill.is-active {
@@ -369,6 +539,26 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   color: var(--brand-primary-ink);
   font-weight: 600;
   box-shadow: inset 0 0 0 1px rgba(67, 105, 91, 0.24);
+}
+.menu-pills.has-liquid-ready .menu-pill.is-active {
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Transición direccional discreta al cambiar de pestaña */
+@keyframes acTabSlideFromRight {
+  from { opacity: 0.45; transform: translateX(9px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+@keyframes acTabSlideFromLeft {
+  from { opacity: 0.45; transform: translateX(-9px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+.is-tab-slide-right {
+  animation: acTabSlideFromRight 220ms var(--ease-out);
+}
+.is-tab-slide-left {
+  animation: acTabSlideFromLeft 220ms var(--ease-out);
 }
 
 .spec-meta {
@@ -712,7 +902,7 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   padding-right: 16px;
 }
 
-.preview-table .col-idx { width: 52px; }
+.preview-table .col-idx { width: 70px; }
 .preview-table .col-price {
   width: 124px;
   text-align: center;
@@ -720,18 +910,23 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   color: var(--brand-primary-ink);
 }
 
+/* PinUI Selection List (~10% más sutil, estética editorial Grupo Café Plaza) */
 .preview-table tbody tr {
-  border-bottom: 1px solid var(--border-hairline);
-  transition: background-color 120ms var(--ease-out);
+  border-bottom: 1px solid rgba(229, 224, 214, 0.45);
+  transition: background-color 180ms var(--ease-out);
   cursor: pointer;
 }
-.preview-table tbody tr:hover { background: rgba(234, 241, 238, 0.36); }
+.preview-table tbody tr:hover {
+  background: transparent;
+}
 .preview-table tbody tr.is-row-selected {
-  background: rgba(67, 105, 91, 0.11);
-  box-shadow: inset 3px 0 0 var(--brand-primary);
+  background: rgba(234, 241, 238, 0.22);
+  box-shadow: none;
 }
 .preview-table tbody tr.is-section-row {
   background: var(--surface-section);
+  border-bottom: 1px solid var(--border-hairline);
+  cursor: default;
 }
 .preview-table tbody tr.is-section-row td {
   padding: 7px var(--gutter-x);
@@ -743,17 +938,118 @@ body[data-view="sheet"] .preview-only { display: none !important; }
   color: var(--brand-primary-ink);
 }
 .preview-table tbody td {
-  padding: 10px 10px;
+  padding: 5px 10px;
   vertical-align: middle;
 }
+.preview-table tbody td.col-idx-cell {
+  padding: 5px 0 5px var(--gutter-x);
+}
+.preview-table tbody td.col-dish-cell {
+  padding: 5px 8px 5px 0;
+}
+.preview-table tbody td.col-price-cell {
+  padding: 5px 16px 5px 8px;
+}
 
+.psel-swatch {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  min-width: 44px;
+  padding: 0 8px 0 7px;
+  border-radius: 7px;
+  background: #EAEFE9;
+  color: #3D594E;
+  will-change: transform, background-color, border-radius;
+  transition: background-color 240ms var(--ease-out),
+              color 240ms var(--ease-out),
+              border-radius 180ms var(--ease-out);
+}
+.psel-dot {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--brand-primary);
+  flex-shrink: 0;
+  will-change: transform, background-color;
+  transition: background-color 240ms var(--ease-out);
+}
 .row-idx {
   font-family: var(--font-header);
-  font-size: 11.5px;
-  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 700;
+  color: inherit;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
 }
+
+.psel-label {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  min-height: 32px;
+  margin-left: 3.5px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  background: rgba(242, 239, 232, 0.72);
+  overflow: hidden;
+  will-change: transform, background-color, border-radius;
+  transition: background-color 220ms var(--ease-out),
+              border-radius 180ms var(--ease-out);
+}
+.psel-label.is-hover {
+  background: rgba(233, 229, 220, 0.92);
+}
+.psel-fill {
+  position: absolute;
+  inset: 0;
+  background: #E4EFE9;
+  box-shadow: inset 0 0 0 1px rgba(67, 105, 91, 0.16);
+  clip-path: inset(0% 100% 0% 0%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.preview-table tbody tr.is-row-selected .psel-swatch {
+  background: var(--brand-primary);
+  color: #FFFFFF;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.preview-table tbody tr.is-row-selected .psel-dot {
+  background: var(--brand-accent-border);
+}
+.preview-table tbody tr.is-row-selected .psel-label {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+.preview-table tbody tr.is-row-selected .dish-name {
+  color: #183128;
+}
+
+/* Fallback sin animación para reduced-motion */
+@media (prefers-reduced-motion: reduce) {
+  .preview-table tbody tr.is-row-selected .psel-swatch {
+    transform: translateX(2px);
+  }
+  .preview-table tbody tr.is-row-selected .psel-label {
+    transform: translateX(-2px);
+  }
+  .preview-table tbody tr.is-row-selected .psel-fill {
+    clip-path: inset(0% 0% 0% 0%);
+  }
+}
+
 .dish-cell {
+  position: relative;
+  z-index: 1;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 2px;
