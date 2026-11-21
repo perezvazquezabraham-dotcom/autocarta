@@ -295,7 +295,8 @@ sys.exit(1 if failed else 0)
 def _run(cmd, cwd=REPO, capture=False):
     print("+ %s" % subprocess.list2cmdline([str(c) for c in cmd]), flush=True)
     proc = subprocess.run([str(c) for c in cmd], cwd=cwd,
-                          capture_output=capture, text=True)
+                          capture_output=capture, text=True,
+                          env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     if capture:
         if proc.stdout:
             print(proc.stdout, flush=True)

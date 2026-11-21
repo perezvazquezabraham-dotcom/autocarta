@@ -11,6 +11,7 @@ import io
 import os
 import re
 import struct
+import sys
 
 from PIL import Image, ImageCms
 
@@ -20,6 +21,57 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 PROJECT_ICC_DIR = os.path.join(ROOT, "autocarta", "assets", "icc")
 SYSTEM_ICC_DIR = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
                               "System32", "spool", "drivers", "color")
+
+CURATED_PROFILES = (
+    {"id": "fogra39", "name": "Coated FOGRA39 (ISO 12647-2:2004)",
+     "short_label": "FOGRA39",
+     "description": "Offset couché estándar internacional (ISO 12647-2:2004)",
+     "file": "Coated_FOGRA39.icc"},
+    {"id": "japan_web_coated_ad", "name": "Japan Web Coated (Ad)",
+     "short_label": "Japan Web",
+     "description": "Prensa rotativa couché (origen Comidas MVC)",
+     "file": "Japan_Web_Coated_Ad.icc"},
+    {"id": "gracol2006_coated1", "name": "GRACoL 2006 Coated1",
+     "short_label": "GRACoL 2006",
+     "description": "Estándar comercial Norteamérica/México para fotografía gastronómica",
+     "file": "GRACoL2006_Coated1v2.icc"},
+    {"id": "swop2006_coated3", "name": "US Web Coated (SWOP) v2",
+     "short_label": "SWOP v2",
+     "description": "Offset comercial clásico en México/EE.UU.",
+     "file": "SWOP2006_Coated3v2.icc"},
+    {"id": "pso_coated_v3_fogra51", "name": "PSO Coated v3 (FOGRA51)",
+     "short_label": "FOGRA51",
+     "description": "Estándar europeo ISO 12647-2:2013 para impresión offset de alta calidad",
+     "file": "PSO_Coated_v3_FOGRA51.icc"},
+)
+
+
+def _icc_search_dirs() -> list[str]:
+    """Devuelve las carpetas donde puede vivir assets/icc (dev y portable)."""
+    dirs = [PROJECT_ICC_DIR]
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        dirs.append(os.path.join(exe_dir, "assets", "icc"))
+        dirs.append(os.path.join(exe_dir, "_internal", "autocarta", "assets", "icc"))
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            dirs.append(os.path.join(meipass, "autocarta", "assets", "icc"))
+            dirs.append(os.path.join(meipass, "assets", "icc"))
+    out, seen = [], set()
+    for d in dirs:
+        d = os.path.abspath(d)
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _resolve_file(filename: str) -> str | None:
+    for directory in _icc_search_dirs():
+        path = os.path.join(directory, filename)
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def icc_name(icc: bytes) -> str:
@@ -70,40 +122,79 @@ def extract_and_cache_icc(tif_path: str, dest_dir: str | None = None,
 
 
 def list_available_profiles() -> list[dict]:
-    """Perfiles locales del proyecto + sistema (nombre, ruta, espacio, bytes)."""
+    """Los 5 perfiles CMYK curados, en orden (metadatos de UI + legado)."""
     out = []
-    for source, directory in (("project", PROJECT_ICC_DIR), ("system", SYSTEM_ICC_DIR)):
+    for item in CURATED_PROFILES:
+        path = _resolve_file(item["file"])
+        exists = path is not None
+        data = b""
+        if exists:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        out.append({
+            "id": item["id"], "name": item["name"],
+            "short_label": item["short_label"], "description": item["description"],
+            "file": item["file"], "exists": exists,
+            "path": path or os.path.join(PROJECT_ICC_DIR, item["file"]),
+            "color_space": icc_color_space(data), "bytes": len(data),
+            "source": "project",
+        })
+    return out
+
+
+def _discover_all_profiles() -> list[dict]:
+    """Descubrimiento amplio (proyecto + sistema) para nombres arbitrarios."""
+    out, seen = [], set()
+    for directory in _icc_search_dirs() + [SYSTEM_ICC_DIR]:
         if not os.path.isdir(directory):
             continue
         for fn in sorted(os.listdir(directory)):
             if not fn.lower().endswith((".icc", ".icm")):
                 continue
             path = os.path.join(directory, fn)
+            if path in seen:
+                continue
+            seen.add(path)
             try:
-                with open(path, "rb") as f:
-                    data = f.read()
+                with open(path, "rb") as fh:
+                    data = fh.read()
                 name = icc_name(data) or os.path.splitext(fn)[0]
                 space = icc_color_space(data)
             except OSError:
                 continue
             out.append({"name": name, "path": path, "file": fn,
-                        "color_space": space, "bytes": len(data), "source": source})
+                        "color_space": space, "bytes": len(data),
+                        "source": "system" if directory == SYSTEM_ICC_DIR else "project"})
     return out
 
 
+def _read_profile(entry: dict) -> tuple[bytes, str]:
+    with open(entry["path"], "rb") as fh:
+        return fh.read(), entry["name"]
+
+
 def load_icc_bytes(profile_ref: str | bytes) -> tuple[bytes, str]:
-    """Acepta bytes crudos, ruta .icc/.icm o nombre parcial (ej. 'FOGRA39')."""
+    """Acepta bytes, ruta .icc/.icm, o id/nombre/etiqueta/nombre parcial."""
     if isinstance(profile_ref, (bytes, bytearray)):
         data = bytes(profile_ref)
         return data, icc_name(data)
     ref = os.path.expanduser(str(profile_ref))
     if os.path.isfile(ref):
-        with open(ref, "rb") as f:
-            data = f.read()
+        with open(ref, "rb") as fh:
+            data = fh.read()
         return data, icc_name(data)
-    needle = ref.lower()
-    cands = [p for p in list_available_profiles()
-             if needle in p["name"].lower() or needle in p["file"].lower()]
+    needle = ref.strip().casefold()
+    keys = ("id", "name", "short_label", "file")
+    curated = list_available_profiles()
+    for entry in curated:
+        if any(needle == str(entry[k]).strip().casefold() for k in keys):
+            return _read_profile(entry)
+    for entry in curated:
+        if any(needle in str(entry[k]).casefold()
+               for k in keys + ("description",)):
+            return _read_profile(entry)
+    cands = [p for p in _discover_all_profiles()
+             if needle in p["name"].casefold() or needle in p["file"].casefold()]
     if not cands:
         raise FileNotFoundError("perfil ICC no encontrado: %r" % profile_ref)
     project = [p for p in cands if p["source"] == "project"]
@@ -112,9 +203,7 @@ def load_icc_bytes(profile_ref: str | bytes) -> tuple[bytes, str]:
     if len(cands) > 1:
         raise ValueError("perfil ICC ambiguo %r: %s"
                          % (profile_ref, [p["path"] for p in cands]))
-    with open(cands[0]["path"], "rb") as f:
-        data = f.read()
-    return data, cands[0]["name"]
+    return _read_profile(cands[0])
 
 
 def convert_cmyk_profile(img_cmyk: Image.Image, src_icc: bytes, dst_icc: bytes,

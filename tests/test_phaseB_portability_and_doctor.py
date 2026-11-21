@@ -224,6 +224,11 @@ class TestSanitizeDb(unittest.TestCase):
     def test_zero_drive_paths_and_names_preserved(self):
         self.assertEqual(self.report["schema_version"], 2)
         self.assertEqual(_db_hits(self.dst), [])
+        jconn = sqlite3.connect(self.dst)
+        try:
+            self.assertEqual(jconn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        finally:
+            jconn.close()
         conn = sqlite3.connect(self.dst)
         conn.row_factory = sqlite3.Row
         orig = sqlite3.connect("file:" + ORIG_DB.replace("\\", "/") + "?mode=ro", uri=True)

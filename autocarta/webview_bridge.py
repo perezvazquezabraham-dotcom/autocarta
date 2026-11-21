@@ -24,6 +24,7 @@ from pathlib import Path
 
 from autocarta import branding, doctor, preview_engine, workspace
 from autocarta.db.repository import CatalogRepository
+from autocarta.exporter import icc_profiles as IP
 from autocarta.pricing import DEFAULT_RULE, RULES, to_decimal
 
 
@@ -314,7 +315,15 @@ class AutoCartaBridge:
             "settings": self._settings(),
             "workspace": self.workspace_dir,
             "db_path": self.db_path,
+            "icc_profiles": IP.list_available_profiles(),
         }
+
+    @_guard
+    def list_icc_profiles(self) -> dict:
+        """Los 5 perfiles CMYK curados para soft-proofing en el preview."""
+        profiles = IP.list_available_profiles()
+        return {"ok": True, "count": len(profiles),
+                "icc_profiles": profiles, "profiles": profiles}
 
     @_guard
     def list_sheet_rows(self, brand_code: str, category_code: str, menu: str | None = None,
@@ -593,7 +602,8 @@ class AutoCartaBridge:
 
     @_guard
     def render_preview(self, template_id, category_code: str, page_slug: str,
-                       highlight_changes: bool = False) -> dict:
+                       highlight_changes: bool = False,
+                       icc_profile: str | None = None) -> dict:
         path, manifest = self._find_manifest(template_id)
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
@@ -608,7 +618,7 @@ class AutoCartaBridge:
             repo.close()
         return preview_engine.render_page_preview(
             path, self.db_path, variant_id, page_slug,
-            highlight_changes=bool(highlight_changes))
+            highlight_changes=bool(highlight_changes), icc_profile=icc_profile)
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:

@@ -252,6 +252,7 @@ def sanitize_db_for_distribution(src_db, dst_db) -> dict:
     try:
         src.backup(dst)
         migrations.migrate(dst, make_backup=False)
+        dst.execute("PRAGMA journal_mode=DELETE")
         tables = [r[0] for r in dst.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%' ORDER BY name")]

@@ -264,9 +264,18 @@ def _plan(manifest_path: str, manifest: dict, page: dict, db_path: str,
 def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         page_slug: str, price_overrides: dict | None = None,
                         highlight_changes: bool = False,
-                        max_height: int = DEFAULT_MAX_HEIGHT) -> dict:
-    """Renderiza una pagina real con los precios actualizados, como JPEG sRGB."""
+                        max_height: int = DEFAULT_MAX_HEIGHT,
+                        icc_profile: str | None = None) -> dict:
+    """Renderiza una pagina real con los precios actualizados, como JPEG sRGB.
+
+    Con ``icc_profile`` se aplica soft-proofing CMYK real: la imagen CMYK se
+    convierte al perfil de impresion destino (BPC) y luego a sRGB con ese perfil.
+    """
     try:
+        target_icc = None
+        icc_profile_applied = "Original"
+        if icc_profile and str(icc_profile).strip().casefold() not in ("", "original", "none"):
+            target_icc, icc_profile_applied = IP.load_icc_bytes(icc_profile)
         manifest = _CACHE.manifest(manifest_path)
         page = _page(manifest, page_slug)
         if page is None:
@@ -283,7 +292,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         changed = sum(len(ready[pl["layer_index"]].get("replacements") or [])
                       for pl in page_layers)
         t0 = time.perf_counter()
-        if not page_layers:
+        regions = []
+        if not page_layers and target_icc is None:
             rgb = bg["srgb"].copy()
         else:
             arr = bg["cmyk"].copy()
@@ -292,7 +302,6 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                or manifest.get("size_ratio")
                                or (page.get("background_info") or {}).get("size_ratio")
                                or 1.0)
-            regions = []
             for pl in page_layers:
                 update = ready[pl["layer_index"]]
                 cal = pl.get("calibration") or {}
@@ -301,7 +310,11 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                 regions.extend(SE.render_layer(arr, layer, layer["size_ratio"]))
             im = Image.fromarray(arr, mode="CMYK")
             im.info["icc_profile"] = bg["icc"]
-            rgb = IP.cmyk_to_srgb(im, bg["icc"])
+            if target_icc is not None:
+                im = IP.convert_cmyk_profile(im, bg["icc"], target_icc)
+                rgb = IP.cmyk_to_srgb(im, target_icc)
+            else:
+                rgb = IP.cmyk_to_srgb(im, bg["icc"])
             if highlight_changes and regions:
                 rgb, _drawn = SE.draw_change_highlights(rgb, regions)
 
@@ -318,6 +331,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             "orig_height": int(bg["orig_height"]),
             "render_ms": elapsed_ms,
             "changed_count": int(changed),
+            "icc_profile_applied": icc_profile_applied,
         }
     except Exception as exc:  # la UI siempre recibe un dict
         return {"ok": False, "error": str(exc)}
