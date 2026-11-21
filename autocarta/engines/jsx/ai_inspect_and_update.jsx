@@ -201,20 +201,22 @@ function artboardsOf(doc) {
             index: i,
             name: ab.name,
             rect_pt: [round3(r[0]), round3(r[1]), round3(r[2]), round3(r[3])],
-            width_pt: round3(r[2] - r[0]),
-            height_pt: round3(r[3] - r[1]),
-            width_cm: round3((r[2] - r[0]) * 2.54 / 72),
-            height_cm: round3((r[3] - r[1]) * 2.54 / 72)
+            width_pt: round3(Math.abs(r[2] - r[0])),
+            height_pt: round3(Math.abs(r[3] - r[1])),
+            width_cm: round3(Math.abs(r[2] - r[0]) * 2.54 / 72),
+            height_cm: round3(Math.abs(r[3] - r[1]) * 2.54 / 72)
         });
     }
     return out;
 }
 
 function artboardIndexFor(bounds, arts) {
-    var x = bounds[0], y = bounds[1], i, r;
+    var x = bounds[0], y = bounds[1], i, r, x0, x1, y0, y1;
     for (i = 0; i < arts.length; i++) {
         r = arts[i].rect_pt;
-        if (x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]) { return i; }
+        x0 = Math.min(r[0], r[2]); x1 = Math.max(r[0], r[2]);
+        y0 = Math.min(r[1], r[3]); y1 = Math.max(r[1], r[3]);
+        if (x >= x0 && x <= x1 && y >= y0 && y <= y1) { return i; }
     }
     return 0;
 }
@@ -234,7 +236,7 @@ function inspectTextFrames(doc, arts) {
     var out = [], i, tf, b, cm, font, size;
     for (i = 0; i < doc.textFrames.length; i++) {
         tf = doc.textFrames[i];
-        if (!tf.visible || tf.locked) { continue; }
+        if (tf.hidden === true || tf.locked) { continue; }
         if (tf.layer && (!tf.layer.visible || tf.layer.locked)) { continue; }
         b = tf.geometricBounds;
         cm = [round3(b[0]), round3(b[1]), round3(b[2]), round3(b[3])];
@@ -343,7 +345,7 @@ function exportOutputs(doc, arts) {
             try { jo.qualitySetting = 90; } catch (e1) {}
             try { jo.antiAliasing = true; } catch (e2) {}
             try { jo.optimization = true; } catch (e3) {}
-            try { jo.artboardRange = String(i + 1); } catch (e4) {}
+            try { jo.artBoardClipping = true; } catch (e4) {}
             doc.exportFile(new File(jpgPath), ExportType.JPEG, jo);
             AI_RESULT.files.jpg.push(jpgPath);
         }
@@ -353,7 +355,6 @@ function exportOutputs(doc, arts) {
     if (AI_JOB.export_pdf !== false) {
         pdfPath = out + '/' + base + '_print.pdf';
         po = new PDFSaveOptions();
-        try { po.compatibility = PDFCompatibility.PDF17; } catch (e5) {}
         try { po.preserveEditability = true; } catch (e6) {}
         doc.saveAs(new File(pdfPath), po);
         AI_RESULT.files.pdf = pdfPath;

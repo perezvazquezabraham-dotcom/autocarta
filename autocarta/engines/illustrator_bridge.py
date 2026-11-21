@@ -332,4 +332,26 @@ def update_and_export_ai(
         "export_jpg": export_jpg,
         "save_editable_ai": save_editable_ai,
     }
-    return run_illustrator_jsx(AI_JSX, payload)
+    res = run_illustrator_jsx(AI_JSX, payload)
+    # Garantizar JPGs nítidos y distintos por cada artboard desde el PDF vectorial
+    # (en Illustrator 2022 ExportOptionsJPEG a veces ignora el recorte por artboard).
+    if res.get("ok") and export_jpg:
+        pdf_path = (res.get("files") or {}).get("pdf")
+        if pdf_path and os.path.isfile(pdf_path):
+            try:
+                import pymupdf  # type: ignore
+                jpg_dir = os.path.join(out_dir, "jpg")
+                os.makedirs(jpg_dir, exist_ok=True)
+                base = os.path.splitext(os.path.basename(pdf_path))[0].replace("_print", "")
+                rendered = []
+                with pymupdf.open(pdf_path) as pdf_doc:
+                    for i, page in enumerate(pdf_doc, start=1):
+                        pix = page.get_pixmap(dpi=150, alpha=False)
+                        jp = os.path.join(jpg_dir, f"{base}_artboard_{i}.jpg")
+                        pix.save(jp)
+                        rendered.append(fwd(jp))
+                if rendered:
+                    res.setdefault("files", {})["jpg"] = rendered
+            except Exception:
+                pass
+    return res
