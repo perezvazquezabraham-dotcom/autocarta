@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS templates (
     menu_type   TEXT,
     name        TEXT NOT NULL,
     file_path   TEXT,
+    file_name   TEXT,
+    rel_path    TEXT,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at  TEXT NOT NULL
 );
@@ -155,8 +157,16 @@ CREATE INDEX IF NOT EXISTS idx_bp_slots_product ON blueprint_slots(product_id);
 
 
 def init_db(conn) -> None:
-    """Crea el esquema (idempotente) y activa WAL + claves foráneas."""
+    """Crea el esquema (idempotente), activa WAL + claves foráneas y migra.
+
+    Las BD existentes en versiones anteriores se migran al
+    ``CURRENT_SCHEMA_VERSION`` de ``db.migrations`` (con respaldo automatico
+    previo si la BD vive en disco).
+    """
+    from .migrations import migrate
+
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA_SQL)
     conn.commit()
+    migrate(conn)
