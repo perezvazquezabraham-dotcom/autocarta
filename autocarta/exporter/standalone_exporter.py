@@ -20,6 +20,7 @@ a un archivo maestro o vive dentro del directorio de los originales.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -35,6 +36,7 @@ import numpy as np
 import cv2
 from PIL import Image, ImageDraw, ImageFont
 
+from autocarta import links_model
 from autocarta.engines import standalone_renderer as SR
 from autocarta.engines.text_edit import apply_replacements, adjust_ranges
 from autocarta.inspector import fonts_check
@@ -557,15 +559,22 @@ class ExportReport:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
 
 
+def _same_or_subpath(parent: str, child: str) -> bool:
+    try:
+        return os.path.commonpath([os.path.abspath(parent), os.path.abspath(child)]) == os.path.abspath(parent)
+    except ValueError:
+        return False
+
+
 def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) -> str:
     out = os.path.abspath(out_dir)
     if os.path.isfile(out):
         raise ValueError("out_dir apunta a un archivo (maestro?): %s" % out)
     for p in protected_files:
-        if p and os.path.commonpath([out, os.path.abspath(p)]) == out:
+        if p and _same_or_subpath(out, p):
             raise ValueError("out_dir contiene un archivo maestro: %s" % p)
     for base in protected_dirs:
-        if base and os.path.commonpath([out, os.path.abspath(base)]) == os.path.abspath(base):
+        if base and _same_or_subpath(base, out):
             raise ValueError("out_dir dentro del directorio maestro: %s" % base)
     return out
 
@@ -632,6 +641,19 @@ def export_manifest(manifest: dict | str, out_dir: str,
             tick("load_bg_s", t)
 
             t = time.perf_counter()
+            if any(L.get("dish_move") for L in layers):
+                bg_cmyk = arr.copy()
+                for L in layers:
+                    dm = L.get("dish_move")
+                    if dm:
+                        layout = _dish_ink_layout(
+                            bg_cmyk, dm["baselines"], float(dm["font_px"]),
+                            1.0, float(dm["price_left_px"])
+                        )
+                        if layout:
+                            _move_dish_with_price(
+                                arr, bg_cmyk, layout, dm["shifts"], float(dm["dx"])
+                            )
             regions = []
             changed = 0
             for L in layers:
@@ -759,6 +781,283 @@ _MANIFEST_CALIBRATION = {
 }
 
 
+def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
+                          cal_override: dict | None = None) -> dict | None:
+    """Baselines exactas (px pagina 300 DPI) y tamano de fuente de una capa de precio."""
+    try:
+        cal = cal_override if cal_override is not None else (pl.get("calibration") or {})
+        size_ratio = float(cal.get("size_ratio") or pl.get("size_ratio") or base_ratio)
+        raw_text = pl.get("text")
+        if isinstance(raw_text, dict):
+            layer = _norm_layer(pl)
+            text = layer.get("new_text") or layer.get("original_text") or ""
+        else:
+            layer = _norm_layer({k: v for k, v in pl.items() if k != "text"})
+            text = str(raw_text or pl.get("new_text") or pl.get("match_text") or "")
+        tr = layer["transform"]
+        scale = float(np.hypot(tr[0], tr[1])) or 1.0
+        ty = float(tr[5])
+        bb = layer.get("bbox") or {}
+        lines = text.split("\r")
+        offsets, ls = [], 0
+        for ln in lines:
+            offsets.append(ls)
+            ls += len(ln) + 1
+        non_empty = [i for i, ln in enumerate(lines) if ln != ""]
+        rendered_lines = cal.get("rendered_lines")
+        if rendered_lines:
+            non_empty = non_empty[:int(rendered_lines)]
+        if not non_empty:
+            return None
+        sr = adjust_ranges(
+            [{"from": r["start"], "to": r["end"], **r}
+             for r in layer.get("style_runs") or []], [])
+        pr = adjust_ranges(
+            [{"from": r["start"], "to": r["end"], **r}
+             for r in layer.get("paragraph_runs") or []], [])
+        first_run = _run_at(sr, offsets[non_empty[0]])
+        font_px = float(first_run["font_size"]) * size_ratio * scale
+        first_dy = cal.get("first_baseline_dy")
+        if first_dy is None:
+            first_dy = _fallback_first_dy(lines, offsets, non_empty[0], sr, pr,
+                                          scale, size_ratio, font_px, ty, bb)
+        y0 = ty + float(first_dy)
+        deltas = cal.get("baseline_deltas")
+        baselines = {}
+        if deltas and len(non_empty) == len(deltas) + 1:
+            acc = y0
+            for k, i in enumerate(non_empty):
+                baselines[i] = acc
+                if k < len(deltas):
+                    acc += float(deltas[k])
+        else:
+            y = y0
+            for i, ln in enumerate(lines):
+                baselines[i] = y
+                probe = offsets[i] + max(0, len(ln) - 1)
+                run = _run_at(sr, probe)
+                lead = float(run.get("leading") or 0.0)
+                if run.get("auto_leading") or lead <= 0:
+                    lead = 1.2 * float(run["font_size"])
+                y += lead * size_ratio * scale
+        baselines = {k: v for k, v in baselines.items() if k in non_empty}
+        return {"baselines": baselines, "font_px": font_px, "y0": y0}
+    except Exception:
+        return None
+
+
+def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
+                     f: float, price_left_px: float) -> dict | None:
+    """Mide tira de tinta por plato y banda X del plato, a la izquierda del precio."""
+    if not baselines or font_px <= 0:
+        return None
+    h, w = arr.shape[:2]
+    ink = arr.astype(np.float64).mean(axis=2)
+    paper = float(np.median(ink))
+    dark = ink > max(70.0, paper + 55.0)
+    x_right = int(min(w - 1, max(1, price_left_px * f - max(3.0, 10.0 * f))))
+    if x_right < 2:
+        return None
+    font_view = font_px * f
+    margin_y = max(2, int(round(0.05 * font_view)))
+    rows = []
+    for y_full in baselines:
+        yc = float(y_full) * f
+        wy0 = int(max(0, round(yc - 1.35 * font_view)))
+        wy1 = int(min(h, round(yc + 0.9 * font_view)))
+        if wy1 <= wy0:
+            return None
+        counts = dark[wy0:wy1, :x_right].sum(axis=1)
+        bands = []
+        in_band = False
+        start = 0
+        for i, count in enumerate(counts):
+            if count > 1 and not in_band:
+                in_band, start = True, i
+            elif count <= 1 and in_band:
+                in_band = False
+                bands.append((start, i - 1))
+        if in_band:
+            bands.append((start, len(counts) - 1))
+        if not bands:
+            return None
+        target = yc - 0.15 * font_view
+        band = min(bands, key=lambda b: min(abs(wy0 + b[0] - target),
+                                            abs(wy0 + b[1] - target),
+                                            0 if b[0] <= target - wy0 <= b[1] else 1e9))
+        rows.append((max(0, wy0 + band[0] - margin_y),
+                     min(h, wy0 + band[1] + margin_y + 1)))
+    block0 = min(r[0] for r in rows)
+    block1 = max(r[1] for r in rows)
+    col_counts = dark[block0:block1, :x_right].sum(axis=0)
+    ink_cols = np.nonzero(col_counts > 0)[0]
+    if ink_cols.size == 0:
+        return None
+    gap_limit = max(8, int(round(0.85 * font_view)))
+    x1 = int(ink_cols[-1])
+    x0 = int(ink_cols[0])
+    for i in range(len(ink_cols) - 1, 0, -1):
+        if ink_cols[i] - ink_cols[i - 1] > gap_limit:
+            x0 = int(ink_cols[i])
+            break
+    margin_x = max(3, int(round(0.08 * font_view)))
+    return {"rows": rows, "block": (block0, block1),
+            "x0": max(0, x0 - margin_x), "x1": min(x_right, x1 + margin_x)}
+
+
+def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
+                          shifts: list[float], dx_view: float) -> tuple[int, int, int, int] | None:
+    """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio."""
+    h, w = arr.shape[:2]
+    block0, block1 = layout["block"]
+    x0, x1 = layout["x0"], layout["x1"]
+    if x1 <= x0:
+        return None
+    int_shifts = tuple(int(round(s)) for s in shifts)
+    int_dx = int(round(dx_view))
+    strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
+
+    sample = 3
+    paper_samples = []
+    for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
+        ya, yb = max(0, ya), min(h, yb)
+        if yb > ya:
+            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
+    for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
+        xa, xb = max(0, xa), min(w, xb)
+        if xb > xa:
+            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
+    paper_color = (np.median(np.concatenate(paper_samples), axis=0)
+                   if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
+    ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
+    for y in range(block0, block1):
+        left = arr[y, max(0, x0 - sample):x0]
+        right = arr[y, x1:min(w, x1 + sample)]
+        lcolor = np.median(left, axis=0) if left.size else paper_color
+        rcolor = np.median(right, axis=0) if right.size else paper_color
+        arr[y, x0:x1] = np.clip(
+            lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
+            0, 255).astype(np.uint8)
+
+    dy0, dy1, dx0, dx1 = block0, block1, x0, x1
+    for strip, (y0, _y1), sh in zip(strips, layout["rows"], int_shifts):
+        ty0 = y0 + sh
+        tx0 = x0 + int_dx
+        ty0 = max(0, min(h - strip.shape[0], ty0))
+        tx0 = max(0, min(w - strip.shape[1], tx0))
+        ty1 = ty0 + strip.shape[0]
+        tx1 = tx0 + strip.shape[1]
+        arr[ty0:ty1, tx0:tx1] = strip
+        dy0 = min(dy0, ty0)
+        dy1 = max(dy1, ty1)
+        dx0 = min(dx0, tx0)
+        dx1 = max(dx1, tx1)
+    return (max(0, dy0), min(h, dy1), max(0, dx0), min(w, dx1))
+
+
+def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict:
+    """Lee overrides de price_link_groups para (template_id, page_slug) sin mutar la DB."""
+    if not db_path or not os.path.isfile(db_path):
+        return {}
+    tpl = manifest.get("template") or {}
+    tpl_id = tpl.get("id") if tpl.get("id") is not None else manifest.get("template_id")
+    tid_cands = []
+    if tpl_id is not None:
+        try:
+            tid_cands.append(int(tpl_id))
+        except (TypeError, ValueError):
+            pass
+    if 0 not in tid_cands:
+        tid_cands.append(0)
+
+    slug_cands = []
+    for s in (page.get("slug"), page.get("name"),
+              re.sub(r"\s+", "", str(page.get("name") or "").lower()),
+              _slugify(str(page.get("name") or ""))):
+        if s and str(s) not in slug_cands:
+            slug_cands.append(str(s))
+    if not slug_cands:
+        return {}
+
+    conn = None
+    groups = []
+    try:
+        conn = sqlite3.connect(db_path)
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='price_link_groups'"
+        ).fetchone()
+        if not exists:
+            return {}
+        for tid_cand in tid_cands:
+            for slug_cand in slug_cands:
+                rows = conn.execute(
+                    "SELECT payload_json FROM price_link_groups "
+                    "WHERE template_id=? AND page_slug=? ORDER BY group_id",
+                    (int(tid_cand), str(slug_cand)),
+                ).fetchall()
+                if rows:
+                    groups = [links_model._group_from_dict(json.loads(r[0])) for r in rows]
+                    break
+            if groups:
+                break
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if not groups:
+        return {}
+
+    visible_indices = [
+        int(pl.get("layer_index"))
+        for pl in (page.get("price_layers") or [])
+        if pl.get("visible") is not False and pl.get("expected_visible") is not False
+        and pl.get("layer_index") is not None
+    ]
+    out = {}
+    for group in groups:
+        if not group.pairs:
+            continue
+        ordered_pairs = sorted(group.pairs, key=lambda p: (p.line_index, p.slot_id))
+        head = ordered_pairs[0]
+        layer_idx = int(head.price_layer_index)
+        if layer_idx not in visible_indices:
+            parts = str(group.group_id or "").rsplit(":", 1)
+            if len(parts) == 2:
+                try:
+                    cand_idx = int(parts[1])
+                    if cand_idx in visible_indices:
+                        layer_idx = cand_idx
+                except ValueError:
+                    pass
+            if layer_idx not in visible_indices and len(visible_indices) == 1:
+                layer_idx = visible_indices[0]
+
+        spacing = float(group.spacing_delta_px or 0.0)
+        dx = float(head.dx_offset or 0.0)
+        if dx == 0.0:
+            for p in ordered_pairs:
+                if p.dx_offset:
+                    dx = float(p.dx_offset)
+                    break
+        dy = float(head.dy_offset or 0.0) - float(head.line_index or 0) * spacing
+        if dy == 0.0:
+            for p in ordered_pairs:
+                cand_dy = float(p.dy_offset or 0.0) - float(p.line_index or 0) * spacing
+                if cand_dy != 0.0:
+                    dy = cand_dy
+                    break
+        b_deltas = [float(d) for d in (group.price_baseline_deltas or [])]
+        out[layer_idx] = {
+            "dx": dx,
+            "dy": dy,
+            "spacing": spacing,
+            "baseline_deltas": b_deltas,
+        }
+    return out
+
+
 def _load_db_prices(db_path: str, variant_id: int) -> dict:
     """{(product_id, price_label): Decimal} activos de la variante (solo lectura)."""
     conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
@@ -800,7 +1099,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     (letra blanca en ``Pag 2 SOPAS``, oscura en ``Pag 3 ENSALADAS``, etc.).
     """
     if isinstance(manifest_path, dict):
-        manifest = manifest_path
+        manifest = copy.deepcopy(manifest_path)
     else:
         with open(manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
@@ -868,17 +1167,26 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
         if bg is None:
             bg = page.get("background_path") or os.path.join(
                 compiled_dir, page.get("background") or "")
+        link_overrides = _load_saved_link_overrides(manifest, page, db_path)
+        page_w = int(manifest.get("width")
+                     or (page.get("background_info") or {}).get("width") or 1)
+        page_h = int(manifest.get("height")
+                     or (page.get("background_info") or {}).get("height") or 1)
+        base_ratio = float(page.get("size_ratio") or manifest.get("size_ratio")
+                           or (page.get("background_info") or {}).get("size_ratio")
+                           or opts.size_ratio or 1.0)
         layers = []
         for L in page.get("price_layers") or []:
             if L.get("visible") is False or L.get("expected_visible") is False:
                 continue
             u = ready_by_index.get(L.get("layer_index")) or {}
             d = {"id": L.get("layer_path"), "index": L.get("layer_index"),
-                 "bbox": L.get("bbox"), "transform": L.get("transform"),
+                 "bbox": copy.deepcopy(L.get("bbox")),
+                 "transform": list(L.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
                  "match_text": L.get("text") or "",
-                 "style_runs": L.get("style_runs") or [],
-                 "paragraph_runs": L.get("paragraph_runs") or [],
-                 "effects": L.get("effects"),
+                 "style_runs": copy.deepcopy(L.get("style_runs") or []),
+                 "paragraph_runs": copy.deepcopy(L.get("paragraph_runs") or []),
+                 "effects": copy.deepcopy(L.get("effects")),
                  "replacements": u.get("replacements") or [],
                  "new_text": u.get("new_text") or L.get("text") or ""}
             cal = L.get("calibration") or _MANIFEST_CALIBRATION.get(
@@ -892,9 +1200,102 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                 merged.update(cal["rerender"])
                 cal = merged
             if cal:
+                cal = copy.deepcopy(cal)
                 d["calibration"] = cal
                 if cal.get("size_ratio"):
                     d["size_ratio"] = float(cal["size_ratio"])
+
+            delta = link_overrides.get(int(L.get("layer_index"))) if link_overrides else None
+            if delta is not None:
+                orig_cal = copy.deepcopy(d.get("calibration") or {})
+                orig_bdeltas = [float(v) for v in (orig_cal.get("baseline_deltas") or [])]
+                raw_dx = float(delta.get("dx") or 0.0)
+                raw_dy = float(delta.get("dy") or 0.0)
+                spacing = float(delta.get("spacing") or 0.0)
+                b_deltas = [float(v) for v in (delta.get("baseline_deltas") or [])]
+                custom_bdeltas = (
+                    b_deltas
+                    if (not raw_dx and not raw_dy and not spacing
+                        and b_deltas and all(v > 0.0 for v in b_deltas)
+                        and b_deltas != orig_bdeltas)
+                    else None
+                )
+                if raw_dx != 0.0 or raw_dy != 0.0 or spacing != 0.0 or custom_bdeltas is not None:
+                    cal_work = copy.deepcopy(orig_cal)
+                    bbox = L.get("bbox") or {}
+                    transform = L.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+                    tx, ty = float(transform[4]), float(transform[5])
+                    left = float(bbox.get("left") or 0.0)
+                    right = float(bbox.get("right") or page_w)
+                    dx = max(-left, min(page_w - right, raw_dx))
+                    dy = max(10.0 - ty, min(page_h - ty - 10.0, raw_dy))
+                    geom0 = _price_layer_geometry(L, base_ratio, cal_override=orig_cal)
+                    if dx:
+                        has_dx_key = any(
+                            key in cal_work for key in ("left_dx", "center_dx", "right_dx")
+                        )
+                        for key in ("left_dx", "center_dx", "right_dx"):
+                            if key in cal_work:
+                                cal_work[key] = float(cal_work[key]) + dx
+                        if not has_dx_key:
+                            cal_work["left_dx"] = dx
+                            if bbox.get("left") is not None and bbox.get("right") is not None:
+                                cal_work["center_dx"] = (
+                                    (float(bbox["left"]) + float(bbox["right"])) / 2.0 - tx + dx
+                                )
+                                cal_work["right_dx"] = float(bbox["right"]) - tx + dx
+                    if geom0 is not None and (dy or spacing or custom_bdeltas is not None):
+                        base_first_dy = float(geom0["y0"]) - ty
+                        ys = [float(geom0["baselines"][k]) for k in sorted(geom0["baselines"])]
+                        base_deltas = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+                        if custom_bdeltas is not None and len(custom_bdeltas) == len(base_deltas):
+                            deltas = [float(v) for v in custom_bdeltas]
+                        else:
+                            deltas = [bd + spacing for bd in base_deltas]
+                        room = max(1.0, page_h - (ty + base_first_dy + dy) - 10.0)
+                        total = sum(deltas)
+                        if total > room:
+                            deltas = [bd * room / total for bd in deltas]
+                        cal_work["first_baseline_dy"] = base_first_dy + dy
+                        cal_work["baseline_deltas"] = [max(1.0, bd) for bd in deltas]
+                    else:
+                        if dy or "first_baseline_dy" in cal_work:
+                            cal_work["first_baseline_dy"] = (
+                                float(cal_work.get("first_baseline_dy") or 0.0) + dy
+                            )
+                    d["calibration"] = cal_work
+                    geom1 = _price_layer_geometry(L, base_ratio, cal_override=cal_work)
+                    if geom0 and geom1:
+                        keys = [
+                            k for k in sorted(set(geom0["baselines"]) | set(geom1["baselines"]))
+                            if k in geom0["baselines"]
+                        ]
+                        y1 = geom1["y0"]
+                        shifts = [
+                            float(geom1["baselines"].get(k, y1)) - float(geom0["baselines"][k])
+                            for k in keys
+                        ]
+                        baselines = [float(geom0["baselines"][k]) for k in keys]
+                        d["dish_move"] = {
+                            "baselines": baselines,
+                            "font_px": float(geom0["font_px"]),
+                            "price_left_px": left,
+                            "shifts": shifts,
+                            "dx": dx,
+                        }
+                        if d.get("bbox"):
+                            min_sh = min([0.0] + shifts)
+                            max_sh = max([0.0] + shifts)
+                            bb_new = dict(d["bbox"])
+                            if bb_new.get("top") is not None:
+                                bb_new["top"] = int(round(float(bb_new["top"]) + min_sh))
+                            if bb_new.get("bottom") is not None:
+                                bb_new["bottom"] = int(round(float(bb_new["bottom"]) + max_sh))
+                            if bb_new.get("left") is not None:
+                                bb_new["left"] = int(round(float(bb_new["left"]) + min(0.0, dx)))
+                            if bb_new.get("right") is not None:
+                                bb_new["right"] = int(round(float(bb_new["right"]) + max(0.0, dx)))
+                            d["bbox"] = bb_new
             layers.append(d)
         legacy_pages.append({"page": page.get("name"), "name": page.get("name"),
                              "background": bg, "layers": layers,

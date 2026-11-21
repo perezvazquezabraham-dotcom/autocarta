@@ -31,7 +31,8 @@ var T_START = new Date().getTime();
 var RESULT = {
     ok: false, error: null, stages: {}, compiled_pages: [], edited_layers: [],
     edit_log: [], font_resolutions: [], removed_groups: [], editable_tiff: null,
-    notes: [], files: {}, doc: {}, flat_tiffs: []
+    notes: [], files: {}, doc: {}, flat_tiffs: [], layout_moves: [],
+    applied_layout_moves: []
 };
 var OUT_DIR = JOB.out_dir;
 var PS_DIR = OUT_DIR + "/ps";
@@ -716,6 +717,89 @@ function removeLegacyGroups(container, pathPrefix) {
     }
 }
 
+// ---- Movimientos de layout (Ligas: dx_px / dy_px en ES3) --------------------
+function normPageKey(s) {
+    return String(s || "").toLowerCase().replace(/\s+/g, "");
+}
+
+function leafOfPath(p) {
+    var parts = String(p || "").split(" / ");
+    return parts[parts.length - 1];
+}
+
+function layoutMoveMatchesLayer(mv, jl, layerObj) {
+    if (!mv) { return false; }
+    var mvPage = mv.page || mv.page_name || "";
+    var jlPage = (jl && jl.page_name) ? jl.page_name : "";
+    if (mvPage !== "" && jlPage !== "" && normPageKey(mvPage) !== normPageKey(jlPage)) {
+        return false;
+    }
+    var target = String(mv.layer_name || mv.layer_path || mv.id || "");
+    if (target === "") { return false; }
+    var domName = (layerObj && layerObj.name) ? String(layerObj.name) : "";
+    var jlName = (jl && jl.layer_name) ? String(jl.layer_name) : "";
+    var jlPath = (jl && jl.layer_path) ? String(jl.layer_path) : "";
+    var jlId = (jl && jl.id) ? String(jl.id) : "";
+    var jlLeaf = leafOfPath(jlPath);
+    var targetLeaf = leafOfPath(target);
+    return (
+        target === domName ||
+        target === jlName ||
+        target === jlPath ||
+        target === jlId ||
+        target === jlLeaf ||
+        (targetLeaf !== "" && (targetLeaf === domName || targetLeaf === jlName || targetLeaf === jlLeaf))
+    );
+}
+
+function applyLayerTranslation(layer, mv, jl, usedFlags, idx) {
+    var dx = (mv.dx_px !== undefined && mv.dx_px !== null) ? Number(mv.dx_px) : Number(mv.dx || 0);
+    var dy = (mv.dy_px !== undefined && mv.dy_px !== null) ? Number(mv.dy_px) : Number(mv.dy || 0);
+    usedFlags[idx] = true;
+    if ((!isFinite(dx) || dx === 0) && (!isFinite(dy) || dy === 0)) {
+        return null;
+    }
+    if (!isFinite(dx)) { dx = 0; }
+    if (!isFinite(dy)) { dy = 0; }
+    var recMove = {
+        page: (jl && jl.page_name) ? jl.page_name : (mv.page || mv.page_name || null),
+        layer_name: (layer && layer.name) ? String(layer.name) : String(mv.layer_name || ""),
+        layer_path: (jl && jl.layer_path) ? jl.layer_path : (mv.layer_path || null),
+        id: (jl && jl.id) ? jl.id : (mv.id || null),
+        dx_px: dx,
+        dy_px: dy,
+        ok: false
+    };
+    try {
+        layer.translate(UnitValue(dx, "px"), UnitValue(dy, "px"));
+        recMove.ok = true;
+        RESULT.layout_moves.push(recMove);
+        RESULT.applied_layout_moves.push(recMove);
+        log("layout_move ok: " + recMove.layer_name + " dx=" + dx + " dy=" + dy);
+    } catch (eMove) {
+        recMove.error = String(eMove);
+        RESULT.notes.push("layout_move error en " + recMove.layer_name + ": " + eMove);
+        log("layout_move error en " + recMove.layer_name + ": " + eMove);
+    }
+    return recMove;
+}
+
+function findVisibleLayerInContainer(container, targetName) {
+    var i, it, leaf = leafOfPath(targetName);
+    for (i = 0; i < container.layers.length; i++) {
+        it = container.layers[i];
+        if (it.typename === "LayerSet") {
+            if (!it.visible || isLegacyName(it.name)) { continue; }
+            var sub = findVisibleLayerInContainer(it, targetName);
+            if (sub) { return sub; }
+        } else {
+            if (!it.visible) { continue; }
+            if (it.name === targetName || it.name === leaf) { return it; }
+        }
+    }
+    return null;
+}
+
 // =============================================================================
 // MAIN
 // =============================================================================
@@ -810,6 +894,10 @@ try {
     }
 
     // ---------------- EDICION Action Manager ----------------------------------
+    var layoutMoves = (JOB.layout_moves && (JOB.layout_moves instanceof Array)) ? JOB.layout_moves : [];
+    var usedLayoutMoves = [];
+    for (i = 0; i < layoutMoves.length; i++) { usedLayoutMoves.push(false); }
+
     if (flag("apply_edits", false)) {
         var tEdit = nowS();
         for (i = 0; i < JOB.layers.length; i++) {
@@ -826,9 +914,40 @@ try {
             // doc.activeLayer puede volver visible una capa oculta: se impone el
             // bit real del PSD (nunca se confia en el DOM).
             try { LY[jl.id].visible = (jl.expected_visible !== false); } catch (eVis) {}
+            if (layoutMoves.length > 0 && jl.expected_visible !== false) {
+                for (j = 0; j < layoutMoves.length; j++) {
+                    if (usedLayoutMoves[j]) { continue; }
+                    if (layoutMoveMatchesLayer(layoutMoves[j], jl, LY[jl.id])) {
+                        var mRec = applyLayerTranslation(LY[jl.id], layoutMoves[j], jl, usedLayoutMoves, j);
+                        try { LY[jl.id].visible = (jl.expected_visible !== false); } catch (eVisMove) {}
+                        if (mRec) { rec.layout_move = mRec; }
+                    }
+                }
+            }
             RESULT.edit_log.push(rec);
             RESULT.edited_layers.push(jl.id);
             log("editada " + jl.id + " -> " + rec.text_after.replace(/\r/g, "|"));
+        }
+        if (layoutMoves.length > 0) {
+            for (j = 0; j < layoutMoves.length; j++) {
+                if (usedLayoutMoves[j]) { continue; }
+                var mvRem = layoutMoves[j];
+                if (!mvRem || mvRem.expected_visible === false) { continue; }
+                var mvPg = mvRem.page || mvRem.page_name || "";
+                var mvTarget = String(mvRem.layer_path || mvRem.layer_name || "");
+                if (mvTarget === "") { continue; }
+                if (mvPg !== "") { setPageVisible(doc, mvPg, true); }
+                var fullPath = (mvPg !== "" && mvTarget.indexOf(" / ") < 0) ? (mvPg + " / " + mvTarget) : mvTarget;
+                var remLayer = findLayerByPath(doc, fullPath);
+                if (!remLayer && mvPg !== "") {
+                    var pgSet = childSetByName(doc, mvPg);
+                    if (pgSet) { remLayer = findVisibleLayerInContainer(pgSet, mvTarget); }
+                }
+                if (remLayer && remLayer.visible) {
+                    applyLayerTranslation(remLayer, mvRem, { page_name: mvPg, layer_path: fullPath }, usedLayoutMoves, j);
+                    try { remLayer.visible = true; } catch (eVisRem) {}
+                }
+            }
         }
         RESULT.stages.edit_s = round3(nowS() - tEdit);
     }
