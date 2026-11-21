@@ -19,7 +19,9 @@ DEFAULT_BRANDING = {
     "logo_data_uri": "",
 }
 
-# Referencia relativa al arbol de desarrollo; en el portable no existe y se omite.
+# Logo incluido en el paquete (portable) y fallback de desarrollo.
+_BUNDLED_LOGO = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "assets", "branding", "logo.png")
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _DEV_LOGO = os.path.join(_REPO_ROOT, "Frontend", "logo GRUPO PLAZA..png")
 
@@ -58,6 +60,8 @@ def load_branding(workspace_dir) -> dict:
         return profile
 
     logo = os.path.join(branding_dir, "logo.png")
+    if not os.path.isfile(logo) and os.path.isfile(_BUNDLED_LOGO):
+        logo = _BUNDLED_LOGO
     if not os.path.isfile(logo) and os.path.isfile(_DEV_LOGO):
         logo = _DEV_LOGO
     if os.path.isfile(logo):

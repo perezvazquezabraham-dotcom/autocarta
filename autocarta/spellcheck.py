@@ -1,0 +1,410 @@
+"""Offline Spanish / Mexican gastronomy spell-check for AutoCarta dish names.
+
+Stdlib-only, deterministic and fully offline.  Designed for *high precision*:
+a word is flagged as a typo only when it is a close (Damerau-Levenshtein
+distance 1-2) misspelling of a well-known culinary word, so house brand names
+and legitimate borrowed words are not spammed.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from functools import lru_cache
+from typing import Iterable, Optional
+
+
+_DICT_RAW = """
+panaderia pan gourmet muffin muffins galleta galletas canilla canillas gelatina
+jugo jugos natural naturales paraiso detox energy citrux rey body light super
+verde omelette omelettes omelet claras revueltas revuelto atun atunes salmon
+salmones toast toasts hotcake hotcakes brioche plato frutas mixtas mixta mixto
+bowl avena dragon fruit frito fritos frita fritas huevo huevos ranchero
+rancheros albanil albañil norteño norteños norteña norteñas machaca jarocha
+jarochos mexicana mexicano barroco barrocos jumbo motuleño motuleños ahogado
+ahogados señor quiche lorraine poblano poblanos tortilla tortillas espanola
+española fritata frittata griega griego frances francesa capricho chef mixtos
+costalito chilaquiles pollo pollos roll campos campirano enfrijolada
+enfrijoladas enchilada enchiladas mole suiza suizas atlixqueña atlixqueñas
+encacahuatado encacahuatadas tres salsas keto yucateco yucatecos morita
+panino panini sandwich sandwiches cubano club montecristo monte cristo
+arrachera arracheras alambre roast beef nuevo panadería chalupa chalupas tabla
+tablas quesos papas especiales papas a la francesa sopa sopas cebolla cebollas
+crema cilantro consomé choclo fideo seco ensalada ensaladas pera arándanos
+arándano mandarina cabra queso lasagna lasaña fettuccini fetuccini espagueti
+espaghetti bolognesa bolognese carbonara rabiata arrabbiata hamburguesa bbq
+autor pechuga pechugas plancha cordon blue teriyaki tampiqueña pescado
+pescados empapelado salmon a la toscana toscana poke veracruzana refresco
+normal premium embotellada naranjada limonada limón limones limonada rosa té
+traditional tradicional vaso leche caliente frío fria frío fria calientes
+jamaica horchata jarra pepino pepinos cerveza cervezas espresso expreso
+macchiato macciato americano cappuccino capuchino capuchinos cappuccinos
+saborizado saborizada cacao moka mocha matcha chai tisana jicotepec paso obeja
+malvavisco malvaviscos sodas italianas italiana taro arroz arroz con leche
+carajillo tonic irlandes irlandés pastel pasteles fresa sinfoniq rebanada
+cheesecake flan flanes variedad sabores strudell strudel manzana helado
+helados sencillo sencilla extra individual compartir cortado flat white
+café cafes cafe lechero baseball
+brasa asado asada asados asadas horno parrilla grill ahumado ahumada marinado
+marinada relleno rellena rellenos gratinado dente doble dobles casera casero
+casa culinaria especialidad especialidades europeas clásicos clásico viejo
+leyenda leyendas desayunos desayuno comida cena platillo plato porcion porción
+orden media ordenes gourmet light dietetico dietético saludable vegetariano
+vegano hongo hongos champiñon champiñones trufa aceituna aceitunas aceite
+vinagre mostaza mayonesa catsup ketchup sal pimienta azúcar azucar miel jarabe
+maple mantequilla requesón parmesano mozzarella cheddar gouda brie feta azul
+roquefort provolone monterey fundido fundida
+chilaquiles rancheros suizos enchiladas suizas verdes rojas blancas salsa
+salsas chipotle chipotles adobo adobada adobado guajillo ancho pasilla habanero
+serrano jalapeño jalapeños chile chiles guacamole aguacate aguacates pico gallo
+frijol frijoles frijolada garbanzos lentejas soya tofu elote elotes maiz maíz
+jitomate jitomates tomate tomates papa papas zanahoria apio lechuga espinaca
+espinacas cilantro perejil ajo chicharos guisantes pepino plátano banana mango
+guayaba papaya piña pineapple fresas frambuesa mora zarzamora uva pasas naranja
+mandarinas limas jícama coco coconuts
+res vacuno cerdo puerco lomo falda flanco filete filetes bistec churrasco
+costilla costillas cabrito cordero ternera higado hígado riñon lengua menudo
+pozole birria barbacoa carnitas chicharron chicharrones tocino chorizo
+longaniza salchicha salchichas milanesa muslo muslos pierna alas hígado
+langosta langostino langostinos pulpo calamar calamares ostion ostiones ostra
+mejillon almeja sardina bacalao tilapia huachinango pargo rodaballo lenguado
+trucha arenque anchoa
+café con leche americano espresso macchiato capuchino moka latte lattes te
+té chai matcha tisana helada helado chocolate chocolates cacao vainilla canela
+horchata jamaica limonada naranjada agua aguas refresco refrescos soda sodas
+cerveza chela vino tinto blanco rosado licor licores tequila mezcal whiskey
+whisky vodka ron ginebra gin brandy coñac cognac martini margarita mojito
+daiquiri cosmopolitan tonic sprite fanta
+pastel tarta tartas pay pie brownie sundaes gelato sorbete nieva nieve gelatina
+crema chantilly merengue crep crepas waffle waffles bagel bagels focaccia
+ciabatta telera bolillo bolillos concha conchas cuernos croissant croissants
+mollete molletes pancake pancakes tostada tostadas brindis baguette
+ml g gr kg oz pz pza pzas lt cc lb cucharada cucharadita taza pizca
+de del con sin para por una uno unas unos la el los las y o bien mas más
+poco mucho muy todo toda todos todas otro otra otros otras
+natural fresca fresco frescos suave crocante dorado dorada dorados doradas
+tierno tierna jugoso jugosa crujiente ligero ligera espeso espesa caliente
+templado frío helado congelado deshidratado liofilizado
+jamón salmón camarón chicharrón piñón azúcar limón atún arándano consomé
+sándwich sándwitch sandwitch panela taco tacos quesadilla quesadillas tamal
+tamales pipián pepita pepitas jitomate jitomates frijol frijoles mayonesa
+mostaza espaguetti ajillo
+achiote ajonjolí almendra almendras albahaca achiotes chayote chayotes nopal
+nopales huauzontle quelites verdolagas xoconostle guajillos chilhuacle
+chilaca manzano habanero habaneros tabasco moritas pasillas mulatos güero
+pimiento pimientos pimentón paprika curry cúrcuma jengibre azafrán cardamomo
+clavo anís morena mascabado piloncillo manteca mantequilla margarina oliva
+olivas vinagreta aderezo molcajete comal sartén cacerola olla vaporera
+cuchara cucharón cucharadita cucharada taza pizca puñado litro litros
+mililitro mililitros onza onzas libra libras kilo kilos gramo gramos
+albóndiga albóndigas salchichas chorizos jamones panceta lomo lomitos
+solomillo entrecot escalope schnitzel milanesas churrascos parrillada corte
+cortes chuletas chuleta menudencias tripas boquerones anchoa anchoas
+sardinas bonito dorado dorada corvina robalo pagre gambas bogavante
+cangrejo cangrejos jaiba jaibas pulpos sepia mejillones almejas ostras
+vieira vieiras caracol caracoles fletán halibut truchas esturión caviar
+huevas botargo requesón ricotta cottage yogur yogurt kefir cuajada jocoque
+añejo cotija cabrales gorgonzola emmental swiss parmigiano pecorino burrata
+mascarpone neufchatel baguettes bolillos teleras conchas cuernos croissants
+challah pretzel bagels pita naan totopos rosca roscón mantecado polvorón
+mazapán turrón oblea obleas fideos cabellín tagliatelle canelones cannelloni
+fusilli rigatoni linguini spaghetti orzo cuscús quinoa amaranto trigo cebada
+centeno mijo atole champurrado aguas horchatas jamaicas tés macciatos
+cappuccinos cortaditos carajillos irlandesas vodkas ginebras whiskys bourbon
+scotch jerez sherry portos vinos espumoso champán champagne cava sidra chelas
+michelada sodas colas hielo cubitos toronja pomelo batido licuado smoothie
+shake frappé granizado coctel cocteles margaritas mojitos daiquiris negroni
+mimosa sangría piña colada maraschino curacao campari bitter ginger
+endulzante stevia natillas custard budín pudding sundaes cookies cupcake
+cupcakes panqué bizcocho bizcochos queque cajeta arequipe manjar mermelada
+jalea marshmallow crema batida nata tres leches condensada evaporada
+cocinar hornear freír asar hervir saltear cocer reposar marinar adobar
+empanizar gratinar rellenar trinchar filetear picar rallar exprimir colar
+tamizar batir amasar estirar enrollar doblar decorar emplatar servir
+porcionar enfriar calentar recalentar descongelar escurrir secar moler licuar
+procesar mezclar integrar agregar añadir verter espolvorear rociar cubrir
+envolver atar bridar sellar dorar flamear desglasar reducir espesar ligar
+montar desmontar cortar rebanar rodaja trozo pedazo ración unidad pieza
+templado tibio horneado cocido hervido blanqueado salteado gratinado
+empanizado cremoso cremosa salado salada picante amargo ácido agrio
+aromático aromática artesanal orgánico orgánica vegetariana vegana dietética
+pequeño pequeña mediano grande
+"""
+
+
+def _strip_accents(value: str) -> str:
+    """Return ``value`` without combining accents (ñ -> n, ü -> u, ...)."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", value)
+        if unicodedata.category(ch) != "Mn"
+    )
+
+
+def _canonical_map():
+    mapping = {}
+    for word in _DICT_RAW.split():
+        word = word.lower()
+        key = _strip_accents(word)
+        if not key:
+            continue
+        if word != key or key not in mapping:
+            mapping[key] = word
+    return mapping
+
+
+# stripped-form -> correctly accented display form (e.g. "jamon" -> "jamon"
+# stays plain, "salmón" -> "salmón").  Built once at import.
+_CANON = _canonical_map()
+_DICT_STRIPPED = frozenset(_CANON)
+
+
+def _accepted_forms():
+    forms = set(_DICT_STRIPPED)
+    for word in list(_DICT_STRIPPED):
+        forms.add(word + "s")
+        forms.add(word + "es")
+        if word.endswith("o"):
+            forms.add(word[:-1] + "a")
+            forms.add(word[:-1] + "as")
+        elif word.endswith("a"):
+            forms.add(word[:-1] + "o")
+            forms.add(word[:-1] + "os")
+        stem = word[:-1] if word.endswith("s") else word
+        for suffix in ("ito", "ita", "itos", "itas", "cito", "cita", "citos", "citas"):
+            forms.add(stem + suffix)
+            forms.add(word + suffix)
+    return frozenset(forms)
+
+
+_ACCEPTED = _accepted_forms()
+
+
+# High-confidence, very common culinary words eligible for fuzzy typo matching.
+_CORE_RAW = """
+omelette chilaquiles aguacate aguacates espinaca espinacas enfrijolada
+enfrijoladas mollete molletes capuchino capuchinos arrachera arracheras
+machaca panela enchilada enchiladas chalupa chalupas quesadilla quesadillas
+taco tacos tamal tamales pozole birria barbacoa carnitas chicharrón
+chicharrones salsa salsas guacamole mole pipián pepita pepitas jitomate
+jitomates tomate tomates cebolla cebollas cilantro perejil limón
+limones naranja naranjas mandarina plátano plátanos mango manzana manzanas
+pera peras fresa fresas piña pineapple papaya guayaba arándano arándanos
+mora frambuesa uva coco pepino pepinos zanahoria apio lechuga lechugas
+elote elotes maíz frijol frijoles garbanzo garbanzos lentejas arroz
+pollo pollos pechuga pechugas muslo pierna alas huevo huevos claras yema
+revuelto revueltos ranchero rancheros frito fritos frita fritas asado
+asada horno plancha parrilla atún atunes camarón camarones pulpo calamar
+langosta ostión pescado pescados tilapia bacalao queso quesos crema
+mantequilla leche requesón pan panes tortilla tortillas tostada tostadas
+bolillo bolillos telera baguette brioche muffin muffins galleta galletas
+croissant panino panini sándwich club hamburguesa hotcake hotcakes waffle
+crepa crepas fritata frittata quiche pasta pastas espagueti fetuccini
+fettuccini lasagna lasaña ravioli macarrón penne risotto paella mole
+poblano suiza verde roja blanca chipotle guajillo ancho pasilla habanero
+serrano jalapeño chile chiles ajillo ajo adobo adobada marinado relleno café
+espresso americano macchiato moka latte lattes té chai matcha tisana
+chocolate cacao horchata jamaica limonada naranjada refresco cerveza vino
+tequila mezcal pastel pasteles flan helado helados gelato brownie pay pie
+tarta strudel manzana dulce dulces casera casero natural fresco frescos
+ranchera mexicana española francesa griega cubano italiana
+"""
+
+
+def _core_map():
+    mapping = {}
+    for word in _CORE_RAW.split():
+        word = word.lower()
+        key = _strip_accents(word)
+        if key:
+            mapping.setdefault(key, word)
+    return mapping
+
+
+_CORE = _core_map()
+_CORE_BY_LEN = {}
+for _k in _CORE:
+    _CORE_BY_LEN.setdefault(len(_k), []).append(_k)
+for _bucket in _CORE_BY_LEN.values():
+    _bucket.sort()
+
+
+# Frequent misspellings whose edit distance to the canonical form exceeds the
+# fuzzy threshold; kept as exact aliases so precision stays high.
+_ALIASES = {
+    "omellet": "omelette",
+    "omlette": "omelette",
+    "omlett": "omelette",
+    "omeletes": "omelette",
+}
+
+
+_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+
+@lru_cache(maxsize=32768)
+def _osa(a: str, b: str, max_dist: int) -> int:
+    """Optimal-string-alignment Damerau-Levenshtein, capped at ``max_dist``.
+
+    Adjacent transpositions cost 1 (chilaqiles -> chilaquiles).  Returns
+    ``max_dist + 1`` when the true distance exceeds the cap.
+    """
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if a == b:
+        return 0
+    cap = max_dist + 1
+    prev2 = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        ca = a[i - 1]
+        cur = [i] + [0] * lb
+        row_min = i
+        for j in range(1, lb + 1):
+            cb = b[j - 1]
+            cost = 0 if ca == cb else 1
+            value = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if (i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb):
+                value = min(value, prev2[j - 2] + 1)
+            cur[j] = value
+            if value < row_min:
+                row_min = value
+        if row_min > max_dist:
+            return cap
+        prev2, prev = prev, cur
+    return prev[lb] if prev[lb] <= max_dist else cap
+
+
+def _match_case(sample: str, value: str) -> str:
+    if sample.isupper():
+        return value.upper()
+    if sample[:1].isupper():
+        return value[:1].upper() + value[1:]
+    return value
+
+
+def _extra_key(extra_vocab: Optional[Iterable[str]]):
+    if not extra_vocab:
+        return frozenset()
+    return frozenset(_strip_accents(str(w).lower()) for w in extra_vocab)
+
+
+def _suggest_candidates(base: str, max_dist: int):
+    """Return (distance, display) core candidates sorted best-first."""
+    found = []
+    n = len(base)
+    lengths = range(max(1, n - max_dist), n + max_dist + 1)
+    for length in lengths:
+        for cand in _CORE_BY_LEN.get(length, ()):
+            if cand[0] != base[0]:
+                continue
+            distance = _osa(base, cand, max_dist)
+            if distance <= max_dist:
+                found.append((distance, _CORE[cand]))
+
+    if not found and n > 1:
+        second = base[1]
+        first = base[0]
+        for length in lengths:
+            for cand in _CORE_BY_LEN.get(length, ()):
+                if len(cand) < 2 or cand[0] != second or cand[1] != first:
+                    continue
+                distance = _osa(base, cand, max_dist)
+                if distance <= max_dist:
+                    found.append((distance, _CORE[cand]))
+
+    found.sort(key=lambda item: (item[0], item[1]))
+    return found
+
+
+@lru_cache(maxsize=8192)
+def _check_cached(text: str, extra: frozenset) -> dict:
+    flags = []
+    typo_count = 0
+    accent_count = 0
+
+    for match in _TOKEN_RE.finditer(text):
+        word = match.group(0)
+        base = _strip_accents(word.lower())
+        if not base or len(base) <= 2:
+            continue
+
+        if base in extra or base in _ACCEPTED:
+            canonical = _CANON.get(base)
+            if canonical is not None and word.lower() != canonical:
+                flags.append({
+                    "word": word,
+                    "start": match.start(),
+                    "end": match.end(),
+                    "severity": "accent",
+                    "suggestions": [_match_case(word, canonical)],
+                })
+                accent_count += 1
+            continue
+
+        alias = _ALIASES.get(base)
+        if alias is not None:
+            flags.append({
+                "word": word,
+                "start": match.start(),
+                "end": match.end(),
+                "severity": "typo",
+                "suggestions": [_match_case(word, alias)],
+            })
+            typo_count += 1
+            continue
+
+        max_dist = 1 if len(base) < 6 else 2
+        candidates = _suggest_candidates(base, max_dist)
+        if not candidates:
+            continue
+
+        best_distance = candidates[0][0]
+        if best_distance >= 2:
+            closest = [c for c in candidates if c[0] == best_distance]
+            if len(closest) != 1 or len(base) < 6:
+                continue
+
+        suggestions = [_match_case(word, display) for _, display in candidates[:3]]
+        flags.append({
+            "word": word,
+            "start": match.start(),
+            "end": match.end(),
+            "severity": "typo",
+            "suggestions": suggestions,
+        })
+        typo_count += 1
+
+    return {
+        "text": text,
+        "has_issues": bool(flags),
+        "typo_count": typo_count,
+        "accent_count": accent_count,
+        "flags": flags,
+    }
+
+
+def check_dish_name(text: str, extra_vocab: Optional[Iterable[str]] = None) -> dict:
+    """Check a single dish name for typos and missing Spanish accents."""
+    value = text if isinstance(text, str) else ("" if text is None else str(text))
+    return _check_cached(value, _extra_key(extra_vocab))
+
+
+def check_dish_batch(rows: list, name_key: str = "display_name",
+                     extra_vocab: Optional[Iterable[str]] = None) -> dict:
+    """Check a batch of dish-name rows, keyed by ``name_key``."""
+    extra = _extra_key(extra_vocab)
+    by_index = {}
+    flagged_count = 0
+    for index, row in enumerate(rows):
+        name = row.get(name_key, "") if isinstance(row, dict) else ""
+        result = _check_cached(name if isinstance(name, str) else "", extra)
+        by_index[index] = result
+        if result["has_issues"]:
+            flagged_count += 1
+    return {
+        "ok": True,
+        "total": len(rows),
+        "flagged_count": flagged_count,
+        "by_index": by_index,
+    }

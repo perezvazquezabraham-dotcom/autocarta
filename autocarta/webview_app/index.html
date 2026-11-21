@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoCarta — Grupo Café Plaza</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-view="preview">
+  <div id="app" class="app-shell">
+    <!-- ================================================================
+         FRANJA SUPERIOR 1: Marca + Categorías (solo Vista Previa) + Modos
+         ================================================================ -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-lockup" id="brandLockup">
+          <img id="brandLogo" class="brand-logo" alt="Logo" />
+          <span class="brand-wordmark" id="appWordmark">AutoCarta</span>
+        </div>
+
+        <label class="select-pill brand-select-wrap" aria-label="Marca activa">
+          <span class="status-dot"></span>
+          <select id="brandSelect" class="native-select"></select>
+          <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </label>
+
+        <!-- Categorías dinámicas de la marca activa (solo visibles en Vista Previa) -->
+        <nav id="categoryPills" class="category-pills preview-only" aria-label="Categorías de la marca"></nav>
+      </div>
+
+      <div class="topbar-right">
+        <div class="view-segmented" role="tablist" aria-label="Modo de trabajo">
+          <button type="button" class="seg-btn is-active" data-switch-view="preview" role="tab" aria-selected="true">
+            <svg viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M8 2.5V13.5" stroke="currentColor" stroke-width="1.4"/></svg>
+            <span>Vista Previa</span>
+          </button>
+          <button type="button" class="seg-btn" data-switch-view="sheet" role="tab" aria-selected="false">
+            <svg viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2 6.2H14M2 9.8H14M6.5 6.2V13.5" stroke="currentColor" stroke-width="1.3"/></svg>
+            <span>Hoja de Cálculo</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- ================================================================
+         FRANJA SUPERIOR 2: Menús (única vez, sin duplicar) + Herramientas
+         ================================================================ -->
+    <div class="subbar">
+      <div class="subbar-left">
+        <nav id="menuPills" class="menu-pills" aria-label="Menús de la marca"></nav>
+      </div>
+
+      <!-- Contexto derecho en Vista Previa -->
+      <div class="subbar-right preview-only">
+        <span id="pageSpecsLabel" class="spec-meta">21.5 × 30 cm · 300 DPI · CMYK</span>
+        <button type="button" id="btnOpenImportPreview" class="ghost-btn">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Importar</span>
+        </button>
+        <button type="button" id="btnDoctorStatus" class="doctor-pill" title="Diagnóstico y espacio de trabajo">
+          <span class="doctor-dot" id="doctorDot"></span>
+          <span id="doctorLabel">Sistema OK</span>
+        </button>
+      </div>
+
+      <!-- Cinta compacta en Hoja de Cálculo -->
+      <div class="subbar-right sheet-only">
+        <div class="ribbon-group">
+          <button type="button" id="btnAutosuma" class="tool-btn" title="Autosuma sobre la selección">Σ Autosuma</button>
+          <button type="button" id="btnPercent" class="tool-btn" title="Ajuste porcentual sobre la selección">% Porcentaje</button>
+          <button type="button" id="btnPlus" class="tool-btn icon-only" title="Sumar monto fijo">+</button>
+          <button type="button" id="btnMinus" class="tool-btn icon-only" title="Restar monto fijo">−</button>
+          <button type="button" id="btnRounding" class="tool-btn is-toggled" title="Redondeo psicológico MVC">
+            <span class="dot-mini"></span>Redondeo MVC
+          </button>
+          <button type="button" id="btnUndo" class="tool-btn icon-only" title="Deshacer último lote (Ctrl+Z)">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M4.5 6.5H10.5C12.2 6.5 13.5 7.8 13.5 9.5C13.5 11.2 12.2 12.5 10.5 12.5H7.5M4.5 6.5L7.2 3.8M4.5 6.5L7.2 9.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+
+        <div class="ribbon-right">
+          <div class="search-box">
+            <svg viewBox="0 0 16 16" fill="none"><circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 10.8L13.8 13.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <input type="search" id="sheetSearch" placeholder="Buscar platillo…" autocomplete="off" />
+          </div>
+          <button type="button" id="btnOpenImportSheet" class="secondary-btn">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Importar</span>
+          </button>
+          <button type="button" id="btnOpenExportSheet" class="primary-btn">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Exportar</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================================================================
+         VISTA 1: VISTA PREVIA & EDICIÓN PUNTUAL
+         ================================================================ -->
+    <main id="previewWorkspace" class="workspace-preview">
+      <!-- Panel izquierdo: Lista editorial puntual (solo categoría activa) -->
+      <section class="editor-pane">
+        <div class="editor-header">
+          <div class="editor-title-block">
+            <h1 id="activePageHeading" class="page-heading">Cargando carta…</h1>
+            <div class="editor-stats" id="editorStats"></div>
+          </div>
+          <div class="editor-header-actions">
+            <button type="button" id="btnToggleGlobals" class="globals-toggle-btn" hidden>
+              <svg viewBox="0 0 16 16" fill="none"><path d="M6.5 9.5L9.5 6.5M5.5 11.5L4.2 12.8C3.2 13.8 1.6 13.8 0.6 12.8C-0.4 11.8 -0.4 10.2 0.6 9.2L1.9 7.9M10.5 4.5L11.8 3.2C12.8 2.2 14.4 2.2 15.4 3.2C16.4 4.2 16.4 5.8 15.4 6.8L14.1 8.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              <span>Enlazados</span>
+              <span class="badge-count" id="globalsCount">0</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Drawer opcional de Complementos enlazados (Hazlo paquete, etc.) -->
+        <div id="globalsDrawer" class="globals-drawer" hidden>
+          <div class="globals-drawer-head">
+            <div>
+              <strong class="mono-label">Complementos enlazados en varias páginas</strong>
+              <p class="drawer-hint">Al cambiar un precio enlazado aquí, se actualiza automáticamente en todas las páginas donde aparece.</p>
+            </div>
+            <button type="button" id="btnCloseGlobals" class="icon-close" aria-label="Cerrar">×</button>
+          </div>
+          <div id="globalsList" class="globals-list"></div>
+        </div>
+
+        <!-- Tabla puntual: únicamente # | Platillo | Precio <Categoría activa> -->
+        <div class="preview-table-wrap">
+          <table class="preview-table" aria-label="Platillos de la página activa">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th class="col-dish">Platillo</th>
+                <th class="col-price" id="previewPriceColHeader">Precio</th>
+              </tr>
+            </thead>
+            <tbody id="previewTableBody"></tbody>
+          </table>
+        </div>
+
+        <!-- Pie alineado exactamente al eje izquierdo -->
+        <footer class="editor-footer">
+          <div id="lastEditSummary" class="last-edit-summary">Selecciona un precio para editar en vivo.</div>
+          <div class="currency-note">MXN · Sin decimales</div>
+        </footer>
+      </section>
+
+      <!-- Panel derecho: Mesa de prueba impresa (Light-Table) -->
+      <section class="proofing-pane">
+        <!-- Cápsula flotante superior: ICC (izquierda del zoom) → Zoom → Guías (derecha) -->
+        <div class="proofing-top-bar">
+          <div class="floating-capsule capsule-top">
+            <div class="capsule-left-group">
+              <label class="icc-select-wrap" aria-label="Perfil de color CMYK">
+                <span class="icc-tag">ICC</span>
+                <select id="iccSelect" class="native-select icc-select"></select>
+                <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </label>
+
+              <div class="zoom-controls" aria-label="Control de zoom">
+                <button type="button" id="btnZoomOut" class="zoom-btn" title="Alejar">−</button>
+                <button type="button" id="btnZoomReset" class="zoom-readout" title="Restablecer 100%">100%</button>
+                <button type="button" id="btnZoomIn" class="zoom-btn" title="Acercar">+</button>
+              </div>
+            </div>
+
+            <button type="button" id="btnGuides" class="guides-btn" aria-pressed="false">
+              <svg viewBox="0 0 16 16" fill="none"><path d="M5.5 2V14M10.5 2V14M2 5.5H14M2 10.5H14" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+              <span>Guías</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Escenario del espécimen impreso -->
+        <div class="proofing-stage" id="proofingStage">
+          <div class="specimen-frame" id="specimenFrame">
+            <span class="crop-mark cm-tl"></span>
+            <span class="crop-mark cm-tr"></span>
+            <span class="crop-mark cm-bl"></span>
+            <span class="crop-mark cm-br"></span>
+            <div class="specimen-paper" id="specimenPaper">
+              <img id="previewImage" class="specimen-img" alt="Vista previa de la carta" />
+              <div id="guidesOverlay" class="guides-overlay" hidden></div>
+              <div id="previewLoader" class="preview-loader" hidden>
+                <span class="spinner"></span>
+              </div>
+              <div id="previewEmpty" class="preview-empty" hidden>
+                <p>Sin paquete compilado para esta plantilla.</p>
+                <button type="button" class="secondary-btn" id="btnEmptyImport">Importar carta nueva</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Dos cápsulas flotantes inferiores separadas y compactas: Páginas | Exportar -->
+        <div class="proofing-bottom-bar">
+          <div class="floating-capsule capsule-pages" id="pagePaginator" aria-label="Páginas de la carta"></div>
+
+          <div class="floating-capsule capsule-export">
+            <button type="button" id="btnOpenExportPreview" class="primary-btn export-trigger">
+              <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Exportar</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ================================================================
+         VISTA 2: HOJA DE CÁLCULO (EXCEL / CAMBIOS MASIVOS)
+         ================================================================ -->
+    <main id="sheetWorkspace" class="workspace-sheet" hidden>
+      <!-- Barra de fórmulas fx -->
+      <div class="formula-bar">
+        <div class="cell-ref-box" id="formulaRefBox">C1</div>
+        <div class="fx-label">fx</div>
+        <input type="text" id="formulaInput" class="formula-input" placeholder="Escribe un precio o fórmula (ej. =B1*1.12, +10%, -5) y pulsa Enter…" autocomplete="off" />
+        <div id="formulaPreviewBadge" class="formula-preview-badge" hidden></div>
+        <div id="selectionSummaryInline" class="selection-inline"></div>
+      </div>
+
+      <!-- Rejilla tipo Excel con separadores de sección A..G y columna Actual bloqueada -->
+      <div class="sheet-grid-wrap" id="sheetGridWrap">
+        <table class="sheet-table" id="sheetTable" aria-label="Hoja de cálculo de precios">
+          <thead id="sheetTableHead"></thead>
+          <tbody id="sheetTableBody"></tbody>
+        </table>
+      </div>
+
+      <!-- Pie de estadísticas de selección -->
+      <footer class="sheet-footer">
+        <div class="sheet-stats" id="sheetSelectionStats">
+          <span class="stat-chip">Listo para editar o pegar desde Excel (Ctrl+V)</span>
+        </div>
+        <div class="sheet-footer-right">
+          <span class="sync-indicator"><span class="sync-dot"></span>Sincronizado con Vista Previa</span>
+          <span class="currency-note" id="sheetRuleLabel">MXN · Redondeo MVC</span>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- ================================================================
+       MODAL: EXPORTAR (Formatos + Qué exportar + Rango de páginas)
+       ================================================================ -->
+  <div id="exportModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="exportModalTitle" class="modal-title">Exportar carta</h2>
+          <p class="modal-sub" id="exportModalSub">Elige los formatos y qué partes de la carta deseas generar.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="exportModal" aria-label="Cerrar">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-block">
+          <label class="form-label">Formatos de salida</label>
+          <div class="check-pill-row">
+            <label class="check-card">
+              <input type="checkbox" id="expFmtJpg" checked />
+              <span class="check-box"></span>
+              <span class="check-text"><strong>JPG</strong><small>Revisión rápida sRGB</small></span>
+            </label>
+            <label class="check-card">
+              <input type="checkbox" id="expFmtPdf" checked />
+              <span class="check-box"></span>
+              <span class="check-text"><strong>PDF</strong><small>Imprenta CMYK 300 DPI</small></span>
+            </label>
+            <label class="check-card">
+              <input type="checkbox" id="expFmtTif" />
+              <span class="check-box"></span>
+              <span class="check-text"><strong>TIF</strong><small>Editable por capas</small></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-block">
+          <label class="form-label">¿Qué deseas exportar?</label>
+          <div class="scope-options">
+            <label class="radio-row">
+              <input type="radio" name="exportScope" value="current_menu" checked />
+              <span>Solo el menú activo (<strong id="expActiveMenuName">Desayunos</strong>)</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="exportScope" value="all_menus" />
+              <span>Toda la marca (Desayunos, Comidas y Bebidas)</span>
+            </label>
+            <label class="radio-row">
+              <input type="radio" name="exportScope" value="page_range" />
+              <span>Rango de páginas de la plantilla actual</span>
+            </label>
+          </div>
+
+          <div id="pageRangeRow" class="page-range-row" hidden>
+            <label>De página <input type="number" id="expPageFrom" min="1" value="1" /></label>
+            <label>a página <input type="number" id="expPageTo" min="1" value="1" /></label>
+            <span class="range-hint" id="expPageRangeHint"></span>
+          </div>
+        </div>
+
+        <div class="form-block two-col">
+          <div>
+            <label class="form-label" for="expCategorySelect">Categoría / Tarifa</label>
+            <select id="expCategorySelect" class="modal-select"></select>
+          </div>
+          <div>
+            <label class="form-label" for="expIccSelect">Perfil ICC CMYK</label>
+            <select id="expIccSelect" class="modal-select"></select>
+          </div>
+        </div>
+
+        <div id="exportProgressBox" class="progress-box" hidden>
+          <div class="progress-bar"><div class="progress-fill" id="exportProgressFill"></div></div>
+          <p id="exportProgressText">Generando archivos…</p>
+        </div>
+
+        <div id="exportResultBox" class="result-box" hidden></div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="secondary-btn" data-close-modal="exportModal">Cancelar</button>
+        <button type="button" id="btnRunExport" class="primary-btn">Generar exportación</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: IMPORTAR (Pegar Excel / Subir XLSX / Abrir PSD-TIF-AI nuevo)
+       ================================================================ -->
+  <div id="importModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="importModalTitle" class="modal-title">Importar datos o carta nueva</h2>
+          <p class="modal-sub">Pega desde Excel, sube cualquier archivo .xlsx o abre un diseño nuevo sin Excel.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="importModal" aria-label="Cerrar">×</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button type="button" class="mtab is-active" data-import-tab="paste">Pegar desde Excel</button>
+        <button type="button" class="mtab" data-import-tab="xlsx">Subir Excel (.xlsx)</button>
+        <button type="button" class="mtab" data-import-tab="design">Nueva carta (.psd / .tif / .ai)</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: Pegar desde Excel -->
+        <div class="import-panel" data-import-panel="paste">
+          <label class="form-label" for="pasteTextarea">Pega columnas desde Excel (platillo + precio, o solo precios)</label>
+          <textarea id="pasteTextarea" class="paste-area" rows="5" placeholder="Capricho del chef	165&#10;Mixto con jamón serrano	175"></textarea>
+          <div class="inline-actions">
+            <button type="button" id="btnPreviewPaste" class="secondary-btn">Previsualizar cambios</button>
+            <span id="pasteStats" class="muted-note"></span>
+          </div>
+          <div id="pastePreviewList" class="diff-preview-list" hidden></div>
+        </div>
+
+        <!-- Tab 2: Subir Excel universal -->
+        <div class="import-panel" data-import-panel="xlsx" hidden>
+          <div class="file-pick-row">
+            <button type="button" id="btnPickXlsx" class="secondary-btn">Elegir archivo .xlsx…</button>
+            <span id="pickedXlsxPath" class="muted-note">Ningún archivo seleccionado</span>
+          </div>
+          <div id="xlsxMappingBox" class="xlsx-mapping-box" hidden>
+            <div class="form-block three-col">
+              <div>
+                <label class="form-label" for="xlsxSheetSelect">Hoja</label>
+                <select id="xlsxSheetSelect" class="modal-select"></select>
+              </div>
+              <div>
+                <label class="form-label" for="xlsxNameCol">Columna de Platillo</label>
+                <select id="xlsxNameCol" class="modal-select"></select>
+              </div>
+              <div>
+                <label class="form-label" for="xlsxPriceCol">Columna de Precio</label>
+                <select id="xlsxPriceCol" class="modal-select"></select>
+              </div>
+            </div>
+            <button type="button" id="btnPreviewXlsx" class="secondary-btn">Previsualizar emparejamiento</button>
+            <div id="xlsxPreviewList" class="diff-preview-list" hidden></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Abrir carta nueva sin Excel + Exportar Excel maestro -->
+        <div class="import-panel" data-import-panel="design" hidden>
+          <div class="form-block">
+            <label class="form-label">Abrir cualquier diseño sin Excel (.psd, .psb, .tif, .ai)</label>
+            <div class="file-pick-row">
+              <button type="button" id="btnPickDesignFile" class="secondary-btn">Elegir archivo PSD / TIF / AI…</button>
+              <span id="pickedDesignPath" class="muted-note">Ningún archivo seleccionado</span>
+            </div>
+          </div>
+          <div class="form-block three-col">
+            <div>
+              <label class="form-label" for="newBrandInput">Nombre de marca</label>
+              <input type="text" id="newBrandInput" class="modal-input" placeholder="Ej. Nueva Marca" />
+            </div>
+            <div>
+              <label class="form-label" for="newCategoryInput">Categoría inicial</label>
+              <input type="text" id="newCategoryInput" class="modal-input" value="General" />
+            </div>
+            <div>
+              <label class="form-label" for="newMenuInput">Menú</label>
+              <input type="text" id="newMenuInput" class="modal-input" value="general" />
+            </div>
+          </div>
+          <div id="designImportResult" class="result-box" hidden></div>
+
+          <hr class="modal-divider" />
+          <div class="export-xlsx-strip">
+            <div>
+              <strong>¿Te entregaron solo el archivo de diseño sin Excel?</strong>
+              <p class="muted-note">Genera un archivo .xlsx ordenado con todos los platillos y precios de la marca activa.</p>
+            </div>
+            <button type="button" id="btnExportMasterXlsx" class="secondary-btn">Exportar Excel maestro</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="secondary-btn" data-close-modal="importModal">Cerrar</button>
+        <button type="button" id="btnConfirmImport" class="primary-btn" disabled>Aplicar cambios</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: DOCTOR & ESPACIO DE TRABAJO
+       ================================================================ -->
+  <div id="doctorModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="doctorModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="doctorModalTitle" class="modal-title">Diagnóstico y respaldo</h2>
+          <p class="modal-sub">Verificación local de fuentes, archivos maestros, SQLite y respaldo portátil.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="doctorModal" aria-label="Cerrar">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="doctorReportBox" class="doctor-report-box">Cargando diagnóstico…</div>
+        <div class="doctor-actions">
+          <button type="button" id="btnRebindMasters" class="secondary-btn">Vincular carpeta de maestros…</button>
+          <button type="button" id="btnBackupZip" class="secondary-btn">Crear respaldo .zip</button>
+          <button type="button" id="btnDiagZip" class="secondary-btn">Exportar diagnóstico .zip</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="primary-btn" data-close-modal="doctorModal">Listo</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Popover flotante para sugerencias de ortografía -->
+  <div id="spellPopover" class="spell-popover" hidden></div>
+
+  <!-- Notificaciones Toast -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

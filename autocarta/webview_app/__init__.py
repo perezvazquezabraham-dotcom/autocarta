@@ -1,0 +1,54 @@
+"""Frontend WebView2 nativo de AutoCarta (0 puertos TCP, 100% offline).
+
+Carga ``index.html`` directamente desde disco en Edge WebView2 mediante
+``pywebview`` y expone ``AutoCartaBridge`` en ``window.pywebview.api``.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+WEBVIEW_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+INDEX_HTML_PATH = os.path.join(WEBVIEW_APP_DIR, "index.html")
+
+
+def index_url() -> str:
+    """URL local file:/// para Edge WebView2 (sin servidor HTTP)."""
+    return Path(INDEX_HTML_PATH).as_uri()
+
+
+def launch_webview_app(
+    workspace_dir: str | None = None,
+    db_path: str | None = None,
+    compiled_root: str | None = None,
+    exports_root: str | None = None,
+    debug: bool = False,
+    title: str | None = None,
+) -> int:
+    """Inicia la ventana nativa de escritorio en Edge WebView2."""
+    import webview
+    from autocarta import branding
+    from autocarta.webview_bridge import AutoCartaBridge
+
+    bridge = AutoCartaBridge(
+        workspace_dir=workspace_dir,
+        db_path=db_path,
+        compiled_root=compiled_root,
+        exports_root=exports_root,
+    )
+    brand_cfg = branding.load_branding(bridge.workspace_dir)
+    win_title = title or f"{brand_cfg.get('app_name', 'AutoCarta')} — {brand_cfg.get('client_name', 'Grupo Café Plaza')}"
+
+    window = webview.create_window(
+        win_title,
+        url=index_url(),
+        js_api=bridge,
+        width=1440,
+        height=900,
+        min_size=(1120, 700),
+        background_color="#FBFAF7",
+        text_select=True,
+    )
+    bridge.window = window
+    webview.start(gui="edgechromium", debug=bool(debug))
+    return 0

@@ -1,0 +1,284 @@
+"""Pruebas del puente Illustrator: sin lanzar GUI, sin matar/cerrar Illustrator."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from autocarta.engines import illustrator_bridge as IB
+
+
+def _minimal_pdf(path: Path, lines: list[str]) -> None:
+    """PDF 1.4 de una pagina, A4, con texto real en un unico stream."""
+    content = "BT /F1 14 Tf 60 780 Td 18 TL\n"
+    for line in lines:
+        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        content += "(" + escaped + ") Tj T*\n"
+    content += "ET\n"
+    stream = content.encode("ascii")
+
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+    ]
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets[1:]:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref}\n%%EOF\n"
+    ).encode()
+    path.write_bytes(bytes(out))
+
+
+def _strip_js(src: str) -> str:
+    """Quita comentarios, cadenas y regex para validar sintaxis ES3."""
+    out: list[str] = []
+    i, n, prev = 0, len(src), ""
+    while i < n:
+        ch = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                cur = src[i]
+                if cur == "\\":
+                    i += 2
+                    continue
+                i += 1
+                if cur == quote:
+                    break
+            prev = quote
+            continue
+        if ch == "/" and prev in ("", "(", "=", ",", ":", "[", "!", "&", "|", "?", ";", "{", "}", "\n"):
+            i += 1
+            in_class = False
+            while i < n:
+                cur = src[i]
+                if cur == "\\":
+                    i += 2
+                    continue
+                if cur == "[":
+                    in_class = True
+                elif cur == "]":
+                    in_class = False
+                elif cur == "/" and not in_class:
+                    i += 1
+                    while i < n and src[i].isalpha():
+                        i += 1
+                    break
+                i += 1
+            prev = "/"
+            continue
+        out.append(ch)
+        if not ch.isspace():
+            prev = ch
+        i += 1
+    return "".join(out)
+
+
+def _balanced(src: str) -> list[str]:
+    opening = {"{": "}", "[": "]", "(": ")"}
+    closing = {v: k for k, v in opening.items()}
+    stack: list[str] = []
+    for ch in src:
+        if ch in opening:
+            stack.append(ch)
+        elif ch in closing:
+            if not stack or stack[-1] != closing[ch]:
+                return [f"cierre inesperado {ch!r}"]
+            stack.pop()
+    return [f"apertura sin cierre {ch!r}" for ch in stack]
+
+
+def _fake_subprocess_run(make_result):
+    """Simula PowerShell + COM leyendo el payload y escribiendo el resultado."""
+
+    def fake(cmd, **kwargs):
+        ps_file = cmd[cmd.index("-File") + 1]
+        launcher = cmd[cmd.index("-Launcher") + 1]
+        result = cmd[cmd.index("-Result") + 1]
+        script = Path(ps_file).read_text(encoding="ascii").lower()
+        assert "taskkill" not in script
+        assert "stop-process" not in script
+        assert ".quit(" not in script
+        assert "close(" not in script
+        launch_src = Path(launcher).read_text(encoding="ascii")
+        match = re.search(r'AI_JOB_PAYLOAD_PATH = "([^"]+)"', launch_src)
+        assert match is not None
+        payload = json.loads(Path(match.group(1)).read_text(encoding="utf-8"))
+        Path(result).write_text(json.dumps(make_result(payload)), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    return fake
+
+
+def test_find_illustrator_exe_is_discovery_only(monkeypatch):
+    monkeypatch.delenv("AUTOCARTA_ILLUSTRATOR_EXE", raising=False)
+    exe = IB.find_illustrator_exe()
+    assert exe is None or (
+        os.path.isfile(exe) and os.path.basename(exe).lower() == "illustrator.exe"
+    )
+
+
+def test_illustrator_pids_uses_tasklist_and_is_read_only(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 0, "Illustrator.exe      1234 Console                    1     90,456 K\n", ""
+        )
+
+    monkeypatch.setattr(IB.subprocess, "run", fake_run)
+    assert IB.illustrator_pids() == [1234]
+    assert calls == [["tasklist"]]
+
+
+def test_illustrator_pids_live_never_kills():
+    pids = IB.illustrator_pids()
+    assert all(isinstance(pid, int) and pid > 0 for pid in pids)
+
+
+def test_pdf_fallback_dimensions_text_and_price_tokens(tmp_path):
+    ai = tmp_path / "menu.ai"
+    _minimal_pdf(ai, [
+        "Carta - Menu", "Tacos al pastor", "$145",
+        "Ribeye a la parrilla", "$189",
+    ])
+    info = IB.inspect_ai_pdf_fallback(str(ai))
+    assert info["ok"] is True
+    assert info["backend"] == "pypdf"
+    assert info["page_count"] == 1
+    assert info["width_pt"] == pytest.approx(595.28, abs=0.01)
+    assert info["height_pt"] == pytest.approx(841.89, abs=0.01)
+    assert info["width_cm"] == pytest.approx(21.0, abs=0.01)
+    assert info["height_cm"] == pytest.approx(29.7, abs=0.01)
+    assert "Tacos al pastor" in info["text"]
+    tokens = {token["token"] for token in info["price_tokens"]}
+    assert {"$145", "$189"} <= tokens
+
+
+def test_zlib_stream_fallback_extracts_prices(tmp_path):
+    ai = tmp_path / "menu.ai"
+    _minimal_pdf(ai, ["Tacos al pastor", "$145", "Ribeye", "$189"])
+    info = IB._inspect_pdf_zlib(ai.read_bytes())
+    assert info["pages"][0]["width_cm"] == pytest.approx(21.0, abs=0.01)
+    tokens = {token["token"] for token in info["pages"][0]["price_tokens"]}
+    assert {"$145", "$189"} <= tokens
+
+
+def test_jsx_es3_syntax_and_safety():
+    source = Path(IB.AI_JSX).read_text(encoding="utf-8")
+    stripped = _strip_js(source)
+    assert not re.search(r"\bconst\b|\blet\b", stripped)
+    assert "=>" not in stripped
+    assert not re.search(r",\s*[}\]]", stripped)
+    assert _balanced(stripped) == []
+    for symbol in (
+        "function jparse", "function toJSON", "AI_DOC.close(SaveOptions.DONOTSAVECHANGES)",
+        "AI_RESULT.action === 'inspect'", "AI_RESULT.action === 'update_export'",
+    ):
+        assert symbol in source
+    assert "quit" not in stripped
+    assert ".quit(" not in stripped
+    assert "taskkill" not in stripped
+
+
+def test_run_illustrator_jsx_inspect_roundtrip(monkeypatch):
+    captured: dict = {}
+
+    def make_result(payload):
+        captured.update(payload)
+        return {
+            "ok": True, "action": payload["action"],
+            "artboards": [{"index": 0, "width_pt": 595.28}],
+            "text_frames": [{"index": 3, "contents": "$145"}],
+        }
+
+    monkeypatch.setattr(IB.subprocess, "run", _fake_subprocess_run(make_result))
+    result = IB.run_illustrator_jsx(IB.AI_JSX, {"action": "inspect", "source": "C:/menu.ai"})
+    assert result["ok"] is True
+    assert result["action"] == "inspect"
+    assert captured["action"] == "inspect"
+    assert captured["result_path"].endswith("result.json")
+
+
+def test_update_and_export_ai_roundtrip(monkeypatch, tmp_path):
+    captured: dict = {}
+
+    def make_result(payload):
+        captured.update(payload)
+        return {
+            "ok": True, "action": "update_export",
+            "files": {"ai": "C:/out/menu_edited.ai", "pdf": "C:/out/menu_print.pdf",
+                      "jpg": ["C:/out/jpg/menu_artboard_1.jpg"]},
+            "edits": [{"index": 3, "before": "$145", "after": "$189"}],
+        }
+
+    monkeypatch.setattr(IB.subprocess, "run", _fake_subprocess_run(make_result))
+    result = IB.update_and_export_ai(
+        "C:/menu.ai",
+        [{"index": 3, "find": "$145", "new_text": "$189"}],
+        str(tmp_path), export_pdf=False, export_jpg=True, save_editable_ai=True,
+    )
+    assert result["ok"] is True
+    assert captured["action"] == "update_export"
+    assert captured["export_pdf"] is False
+    assert captured["export_jpg"] is True
+    assert captured["save_editable_ai"] is True
+    assert captured["edits"][0]["new_text"] == "$189"
+    assert result["edits"][0]["after"] == "$189"
+
+
+def test_inspect_ai_document_modes(tmp_path, monkeypatch):
+    ai = tmp_path / "menu.ai"
+    _minimal_pdf(ai, ["Tacos al pastor", "$145"])
+    calls: list[dict] = []
+
+    def fake_run(jsx, payload, timeout_s=120):
+        calls.append(payload)
+        return {"ok": True, "action": payload["action"]}
+
+    monkeypatch.setattr(IB, "run_illustrator_jsx", fake_run)
+    fallback = IB.inspect_ai_document(str(ai))
+    assert fallback["mode"] == "pdf_fallback"
+    assert calls == []
+    full = IB.inspect_ai_document(str(ai), use_illustrator=True)
+    assert full["action"] == "inspect"
+    assert calls[0]["action"] == "inspect"
+
+
+def test_missing_result_returns_error_without_touching_illustrator(monkeypatch):
+    monkeypatch.setattr(
+        IB.subprocess, "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    result = IB.run_illustrator_jsx(IB.AI_JSX, {"action": "inspect"})
+    assert result["ok"] is False
+    assert "resultado" in result["error"]

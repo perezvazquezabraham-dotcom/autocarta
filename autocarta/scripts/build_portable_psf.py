@@ -479,6 +479,10 @@ def main() -> int:
         if fn.lower().endswith((".icc", ".icm")):
             shutil.copy2(os.path.join(SRC_ICC, fn),
                          os.path.join(TARGET_DIR, "assets", "icc", fn))
+    src_brand_logo = os.path.join(REPO, "autocarta", "assets", "branding", "logo.png")
+    if os.path.isfile(src_brand_logo):
+        os.makedirs(os.path.join(TARGET_DIR, "branding"), exist_ok=True)
+        shutil.copy2(src_brand_logo, os.path.join(TARGET_DIR, "branding", "logo.png"))
     for sub in ("exports", "backups", "logs"):
         os.makedirs(os.path.join(TARGET_DIR, sub), exist_ok=True)
     write_launchers(TARGET_DIR)

@@ -725,6 +725,16 @@ class AutoCartaBridge:
                 base = os.path.dirname(path)
                 data["compiled_dir"] = base
                 data.setdefault("template", {})["variant_id"] = variant["id"]
+                wanted_slugs = formats.get("page_slugs")
+                if isinstance(wanted_slugs, (list, tuple)) and wanted_slugs:
+                    wanted_set = {str(s).strip().lower() for s in wanted_slugs if s}
+                    filtered_pages = [
+                        p for p in (data.get("pages") or [])
+                        if str(p.get("slug") or "").strip().lower() in wanted_set
+                        or str(p.get("name") or "").strip().lower() in wanted_set
+                    ]
+                    if filtered_pages:
+                        data["pages"] = filtered_pages
                 for page in data.get("pages") or []:
                     bg = page.get("background") or page.get("background_path") or ""
                     page["background_path"] = bg if os.path.isabs(str(bg)) \
@@ -764,10 +774,22 @@ class AutoCartaBridge:
                     qa_errors.extend(res["errors"])
             for f in report.files:
                 if f["type"] == "print_pdf" and want_pdf:
+                    expected_icc = None
+                    if _norm(icc_profile) not in ("", "original", "none"):
+                        expected_icc = str(icc_profile).split("(")[0].strip().split()[-1]
+                        if "fogra39" in _norm(icc_profile):
+                            expected_icc = "FOGRA39"
+                        elif "fogra51" in _norm(icc_profile):
+                            expected_icc = "FOGRA51"
+                        elif "gracol" in _norm(icc_profile):
+                            expected_icc = "GRACoL"
+                        elif "swop" in _norm(icc_profile):
+                            expected_icc = "SWOP"
+                        elif "japan" in _norm(icc_profile):
+                            expected_icc = "Japan"
                     res = PV.validate_pdf_cmyk(
                         f["path"], report.pages, expected_dpi=300.0,
-                        expected_icc_contains=None
-                        if _norm(icc_profile) in ("", "original", "none") else "FOGRA39")
+                        expected_icc_contains=expected_icc)
                     if not res["ok"]:
                         qa_ok = False
                         qa_errors.extend(res["errors"])
@@ -865,4 +887,115 @@ class AutoCartaBridge:
 
     @_guard
     def pick_excel_file(self) -> dict:
-        return self._dialog("file")
+        return self._dialog("file", file_types=("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"))
+
+    @_guard
+    def pick_design_file(self) -> dict:
+        return self._dialog(
+            "file",
+            file_types=(
+                "Diseños (*.psd;*.psb;*.tif;*.tiff;*.ai)",
+                "Photoshop (*.psd;*.psb;*.tif;*.tiff)",
+                "Illustrator (*.ai)",
+                "Todos los archivos (*.*)",
+            ),
+        )
+
+    # ------------------------------------------------------------------ #
+    # Complementos enlazados / Ortografía / Onboarding universal / .ai    #
+    # ------------------------------------------------------------------ #
+    @_guard
+    def list_global_complements(self, brand_code: str, category_code: str,
+                                menu: str | None = None) -> dict:
+        from autocarta import globals_link
+        menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
+        return globals_link.detect_global_complements(
+            self.db_path, brand_code, category_code,
+            menu_type=menu_arg, compiled_root=self.compiled_root,
+        )
+
+    @_guard
+    def update_global_complement_price(self, group_key: str, brand_code: str,
+                                       category_code: str, new_price,
+                                       menu: str | None = None,
+                                       rounding_rule: str = "none") -> dict:
+        from autocarta import globals_link
+        menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
+        return globals_link.update_global_complement_price(
+            self.db_path, group_key, brand_code, category_code, new_price,
+            menu_type=menu_arg, rounding_rule=rounding_rule or "none",
+            compiled_root=self.compiled_root,
+        )
+
+    @_guard
+    def check_dish_spelling(self, rows: list) -> dict:
+        from autocarta import spellcheck
+        if not isinstance(rows, list):
+            return {"ok": True, "total": 0, "flagged_count": 0, "by_product_id": {}}
+        report = spellcheck.check_dish_batch(rows, name_key="display_name")
+        by_pid = {}
+        for idx, res in (report.get("by_index") or {}).items():
+            try:
+                pid = rows[int(idx)].get("product_id")
+            except (IndexError, ValueError, AttributeError):
+                pid = None
+            if pid is not None:
+                by_pid[pid] = res
+        return {
+            "ok": True,
+            "total": report.get("total", len(rows)),
+            "flagged_count": report.get("flagged_count", 0),
+            "by_product_id": by_pid,
+        }
+
+    @_guard
+    def preview_excel_columns(self, xlsx_path: str, sheet_name: str | None = None) -> dict:
+        from autocarta import onboarding
+        return onboarding.preview_excel_columns(xlsx_path, sheet_name=sheet_name)
+
+    @_guard
+    def import_universal_excel(self, xlsx_path: str, brand_code: str, category_code: str,
+                               name_col: str, price_col: str,
+                               sheet_name: str | None = None,
+                               menu: str | None = None, dry_run: bool = True) -> dict:
+        from autocarta import onboarding
+        menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
+        return onboarding.import_universal_excel(
+            xlsx_path, self.db_path, brand_code, category_code,
+            name_col, price_col, sheet_name=sheet_name,
+            menu_type=menu_arg, dry_run=bool(dry_run),
+        )
+
+    @_guard
+    def import_new_design_file(self, file_path: str, brand_name: str | None = None,
+                               category_name: str | None = None,
+                               menu_type: str | None = None) -> dict:
+        if str(file_path or "").lower().endswith(".ai"):
+            from autocarta.engines import illustrator_bridge
+            info = illustrator_bridge.inspect_ai_document(file_path, use_illustrator=False)
+            return {
+                "ok": bool(info.get("ok", True)),
+                "format": "ai",
+                "file_path": file_path,
+                "artboards": info.get("artboards") or info.get("pages") or [],
+                "prices_detected": len(info.get("price_tokens") or []),
+                "illustrator_installed": bool(illustrator_bridge.find_illustrator_exe()),
+                "details": info,
+            }
+        from autocarta import onboarding
+        return onboarding.import_new_design_file(
+            file_path, self.db_path,
+            brand_name=brand_name, category_name=category_name, menu_type=menu_type,
+        )
+
+    @_guard
+    def export_excel_from_catalog(self, brand_code: str, menu: str | None = None) -> dict:
+        from autocarta import onboarding
+        os.makedirs(self.exports_root, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        fname = f"Excel_Maestro_{_slug(brand_code)}_{stamp}.xlsx"
+        out_path = os.path.join(self.exports_root, fname)
+        menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
+        return onboarding.export_excel_from_catalog(
+            self.db_path, brand_code, out_path, menu_type=menu_arg,
+        )
