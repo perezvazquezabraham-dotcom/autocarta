@@ -302,3 +302,168 @@ def test_bulk_adjust_decimal_json_serialization(tmp_path):
     stored = _stored_prices(db)
     assert stored["Filete de res"][1] == "110"
     assert stored["Pollo asado"][1] == "220"
+
+
+def test_excel_multi_sheet_menus_no_cross_collision(tmp_path):
+    """Hojas separadas Desayunos/Comidas/Bebidas + Jarras no se pisan entre menús."""
+    from openpyxl import Workbook
+    from autocarta.db.repository import CatalogRepository
+
+    db = tmp_path / "menus.sqlite"
+    repo = CatalogRepository(str(db))
+    try:
+        bid = repo.ensure_brand("MVP", "Mi Viejo Pueblito")
+        vid = repo.ensure_variant(bid, "General", "General")
+        items = [
+            ("comidas", "Información", "ENCHILADAS SUIZAS (3 Pz", "175"),
+            ("desayunos", "Flores", "ENCHILADAS SUIZAS (3 Pz", "125"),
+            ("bebidas", "Pag 12", "LIMONADA O NARANJADA (350 ml", "70"),
+            ("bebidas", "Pag 12", "LIMONADA O NARANJADA", "220"),
+            ("desayunos", "Pag 3", "PETROLEROS", "135"),
+            ("desayunos", "Información", "CHILAQUILES PETROLEROS", "130"),
+        ]
+        for menu, sec, name, price in items:
+            prod, _ = repo.get_or_create_product(
+                bid, menu, sec, onboarding._matcher.normalize_name(name), name, None)
+            repo.insert_price(prod["id"], vid, "default", current_price=price, final_price=price)
+        repo.conn.commit()
+    finally:
+        repo.close()
+
+    wb = Workbook()
+    ws_d = wb.active
+    ws_d.title = "Desayunos"
+    ws_d.append(["FAMILIA", "PRODUCTO", "PRECIO S/PQ"])
+    ws_d.append(["Arma tus enchiladas", "Enchiladas suizas", 131.48])
+    ws_d.append(["De la granja", "Petroleros", 138.2])
+    ws_d.append(["Chilaquiles", "Peroleros", 143.8])
+    ws_c = wb.create_sheet("Comidas")
+    ws_c.append(["FAMILIA", "PRODUCTO", "PRECIO S/PQ"])
+    ws_c.append(["Arma tus enchiladas", "Enchiladas suizas", 180.94])
+    ws_b = wb.create_sheet("Bebidas")
+    ws_b.append(["FAMILIA", "PRODUCTO", "PRECIO S/PQ"])
+    ws_b.append(["Bebidas", "Limonada o naranjada", 71.5])
+    ws_b.append(["Jarra de 2 litros", "Limonada o naranjada", 183.7])
+    xlsx = tmp_path / "multi_menus.xlsx"
+    wb.save(xlsx)
+    wb.close()
+
+    rep = onboarding.import_universal_excel(
+        str(xlsx), str(db), "MVP", "General", "PRODUCTO", "PRECIO S/PQ",
+        dry_run=False, all_sheets=True,
+    )
+    assert rep["ok"] is True, rep
+    assert rep["collisions"] == [], rep["collisions"]
+    conn = sqlite3.connect(str(db))
+    try:
+        rows = {(r[0], r[1]): r[2] for r in conn.execute(
+            "SELECT p.menu_type, p.display_name, pp.final_price "
+            "FROM product_prices pp JOIN products p ON p.id=pp.product_id")}
+    finally:
+        conn.close()
+    assert rows[("desayunos", "ENCHILADAS SUIZAS (3 Pz")] == "131"
+    assert rows[("comidas", "ENCHILADAS SUIZAS (3 Pz")] == "181"
+    assert rows[("bebidas", "LIMONADA O NARANJADA (350 ml")] == "72"
+    assert rows[("bebidas", "LIMONADA O NARANJADA")] == "184"
+    assert rows[("desayunos", "PETROLEROS")] == "138"
+    assert rows[("desayunos", "CHILAQUILES PETROLEROS")] == "144"
+
+
+def test_excel_multi_sheet_branches_puebla_zac_teziu(tmp_path):
+    """Libro con hojas por sucursal (Puebla / Teziu) rutea a cada variante sin pisarse."""
+    from openpyxl import Workbook
+    from autocarta.db.repository import CatalogRepository
+
+    db = tmp_path / "branches.sqlite"
+    repo = CatalogRepository(str(db))
+    try:
+        bid = repo.ensure_brand("MVP", "Mi Viejo Pueblito")
+        v_pue = repo.ensure_variant(bid, "Puebla", "Puebla")
+        v_tez = repo.ensure_variant(bid, "Teziutlan", "Teziutlán")
+        prod, _ = repo.get_or_create_product(
+            bid, "comidas", "Sopas", onboarding._matcher.normalize_name("Sopa Azteca"), "Sopa Azteca", None)
+        repo.insert_price(prod["id"], v_pue, "default", current_price="100", final_price="100")
+        repo.insert_price(prod["id"], v_tez, "default", current_price="95", final_price="95")
+        repo.conn.commit()
+    finally:
+        repo.close()
+
+    wb = Workbook()
+    ws_p = wb.active
+    ws_p.title = "Comidas Puebla"
+    ws_p.append(["FAMILIA", "PRODUCTO", "PRECIO S/PQ"])
+    ws_p.append(["Sopas", "Sopa Azteca", 118])
+    ws_t = wb.create_sheet("Comidas Teziu")
+    ws_t.append(["FAMILIA", "PRODUCTO", "PRECIO S/PQ"])
+    ws_t.append(["Sopas", "Sopa Azteca", 104])
+    xlsx = tmp_path / "sucursales.xlsx"
+    wb.save(xlsx)
+    wb.close()
+
+    rep = onboarding.import_universal_excel(
+        str(xlsx), str(db), "MVP", "Puebla", "PRODUCTO", "PRECIO S/PQ",
+        dry_run=False, all_sheets=True,
+    )
+    assert rep["ok"] is True, rep
+    assert rep["collisions"] == []
+    conn = sqlite3.connect(str(db))
+    try:
+        by_var = {r[0]: r[1] for r in conn.execute(
+            "SELECT v.code, pp.final_price FROM product_prices pp "
+            "JOIN variants v ON v.id=pp.variant_id")}
+    finally:
+        conn.close()
+    assert by_var == {"Puebla": "118", "Teziutlan": "104"}
+
+    # Proyecto de una sola sucursal (Zacatlán) ignora hoja de otra sucursal (Puebla)
+    db2 = tmp_path / "solo_zac.sqlite"
+    repo2 = CatalogRepository(str(db2))
+    try:
+        bid2 = repo2.ensure_brand("ZAC", "Mi Viejo Pueblito Zacatlán")
+        v2 = repo2.ensure_variant(bid2, "General", "General")
+        prod2, _ = repo2.get_or_create_product(
+            bid2, "comidas", "Sopas", onboarding._matcher.normalize_name("Sopa Azteca"), "Sopa Azteca", None)
+        repo2.insert_price(prod2["id"], v2, "default", current_price="100", final_price="100")
+        repo2.conn.commit()
+    finally:
+        repo2.close()
+
+    wb2 = Workbook()
+    ws_p2 = wb2.active
+    ws_p2.title = "Puebla"
+    ws_p2.append(["PRODUCTO", "PRECIO"])
+    ws_p2.append(["Sopa Azteca", 199])
+    ws_z2 = wb2.create_sheet("Zac")
+    ws_z2.append(["PRODUCTO", "PRECIO"])
+    ws_z2.append(["Sopa Azteca", 106])
+    xlsx2 = tmp_path / "puebla_y_zac.xlsx"
+    wb2.save(xlsx2)
+    wb2.close()
+
+    rep2 = onboarding.import_universal_excel(
+        str(xlsx2), str(db2), "ZAC", "General", "PRODUCTO", "PRECIO",
+        dry_run=False, all_sheets=True,
+    )
+    assert rep2["ok"] is True, rep2
+    assert len(rep2["skipped_sheets"]) == 1 and rep2["skipped_sheets"][0]["sheet"] == "Puebla"
+    assert _stored_prices(db2)["Sopa Azteca"][1] == "106"
+
+
+def test_import_project_archive_creates_missing_data_dir(tmp_path):
+    """Regresión bug #9: importar .autocarta en workspace vacío crea data/ automáticamente."""
+    from autocarta import project_archive
+
+    src_db = tmp_path / "src" / "data" / "autocarta.sqlite"
+    src_db.parent.mkdir(parents=True)
+    _make_menu_db(src_db, [("Chilaquiles", "120")])
+    arc = tmp_path / "demo.autocarta"
+    exp = project_archive.export_project_archive(
+        str(src_db), str(tmp_path / "src" / "compiled"), "TEST", str(arc))
+    assert exp["ok"] is True
+
+    fresh_db = tmp_path / "fresh_ws" / "data" / "autocarta.sqlite"
+    fresh_comp = tmp_path / "fresh_ws" / "compiled"
+    assert not fresh_db.parent.exists()
+    imp = project_archive.import_project_archive(str(fresh_db), str(fresh_comp), str(arc))
+    assert imp["ok"] is True and imp["brand_code"] == "TEST"
+    assert fresh_db.is_file()

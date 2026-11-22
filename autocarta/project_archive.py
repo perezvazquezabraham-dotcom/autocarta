@@ -494,6 +494,11 @@ def import_project_archive(db_path: str, compiled_root: str, archive_path: str,
         if not brand_in.get("code"):
             raise ArchiveError("project.json sin marca")
 
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        if compiled_root:
+            os.makedirs(os.path.abspath(compiled_root), exist_ok=True)
         conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
         try:

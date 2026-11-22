@@ -3763,6 +3763,13 @@
     if (movedLinks > 0) {
       badges.push(`<span class="preflight-badge">${movedLinks} Ligas movidas</span>`);
     }
+    const uncompiledMulti = Number(res.uncompiled_multipage_count) || 0;
+    if (uncompiledMulti > 0) {
+      const tip = "Sin compilar en Photoshop, las páginas comparten el fondo visible del archivo. Para exportar cada página con su fondo limpio, usa 'Compilar fondos' o exporta TIF editable.";
+      badges.push(
+        `<span class="preflight-badge is-warn" title="${escapeHtml(tip)}">Vista rápida (${uncompiledMulti} multipágina)</span>`
+      );
+    }
 
     let html = `<div class="preflight-row">${badges.join("")}</div>`;
     if (res.last_export_dir) {
@@ -4553,6 +4560,7 @@
       return;
     }
     const btn = $("btnApplyPrices");
+    let quickToast = "Precios actualizados";
     if (state.priceTab === "xlsx") {
       const pending = state.pendingXlsxImport;
       if (!pending) {
@@ -4571,6 +4579,12 @@
         updateQuickApplyState();
         return;
       }
+      const nCols = Array.isArray(res.collisions) ? res.collisions.length : 0;
+      const nSheets = Array.isArray(res.sheet_routing) ? res.sheet_routing.length : 0;
+      const parts = [];
+      if (nSheets > 1) parts.push(`${nSheets} hojas`);
+      if (nCols > 0) parts.push(`${nCols} duplicado${nCols === 1 ? "" : "s"} revisable${nCols === 1 ? "" : "s"}`);
+      if (parts.length) quickToast += ` (${parts.join(" · ")})`;
     } else {
       const raw = syncPasteTextarea();
       if (!raw.trim()) {
@@ -4589,7 +4603,7 @@
       }
     }
     closeModal("importModal");
-    toast("Precios actualizados");
+    toast(quickToast);
     await refreshActiveContext();
   }
 

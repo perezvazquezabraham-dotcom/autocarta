@@ -62,7 +62,7 @@ _MENU_KEYWORDS = (
     ("kids", ("kids", "infantil", "ninos", "nino")),
     ("bebidas", ("bebida", "drink", "barra", "coctel", "cocteleria", "cafeteria",
                  "cafe", "jugo", "cheve", "cerveza", "malteada", "refresco",
-                 "licor", "mezcal", "tequila")),
+                 "licor", "mezcal", "tequila", "jarra", "pal calor", "pal frio")),
 )
 
 _EN_KEYWORDS_RE = re.compile(
@@ -193,21 +193,24 @@ def _collect_corpus_strings(inspect_result: dict | None) -> list[str]:
     return out
 
 
+def _infer_menu_from_text(text) -> str | None:
+    name = _matcher.strip_accents(str(text or "")).lower()
+    if not name:
+        return None
+    for menu_code, keys in _MENU_KEYWORDS:
+        for key in keys:
+            if key in name:
+                return menu_code
+    return None
+
+
 def _infer_menu_type(file_path: str, inspect_result: dict | None = None,
                      label: str | None = None) -> str:
-    def _match(text) -> str | None:
-        name = _matcher.strip_accents(str(text or "")).lower()
-        for menu_code, keys in _MENU_KEYWORDS:
-            for key in keys:
-                if key in name:
-                    return menu_code
-        return None
-
     if label:
-        hit = _match(label)
+        hit = _infer_menu_from_text(label)
         if hit:
             return hit
-    hit = _match(os.path.basename(str(file_path or "")))
+    hit = _infer_menu_from_text(os.path.basename(str(file_path or "")))
     if hit:
         return hit
     if inspect_result:
@@ -221,6 +224,15 @@ def _infer_menu_type(file_path: str, inspect_result: dict | None = None,
                 best_menu, best_hits = menu_code, hits
         if best_hits > 0:
             return best_menu
+    return "general"
+
+
+def _resolve_excel_row_menu(xlsx_path: str, sheet_name: str, family_text: str) -> str:
+    """Prioriza familia explícita (p. ej. Bebidas/Jarras), luego pestaña, luego archivo."""
+    for candidate in (family_text, sheet_name, os.path.basename(str(xlsx_path or ""))):
+        hit = _infer_menu_from_text(candidate)
+        if hit:
+            return hit
     return "general"
 
 
@@ -3408,8 +3420,10 @@ def _catalog_rows(repo: CatalogRepository, brand_code, category_code, menu_type,
     if variant is None:
         raise ValueError("categoria no existe: %s" % category_code)
     sql = ("SELECT p.id, p.canonical_name, p.display_name, p.menu_type, p.section, "
-           "pp.id AS price_id, pp.price_label, pp.current_price, pp.final_price "
+           "pp.id AS price_id, pp.variant_id, v.code AS variant_code, v.name AS variant_name, "
+           "pp.price_label, pp.current_price, pp.final_price "
            "FROM products p JOIN product_prices pp ON pp.product_id=p.id "
+           "JOIN variants v ON v.id=pp.variant_id "
            "WHERE p.brand_id=? AND pp.active_in_variant=1")
     params = [brand["id"]]
     if not include_all_variants:
@@ -3424,6 +3438,73 @@ def _catalog_rows(repo: CatalogRepository, brand_code, category_code, menu_type,
         d["norm"] = _matcher.normalize_name(r["canonical_name"])
         out.append(d)
     return out
+
+
+_BRANCH_ALIAS_GROUPS = (
+    ("puebla", "pue"),
+    ("zacatlan", "zac"),
+    ("teziutlan", "teziu", "tez"),
+    ("unidades", "up", "unidades propias"),
+)
+
+
+def _norm_tokens(text) -> list[str]:
+    clean = _matcher.strip_accents(_clean(text)).lower()
+    clean = re.sub(r"[^a-z0-9 ]+", " ", clean)
+    return [t for t in clean.split() if t]
+
+
+def _branch_key(text) -> str | None:
+    toks = _norm_tokens(text)
+    if not toks:
+        return None
+    joined = " ".join(toks)
+    for group in _BRANCH_ALIAS_GROUPS:
+        canon = group[0]
+        for alias in group:
+            if " " in alias:
+                if alias in joined:
+                    return canon
+            elif alias in toks or any(len(t) >= 3 and canon.startswith(t) for t in toks):
+                return canon
+    return None
+
+
+def _match_sheet_variant(sheet_name: str, variants: list[dict]) -> dict | None:
+    """Detecta si el nombre de una pestaña apunta a una sucursal/variante del proyecto."""
+    sh_toks = _norm_tokens(sheet_name)
+    if not sh_toks:
+        return None
+    sh_branch = _branch_key(sheet_name)
+    best, best_rank = None, 0
+    for v in variants:
+        v_texts = [_clean(v.get("code")), _clean(v.get("name"))]
+        v_norm = " ".join(v_texts)
+        v_toks = [t for t in _norm_tokens(v_norm) if t not in ("general", "tarifa", "sucursal")]
+        v_branch = _branch_key(v_norm)
+        rank = 0
+        if any(_lookup_norm(sheet_name) == _lookup_norm(vt) for vt in v_texts if vt):
+            rank = 4
+        elif sh_branch and v_branch and sh_branch == v_branch:
+            rank = 3
+        elif v_toks and all(t in sh_toks for t in v_toks):
+            rank = 2
+        elif any(len(st) >= 3 and len(vt) >= 4 and (vt.startswith(st) or st.startswith(vt))
+                 for st in sh_toks for vt in v_toks):
+            rank = 1
+        if rank > best_rank:
+            best, best_rank = v, rank
+    return best
+
+
+def _price_fit(new_price, old_price) -> float:
+    """Proximidad relativa entre precio nuevo y precio actual de carta (0..1)."""
+    n = _price_value(new_price)
+    o = _price_value(old_price)
+    if n is None or o is None or n <= 0 or o <= 0:
+        return 0.5
+    hi, lo = max(float(n), float(o)), min(float(n), float(o))
+    return lo / hi if hi > 0 else 0.5
 
 
 _PORTION_TAIL_RE = re.compile(r"\(.*$")
@@ -3461,13 +3542,22 @@ def _excel_match_score(excel_name, prod, family_text="", row_menu="") -> float:
                 shared += 1
             if shared >= 10:
                 score = max(score, 0.90)
+    fam_core = _excel_core(family_text)
+    if fam_core and e_core and p_core:
+        combo = (fam_core + " " + e_core).strip()
+        combo_sim = _matcher.name_similarity(combo, p_core)
+        if combo == p_core:
+            combo_sim = max(combo_sim, 0.96)
+        if combo_sim >= _MATCH_THRESHOLD and fam_core.split()[0] in p_core.split():
+            score = max(score, combo_sim)
     e_toks, p_toks = e_core.split(), p_core.split()
     if len(e_toks) == 1 and len(p_toks) > 1:
-        family_norm = _excel_core(family_text)
         section_norm = _excel_core(prod.get("section") or "")
-        family_ok = bool(family_norm and section_norm and family_norm == section_norm
+        family_ok = bool(fam_core and section_norm and fam_core == section_norm
                          and p_toks[0] == e_toks[0])
-        if p_toks != e_toks and not family_ok:
+        combo_ok = bool(fam_core and fam_core.split()[0] in p_toks
+                        and _matcher.name_similarity((fam_core + " " + e_core).strip(), p_core) >= _MATCH_THRESHOLD)
+        if p_toks != e_toks and not family_ok and not combo_ok:
             score -= 0.30
     if row_menu and _lookup_norm(prod.get("menu_type")) == row_menu:
         score += 0.06
@@ -3546,10 +3636,27 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         "name_col": sheets[0][2][0], "price_col": sheets[0][2][1],
         "package_price_col": sheets[0][2][2], "family_col": sheets[0][2][3],
         "matched": 0, "changed": [], "unchanged": [], "unmatched": [],
+        "collisions": [], "sheet_routing": [], "skipped_sheets": [],
         "skipped": 0, "batch_id": None, "menu_counts": {}, "dual_prices": 0,
     }
     repo = CatalogRepository(db_path)
     try:
+        brand = _find_catalog_brand(repo, brand_code)
+        if brand is None:
+            report["ok"] = False
+            report["error"] = "marca no existe: %s" % brand_code
+            return report
+        default_variant = _find_catalog_variant(repo, brand["id"], category_code)
+        if default_variant is None:
+            report["ok"] = False
+            report["error"] = "categoria no existe: %s" % category_code
+            return report
+        all_variants = [
+            dict(r) for r in repo.conn.execute(
+                "SELECT id, code, name FROM variants WHERE brand_id=? ORDER BY id",
+                (brand["id"],),
+            )
+        ]
         try:
             cross_variant = all_sheets or any(c[2][3] is not None for c in sheets)
             catalog = _catalog_rows(repo, brand_code, category_code, menu_type,
@@ -3558,20 +3665,87 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
             report["ok"] = False
             report["error"] = str(exc)
             return report
-        products, price_rows = {}, {}
+
+        # Indexar productos y filas de precio POR variante (para que hojas Puebla / Zac / Teziu no se pisen).
+        products_by_variant: dict[int, dict[int, dict]] = {}
+        price_rows_by_variant: dict[int, dict[int, list[dict]]] = {}
+        variant_by_id = {int(v["id"]): v for v in all_variants}
         for r in catalog:
-            products.setdefault(r["id"], r)
-            price_rows.setdefault(r["id"], []).append(r)
+            vid = int(r["variant_id"])
+            products_by_variant.setdefault(vid, {}).setdefault(r["id"], r)
+            price_rows_by_variant.setdefault(vid, {}).setdefault(r["id"], []).append(r)
+
+        def _non_branch_menu_fallback(menu_norm: str, cur_vid: int):
+            """Si el proyecto separó variantes por menú (Desayunos/Comidas/Bebidas) en vez de sucursal,
+            permite que filas de otro menú (p. ej. Bebidas en Excel de Desayunos) encuentren su catálogo
+            sin cruzar jamás entre sucursales distintas (Puebla vs Teziutlán)."""
+            cur_v = variant_by_id.get(cur_vid) or {}
+            cur_br = _branch_key("%s %s" % (cur_v.get("code") or "", cur_v.get("name") or ""))
+            for vid, prods in products_by_variant.items():
+                if vid == cur_vid:
+                    continue
+                v = variant_by_id.get(vid) or {}
+                v_br = _branch_key("%s %s" % (v.get("code") or "", v.get("name") or ""))
+                if cur_br and v_br and cur_br != v_br:
+                    continue
+                if v_br and not cur_br:
+                    continue
+                hits = [p for p in prods.values()
+                        if _lookup_norm(p.get("menu_type") or "general") == menu_norm]
+                if hits:
+                    return hits, price_rows_by_variant.get(vid) or {}, v.get("code") or ""
+            return None, None, None
+
         existing_prices = [_price_value(r["current_price"]) for r in catalog
                            if r.get("current_price") is not None]
         whole_peso_catalog = bool(existing_prices) and all(
             d is not None and d == int(d) for d in existing_prices)
 
-        changes = []
+        # Detectar si el libro trae hojas por sucursal distinta al proyecto actual
+        # (p. ej. libro con "Puebla" y "Zacatlán" importado a proyecto solo-Zacatlán).
+        brand_branch = _branch_key(
+            "%s %s %s" % (brand["code"] or "", brand["name"] or "", default_variant["name"] or "")
+        )
+        sheet_branches = {sh: _branch_key(sh) for sh, _pv, _cols in sheets}
+        has_own_branch_sheet = bool(
+            brand_branch and any(b == brand_branch for b in sheet_branches.values())
+        )
+
+        # Registro por price_id para elegir el mejor ajuste ante duplicados y reportar colisiones.
+        best_for_price: dict[int, dict] = {}
+        claimed_price_ids: set[int] = set()
         wb = load_workbook(xlsx_path, data_only=True, read_only=True)
         try:
             for sh, pv, cols in sheets:
                 ni, pi, pki, fi = cols
+                matched_var = _match_sheet_variant(sh, all_variants) if all_sheets else None
+                sh_branch = sheet_branches.get(sh)
+                if (all_sheets and matched_var is None and len(all_variants) == 1
+                        and sh_branch and brand_branch and sh_branch != brand_branch
+                        and has_own_branch_sheet):
+                    report["skipped_sheets"].append({
+                        "sheet": sh,
+                        "reason": "sucursal distinta (%s vs %s)" % (sh_branch, brand_branch),
+                    })
+                    continue
+
+                target_var = matched_var or dict(default_variant)
+                target_vid = int(target_var["id"])
+                var_products = products_by_variant.get(target_vid) or {}
+                var_prices = price_rows_by_variant.get(target_vid) or {}
+                if not var_products and target_vid != int(default_variant["id"]):
+                    target_var = dict(default_variant)
+                    target_vid = int(target_var["id"])
+                    var_products = products_by_variant.get(target_vid) or {}
+                    var_prices = price_rows_by_variant.get(target_vid) or {}
+
+                # Particionar productos por menu_type para evitar que Desayunos pise Comidas (y viceversa).
+                by_menu: dict[str, list[dict]] = {}
+                for prod in var_products.values():
+                    by_menu.setdefault(_lookup_norm(prod.get("menu_type") or "general"), []).append(prod)
+                all_prods = list(var_products.values())
+
+                sheet_matched = 0
                 rows = [tuple(r) for r in wb[sh].iter_rows(values_only=True)]
                 hdr_idx = pv["header_row"] - 1
                 for excel_row, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
@@ -3584,22 +3758,93 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                     if pki is not None and pki < len(row):
                         pkg_price = _price_value(row[pki])
                     family_text = _clean(row[fi]) if fi is not None and fi < len(row) else ""
-                    row_menu = _infer_menu_type(xlsx_path, label=family_text or sh)
+                    row_menu = menu_type or _resolve_excel_row_menu(xlsx_path, sh, family_text)
+                    row_menu_norm = _lookup_norm(row_menu)
                     report["menu_counts"][row_menu] = report["menu_counts"].get(row_menu, 0) + 1
-                    best, best_sim = None, 0.0
-                    for prod in products.values():
-                        sim = _excel_match_score(name, prod, family_text, row_menu)
-                        if sim > best_sim:
-                            best, best_sim = prod, sim
-                    if best is None or best_sim < _MATCH_THRESHOLD:
+
+                    # 1. Buscar primero estrictamente dentro del menú correspondiente
+                    eff_prices = var_prices
+                    eff_var_code = target_var["code"]
+                    if row_menu_norm and row_menu_norm != "general":
+                        if by_menu.get(row_menu_norm):
+                            pool = by_menu[row_menu_norm]
+                        else:
+                            fb_pool, fb_prices, fb_vcode = _non_branch_menu_fallback(
+                                row_menu_norm, target_vid
+                            )
+                            if fb_pool:
+                                pool = fb_pool
+                                eff_prices = fb_prices
+                                eff_var_code = fb_vcode or eff_var_code
+                            else:
+                                pool = all_prods
+                    else:
+                        pool = all_prods
+                    candidates = []
+                    for prod in pool:
+                        sim = _excel_match_score(name, prod, family_text, row_menu_norm)
+                        if sim >= _MATCH_THRESHOLD:
+                            candidates.append((sim, prod))
+                    # Solo caer a bebidas (nunca cruzar desayunos <-> comidas) si no hubo match en su menú
+                    if not candidates and row_menu_norm not in ("", "general", "bebidas"):
+                        beb_pool = by_menu.get("bebidas")
+                        beb_prices = var_prices
+                        beb_vcode = target_var["code"]
+                        if not beb_pool:
+                            beb_pool, fb_p, fb_vc = _non_branch_menu_fallback("bebidas", target_vid)
+                            if beb_pool:
+                                beb_prices = fb_p
+                                beb_vcode = fb_vc or beb_vcode
+                        if beb_pool:
+                            for prod in beb_pool:
+                                sim = _excel_match_score(name, prod, family_text, "bebidas")
+                                if sim >= _MATCH_THRESHOLD:
+                                    candidates.append((sim, prod))
+                            if candidates:
+                                row_menu = "bebidas"
+                                row_menu_norm = "bebidas"
+                                eff_prices = beb_prices
+                                eff_var_code = beb_vcode
+                    elif not candidates and pool is not all_prods and row_menu_norm == "general":
+                        for prod in all_prods:
+                            sim = _excel_match_score(name, prod, family_text, row_menu_norm)
+                            if sim >= _MATCH_THRESHOLD:
+                                candidates.append((sim, prod))
+
+                    if not candidates:
+                        best_sim = 0.0
+                        for prod in pool:
+                            s = _excel_match_score(name, prod, family_text, row_menu_norm)
+                            if s > best_sim:
+                                best_sim = s
                         report["unmatched"].append({
                             "excel_row": excel_row, "excel_name": name,
                             "price": _price_str(price), "similarity": round(best_sim, 4),
-                            "sheet": sh, "menu_type": row_menu})
+                            "sheet": sh, "menu_type": row_menu,
+                            "variant": eff_var_code})
                         continue
+
+                    max_sim = max(s for s, _ in candidates)
+                    near = [(s, p) for s, p in candidates if s >= max_sim - 0.10]
+
+                    def _cand_rank(item):
+                        sim, prod = item
+                        prs = eff_prices.get(prod["id"], [])
+                        primary = next(
+                            (pr for pr in prs if pr["price_label"] in ("default", "individual")),
+                            prs[0] if prs else None,
+                        )
+                        old_p = (primary["final_price"] or primary["current_price"]) if primary else None
+                        pfit = _price_fit(price, old_p)
+                        unclaimed = 1.0 if (primary and primary["price_id"] not in claimed_price_ids) else 0.0
+                        same_m = 1.0 if (row_menu_norm and _lookup_norm(prod.get("menu_type")) == row_menu_norm) else 0.0
+                        return (same_m, round(sim + 0.15 * pfit + 0.04 * unclaimed, 6), pfit, sim)
+
+                    best_sim, best = max(near, key=_cand_rank)
                     report["matched"] += 1
+                    sheet_matched += 1
                     targets = []
-                    for pr in price_rows.get(best["id"], []):
+                    for pr in eff_prices.get(best["id"], []):
                         if pr["price_label"] in ("default", "individual"):
                             targets.append((pr, price))
                         elif pr["price_label"] == "paquete" and pkg_price is not None:
@@ -3615,23 +3860,74 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                             new_price = raw_excel.quantize(
                                 Decimal("1"), rounding=ROUND_HALF_UP)
                         old = _price_value(pr["final_price"] or pr["current_price"])
+                        pfit = _price_fit(new_price, old)
                         entry = {
                             "excel_row": excel_row, "excel_name": name,
                             "catalog_name": best["display_name"],
                             "product_id": best["id"], "price_id": pr["price_id"],
+                            "variant": eff_var_code,
                             "price_label": pr["price_label"],
                             "old_price": _price_str(old), "new_price": _price_str(new_price),
                             "raw_excel_price": str(raw_excel),
                             "similarity": round(best_sim, 4), "sheet": sh,
                             "menu_type": row_menu,
+                            "_pfit": pfit,
                         }
-                        if old is None or abs(new_price - old) >= Decimal("0.005"):
-                            report["changed"].append(entry)
-                            changes.append(entry)
+                        pid_key = pr["price_id"]
+                        claimed_price_ids.add(pid_key)
+                        prev_entry = best_for_price.get(pid_key)
+                        if prev_entry is not None:
+                            prev_q = (prev_entry["_pfit"], prev_entry["similarity"])
+                            cur_q = (pfit, best_sim)
+                            if cur_q > prev_q:
+                                report["collisions"].append({
+                                    "price_id": pid_key,
+                                    "catalog_name": entry["catalog_name"],
+                                    "variant": entry["variant"],
+                                    "sheet": sh,
+                                    "applied_row": entry["excel_row"],
+                                    "applied_name": entry["excel_name"],
+                                    "applied_price": entry["new_price"],
+                                    "skipped_row": prev_entry["excel_row"],
+                                    "skipped_name": prev_entry["excel_name"],
+                                    "skipped_price": prev_entry["new_price"],
+                                })
+                                best_for_price[pid_key] = entry
+                            else:
+                                report["collisions"].append({
+                                    "price_id": pid_key,
+                                    "catalog_name": prev_entry["catalog_name"],
+                                    "variant": prev_entry["variant"],
+                                    "sheet": sh,
+                                    "applied_row": prev_entry["excel_row"],
+                                    "applied_name": prev_entry["excel_name"],
+                                    "applied_price": prev_entry["new_price"],
+                                    "skipped_row": entry["excel_row"],
+                                    "skipped_name": entry["excel_name"],
+                                    "skipped_price": entry["new_price"],
+                                })
                         else:
-                            report["unchanged"].append(entry)
+                            best_for_price[pid_key] = entry
+
+                report["sheet_routing"].append({
+                    "sheet": sh,
+                    "variant": target_var["code"],
+                    "menu_hint": _infer_menu_from_text(sh) or _infer_menu_from_text(os.path.basename(str(xlsx_path or ""))) or "general",
+                    "matched": sheet_matched,
+                })
         finally:
             wb.close()
+
+        changes = []
+        for entry in best_for_price.values():
+            entry.pop("_pfit", None)
+            old = _price_value(entry["old_price"])
+            new = _price_value(entry["new_price"])
+            if old is None or new is None or abs(new - old) >= Decimal("0.005"):
+                report["changed"].append(entry)
+                changes.append(entry)
+            else:
+                report["unchanged"].append(entry)
 
         if changes and not dry_run:
             conn = repo.conn
@@ -3640,12 +3936,9 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                 batch_id = repo.create_batch(
                     "universal_excel_import", "Importación Excel universal",
                     {"file": str(xlsx_path), "brand": brand_code,
-                     "category": category_code, "sheets": report["sheets"]})
-                seen_ids = set()
+                     "category": category_code, "sheets": report["sheets"],
+                     "sheet_routing": report["sheet_routing"]})
                 for c in changes:
-                    if c["price_id"] in seen_ids:
-                        continue
-                    seen_ids.add(c["price_id"])
                     before = conn.execute("SELECT * FROM product_prices WHERE id=?",
                                           (c["price_id"],)).fetchone()
                     before = dict(before) if before else None

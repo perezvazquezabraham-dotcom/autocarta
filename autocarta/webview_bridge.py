@@ -2455,6 +2455,7 @@ class AutoCartaBridge:
             pages_count = 0
             compiled_count = 0
             missing_compiled = []
+            uncompiled_multipage = []
             detected_dpi = None
             used_price_fonts = []
             for trow in tpl_rows:
@@ -2464,6 +2465,9 @@ class AutoCartaBridge:
                     missing_compiled.append(trow["name"])
                     continue
                 compiled_count += 1
+                if (manifest.get("generated_by") == "autocarta.onboarding"
+                        and len(manifest.get("pages") or []) > 1):
+                    uncompiled_multipage.append(trow["name"])
                 if detected_dpi is None:
                     raw_dpi = manifest.get("dpi")
                     if raw_dpi:
@@ -2590,12 +2594,19 @@ class AutoCartaBridge:
             pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
         if overflow_count:
             pf_warnings.append("%d posible(s) desbordamiento(s) tipográfico(s)" % overflow_count)
+        if uncompiled_multipage:
+            pf_warnings.append(
+                "%d carta(s) multipágina en vista rápida (1 fondo compartido); compila fondos en Photoshop o exporta TIF editable para fondos individuales"
+                % len(uncompiled_multipage)
+            )
 
         return {
             "ok": True,
             "templates_count": len(tids),
             "compiled_templates": compiled_count,
             "missing_compiled_templates": missing_compiled,
+            "uncompiled_multipage_count": len(uncompiled_multipage),
+            "uncompiled_multipage_templates": uncompiled_multipage,
             "missing_fonts": missing_fonts,
             "pages_count": pages_count,
             "total_products": total_products,
