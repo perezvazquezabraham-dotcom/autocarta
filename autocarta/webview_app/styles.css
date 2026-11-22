@@ -625,6 +625,17 @@ body[data-view="home"] .sheet-only { display: none !important; }
 }
 .secondary-btn svg { width: 14px; height: 14px; }
 
+.secondary-btn.is-danger-outline {
+  border-color: var(--danger-border);
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+.secondary-btn.is-danger-outline:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
 .ghost-btn {
   height: 28px;
   padding: 0 10px;
@@ -2640,6 +2651,29 @@ body.links-active .specimen-img {
   pointer-events: none;
 }
 
+.preview-font-warn.has-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: left;
+  pointer-events: auto;
+}
+
+.font-warn-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.92);
+  color: #7C3A06;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.font-warn-btn:hover:not(:disabled) { background: #FFFFFF; }
+.font-warn-btn:disabled { opacity: 0.65; cursor: default; }
+
 .preflight-badge.is-err {
   background: var(--danger-bg);
   border-color: var(--danger-border);
@@ -3231,6 +3265,46 @@ body[data-reduced-motion="true"] *::after {
   gap: 18px;
 }
 
+.home-project-wrap {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
+.home-card-archive {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 2;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(251, 250, 247, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  color: var(--brand-primary-ink);
+  box-shadow: 0 2px 6px rgba(23, 33, 29, 0.12);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--ease-out), background 160ms var(--ease-out);
+}
+.home-card-archive svg { width: 14px; height: 14px; }
+.home-project-wrap:hover .home-card-archive,
+.home-project-wrap:focus-within .home-card-archive {
+  opacity: 1;
+  pointer-events: auto;
+}
+.home-card-archive:hover { background: #FFFFFF; }
+.home-card-archive:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
 .home-project-card {
   position: relative;
   display: flex;
@@ -3242,6 +3316,7 @@ body[data-reduced-motion="true"] *::after {
   border: 1px solid var(--border-hairline);
   box-shadow: 0 2px 8px rgba(23, 33, 29, 0.05);
   overflow: hidden;
+  width: 100%;
   cursor: pointer;
   will-change: transform;
   transition: border-color 180ms var(--ease-out), box-shadow 200ms var(--ease-out);

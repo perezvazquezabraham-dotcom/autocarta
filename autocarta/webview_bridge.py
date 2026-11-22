@@ -26,7 +26,8 @@ from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
-from autocarta import branding, doctor, links_model, preview_engine, spreadsheet, workspace
+from autocarta import (branding, doctor, links_model, preview_engine, project_archive,
+                       safety, spreadsheet, workspace)
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as IP
 from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
@@ -196,10 +197,49 @@ class AutoCartaBridge:
         self._analysis_lock = threading.Lock()
         self._analysis_jobs = {}
         self._thumb_cache = {}
+        self._session_checkpoint_path = None
+        self._snapshot_session_start()
 
     # ------------------------------------------------------------------ #
     # Helpers                                                             #
     # ------------------------------------------------------------------ #
+    def _snapshot_session_start(self) -> None:
+        """Respaldo rápido y silencioso del estado inicial de la sesión."""
+        path = os.path.join(self.workspace_dir, "backups", "_session_start.sqlite")
+        self._session_checkpoint_path = path
+        if not os.path.isfile(self.db_path):
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            src = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True)
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _restore_session_checkpoint(self, src_path: str) -> None:
+        """Restaura el checkpoint sobre la BD activa sin tocar procesos ajenos."""
+        src = sqlite3.connect(Path(src_path).as_uri() + "?mode=ro", uri=True)
+        dst = sqlite3.connect(self.db_path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        for suffix in ("-wal", "-shm"):
+            side = self.db_path + suffix
+            if os.path.isfile(side):
+                try:
+                    os.remove(side)
+                except OSError:
+                    pass
+
     def _repo(self) -> CatalogRepository:
         return CatalogRepository(self.db_path)
 
@@ -716,10 +756,18 @@ class AutoCartaBridge:
         except Exception as exc:
             doctor_summary = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
 
+        try:
+            photoshop_available = any(
+                bool(item.get("exists"))
+                for item in safety.detect_photoshop_installations())
+        except Exception:
+            photoshop_available = False
+
         settings = self._settings()
         recents = self._build_recent_projects(limit=5, compiled_by_tid=compiled)
         return {
             "ok": True,
+            "photoshop_available": photoshop_available,
             "branding": branding.load_branding(self.workspace_dir),
             "brands": brands,
             "active_brand": active_brand,
@@ -1774,6 +1822,69 @@ class AutoCartaBridge:
     # Export (solo formato; el motor interno es invisible al usuario)     #
     # ------------------------------------------------------------------ #
     @_guard
+    def compile_template_backgrounds(self, template_id: int) -> dict:
+        """Compila los fondos reales de cada página con Photoshop (opcional)."""
+        from autocarta.engines import ps_dialogs
+        from autocarta.exporter import photoshop_exporter as PE
+        from autocarta.exporter import template_compiler as TC
+
+        try:
+            installed = any(bool(item.get("exists"))
+                            for item in safety.detect_photoshop_installations())
+        except Exception:
+            installed = False
+        if not installed:
+            return {"ok": False, "error": "Photoshop no está instalado en este equipo."}
+
+        try:
+            pids = ps_dialogs.ps_pids()
+        except Exception:
+            pids = []
+        if pids:
+            return {"ok": False,
+                    "error": ("Cierra Photoshop antes de compilar los fondos por página "
+                              "para no interrumpir tu trabajo.")}
+
+        tid = int(template_id)
+        repo = self._repo()
+        try:
+            trow = self._template_row(repo, tid)
+            master = workspace.resolve_template_path(
+                trow, self._settings().get("masters_root"))
+        finally:
+            repo.close()
+        if not master.get("exists"):
+            return {"ok": False, "error": "El archivo maestro de la plantilla no está vinculado"}
+        master_path = str(master["path"] or "")
+        if os.path.splitext(master_path)[1].lower() not in (".tif", ".tiff", ".psd", ".psb"):
+            return {"ok": False, "error": "El maestro debe ser .tif, .tiff, .psd o .psb"}
+
+        blueprint = PE.load_blueprint_readonly(self.db_path, tid)
+        out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
+        result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
+        rel = os.path.relpath(result["manifest_path"], self.compiled_root).replace(os.sep, "/")
+
+        repo = self._repo()
+        try:
+            meta_row = self._template_row(repo, tid)
+            try:
+                meta = json.loads(meta_row["metadata_json"] or "{}")
+            except ValueError:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["compiled_manifest"] = rel
+            repo.conn.execute(
+                "UPDATE templates SET metadata_json=? WHERE id=?",
+                (json.dumps(meta, ensure_ascii=False), tid))
+            repo.conn.commit()
+        finally:
+            repo.close()
+        pages = (result.get("manifest") or {}).get("pages") or []
+        self._session_dirty = True
+        return {"ok": True, "template_id": tid, "pages_compiled": len(pages)}
+
+    @_guard
     def export_formats(self, template_ids, category_code: str,
                        formats: dict | None = None,
                        icc_profile: str = "Coated FOGRA39",
@@ -2071,6 +2182,7 @@ class AutoCartaBridge:
             opened_folder = bool(self._open_dir_in_os(out_dir))
         if ok_final:
             self._session_dirty = False
+            self._snapshot_session_start()
 
         return {"ok": ok_final, "out_dir": out_dir, "files": file_list,
                 "qa_ok": qa_ok, "opened_folder": opened_folder,
@@ -2346,20 +2458,32 @@ class AutoCartaBridge:
         return {"ok": True, "snapshot": entry}
 
     @_guard
-    def confirm_app_close(self, save_version_name: str | None = None) -> dict:
-        """Cierre confirmado: guarda la version opcional y autoriza destruir la ventana."""
-        name = str(save_version_name or "").strip()
-        if name:
-            saved = self.save_named_snapshot(name)
-            if not saved.get("ok"):
-                return saved
+    def confirm_app_close(self, save_version_name: str | None = None,
+                          discard_changes: bool = False) -> dict:
+        """Cierre confirmado: guarda una versión, descarta la sesión y cierra la ventana."""
+        cp = self._session_checkpoint_path
+        if discard_changes:
+            if cp and os.path.isfile(cp):
+                self._restore_session_checkpoint(cp)
+            self._session_dirty = False
+        else:
+            name = str(save_version_name or "").strip()
+            if name:
+                saved = self.save_named_snapshot(name)
+                if not saved.get("ok"):
+                    return saved
+        if cp and os.path.isfile(cp):
+            try:
+                os.remove(cp)
+            except OSError:
+                pass
         self._allow_close = True
         if self.window is not None:
             try:
                 threading.Timer(0.05, self.window.destroy).start()
             except Exception:
                 pass
-        return {"ok": True}
+        return {"ok": True, "discarded": bool(discard_changes)}
 
     @_guard
     def restore_named_snapshot(self, snapshot_id: str) -> dict:
@@ -2667,7 +2791,7 @@ class AutoCartaBridge:
         return {"ok": True, **result}
 
     def _dialog(self, kind: str, file_types=None, allow_multiple: bool = False,
-                directory: str | None = None):
+                directory: str | None = None, save_filename: str | None = None):
         if self.window is None:
             return {"ok": False, "error": "Sin ventana WebView2 (modo headless)"}
         try:
@@ -2684,16 +2808,24 @@ class AutoCartaBridge:
             kwargs = {"directory": dir_arg} if dir_arg else {}
             result = self.window.create_file_dialog(dialog, **kwargs)
         else:
-            dialog = getattr(webview, "OPEN_DIALOG", None)
+            is_save = kind == "save_file"
+            dialog = getattr(webview, "SAVE_DIALOG" if is_save else "OPEN_DIALOG", None)
             if dialog is None:
-                dialog = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
+                dialog = getattr(getattr(webview, "FileDialog", None),
+                                 "SAVE" if is_save else "OPEN", None)
             if dialog is None:
                 return {"ok": False, "error": "pywebview sin selector de archivos"}
-            kwargs = {
-                "allow_multiple": bool(allow_multiple),
-                "file_types": file_types
-                or ("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"),
-            }
+            if is_save:
+                kwargs = {
+                    "save_filename": str(save_filename or "proyecto.autocarta"),
+                    "file_types": file_types or ("Proyecto AutoCarta (*.autocarta)",),
+                }
+            else:
+                kwargs = {
+                    "allow_multiple": bool(allow_multiple),
+                    "file_types": file_types
+                    or ("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"),
+                }
             if dir_arg:
                 kwargs["directory"] = dir_arg
             result = self.window.create_file_dialog(dialog, **kwargs)
@@ -2742,6 +2874,49 @@ class AutoCartaBridge:
     @_guard
     def pick_excel_file(self) -> dict:
         return self._dialog("file", file_types=("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"))
+
+    @_guard
+    def pick_project_file(self) -> dict:
+        return self._dialog("file", file_types=(
+            "Proyecto AutoCarta (*.autocarta)", "Todos los archivos (*.*)"))
+
+    @_guard
+    def pick_save_project_file(self, suggested_name: str = "proyecto.autocarta") -> dict:
+        return self._dialog("save_file", save_filename=suggested_name,
+                            file_types=("Proyecto AutoCarta (*.autocarta)",))
+
+    @_guard
+    def export_project_file(self, brand_code: str, dest_path: str | None = None) -> dict:
+        """Exporta una marca a un ``.autocarta`` portable (por defecto en exports/)."""
+        if not str(dest_path or "").strip():
+            dest_path = os.path.join(self.exports_root, "%s.autocarta" % _slug(brand_code))
+        return project_archive.export_project_archive(
+            self.db_path, self.compiled_root, str(brand_code), str(dest_path))
+
+    @_guard
+    def import_project_file(self, archive_path: str) -> dict:
+        """Importa un ``.autocarta`` y lo coloca primero en proyectos recientes."""
+        result = project_archive.import_project_archive(
+            self.db_path, self.compiled_root, str(archive_path))
+        if result.get("ok"):
+            try:
+                saved = self._settings().get("recent_projects")
+                recents = [r for r in saved if isinstance(r, dict)] \
+                    if isinstance(saved, list) else []
+                key = _norm(result.get("brand_code"))
+                entry = {
+                    "brand_code": result["brand_code"],
+                    "opened_at": datetime.now().isoformat(timespec="seconds"),
+                    "name": result.get("brand_name"),
+                    "menu": None, "category_code": None, "page_slug": None,
+                }
+                recents = [entry] + [r for r in recents
+                                     if _norm(r.get("brand_code")) != key]
+                self._save_settings({"recent_projects": recents[:12]})
+            except Exception:
+                pass
+            self._session_dirty = True
+        return result
 
     @_guard
     def pick_design_file(self) -> dict:

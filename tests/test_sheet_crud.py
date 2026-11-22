@@ -182,7 +182,7 @@ def test_session_dirty_and_confirm_app_close(bridge_env):
 
     bridge.window = FakeWindow()
     result = bridge.confirm_app_close()
-    assert result == {"ok": True}
+    assert result == {"ok": True, "discarded": False}
     assert bridge._allow_close is True
     assert destroyed.wait(2.0) is True
 
@@ -191,7 +191,7 @@ def test_confirm_app_close_can_save_named_version(bridge_env):
     bridge, _db = bridge_env
     bridge.add_product("MCP", "desayunos", "Antes de cerrar", price="25")
     result = bridge.confirm_app_close("Cierre de prueba")
-    assert result == {"ok": True}
+    assert result == {"ok": True, "discarded": False}
     assert bridge._allow_close is True
     snapshots = bridge.list_named_snapshots()
     assert snapshots["ok"] is True

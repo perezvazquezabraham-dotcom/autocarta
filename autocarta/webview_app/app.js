@@ -752,6 +752,32 @@
     openImportWizard();
   }
 
+  async function openProjectArchive() {
+    const p = await api("pick_project_file");
+    if (!p || !p.ok || !p.path) return;
+    const res = await api("import_project_file", p.path);
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudo abrir el proyecto", true);
+      return;
+    }
+    showCenterSuccess("Proyecto cargado");
+    await loadBootstrap({ openEditor: true });
+    if (res.brand_code) await selectBrand(res.brand_code, true);
+  }
+
+  async function exportProjectArchive(brandCode, brandName) {
+    if (!brandCode) {
+      toast("Selecciona una marca primero", true);
+      return;
+    }
+    const suggested = `${brandName || brandCode}.autocarta`;
+    const p = await api("pick_save_project_file", suggested);
+    if (!p || !p.ok || !p.path) return;
+    const res = await api("export_project_file", brandCode, p.path);
+    if (res && res.ok) toast("Proyecto guardado (.autocarta)");
+    else toast((res && res.error) || "No se pudo guardar el proyecto", true);
+  }
+
   function renderHomeProjects(animate = true) {
     const grid = $("homeRecentGrid");
     if (!grid) return;
@@ -775,6 +801,9 @@
       return;
     }
     for (const proj of projects) {
+      const wrap = document.createElement("div");
+      wrap.className = "home-project-wrap";
+
       const card = document.createElement("button");
       card.type = "button";
       card.className = "home-project-card";
@@ -814,6 +843,18 @@
       `;
 
       card.addEventListener("click", () => openProjectFromHome(proj));
+
+      const archiveBtn = document.createElement("button");
+      archiveBtn.type = "button";
+      archiveBtn.className = "home-card-archive";
+      archiveBtn.title = "Guardar proyecto (.autocarta)";
+      archiveBtn.setAttribute("aria-label", `Guardar proyecto ${proj.brand_name || proj.brand_code} (.autocarta)`);
+      archiveBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      archiveBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        exportProjectArchive(proj.brand_code, proj.brand_name);
+      });
+
       const M = motionLib();
       if (M && !prefersReducedMotion()) {
         card.addEventListener("pointerenter", () => {
@@ -829,7 +870,9 @@
           M.animate(card, { scale: 1 }, { type: "spring", stiffness: 520, damping: 30 });
         });
       }
-      grid.appendChild(card);
+      grid.appendChild(wrap);
+      wrap.appendChild(card);
+      wrap.appendChild(archiveBtn);
     }
 
     if (animate && !prefersReducedMotion()) {
@@ -1858,18 +1901,35 @@
       img.hidden = false;
       const fwarns = Array.isArray(res.font_warnings) ? res.font_warnings.filter(Boolean) : [];
       if (fontWarnEl) {
+        const canCompile = !!(
+          state.bootstrap &&
+          state.bootstrap.photoshop_available &&
+          fwarns.some((w) => /ocultas|maximizar compatibilidad|composite/i.test(w))
+        );
         if (fwarns.length) {
-          fontWarnEl.textContent = fwarns[0];
+          fontWarnEl.classList.toggle("has-action", canCompile);
           fontWarnEl.title = fwarns.join(" · ");
+          if (canCompile) {
+            fontWarnEl.innerHTML = `<span>${escapeHtml(fwarns[0])}</span><button type="button" id="btnCompilePageViews" class="font-warn-btn">Compilar vistas por página</button>`;
+            const compileBtn = $("btnCompilePageViews");
+            if (compileBtn) compileBtn.addEventListener("click", compilePageViews);
+          } else {
+            fontWarnEl.textContent = fwarns[0];
+          }
           fontWarnEl.hidden = false;
         } else {
           fontWarnEl.hidden = true;
+          fontWarnEl.classList.remove("has-action");
           fontWarnEl.textContent = "";
         }
       }
     } else {
       img.hidden = true;
-      if (fontWarnEl) fontWarnEl.hidden = true;
+      if (fontWarnEl) {
+        fontWarnEl.hidden = true;
+        fontWarnEl.classList.remove("has-action");
+        fontWarnEl.textContent = "";
+      }
       const msg = empty.querySelector("p");
       if (msg) msg.textContent = "Sin paquete compilado para esta plantilla.";
       empty.hidden = false;
@@ -1880,6 +1940,27 @@
       await loadAndRenderGuides();
     }
     await loadAndRenderLinks();
+  }
+
+  async function compilePageViews(ev) {
+    const btn = (ev && ev.currentTarget) || $("btnCompilePageViews");
+    if (!state.activeTemplate) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Compilando…";
+    }
+    const res = await api("compile_template_backgrounds", state.activeTemplate.id);
+    if (res && res.ok) {
+      toast("Vistas previas compiladas");
+      await loadTemplatePages();
+      await renderLiveProof();
+      return;
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Compilar vistas por página";
+    }
+    toast((res && res.error) || "No se pudieron compilar las vistas previas", true);
   }
 
   async function loadAndRenderLinks() {
@@ -4686,6 +4767,9 @@
     if ($("btnHomeNewProject")) {
       $("btnHomeNewProject").addEventListener("click", openNewProjectWizard);
     }
+    if ($("btnHomeOpenArchive")) {
+      $("btnHomeOpenArchive").addEventListener("click", openProjectArchive);
+    }
     if ($("btnTopNewProject")) {
       $("btnTopNewProject").addEventListener("click", openNewProjectWizard);
     }
@@ -4998,13 +5082,13 @@
     }, { passive: false });
 
     // Confirmación de salida de la aplicación
-    $("btnCloseSaveAndExit").addEventListener("click", async () => {
-      const res = await api("confirm_app_close", "Antes de salir");
+    $("btnCloseDiscardExit").addEventListener("click", async () => {
+      const res = await api("confirm_app_close", null, true);
       closeModal("closeConfirmModal");
-      if (res && res.ok === false) toast(res.error || "No se pudo confirmar la salida", true);
+      if (res && res.ok === false) toast(res.error || "No se pudo cerrar la aplicación", true);
     });
     $("btnCloseConfirmExit").addEventListener("click", async () => {
-      const res = await api("confirm_app_close");
+      const res = await api("confirm_app_close", null, false);
       closeModal("closeConfirmModal");
       if (res && res.ok === false) toast(res.error || "No se pudo cerrar la aplicación", true);
     });
@@ -5405,6 +5489,10 @@
       const res = await api("backup_workspace_zip");
       if (res.ok) toast(`Copia de seguridad creada: ${res.zip || "backups/"}`);
       else toast(res.error || "No se pudo guardar la copia", true);
+    });
+    $("btnExportProjectArchive").addEventListener("click", () => {
+      const brand = state.activeBrand;
+      exportProjectArchive(brand && brand.code, brand && brand.name);
     });
     $("btnDiagZip").addEventListener("click", async () => {
       const res = await api("export_diagnostic_zip");

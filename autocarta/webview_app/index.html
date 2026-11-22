@@ -137,6 +137,9 @@
               <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
               <span>Importar nuevo proyecto</span>
             </button>
+            <button type="button" id="btnHomeOpenArchive" class="secondary-btn home-cta-btn">
+              <span>Abrir .autocarta</span>
+            </button>
             <span class="home-formats-hint">PSD · PSB · TIF · AI · Excel</span>
           </div>
         </section>
@@ -722,12 +725,12 @@
         </div>
       </div>
       <div class="modal-body">
-        <p class="modal-sub">Tus ediciones ya se guardaron automáticamente, pero aún tienes cambios sin exportar. Puedes guardar una versión de respaldo antes de salir o salir ahora.</p>
+        <p class="modal-sub">Tus cambios se guardan en tu proyecto de AutoCarta (tus archivos originales nunca se modifican). ¿Cómo deseas salir?</p>
       </div>
       <div class="modal-foot">
         <button type="button" class="secondary-btn" data-close-modal="closeConfirmModal">Cancelar</button>
-        <button type="button" id="btnCloseSaveAndExit" class="secondary-btn">Guardar versión y salir</button>
-        <button type="button" id="btnCloseConfirmExit" class="primary-btn">Salir</button>
+        <button type="button" id="btnCloseDiscardExit" class="secondary-btn is-danger-outline">Descartar cambios</button>
+        <button type="button" id="btnCloseConfirmExit" class="primary-btn">Guardar y salir</button>
       </div>
     </div>
   </div>
@@ -757,6 +760,7 @@
         <div class="doctor-actions">
           <button type="button" id="btnRebindMasters" class="secondary-btn">Ubicar carpeta de diseños...</button>
           <button type="button" id="btnBackupZip" class="secondary-btn">Guardar copia de seguridad</button>
+          <button type="button" id="btnExportProjectArchive" class="secondary-btn">Guardar proyecto (.autocarta)</button>
           <button type="button" id="btnDiagZip" class="secondary-btn">Exportar reporte de soporte</button>
         </div>
       </div>
