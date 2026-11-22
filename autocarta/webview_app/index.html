@@ -487,7 +487,7 @@
       <div class="modal-head wizard-head">
         <div class="wizard-head-main">
           <h2 id="importModalTitle" class="modal-title">Nuevo proyecto</h2>
-          <p id="importModalSub" class="modal-sub">Crea una carta en tres pasos.</p>
+          <p id="importModalSub" class="modal-sub" hidden></p>
         </div>
         <div class="wizard-head-actions">
           <button type="button" id="btnShowManage" class="link-btn" hidden>Gestionar cartas</button>
@@ -495,21 +495,17 @@
         </div>
       </div>
 
-      <div id="wizardSteps" class="wizard-steps" aria-label="Pasos del asistente">
-        <span class="wizard-step is-active" data-wizard-step="1"><b>1</b> Carta</span>
-        <span class="wizard-step" data-wizard-step="2"><b>2</b> Precios</span>
-        <span class="wizard-step" data-wizard-step="3"><b>3</b> Proyecto</span>
-      </div>
-
       <div class="modal-body">
         <!-- Paso 1: Carta -->
         <section class="wizard-panel" data-wizard-panel="1">
-          <div class="step-head">
-            <h3 class="step-title">Sube tu carta o menú</h3>
-            <p class="step-sub">Elige uno o varios diseños (.psd, .psb, .tif, .ai)</p>
+          <div class="wizard-upload-hero" id="wizardUploadHero">
+            <button type="button" id="btnPickDesignFile" class="primary-btn wizard-primary-action">
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 12V3.5M9 3.5L5.5 7M9 3.5L12.5 7M3 12.5V13.8C3 14.5 3.6 15 4.3 15H13.7C14.4 15 15 14.5 15 13.8V12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Sube tu carta o menú</span>
+            </button>
+            <p class="wizard-upload-hint">Elige uno o varios diseños · PSD, PSB, TIF o AI</p>
           </div>
-          <button type="button" id="btnPickDesignFile" class="primary-btn wizard-primary-action">Sube tu carta o menú</button>
-          <p id="designFileListEmpty" class="muted-note">Aún no has elegido archivos.</p>
+          <p id="designFileListEmpty" class="muted-note" hidden></p>
           <div id="designFileList" class="design-file-list"></div>
         </section>
 

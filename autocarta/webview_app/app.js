@@ -3927,9 +3927,10 @@
         : isManage ? "Gestionar cartas" : "Nuevo proyecto";
     }
     if ($("importModalSub")) {
+      $("importModalSub").hidden = isWizard;
       $("importModalSub").textContent = isQuick
         ? "Aplica precios a la marca activa."
-        : isManage ? "Elimina una carta o la marca completa." : "Crea una carta en tres pasos.";
+        : isManage ? "Elimina una carta o la marca completa." : "";
     }
 
     document.querySelectorAll("[data-wizard-step]").forEach((el) => {
@@ -4449,10 +4450,7 @@
       if (!row.userPageMode) {
         if (row.needs_layer_question) {
           row.page_mode = item.suggested_page_mode || "single_page";
-          const defaults = row.root_folders.filter((f) => f.default_selected).map((f) => f.name);
-          row.selected_folders = defaults.length
-            ? defaults
-            : row.root_folders.filter((f) => !f.is_legacy).map((f) => f.name);
+          row.selected_folders = defaultFoldersForRow(row.root_folders);
         } else {
           row.page_mode = null;
           row.selected_folders = [];
@@ -4481,7 +4479,7 @@
     if (status === "done") {
       const parts = [];
       if (row.page_mode === "root_folders" && row.selected_folders && row.selected_folders.length) {
-        parts.push(`${row.selected_folders.length} páginas (carpetas)`);
+        parts.push(`${row.selected_folders.length} ${row.selected_folders.length === 1 ? "página" : "páginas"}`);
       } else if (row.structure === "pag_folders") parts.push(`${row.pages_count} páginas`);
       else if (row.structure === "artboards") parts.push(`${row.pages_count} Mesas de trabajo`);
       else if (row.structure === "single_page") parts.push("Página única");
@@ -4496,30 +4494,42 @@
     return { cls: "is-running", text: "En cola…" };
   }
 
+  function defaultFoldersForRow(rootFolders) {
+    const priced = (rootFolders || []).filter((f) => !f.is_legacy && Number(f.price_layers || 0) > 0).map((f) => f.name);
+    if (priced.length) return priced;
+    const defaults = (rootFolders || []).filter((f) => f.default_selected).map((f) => f.name);
+    if (defaults.length) return defaults;
+    return (rootFolders || []).filter((f) => !f.is_legacy).map((f) => f.name);
+  }
+
   function layerQuestionPanel(row, idx) {
     const rootFolders = row.root_folders || [];
     const selected = Array.isArray(row.selected_folders) ? row.selected_folders : [];
     const isRoot = row.page_mode === "root_folders";
+    const showChips = isRoot && Boolean(row.showFolderPicker);
     const modeOpt = (mode, title, sub) => `
         <button type="button" class="layer-mode-opt${row.page_mode === mode ? " is-active" : ""}" data-layer-mode="${mode}" role="radio" aria-checked="${row.page_mode === mode}">
           <span class="layer-mode-opt-title">${title}</span>
           <span class="layer-mode-opt-sub">${sub}</span>
         </button>`;
-    const chips = rootFolders.map((f) => {
+    const chips = showChips ? rootFolders.map((f) => {
       const checked = selected.includes(f.name);
       const meta = f.price_layers > 0 ? `${f.price_layers} ${f.price_layers === 1 ? "precio" : "precios"}` : (!f.visible ? "oculta" : "");
       return `<button type="button" class="layer-folder-chip${checked ? " is-checked" : ""}" data-layer-folder="${escapeHtml(f.name)}" role="checkbox" aria-checked="${checked}">
           <span class="layer-folder-chip-name">${escapeHtml(f.name)}</span>
           ${meta ? `<span class="layer-folder-meta">${escapeHtml(meta)}</span>` : ""}
         </button>`;
-    }).join("");
+    }).join("") : "";
     return `<div class="design-layer-question" data-layer-row="${idx}">
-        <div class="layer-question-title">¿Cómo organizaste las capas de este archivo?</div>
-        <div class="layer-mode-options" role="radiogroup" aria-label="Organización de capas">
-          ${modeOpt("single_page", "Una sola página", "Las carpetas son secciones")}
-          ${modeOpt("root_folders", "Cada carpeta es una página", "Una página por carpeta")}
+        <div class="layer-question-head">
+          <span class="layer-question-title">¿Cómo está armada esta carta?</span>
+          ${isRoot ? `<button type="button" class="link-btn layer-advanced-toggle" data-layer-toggle="1">${showChips ? "Ocultar carpetas" : `Elegir carpetas (${selected.length})`}</button>` : ""}
         </div>
-        ${isRoot ? `<div class="layer-folder-chips">${chips}</div>` : ""}
+        <div class="layer-mode-options" role="radiogroup" aria-label="Organización de páginas">
+          ${modeOpt("single_page", "Una sola página", "Todo el diseño es una hoja")}
+          ${modeOpt("root_folders", "Varias páginas", "Cada carpeta con precios es una página")}
+        </div>
+        ${showChips ? `<div class="layer-folder-chips">${chips}</div>` : ""}
       </div>`;
   }
 
@@ -4534,14 +4544,19 @@
           row.userPageMode = true;
           row.page_mode = mode;
           if (mode === "root_folders" && (!row.selected_folders || !row.selected_folders.length)) {
-            const defaults = (row.root_folders || []).filter((f) => f.default_selected).map((f) => f.name);
-            row.selected_folders = defaults.length
-              ? defaults
-              : (row.root_folders || []).filter((f) => !f.is_legacy).map((f) => f.name);
+            row.selected_folders = defaultFoldersForRow(row.root_folders);
           }
+          if (mode !== "root_folders") row.showFolderPicker = false;
           renderDesignFileList();
         });
       });
+      const toggle = panel.querySelector("[data-layer-toggle]");
+      if (toggle) {
+        toggle.addEventListener("click", () => {
+          row.showFolderPicker = !row.showFolderPicker;
+          renderDesignFileList();
+        });
+      }
       panel.querySelectorAll("[data-layer-folder]").forEach((chip) => {
         chip.addEventListener("click", () => {
           const name = chip.dataset.layerFolder;
@@ -4562,7 +4577,9 @@
   function renderDesignFileList() {
     const list = $("designFileList");
     const empty = $("designFileListEmpty");
+    const hero = $("wizardUploadHero");
     const total = state.pickedDesignFiles.length;
+    if (hero) hero.classList.toggle("is-compact", total > 0);
     if (list) {
       list.innerHTML = total ? state.pickedDesignFiles.map((row, idx) => {
         const badge = designStatus(row);
@@ -4578,7 +4595,7 @@
       }).join("") : "";
       bindLayerQuestionEvents(list);
     }
-    if (empty) empty.hidden = total > 0;
+    if (empty) empty.hidden = true;
     if ($("btnWizNext1")) $("btnWizNext1").disabled = !total;
     if ($("btnRunImportDesign")) $("btnRunImportDesign").disabled = !total;
   }

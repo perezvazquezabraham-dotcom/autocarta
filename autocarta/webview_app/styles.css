@@ -3624,7 +3624,35 @@ body[data-reduced-motion="true"] *::after {
 .step-head { display: flex; flex-direction: column; gap: 3px; }
 .step-title { margin: 0; font-family: var(--font-header); font-size: 15px; font-weight: 700; }
 .step-sub { margin: 0; font-size: 12.5px; color: var(--ink-secondary); }
-.wizard-primary-action { align-self: flex-start; }
+.wizard-upload-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 34px 20px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-canvas);
+  transition: padding 180ms ease;
+}
+.wizard-upload-hero.is-compact { padding: 18px 20px; }
+.wizard-primary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 32px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  border-radius: var(--radius-pill);
+  box-shadow: 0 6px 18px rgba(67, 105, 91, 0.22);
+}
+.wizard-primary-action svg { width: 18px; height: 18px; flex-shrink: 0; }
+.wizard-upload-hint { margin: 0; font-size: 12px; color: var(--ink-muted); }
 
 .design-file-list { display: flex; flex-direction: column; gap: 6px; }
 .design-file-row {
@@ -3650,6 +3678,13 @@ body[data-reduced-motion="true"] *::after {
   border-radius: var(--radius-sm);
   background: var(--surface-canvas);
 }
+.layer-question-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.layer-advanced-toggle { font-size: 11.5px; color: var(--brand-primary); flex-shrink: 0; }
 .layer-question-title {
   font-size: 12px;
   font-weight: 700;
