@@ -39,7 +39,9 @@ from autocarta.pricing import RULES, round_price, to_decimal
 
 _SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _ANALYZE_SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
-_PAGE_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
+_PAGE_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
+_FACE_RE = re.compile(r"^(frente|reverso)(?:\s*(\d+))?(?:\b|$)", re.IGNORECASE)
+_LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
 _GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer|precios|platos|texto|text)\s*\d*$", re.IGNORECASE)
 _JUNK_LABEL_WORDS = frozenset({
     "ind", "paq", "pza", "pzas", "pz", "precio", "precios",
@@ -390,6 +392,26 @@ def _inspect_ai_as_design(file_path: str) -> dict:
     }
 
 
+def _is_named_page_root(name: str) -> bool:
+    nm = _clean(name)
+    if not nm or _LEGACY_RE.search(nm):
+        return False
+    return bool(_PAGE_RE.match(nm) or _FACE_RE.match(nm))
+
+
+def _page_root_label(name: str) -> str:
+    """Etiqueta estable de un root con nombre: ``Pag N`` normalizado, cara limpia."""
+    nm = _clean(name)
+    m = _PAGE_RE.match(nm)
+    if m:
+        return "Pag %d" % int(m.group(1))
+    m = _FACE_RE.match(nm)
+    if m:
+        num = m.group(2)
+        return ("%s %d" % (m.group(1), int(num))) if num else m.group(1)
+    return nm
+
+
 def _detect_structure(inspect_result: dict | None) -> str:
     if not isinstance(inspect_result, dict):
         return "single_page"
@@ -408,7 +430,7 @@ def _detect_structure(inspect_result: dict | None) -> str:
         first = _first_segment(l)
         if first and " / " in (l.get("path") or "") and first not in roots:
             roots.append(first)
-    if any(_PAGE_RE.match(n) for n in roots):
+    if any(_is_named_page_root(n) for n in roots):
         return "pag_folders"
     return "single_page"
 
@@ -442,13 +464,53 @@ def _layer_in_rect(layer: dict, rect: dict | None) -> bool:
     return False
 
 
-def _group_pages(inspect_result: dict) -> list:
+def _inspect_root_folders(inspect_result: dict | None) -> list:
+    """Un registro por root top-level (en orden) para la pregunta de capas."""
+    if not isinstance(inspect_result, dict):
+        return []
+    groups = inspect_result.get("groups") or []
+    layers = [l for l in (inspect_result.get("layers") or []) if l.get("text")]
+    roots, visible = [], {}
+    for g in groups:
+        path = _clean(g.get("path"))
+        if path and " / " not in path and path not in visible:
+            visible[path] = bool(g.get("visible", True))
+            roots.append(path)
+    for l in layers:
+        first = _first_segment(l)
+        if first and " / " in (l.get("path") or "") and first not in visible:
+            visible[first] = True
+            roots.append(first)
+    out = []
+    for name in roots:
+        root_layers = [l for l in layers if _first_segment(l) == name]
+        text_layers = len(root_layers)
+        price_layers = sum(
+            1 for l in root_layers
+            if extract_price_tokens(((l.get("text") or {}).get("text") or ""))
+        )
+        is_legacy = bool(_LEGACY_RE.search(name))
+        out.append({
+            "name": name,
+            "visible": bool(visible.get(name, True)),
+            "text_layers": text_layers,
+            "price_layers": price_layers,
+            "is_legacy": is_legacy,
+            "default_selected": (not is_legacy) and (price_layers > 0 or text_layers > 0),
+        })
+    return out
+
+
+def _group_pages(inspect_result: dict, page_mode=None, page_folders=None) -> list:
     """``[(pagina, [layers], root), ...]`` segun regla de agrupado inteligente."""
     groups = inspect_result.get("groups") or []
     layers = [l for l in (inspect_result.get("layers") or []) if l.get("text")]
 
+    if page_mode == "single_page":
+        return [("Página 1", layers, None)]
+
     artboards = inspect_result.get("artboards") or []
-    if artboards:
+    if artboards and page_mode not in ("single_page", "root_folders"):
         pages = []
         assigned_ids = set()
         ab_entries = []
@@ -485,15 +547,17 @@ def _group_pages(inspect_result: dict) -> list:
         if first and " / " in (l.get("path") or "") and first not in roots:
             roots.append(first)
 
-    pag_roots = [n for n in roots if _PAGE_RE.match(n)]
-    if pag_roots:
-        pages = []
-        for root in pag_roots:
-            num = _PAGE_RE.match(root).group(1)
-            pages.append(("Pag %d" % int(num),
-                          [l for l in layers if _first_segment(l) == root], root))
-        return pages
+    if page_mode == "root_folders":
+        if isinstance(page_folders, (list, tuple)) and len(page_folders) > 0:
+            allowed = list(page_folders)
+        else:
+            allowed = [r["name"] for r in _inspect_root_folders(inspect_result)
+                       if not r["is_legacy"] and r["text_layers"] > 0]
+        pages = [(name, [l for l in layers if _first_segment(l) == name], name)
+                 for name in allowed]
+        return pages or [("Página 1", layers, None)]
 
+    named_roots = [n for n in roots if _is_named_page_root(n)]
     root_visible = {n: bool(next((g.get("visible", True) for g in groups
                                   if _clean(g.get("path")) == n), True))
                     for n in roots}
@@ -501,6 +565,12 @@ def _group_pages(inspect_result: dict) -> list:
                       if root_visible[n] and any(_has_visible_price(l, groups)
                                                  for l in layers
                                                  if _first_segment(l) == n)]
+    if named_roots:
+        extra = [n for n in artboard_roots if n not in named_roots]
+        return [(_page_root_label(root),
+                 [l for l in layers if _first_segment(l) == root], root)
+                for root in named_roots + extra]
+
     if artboard_roots:
         pages = [(n, [l for l in layers if _first_segment(l) == n], n)
                  for n in artboard_roots]
@@ -513,8 +583,16 @@ def _group_pages(inspect_result: dict) -> list:
 
 
 def _layer_active(layer: dict, groups: list, page_root) -> bool:
-    """Visibilidad efectiva; el root solo se exime si es grupo de pagina."""
-    if not is_layer_active_in_page(layer, groups):
+    """Visibilidad efectiva; un root de pagina explicito se exime aunque este oculto."""
+    eff_groups = groups
+    if page_root is not None:
+        eff_groups = [
+            {**g, "visible": True}
+            if _clean(g.get("path")) == page_root and not g.get("visible", True)
+            else g
+            for g in (groups or [])
+        ]
+    if not is_layer_active_in_page(layer, eff_groups):
         return False
     if page_root is None:
         first = _first_segment(layer)
@@ -1158,7 +1236,8 @@ def _rasterize_ai_preview_pages(file_path: str, out_dir: str, inspected: dict | 
 
 def _build_preview_manifest(compiled_root, template_id, file_path, template,
                             meta: dict, inspected: dict | None = None,
-                            prepared_slots: list | None = None) -> str | None:
+                            prepared_slots: list | None = None,
+                            grouped_pages: list | None = None) -> str | None:
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in (".tif", ".tiff", ".psd", ".psb", ".ai"):
         return None
@@ -1294,20 +1373,32 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         meta["compiled_pages"] = len(manifest_pages)
         return manifest_path
 
-    grouped_pages = _group_pages(inspected) if inspected else []
-    if _detect_structure(inspected) == "pag_folders" and len(grouped_pages) > 1:
+    if grouped_pages is None:
+        grouped_pages = _group_pages(inspected) if inspected else []
+    use_multi_pages = len(grouped_pages) > 1 and (
+        _detect_structure(inspected) == "pag_folders"
+        or meta.get("page_mode") == "root_folders"
+    )
+    if use_multi_pages:
         bg_status: dict = {}
         info = _extract_preview_background(file_path, out_dir,
                                            inspected=inspected, status=bg_status)
         manifest_pages = []
+        used_slugs = set()
         for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
             p_slots = [s for s in all_slots if s.get("page_name") == page_name]
             p_layers = _build_price_layers_for_page(
                 p_slots, layers_by_index, float(info.get("scale") or 1.0)
             )
+            slug = _page_slug(page_name, idx)
+            base_slug, dup = slug, 2
+            while slug in used_slugs:
+                slug = "%s_%d" % (base_slug, dup)
+                dup += 1
+            used_slugs.add(slug)
             manifest_pages.append({
                 "name": page_name,
-                "slug": _page_slug(page_name, idx),
+                "slug": slug,
                 "background": os.path.basename(info["path"]),
                 "background_exists": True,
                 "background_info": {
@@ -1349,6 +1440,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     p_layers = _build_price_layers_for_page(
         all_slots, layers_by_index, float(info.get("scale") or 1.0)
     )
+    single_name = grouped_pages[0][0] if grouped_pages else "Pag 1"
     manifest = {
         "manifest_version": 1,
         "generated_by": "autocarta.onboarding",
@@ -1363,7 +1455,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         "width": info["width"], "height": info["height"], "dpi": info["dpi"],
         "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
         "pages": [{
-            "name": "Pag 1", "slug": "pag1",
+            "name": single_name, "slug": _page_slug(single_name, 1),
             "background": os.path.basename(info["path"]),
             "background_exists": True,
             "background_info": {
@@ -1384,7 +1476,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
 
 def _attach_preview_manifest(compiled_root, template_id, file_path, template,
                              meta: dict, inspected: dict | None = None,
-                             prepared_slots: list | None = None) -> str | None:
+                             prepared_slots: list | None = None,
+                             grouped_pages: list | None = None) -> str | None:
     """Vincula (o crea) el paquete compilado del diseno recien importado."""
     if not compiled_root or not os.path.isdir(str(compiled_root)):
         return None
@@ -1402,7 +1495,8 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
             return path
     return _build_preview_manifest(compiled_root, template_id, file_path,
                                    template, meta, inspected=inspected,
-                                   prepared_slots=prepared_slots)
+                                   prepared_slots=prepared_slots,
+                                   grouped_pages=grouped_pages)
 
 
 # --------------------------------------------------------------------------- #
@@ -1857,6 +1951,9 @@ def analyze_design_file(file_path) -> dict:
         "suggested_menu": "general",
         "suggested_language": "es",
         "suggested_currency": "MXN",
+        "needs_layer_question": False,
+        "suggested_page_mode": None,
+        "root_folders": [],
         "warnings": [],
         "error": None,
         "_inspected": None,
@@ -1883,6 +1980,15 @@ def analyze_design_file(file_path) -> dict:
 
     structure = _detect_structure(inspected)
     grouped_pages = _group_pages(inspected)
+    root_folders = _inspect_root_folders(inspected)
+    with_text = [r for r in root_folders if not r["is_legacy"] and r["text_layers"] > 0]
+    needs_layer_question = structure == "single_page" and len(with_text) >= 2
+    if needs_layer_question:
+        suggested_page_mode = ("root_folders"
+                               if any(not r["visible"] for r in with_text)
+                               else "single_page")
+    else:
+        suggested_page_mode = None
     artboards = inspected.get("artboards") or []
     pages_meta = []
     if structure == "artboards" and artboards:
@@ -1939,6 +2045,9 @@ def analyze_design_file(file_path) -> dict:
         "suggested_menu": suggested_menu,
         "suggested_language": suggested_language,
         "suggested_currency": suggested_currency,
+        "needs_layer_question": needs_layer_question,
+        "suggested_page_mode": suggested_page_mode,
+        "root_folders": root_folders,
     })
     return base_res
 
@@ -2138,7 +2247,8 @@ def _match_shared_template_slots(conn, source_template_id: int,
 def import_new_design_file(file_path, db_path, brand_name=None, category_name=None,
                            menu_type=None, compiled_root=None, inspected_cache=None,
                            extra_categories=None, language=None, currency="MXN",
-                           share_prices_from_template_id=None) -> dict:
+                           share_prices_from_template_id=None,
+                           page_mode=None, page_folders=None) -> dict:
     """Importa un diseno PSD/PSB/TIFF al catalogo SQLite sin archivo Excel."""
     file_path = str(file_path)
     warnings: list = []
@@ -2169,7 +2279,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         return result
 
     structure = _detect_structure(inspected)
-    pages = _group_pages(inspected)
+    pages = _group_pages(inspected, page_mode=page_mode, page_folders=page_folders)
     menu_type = _clean(menu_type).lower() if menu_type else _infer_menu_type(file_path, inspected)
     category_name = _clean(category_name) or "General"
     eff_language = _clean(language).lower() if language else _infer_language(file_path, inspected)
@@ -2227,7 +2337,10 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                 "language": eff_language or "es",
                 "currency": eff_currency or "MXN",
                 "structure": structure,
+                "page_mode": page_mode,
             }
+            if page_folders is not None:
+                meta_dict["page_folders"] = list(page_folders)
             if share_prices_from_template_id is not None:
                 meta_dict["shared_prices_from"] = int(share_prices_from_template_id)
 
@@ -2356,7 +2469,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                 preview_manifest = _attach_preview_manifest(
                     compiled_root, template_id, file_path, template,
                     template["metadata_json"], inspected=inspected,
-                    prepared_slots=prepared)
+                    prepared_slots=prepared, grouped_pages=pages)
                 if preview_manifest:
                     conn.execute(
                         "UPDATE templates SET metadata_json=? WHERE id=?",

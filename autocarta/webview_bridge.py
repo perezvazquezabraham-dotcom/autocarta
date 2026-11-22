@@ -3022,7 +3022,12 @@ class AutoCartaBridge:
 
     @staticmethod
     def _public_analysis_item(item: dict) -> dict:
-        return {k: v for k, v in item.items() if not str(k).startswith("_")}
+        public = {k: v for k, v in item.items() if not str(k).startswith("_")}
+        for key, default in (("needs_layer_question", False),
+                             ("suggested_page_mode", None),
+                             ("root_folders", [])):
+            public.setdefault(key, default)
+        return public
 
     @_guard
     def start_design_analysis(self, file_paths) -> dict:
@@ -3049,6 +3054,9 @@ class AutoCartaBridge:
             "suggested_menu": "general",
             "suggested_language": "es",
             "suggested_currency": "MXN",
+            "needs_layer_question": False,
+            "suggested_page_mode": None,
+            "root_folders": [],
             "warnings": [],
             "error": None,
         } for idx, p in enumerate(paths)]
@@ -3085,6 +3093,9 @@ class AutoCartaBridge:
                             "suggested_menu": info.get("suggested_menu") or "general",
                             "suggested_language": info.get("suggested_language") or "es",
                             "suggested_currency": info.get("suggested_currency") or "MXN",
+                            "needs_layer_question": bool(info.get("needs_layer_question")),
+                            "suggested_page_mode": info.get("suggested_page_mode"),
+                            "root_folders": list(info.get("root_folders") or []),
                             "warnings": list(info.get("warnings") or []),
                             "error": info.get("error"),
                             "_inspected": info.get("_inspected"),
@@ -3184,6 +3195,8 @@ class AutoCartaBridge:
                 language=language,
                 currency=currency,
                 share_prices_from_template_id=share_tid,
+                page_mode=entry.get("page_mode"),
+                page_folders=entry.get("page_folders"),
             )
             results.append({"index": orig_idx, "file_name": os.path.basename(fpath), **res})
             warnings.extend(res.get("warnings") or [])

@@ -4444,6 +4444,20 @@
       row.multi_price_dishes = Number(item.multi_price_dishes || 0);
       row.warnings = Array.isArray(item.warnings) ? item.warnings : [];
       row.error = item.error || null;
+      row.needs_layer_question = Boolean(item.needs_layer_question);
+      row.root_folders = Array.isArray(item.root_folders) ? item.root_folders : [];
+      if (!row.userPageMode) {
+        if (row.needs_layer_question) {
+          row.page_mode = item.suggested_page_mode || "single_page";
+          const defaults = row.root_folders.filter((f) => f.default_selected).map((f) => f.name);
+          row.selected_folders = defaults.length
+            ? defaults
+            : row.root_folders.filter((f) => !f.is_legacy).map((f) => f.name);
+        } else {
+          row.page_mode = null;
+          row.selected_folders = [];
+        }
+      }
       if (!row.size_mb && item.size_mb) row.size_mb = Number(item.size_mb);
       if (!row.userMenu && item.suggested_menu) {
         row.menu_type = String(item.suggested_menu).toLowerCase();
@@ -4466,7 +4480,9 @@
     }
     if (status === "done") {
       const parts = [];
-      if (row.structure === "pag_folders") parts.push(`${row.pages_count} carpetas Pag`);
+      if (row.page_mode === "root_folders" && row.selected_folders && row.selected_folders.length) {
+        parts.push(`${row.selected_folders.length} páginas (carpetas)`);
+      } else if (row.structure === "pag_folders") parts.push(`${row.pages_count} páginas`);
       else if (row.structure === "artboards") parts.push(`${row.pages_count} Mesas de trabajo`);
       else if (row.structure === "single_page") parts.push("Página única");
       else if (row.pages_count) parts.push(`${row.pages_count} página(s)`);
@@ -4480,18 +4496,87 @@
     return { cls: "is-running", text: "En cola…" };
   }
 
+  function layerQuestionPanel(row, idx) {
+    const rootFolders = row.root_folders || [];
+    const selected = Array.isArray(row.selected_folders) ? row.selected_folders : [];
+    const isRoot = row.page_mode === "root_folders";
+    const modeOpt = (mode, title, sub) => `
+        <button type="button" class="layer-mode-opt${row.page_mode === mode ? " is-active" : ""}" data-layer-mode="${mode}" role="radio" aria-checked="${row.page_mode === mode}">
+          <span class="layer-mode-opt-title">${title}</span>
+          <span class="layer-mode-opt-sub">${sub}</span>
+        </button>`;
+    const chips = rootFolders.map((f) => {
+      const checked = selected.includes(f.name);
+      const meta = f.price_layers > 0 ? `${f.price_layers} ${f.price_layers === 1 ? "precio" : "precios"}` : (!f.visible ? "oculta" : "");
+      return `<button type="button" class="layer-folder-chip${checked ? " is-checked" : ""}" data-layer-folder="${escapeHtml(f.name)}" role="checkbox" aria-checked="${checked}">
+          <span class="layer-folder-chip-name">${escapeHtml(f.name)}</span>
+          ${meta ? `<span class="layer-folder-meta">${escapeHtml(meta)}</span>` : ""}
+        </button>`;
+    }).join("");
+    return `<div class="design-layer-question" data-layer-row="${idx}">
+        <div class="layer-question-title">¿Cómo organizaste las capas de este archivo?</div>
+        <div class="layer-mode-options" role="radiogroup" aria-label="Organización de capas">
+          ${modeOpt("single_page", "Una sola página", "Las carpetas son secciones")}
+          ${modeOpt("root_folders", "Cada carpeta es una página", "Una página por carpeta")}
+        </div>
+        ${isRoot ? `<div class="layer-folder-chips">${chips}</div>` : ""}
+      </div>`;
+  }
+
+  function bindLayerQuestionEvents(list) {
+    list.querySelectorAll("[data-layer-row]").forEach((panel) => {
+      const idx = Number(panel.dataset.layerRow);
+      const row = state.pickedDesignFiles[idx];
+      if (!row) return;
+      panel.querySelectorAll("[data-layer-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.dataset.layerMode;
+          row.userPageMode = true;
+          row.page_mode = mode;
+          if (mode === "root_folders" && (!row.selected_folders || !row.selected_folders.length)) {
+            const defaults = (row.root_folders || []).filter((f) => f.default_selected).map((f) => f.name);
+            row.selected_folders = defaults.length
+              ? defaults
+              : (row.root_folders || []).filter((f) => !f.is_legacy).map((f) => f.name);
+          }
+          renderDesignFileList();
+        });
+      });
+      panel.querySelectorAll("[data-layer-folder]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const name = chip.dataset.layerFolder;
+          const current = Array.isArray(row.selected_folders) ? row.selected_folders : [];
+          const checked = current.includes(name);
+          if (checked && current.length <= 1) {
+            toast("Deja al menos una carpeta seleccionada");
+            return;
+          }
+          row.userPageMode = true;
+          row.selected_folders = checked ? current.filter((n) => n !== name) : current.concat(name);
+          renderDesignFileList();
+        });
+      });
+    });
+  }
+
   function renderDesignFileList() {
     const list = $("designFileList");
     const empty = $("designFileListEmpty");
     const total = state.pickedDesignFiles.length;
     if (list) {
-      list.innerHTML = total ? state.pickedDesignFiles.map((row) => {
+      list.innerHTML = total ? state.pickedDesignFiles.map((row, idx) => {
         const badge = designStatus(row);
-        return `<div class="design-file-row">
+        const rowHtml = `<div class="design-file-row">
           <span class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</span>
           <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.text)}">${escapeHtml(badge.text)}</span>
         </div>`;
+        const needsQuestion = row.status === "done"
+          && row.needs_layer_question
+          && row.root_folders
+          && row.root_folders.length >= 2;
+        return needsQuestion ? rowHtml + layerQuestionPanel(row, idx) : rowHtml;
       }).join("") : "";
+      bindLayerQuestionEvents(list);
     }
     if (empty) empty.hidden = total > 0;
     if ($("btnWizNext1")) $("btnWizNext1").disabled = !total;
@@ -4662,6 +4747,11 @@
       customMenu: "",
       warnings: [],
       error: null,
+      needs_layer_question: false,
+      root_folders: [],
+      page_mode: null,
+      selected_folders: [],
+      userPageMode: false,
     }));
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if ($("designBrandName") && !$("designBrandName").value.trim()) {
@@ -4693,6 +4783,8 @@
         menu_type: menu,
         language: langMode.startsWith("en") ? "en" : "es",
         share_prices_with_menu: langMode === "en_share" ? menu : null,
+        page_mode: row.page_mode || null,
+        page_folders: row.page_mode === "root_folders" ? (row.selected_folders || []) : null,
       };
     });
     const extraCategories = state.extraCats

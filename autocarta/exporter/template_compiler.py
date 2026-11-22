@@ -21,16 +21,23 @@ from autocarta.blueprint.visibility import is_layer_active_in_page
 
 BATCH_JSX = os.path.join(PB.JSX_DIR, "batch_update.jsx")
 
-_PAG_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
+_PAG_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
+_FACE_RE = re.compile(r"^(frente|reverso)(?:\s*(\d+))?(?:\b|$)", re.IGNORECASE)
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
 
 
 def page_sort_key(name: str):
-    """Orden natural: Pag 1, Pag 2, ..., Pag 10 (no lexico)."""
-    m = _PAG_RE.match((name or "").strip())
+    """Orden natural: Pag/Pagina N, Frente, Reverso, luego otros roots."""
+    nm = (name or "").strip()
+    m = _PAG_RE.match(nm)
     if m:
-        return (0, int(m.group(1)), name)
-    return (1, 0, name)
+        return (0, int(m.group(1)), 0, nm)
+    m = _FACE_RE.match(nm)
+    if m:
+        face_order = 0 if m.group(1).lower() == "frente" else 1
+        num = int(m.group(2)) if m.group(2) else 0
+        return (1, face_order, num, nm)
+    return (2, 0, 0, nm)
 
 
 def is_legacy_name(name: str) -> bool:
@@ -41,8 +48,8 @@ def page_slug(name: str) -> str:
     return re.sub(r"\s+", "", (name or "").strip()).lower()
 
 
-def identify_pages(inspect_result: dict) -> list:
-    """Paginas vigentes = grupos raiz ``Pag N`` + raiz no Viejo/ANTIGUOS."""
+def identify_pages(inspect_result: dict, page_folders=None) -> list:
+    """Paginas vigentes = grupos raiz no legacy, o los ``page_folders`` explicitos."""
     names, seen = [], set()
     for g in inspect_result.get("groups") or []:
         if " / " in g.get("path", ""):
@@ -53,6 +60,8 @@ def identify_pages(inspect_result: dict) -> list:
         if _PAG_RE.match(nm.strip()) or not is_legacy_name(nm):
             seen.add(nm)
             names.append(nm)
+    if isinstance(page_folders, (list, tuple)) and len(page_folders) > 0:
+        return [n for n in page_folders if n in seen]
     return sorted(names, key=page_sort_key)
 
 
@@ -122,9 +131,14 @@ def build_compile_job(inspect_result: dict, blueprint: dict, out_compiled_dir: s
     out_compiled_dir = os.path.abspath(out_compiled_dir)
     if out_dir is None:
         out_dir = os.path.join(os.path.dirname(out_compiled_dir), "ps")
+    tpl = blueprint.get("template") or {}
+    meta = tpl.get("metadata_json")
+    if not isinstance(meta, dict):
+        meta = blueprint.get("metadata") or {}
+    page_folders = meta.get("page_folders")
     pages = []
     price_paths = set()
-    for name in identify_pages(inspect_result):
+    for name in identify_pages(inspect_result, page_folders=page_folders):
         specs = price_layer_specs(inspect_result, blueprint, name)
         price_paths.update(s["layer_path"] for s in specs)
         pages.append({"name": name, "slug": page_slug(name), "price_layer_specs": specs})
@@ -435,7 +449,10 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
     """
     backgrounds_dir = os.path.abspath(backgrounds_dir)
     tpl = blueprint.get("template") or {}
-    meta = tpl.get("metadata_json") or {}
+    meta = tpl.get("metadata_json")
+    if not isinstance(meta, dict):
+        meta = blueprint.get("metadata") or {}
+    page_folders = meta.get("page_folders")
     fallback = {
         "width": inspect_result.get("width") or meta.get("width"),
         "height": inspect_result.get("height") or meta.get("height"),
@@ -450,7 +467,7 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
     layers_by_index = {l["index"]: l for l in inspect_result.get("layers") or []}
 
     pages = []
-    for name in identify_pages(inspect_result):
+    for name in identify_pages(inspect_result, page_folders=page_folders):
         slug = page_slug(name)
         bg_name = slug + "_bg_cmyk.tif"
         bg_path = os.path.join(backgrounds_dir, bg_name)

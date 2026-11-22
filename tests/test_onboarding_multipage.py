@@ -143,3 +143,104 @@ def test_inpaint_bbox_edge_to_edge_does_not_whiten_image():
     assert np.any(arr), "el borde a borde no debe rellenarse con blanco CMYK (0,0,0,0)"
     if rect is not None:
         assert np.all(arr == (10, 20, 30, 40))
+
+
+def _named_inspected(specs):
+    layers, groups = [], []
+    for idx, (name, visible) in enumerate(specs):
+        groups.append({"path": name, "name": name, "visible": visible})
+        layers.append(_layer(idx, name, "Platillo %d $%d0\r" % (idx + 1, idx + 1),
+                             100 * (idx + 1)))
+    return _inspected(layers, groups)
+
+
+def test_accented_pag_and_face_roots_no_layer_question(tmp_path, monkeypatch):
+    tif = tmp_path / "caras.tif"
+    _write_tif(tif)
+    specs = [("Pág. 1", True), ("Página 2", False), ("Frente 1", True), ("Reverso", False)]
+    inspected = _named_inspected(specs)
+    monkeypatch.setattr(onboarding, "inspect_file", lambda p: inspected)
+
+    analysis = onboarding.analyze_design_file(str(tif))
+    assert analysis["ok"] is True, analysis
+    assert analysis["structure"] == "pag_folders"
+    assert analysis["needs_layer_question"] is False, analysis
+    assert analysis["suggested_page_mode"] is None, analysis
+    assert [r["name"] for r in analysis["root_folders"]] == [s[0] for s in specs]
+
+    compiled = str(tmp_path / "compiled")
+    os.makedirs(compiled, exist_ok=True)
+    imp = onboarding.import_new_design_file(
+        str(tif), str(tmp_path / "catalogo.sqlite"), brand_name="MVC",
+        category_name="General", compiled_root=compiled, inspected_cache=inspected)
+    assert imp["ok"] is True, imp
+    assert imp["pages_detected"] == 4, imp
+    assert imp["prices_created"] == 4, imp
+
+    with open(imp["preview_manifest"], encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    assert [p["name"] for p in manifest["pages"]] == [
+        "Pag 1", "Pag 2", "Frente 1", "Reverso"]
+    assert "preview_note" in manifest
+    for page in manifest["pages"]:
+        assert len(page["price_layers"]) == 1, page
+    assert len({p["slug"] for p in manifest["pages"]}) == 4
+
+
+def test_ambiguous_custom_roots_layer_question_and_modes(tmp_path, monkeypatch):
+    tif = tmp_path / "cara_a_b.tif"
+    _write_tif(tif)
+    inspected = _named_inspected([("Cara A", True), ("Cara B", False)])
+    monkeypatch.setattr(onboarding, "inspect_file", lambda p: inspected)
+
+    analysis = onboarding.analyze_design_file(str(tif))
+    assert analysis["structure"] == "single_page", analysis
+    assert analysis["needs_layer_question"] is True, analysis
+    assert analysis["suggested_page_mode"] == "root_folders", analysis
+    assert {r["name"] for r in analysis["root_folders"]} == {"Cara A", "Cara B"}
+
+    def _import(mode, folders, tag):
+        compiled = str(tmp_path / ("compiled_" + tag))
+        os.makedirs(compiled, exist_ok=True)
+        res = onboarding.import_new_design_file(
+            str(tif), str(tmp_path / ("catalogo_%s.sqlite" % tag)),
+            brand_name="CARA", category_name="General", compiled_root=compiled,
+            inspected_cache=inspected, page_mode=mode, page_folders=folders)
+        assert res["ok"] is True, res
+        with open(res["preview_manifest"], encoding="utf-8") as fh:
+            return json.load(fh), res
+
+    manifest, res = _import("root_folders", ["Cara A", "Cara B"], "roots")
+    assert [p["name"] for p in manifest["pages"]] == ["Cara A", "Cara B"]
+    assert res["prices_created"] == 2, res
+    assert all(len(p["price_layers"]) == 1 for p in manifest["pages"])
+
+    conn = sqlite3.connect(str(tmp_path / "catalogo_roots.sqlite"))
+    try:
+        meta = json.loads(conn.execute(
+            "SELECT metadata_json FROM templates WHERE id=?",
+            (res["template_id"],)).fetchone()[0])
+    finally:
+        conn.close()
+    assert meta["page_mode"] == "root_folders"
+    assert meta["page_folders"] == ["Cara A", "Cara B"]
+
+    single, _res = _import("single_page", None, "single")
+    assert len(single["pages"]) == 1
+    assert single["pages"][0]["name"] == "Página 1"
+
+
+def test_compiler_identify_pages_named_and_explicit():
+    from autocarta.exporter import template_compiler as tc
+
+    groups = [
+        {"path": "Página 1", "name": "Página 1", "visible": True},
+        {"path": "Reverso", "name": "Reverso", "visible": False},
+        {"path": "Frente", "name": "Frente", "visible": True},
+        {"path": "Viejo 3", "name": "Viejo 3", "visible": True},
+        {"path": "Cara A", "name": "Cara A", "visible": True},
+    ]
+    inspected = {"groups": groups, "layers": []}
+    assert tc.identify_pages(inspected) == ["Página 1", "Frente", "Reverso", "Cara A"]
+    assert tc.identify_pages(inspected, page_folders=["Cara A", "Frente"]) == [
+        "Cara A", "Frente"]
