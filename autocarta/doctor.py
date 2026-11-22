@@ -32,6 +32,7 @@ from .logging_setup import setup_logging
 
 __all__ = ["run_doctor", "export_diagnostic_zip", "WEBVIEW2_CLIENT_KEY"]
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WEBVIEW2_CLIENT_KEY = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 _DEFAULT_FONTS = ("Futura-75Bold", "Futura-65Medium")
 _INVISIBLE_FONTS = {"AdobeInvisFont"}
@@ -169,7 +170,16 @@ def _check_fonts(workspace_dir):
             continue
     used -= _INVISIBLE_FONTS
     if not used:
-        used = set(_DEFAULT_FONTS)
+        try:
+            scan = fonts_check.check_fonts([])
+            count = scan.get("installed_font_count", 0)
+        except Exception:
+            count = 0
+        return _check(
+            "fonts", "ok",
+            "Sin cartas importadas aún — las fuentes se verificarán automáticamente al importar cada carta",
+            required=[], installed=[], missing=[], installed_font_count=count,
+        )
     try:
         result = fonts_check.check_fonts(sorted(used))
     except Exception as exc:
@@ -287,12 +297,13 @@ def _check_compiled_portability(workspace_dir):
 
 
 def _authenticode(path):
-    cmd = ["powershell", "-NoProfile", "-Command",
+    cmd = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
            "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
            "$s.Status.ToString() + '|' + $s.SignerCertificate.Subject"
            % str(path).replace("'", "''")]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                             creationflags=_NO_WINDOW)
     except Exception as exc:
         return "desconocido (%r)" % exc, ""
     line = (out.stdout or "").strip().splitlines()

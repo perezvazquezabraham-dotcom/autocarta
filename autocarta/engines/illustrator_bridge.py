@@ -121,6 +121,7 @@ def illustrator_pids() -> list[int]:
     tl = subprocess.run(
         ["tasklist"], capture_output=True, text=True,
         encoding="cp850", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
     return [int(line.split()[1]) for line in tl.splitlines()
             if line.lower().startswith("illustrator.exe")]
@@ -470,6 +471,7 @@ try {
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout_s,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
         shutil.rmtree(work, ignore_errors=True)

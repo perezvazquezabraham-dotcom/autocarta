@@ -30,7 +30,8 @@ def _cls(hwnd):
 def ps_pids():
     import subprocess
     tl = subprocess.run(["tasklist"], capture_output=True, text=True,
-                        encoding="cp850", errors="replace").stdout
+                        encoding="cp850", errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     return [int(l.split()[1]) for l in tl.splitlines()
             if l.lower().startswith("photoshop.exe")]
 

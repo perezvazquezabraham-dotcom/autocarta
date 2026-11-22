@@ -270,7 +270,8 @@ def write_launcher(ps_dir: str, job_data: str, script: str = SURGICAL_JSX) -> st
 
 def _kill_tree(pid: int) -> None:
     subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                   capture_output=True, check=False)
+                   capture_output=True, check=False,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _read_json_when_ready(path: str):

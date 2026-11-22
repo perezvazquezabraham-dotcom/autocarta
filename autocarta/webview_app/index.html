@@ -128,31 +128,34 @@
          ================================================================ -->
     <main id="homeWorkspace" class="workspace-home" hidden>
       <div class="home-container">
-        <header class="home-hero">
-          <div class="home-hero-copy">
-            <span class="home-kicker" id="homeKicker">ESTUDIO DE CARTAS · 100% LOCAL</span>
-            <h1 class="home-title">Proyectos recientes</h1>
-            <p class="home-subtitle">Retoma cualquiera de tus últimos 5 trabajos o importa un diseño nuevo en PSD, PSB, TIF o AI.</p>
-          </div>
-          <div class="home-hero-actions">
+        <section class="home-start-section" aria-label="Nuevo proyecto">
+          <h1 class="home-title">Empieza un nuevo proyecto</h1>
+          <div class="home-start-actions">
             <button type="button" id="btnHomeNewProject" class="primary-btn home-cta-btn">
               <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
               <span>Importar nuevo proyecto</span>
             </button>
+            <span class="home-formats-hint">PSD · PSB · TIF · AI · Excel</span>
           </div>
-        </header>
+        </section>
 
-        <section aria-label="Últimos proyectos abiertos">
+        <section class="home-recent-section" aria-label="Proyectos recientes">
+          <div class="home-recent-head">
+            <div>
+              <h2 class="home-section-title">Proyectos recientes</h2>
+              <p class="home-subtitle">Retoma últimos trabajos</p>
+            </div>
+          </div>
           <div id="homeRecentGrid" class="home-projects-grid"></div>
         </section>
 
         <footer class="home-footer">
           <label class="home-pref-check">
             <input type="checkbox" id="chkSkipHome" />
-            <span>Abrir directamente mi último proyecto al iniciar AutoCarta</span>
+            <span>Abrir directamente mi último proyecto al iniciar</span>
           </label>
           <div class="home-footer-right">
-            <button type="button" id="btnHomeShowAll" class="ghost-btn" hidden>Ver todos los proyectos</button>
+            <button type="button" id="btnHomeShowAll" class="ghost-btn" hidden>Ver todos</button>
           </div>
         </footer>
       </div>

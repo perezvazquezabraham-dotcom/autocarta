@@ -740,12 +740,6 @@
     if (!grid) return;
     grid.innerHTML = "";
 
-    const brandingCfg = (state.bootstrap && state.bootstrap.branding) || {};
-    const kicker = $("homeKicker");
-    if (kicker) {
-      const client = brandingCfg.client_name ? `${brandingCfg.client_name} · ` : "";
-      kicker.textContent = `${client}ESTUDIO DE CARTAS · 100% LOCAL`;
-    }
     const chk = $("chkSkipHome");
     if (chk) chk.checked = !!state.skipHomeOnStart;
 
@@ -754,11 +748,15 @@
       const hasMore = (state.totalBrands || state.brands.length) > 5;
       showAllBtn.hidden = !hasMore;
       showAllBtn.textContent = state.homeShowingAll
-        ? "Mostrar solo los 5 más recientes"
-        : `Ver todos los proyectos (${state.totalBrands || state.brands.length})`;
+        ? "Mostrar 5 recientes"
+        : `Ver todos (${state.totalBrands || state.brands.length})`;
     }
 
     const projects = state.recentProjects || [];
+    if (!projects.length) {
+      grid.innerHTML = `<div class="home-empty-recents">Aún no hay proyectos guardados. Usa el botón de arriba para importar tu primera carta.</div>`;
+      return;
+    }
     for (const proj of projects) {
       const card = document.createElement("button");
       card.type = "button";
@@ -816,21 +814,6 @@
       }
       grid.appendChild(card);
     }
-
-    // Tarjeta dedicada para importar un nuevo proyecto en 1 clic
-    const newCard = document.createElement("button");
-    newCard.type = "button";
-    newCard.id = "btnHomeNewCard";
-    newCard.className = "home-new-card";
-    newCard.innerHTML = `
-      <span class="home-new-card-icon" aria-hidden="true">
-        <svg viewBox="0 0 20 20" fill="none"><path d="M10 4V16M4 10H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-      </span>
-      <strong>${projects.length ? "Importar proyecto nuevo" : "Importar tu primera carta"}</strong>
-      <span>PSD · PSB · TIF · AI · Excel</span>
-    `;
-    newCard.addEventListener("click", openNewProjectWizard);
-    grid.appendChild(newCard);
 
     if (animate && !prefersReducedMotion()) {
       const M = motionLib();
