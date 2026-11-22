@@ -498,7 +498,7 @@ def main() -> int:
     else:
         db_report = workspace.sanitize_db_for_distribution(SRC_DB, db_dst)
     print("BD sanitizada: %s" % db_report, flush=True)
-    if os.path.isdir(SRC_COMPILED):
+    if not clean_day0 and os.path.isdir(SRC_COMPILED):
         comp_report = workspace.sanitize_compiled_dir_for_distribution(
             SRC_COMPILED, os.path.join(TARGET_DIR, "compiled"))
     else:
