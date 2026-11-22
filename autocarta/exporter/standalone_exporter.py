@@ -263,7 +263,24 @@ def _norm_layer(layer: dict) -> dict:
     """Acepta formato job.json (plano) o del inspector (text.engine anidado)."""
     eng = (layer.get("text") or {}).get("engine") or {}
     out = dict(layer)
-    out["style_runs"] = layer.get("style_runs") or eng.get("style_runs") or []
+    raw_runs = layer.get("style_runs") or eng.get("style_runs") or []
+    # En PSDs externos (p.ej. BrandPacks), los runs subsecuentes pueden traer
+    # font_size=None heredando el tamaño del run previo/inicial.
+    first_fs = next(
+        (float(r["font_size"]) for r in raw_runs if r.get("font_size") is not None),
+        12.0,
+    )
+    norm_runs = []
+    last_fs = first_fs
+    for r in raw_runs:
+        if r.get("font_size") is None:
+            rc = dict(r)
+            rc["font_size"] = last_fs
+            norm_runs.append(rc)
+        else:
+            last_fs = float(r["font_size"])
+            norm_runs.append(r)
+    out["style_runs"] = norm_runs
     out["paragraph_runs"] = layer.get("paragraph_runs") or eng.get("paragraph_runs") or []
     out["transform"] = layer.get("transform") or (layer.get("text") or {}).get("transform") \
         or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -682,8 +699,10 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     line_dx = cal.get("line_dx_offsets") or {}
     line_dy = cal.get("line_dy_offsets") or {}
     if line_dy:
-        baselines = [b + float(line_dy.get(i, line_dy.get(str(i), 0)) or 0)
-                     for i, b in enumerate(baselines)]
+        baselines = [
+            b + float(line_dy.get(vlines[i]["line"], line_dy.get(str(vlines[i]["line"]), 0)) or 0)
+            for i, b in enumerate(baselines)
+        ]
 
     # Texto sobrante bajo la caja que Photoshop recorta: no se dibuja.
     if (not deltas and not rendered_lines and bb.get("bottom") is not None
@@ -710,7 +729,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         else:
             x_pen = tx + float(cal.get("left_dx", 0.0))
         if line_dx:
-            x_pen += float(line_dx.get(idx, line_dx.get(str(idx), 0)) or 0)
+            li = vline["line"]
+            x_pen += float(line_dx.get(li, line_dx.get(str(li), 0)) or 0)
         rendered.append({"i": idx, "ls": vline["ls"], "mask": mask,
                          "segments": segments, "x_pen": x_pen, "y": baselines[idx],
                          "baseline_y": baseline_y, "pad_x": pad_x,
@@ -1264,11 +1284,11 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                             str(r.get("old")) != str(r.get("new"))
                             for r in (L.get("replacements") or [])
                         )
-                        if not has_edits and not L.get("dish_move"):
+                        if not has_edits and not L.get("dish_move") and not L.get("font_overridden"):
                             _validate_layer_fonts(L)
                             continue
-                        if L.get("bbox"):
-                            inp_box = _inpaint_composite_bbox(arr, L["bbox"])
+                        if L.get("inpaint_bbox") or L.get("bbox"):
+                            inp_box = _inpaint_composite_bbox(arr, L.get("inpaint_bbox") or L["bbox"])
                             if inp_box is not None:
                                 dirty_rects.append(inp_box)
                     lr = float(L.get("size_ratio") or ratio)
@@ -1509,9 +1529,12 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
         line_dy = cal.get("line_dy_offsets") or {}
         if line_dy:
-            ys = [y + float(line_dy.get(k, line_dy.get(str(k), 0)) or 0)
-                  for k, y in enumerate(ys)]
-        return {"baselines": dict(enumerate(ys)), "font_px": font_px, "y0": y0}
+            ys = [
+                y + float(line_dy.get(vlines[k]["line"], line_dy.get(str(vlines[k]["line"]), 0)) or 0)
+                for k, y in enumerate(ys)
+            ]
+        return {"baselines": {vlines[k]["line"]: ys[k] for k in range(len(vlines))},
+                "font_px": font_px, "y0": y0}
     except Exception:
         return None
 
@@ -1879,8 +1902,12 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                  "replacements": u.get("replacements") or [],
                   "new_text": u.get("new_text") or L.get("text") or ""}
             if font_overrides:
-                d["style_runs"] = fonts_check.apply_font_overrides_to_runs(
-                    d["style_runs"], font_overrides)
+                orig_runs = d["style_runs"]
+                new_runs = fonts_check.apply_font_overrides_to_runs(
+                    orig_runs, font_overrides)
+                d["style_runs"] = new_runs
+                if new_runs != orig_runs:
+                    d["font_overridden"] = True
             cal = L.get("calibration") or _MANIFEST_CALIBRATION.get(
 
                 (src_base, L.get("layer_index")))
@@ -2000,17 +2027,23 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                             ] if pair_offsets else [dx] * len(keys),
                         }
                         if d.get("bbox"):
+                            d["inpaint_bbox"] = copy.deepcopy(d["bbox"])
                             min_sh = min([0.0] + shifts)
                             max_sh = max([0.0] + shifts)
+                            all_dx = [0.0, dx] + [
+                                float(off.get("dx_price", dx))
+                                for off in pair_offsets.values()
+                            ]
+                            min_dx, max_dx = min(all_dx), max(all_dx)
                             bb_new = dict(d["bbox"])
                             if bb_new.get("top") is not None:
                                 bb_new["top"] = int(round(float(bb_new["top"]) + min_sh))
                             if bb_new.get("bottom") is not None:
                                 bb_new["bottom"] = int(round(float(bb_new["bottom"]) + max_sh))
                             if bb_new.get("left") is not None:
-                                bb_new["left"] = int(round(float(bb_new["left"]) + min(0.0, dx)))
+                                bb_new["left"] = int(round(float(bb_new["left"]) + min_dx))
                             if bb_new.get("right") is not None:
-                                bb_new["right"] = int(round(float(bb_new["right"]) + max(0.0, dx)))
+                                bb_new["right"] = int(round(float(bb_new["right"]) + max_dx))
                             d["bbox"] = bb_new
             layers.append(d)
         legacy_page = {"page": page.get("name"), "name": page.get("name"),

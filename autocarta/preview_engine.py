@@ -1357,7 +1357,16 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         pl.get("composite_inpaint")
                         or manifest.get("generated_by") == "autocarta.onboarding"
                     )
-                    if is_composite and not (update.get("replacements") or []):
+                    has_font_ov = bool(
+                        font_overrides and any(
+                            fonts_check.resolve_font_override(
+                                sr.get("font_name") or sr.get("font"), font_overrides
+                            )
+                            for sr in (pl.get("style_runs") or [])
+                        )
+                    )
+                    has_link_ov = bool(delta)
+                    if is_composite and not (update.get("replacements") or []) and not has_font_ov and not has_link_ov:
                         # Composite sin cambios en esta capa: conservar tipografia original intacta
                         continue
                     cal = pl.get("calibration") or {}

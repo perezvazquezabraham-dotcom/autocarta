@@ -2875,7 +2875,12 @@ class AutoCartaBridge:
         if used_price_fonts:
             try:
                 from autocarta.inspector import fonts_check
-                fchk = fonts_check.check_fonts(used_price_fonts)
+                font_overrides = fonts_check.load_font_overrides(self.db_path)
+                effective_fonts = [
+                    fonts_check.resolve_font_override(fn, font_overrides) or fn
+                    for fn in used_price_fonts
+                ]
+                fchk = fonts_check.check_fonts(effective_fonts)
                 missing_fonts = list(fchk.get("missing") or [])
             except Exception:
                 missing_fonts = []

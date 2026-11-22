@@ -385,3 +385,115 @@ def test_individual_move_render_preview_and_exporter(project, tmp_path):
         assert xs.min() >= 90
         assert not np.any(diff[:80, :]), "el fondo fuera del renglon cambio"
         assert not np.any(diff[240:, :]), "el fondo fuera del renglon cambio"
+
+
+# --------------------------------------------------------------------------- #
+# Regresiones encontradas en QA E2E sobre 28 archivos maestros reales          #
+# --------------------------------------------------------------------------- #
+
+def test_norm_layer_inherits_none_font_size_across_runs():
+    """Regresion (Menu 3 Tri-fold outside.psd): runs con font_size=None no crashean."""
+    layer = {
+        "style_runs": [
+            {"start": 0, "end": 1, "font_name": "ArialMT", "font_size": 14.0},
+            {"start": 1, "end": 4, "font_name": "ArialMT", "font_size": None},
+            {"start": 4, "end": 7, "font_name": "ArialMT", "font_size": None},
+        ],
+        "paragraph_runs": [],
+        "transform": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "match_text": "$16.50\r",
+    }
+    norm = SE._norm_layer(layer)
+    assert [r["font_size"] for r in norm["style_runs"]] == [14.0, 14.0, 14.0]
+
+
+def test_sparse_line_index_offsets_use_raw_line_index():
+    """Regresion (MVC Comidas Pag 3): line_dy_offsets con lineas vacias usa vline['line']."""
+    layer = {
+        "style_runs": [{
+            "start": 0, "end": 18, "font_name": "ArialMT", "font_size": 24.0,
+            "leading": 30.0, "auto_leading": False, "tracking": 0,
+            "fill_color": {"space": "CMYK", "Values": [1.0, 0.0, 0.0, 0.0, 1.0]},
+        }],
+        "paragraph_runs": [{"start": 0, "end": 18, "justification": "left"}],
+        "transform": [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+        "bbox": {"top": 80, "left": 90, "bottom": 300, "right": 220},
+        "text": "$10\r\r\r$20\r\r\r$30",
+        "new_text": "$10\r\r\r$20\r\r\r$30",
+    }
+    g0 = SE._price_layer_geometry(layer, 1.0, cal_override={})
+    g1 = SE._price_layer_geometry(layer, 1.0, cal_override={"line_dy_offsets": {3: 25.0}})
+    assert g0 is not None and g1 is not None
+    assert set(g0["baselines"].keys()) == {0, 3, 6}
+    assert g1["baselines"][0] == pytest.approx(g0["baselines"][0], abs=0.1)
+    assert g1["baselines"][3] == pytest.approx(g0["baselines"][3] + 25.0, abs=0.1)
+    assert g1["baselines"][6] == pytest.approx(g0["baselines"][6], abs=0.1)
+
+
+def test_preflight_clears_missing_fonts_after_override(project):
+    """Regresion: get_export_preflight descuenta fuentes faltantes ya reemplazadas."""
+    conn = sqlite3.connect(project.db)
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO brands (id, code, name, created_at) "
+            "VALUES (1, 'DEMO', 'Demo', '2026-01-01')"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO variants (id, brand_id, code, name) "
+            "VALUES (1, 1, 'General', 'General')"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO templates "
+            "(id, brand_id, variant_id, menu_type, name, file_path, file_name, created_at) "
+            "VALUES (500, 1, 1, 'desayunos', 'Demo', '', 'demo.tif', '2026-01-01')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with open(project.mpath, encoding="utf-8") as fh:
+        man = json.load(fh)
+    man["pages"][0]["price_layers"][0]["style_runs"][0]["font_name"] = "LemonMilkFakeMissing"
+    with open(project.mpath, "w", encoding="utf-8") as fh:
+        json.dump(man, fh)
+
+    pf_before = project.bridge.get_export_preflight([500], "General")
+    assert pf_before.get("ok"), pf_before
+    assert "LemonMilkFakeMissing" in (pf_before.get("missing_fonts") or [])
+
+    sv = project.bridge.save_font_overrides({
+        "LemonMilkFakeMissing": {
+            "target_postscript": "Calibri-Bold",
+            "target_family": "Calibri",
+            "target_style": "Bold",
+            "rule_broken": True,
+        }
+    }, 500)
+    assert sv["ok"]
+    pf_after = project.bridge.get_export_preflight([500], "General")
+    assert pf_after.get("ok"), pf_after
+    assert "LemonMilkFakeMissing" not in (pf_after.get("missing_fonts") or [])
+    project.bridge.reset_font_overrides(None, 500)
+
+
+def test_composite_inpaint_rerenders_on_font_override_without_price_edit(project, tmp_path):
+    """Regresion (MVC): reemplazar fuente en capa composite_inpaint sin editar precio re-renderiza."""
+    with open(project.mpath, encoding="utf-8") as fh:
+        man = json.load(fh)
+    man["pages"][0]["price_layers"][0]["composite_inpaint"] = True
+    with open(project.mpath, "w", encoding="utf-8") as fh:
+        json.dump(man, fh)
+
+    jpg_before = _export_jpg(project, tmp_path / "comp_before")
+    sv = project.bridge.save_font_overrides({
+        "ArialMT": {
+            "target_postscript": "Calibri-Bold",
+            "target_family": "Calibri",
+            "target_style": "Bold",
+            "rule_broken": True,
+        }
+    }, 500)
+    assert sv["ok"]
+    jpg_after = _export_jpg(project, tmp_path / "comp_after")
+    assert int(np.abs(jpg_after - jpg_before).max()) > 20
+    project.bridge.reset_font_overrides(None, 500)
