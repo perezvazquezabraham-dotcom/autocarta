@@ -71,6 +71,39 @@ _RENDER_DIRTY_TLS = threading.local()
 
 _RENDERED_PAGE_CACHE: dict[tuple, dict] = {}
 _RENDERED_PAGE_MAX = 16
+_FONT_OVERRIDES_CACHE: dict[tuple, dict] = {}
+
+
+def invalidate_font_overrides_cache() -> None:
+    with _EXPORT_LOCK:
+        _FONT_OVERRIDES_CACHE.clear()
+
+
+def _load_font_overrides_cached(db_path: str) -> dict:
+    """Overrides cacheados por firma de BD (sin vuelcar a SQLite por pagina)."""
+    apath = os.path.abspath(str(db_path))
+    try:
+        st = os.stat(apath)
+        sig = (apath, st.st_mtime_ns, st.st_size)
+        wal = apath + "-wal"
+        if os.path.exists(wal):
+            wst = os.stat(wal)
+            sig += (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        sig = (apath,)
+    with _EXPORT_LOCK:
+        cached = _FONT_OVERRIDES_CACHE.get(sig)
+        if cached is not None:
+            return cached
+    try:
+        overrides = fonts_check.load_font_overrides(db_path)
+    except Exception:
+        overrides = {}
+    with _EXPORT_LOCK:
+        _FONT_OVERRIDES_CACHE[sig] = overrides
+        if len(_FONT_OVERRIDES_CACHE) > 16:
+            _FONT_OVERRIDES_CACHE.pop(next(iter(_FONT_OVERRIDES_CACHE)))
+    return overrides
 
 _JUST_BY_CODE = {0: "left", 1: "right", 2: "center"}
 
@@ -646,6 +679,11 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                                       scale, size_ratio, first_size, ty, bb)
     y0 = ty + float(first_dy)
     baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
+    line_dx = cal.get("line_dx_offsets") or {}
+    line_dy = cal.get("line_dy_offsets") or {}
+    if line_dy:
+        baselines = [b + float(line_dy.get(i, line_dy.get(str(i), 0)) or 0)
+                     for i, b in enumerate(baselines)]
 
     # Texto sobrante bajo la caja que Photoshop recorta: no se dibuja.
     if (not deltas and not rendered_lines and bb.get("bottom") is not None
@@ -671,6 +709,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             x_pen = tx + dx - adv
         else:
             x_pen = tx + float(cal.get("left_dx", 0.0))
+        if line_dx:
+            x_pen += float(line_dx.get(idx, line_dx.get(str(idx), 0)) or 0)
         rendered.append({"i": idx, "ls": vline["ls"], "mask": mask,
                          "segments": segments, "x_pen": x_pen, "y": baselines[idx],
                          "baseline_y": baseline_y, "pad_x": pad_x,
@@ -1206,7 +1246,8 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                         )
                         if layout:
                             moved_box = _move_dish_with_price(
-                                arr, bg_cmyk, layout, dm["shifts"], float(dm["dx"])
+                                arr, bg_cmyk, layout, dm["shifts"],
+                                dm.get("dx_views", dm["dx"])
                             )
                             if moved_box is not None:
                                 dirty_rects.append(moved_box)
@@ -1466,6 +1507,10 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                                           scale, size_ratio, font_px, ty, bb)
         y0 = ty + float(first_dy)
         ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
+        line_dy = cal.get("line_dy_offsets") or {}
+        if line_dy:
+            ys = [y + float(line_dy.get(k, line_dy.get(str(k), 0)) or 0)
+                  for k, y in enumerate(ys)]
         return {"baselines": dict(enumerate(ys)), "font_px": font_px, "y0": y0}
     except Exception:
         return None
@@ -1531,7 +1576,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
 
 
 def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
-                          shifts: list[float], dx_view: float) -> tuple[int, int, int, int] | None:
+                          shifts: list[float], dx_view) -> tuple[int, int, int, int] | None:
     """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio."""
     h, w = arr.shape[:2]
     block0, block1 = layout["block"]
@@ -1539,7 +1584,11 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
     if x1 <= x0:
         return None
     int_shifts = tuple(int(round(s)) for s in shifts)
-    int_dx = int(round(dx_view))
+    if isinstance(dx_view, (list, tuple)):
+        int_dxs = tuple(int(round(dx_view[k] if k < len(dx_view) else 0))
+                        for k in range(len(layout["rows"])))
+    else:
+        int_dxs = (int(round(dx_view)),) * len(layout["rows"])
     strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
 
     sample = 3
@@ -1565,9 +1614,9 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
             0, 255).astype(np.uint8)
 
     dy0, dy1, dx0, dx1 = block0, block1, x0, x1
-    for strip, (y0, _y1), sh in zip(strips, layout["rows"], int_shifts):
+    for strip, (y0, _y1), sh, idx_dx in zip(strips, layout["rows"], int_shifts, int_dxs):
         ty0 = y0 + sh
-        tx0 = x0 + int_dx
+        tx0 = x0 + idx_dx
         ty0 = max(0, min(h - strip.shape[0], ty0))
         tx0 = max(0, min(w - strip.shape[1], tx0))
         ty1 = ty0 + strip.shape[0]
@@ -1660,14 +1709,22 @@ def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict
                 layer_idx = visible_indices[0]
 
         spacing = float(group.spacing_delta_px or 0.0)
+        pair_offsets = {
+            int(p.line_index): {
+                "dx_dish": float(p.dx_offset),
+                "dy": float(p.dy_offset),
+                "dx_price": float(p.dx_offset) + float(p.price_dx_offset),
+            }
+            for p in group.pairs
+        }
         dx = float(head.dx_offset or 0.0)
-        if dx == 0.0:
+        if not pair_offsets and dx == 0.0:
             for p in ordered_pairs:
                 if p.dx_offset:
                     dx = float(p.dx_offset)
                     break
         dy = float(head.dy_offset or 0.0) - float(head.line_index or 0) * spacing
-        if dy == 0.0:
+        if not pair_offsets and dy == 0.0:
             for p in ordered_pairs:
                 cand_dy = float(p.dy_offset or 0.0) - float(p.line_index or 0) * spacing
                 if cand_dy != 0.0:
@@ -1679,6 +1736,7 @@ def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict
             "dy": dy,
             "spacing": spacing,
             "baseline_deltas": b_deltas,
+            "pair_offsets": pair_offsets,
         }
     return out
 
@@ -1775,6 +1833,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     inspect_result = {"file": manifest.get("source"), "layers": insp_layers}
     plan = plan_updates({"slots": slots}, prices, inspect_result)
     ready_by_index = {u["layer_index"]: u for u in plan["ready_updates"]}
+    font_overrides = _load_font_overrides_cached(db_path)
 
     src_base = os.path.basename(manifest.get("source") or tpl.get("file_path")
                                 or tpl.get("source_name") or "")
@@ -1818,8 +1877,12 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                      or manifest.get("generated_by") == "autocarta.onboarding"
                  ),
                  "replacements": u.get("replacements") or [],
-                 "new_text": u.get("new_text") or L.get("text") or ""}
+                  "new_text": u.get("new_text") or L.get("text") or ""}
+            if font_overrides:
+                d["style_runs"] = fonts_check.apply_font_overrides_to_runs(
+                    d["style_runs"], font_overrides)
             cal = L.get("calibration") or _MANIFEST_CALIBRATION.get(
+
                 (src_base, L.get("layer_index")))
             edited = any(str(r.get("old")) != str(r.get("new"))
                          for r in u.get("replacements") or [])
@@ -1850,7 +1913,15 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                         and b_deltas != orig_bdeltas)
                     else None
                 )
-                if raw_dx != 0.0 or raw_dy != 0.0 or spacing != 0.0 or custom_bdeltas is not None:
+                pair_offsets = delta.get("pair_offsets") or {}
+                individual = any(
+                    float(off.get("dx_price", 0.0)) != raw_dx
+                    or float(off.get("dy", 0.0)) != raw_dy
+                    or float(off.get("dx_dish", 0.0)) != raw_dx
+                    for off in pair_offsets.values()
+                )
+                if (raw_dx != 0.0 or raw_dy != 0.0 or spacing != 0.0
+                        or custom_bdeltas is not None or individual):
                     cal_work = copy.deepcopy(orig_cal)
                     bbox = L.get("bbox") or {}
                     transform = L.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -1893,6 +1964,16 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                             cal_work["first_baseline_dy"] = (
                                 float(cal_work.get("first_baseline_dy") or 0.0) + dy
                             )
+                    if pair_offsets:
+                        line_dx, line_dy = {}, {}
+                        for key, off in pair_offsets.items():
+                            k = int(key)
+                            line_dx[k] = float(off.get("dx_price", dx)) - dx
+                            line_dy[k] = float(off.get("dy", dy)) - (dy + k * spacing)
+                        if any(line_dx.values()):
+                            cal_work["line_dx_offsets"] = line_dx
+                        if any(line_dy.values()):
+                            cal_work["line_dy_offsets"] = line_dy
                     d["calibration"] = cal_work
                     geom1 = _price_layer_geometry(L, base_ratio, cal_override=cal_work)
                     if geom0 and geom1:
@@ -1912,6 +1993,11 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                             "price_left_px": left,
                             "shifts": shifts,
                             "dx": dx,
+                            "dx_views": [
+                                max(-left, min(page_w - right,
+                                               (pair_offsets.get(k) or {}).get("dx_dish", dx)))
+                                for k in keys
+                            ] if pair_offsets else [dx] * len(keys),
                         }
                         if d.get("bbox"):
                             min_sh = min([0.0] + shifts)

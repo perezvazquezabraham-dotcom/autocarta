@@ -32,6 +32,8 @@ from autocarta import (branding, doctor, links_model, preview_engine, project_ar
                        safety, spreadsheet, workspace)
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as IP
+from autocarta.exporter import standalone_exporter as SE
+from autocarta.inspector import fonts_check
 from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
 
 
@@ -1830,7 +1832,6 @@ class AutoCartaBridge:
         for index, group in enumerate(groups):
             collisions = links_model.detect_collisions(group)
             all_collisions.extend(collisions)
-            group_dx = float(group.pairs[0].dx_offset) if group.pairs else 0.0
             pairs = []
             for pair in sorted(group.pairs, key=lambda p: (p.line_index, p.slot_id)):
                 record = slot_info.get(int(pair.slot_id)) or {}
@@ -1850,8 +1851,9 @@ class AutoCartaBridge:
                 dish_x = dict(pair.dish_bbox or {})
                 measured = dish_columns.get(int(pair.price_layer_index))
                 if measured:
-                    dish_x["left"] = measured[0] + group_dx
-                    dish_x["right"] = measured[1] + group_dx
+                    pair_dx = float(pair.dx_offset)
+                    dish_x["left"] = measured[0] + pair_dx
+                    dish_x["right"] = measured[1] + pair_dx
                 price_box = dict(price_x, top=box_top, bottom=box_bottom)
                 dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
                 pairs.append({
@@ -1865,6 +1867,7 @@ class AutoCartaBridge:
                     "baseline_y": round(float(y_k) / height, 6),
                     "dx_offset": round(float(pair.dx_offset), 4),
                     "dy_offset": round(float(pair.dy_offset), 4),
+                    "price_dx_offset": round(float(pair.price_dx_offset), 4),
                     "dish_layer_index": pair.dish_layer_index,
                     "price_layer_index": pair.price_layer_index,
                 })
@@ -1983,6 +1986,178 @@ class AutoCartaBridge:
         finally:
             repo.close()
         return self.get_page_link_groups(template_id, page_slug)
+
+    # ------------------------------------------------------------------ #
+    # Movimiento individual plato / precio dentro de una liga              #
+    # ------------------------------------------------------------------ #
+    def _link_group_and_slot(self, template_id, page_slug, group_id, slot_id):
+        _m, _p, groups, _si = self._effective_link_groups(template_id, page_slug)
+        group = self._link_group_by_id(groups, group_id)
+        if group is None:
+            return None, "grupo de ligas inexistente: %s" % group_id
+        if not any(int(p.slot_id) == int(slot_id) for p in group.pairs):
+            return None, "slot de liga inexistente: %s" % slot_id
+        return group, None
+
+    def _save_group_and_payload(self, group, template_id, page_slug):
+        repo = self._repo()
+        try:
+            links_model.save_link_group(repo.conn, group)
+        finally:
+            repo.close()
+        self._session_dirty = True
+        return self.get_page_link_groups(template_id, page_slug)
+
+    @_guard
+    def move_link_pair(self, template_id, page_slug: str, group_id: str, slot_id: int,
+                       delta_x_px: float = 0.0, delta_y_px: float = 0.0,
+                       move_price_with_x: bool = True) -> dict:
+        group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
+        if error:
+            return {"ok": False, "error": error}
+        group = links_model.apply_pair_move(
+            group, int(slot_id), float(delta_x_px), float(delta_y_px),
+            bool(move_price_with_x))
+        return self._save_group_and_payload(group, template_id, page_slug)
+
+    @_guard
+    def move_link_price_x(self, template_id, page_slug: str, group_id: str, slot_id: int,
+                          delta_x_px: float = 0.0) -> dict:
+        group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
+        if error:
+            return {"ok": False, "error": error}
+        group = links_model.apply_price_x_move(group, int(slot_id), float(delta_x_px))
+        return self._save_group_and_payload(group, template_id, page_slug)
+
+    @_guard
+    def set_link_pair_offsets(self, template_id, page_slug: str, group_id: str, slot_id: int,
+                              dx_px: float, dy_px: float, price_dx_px: float) -> dict:
+        group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
+        if error:
+            return {"ok": False, "error": error}
+        group = links_model.set_pair_offsets(
+            group, int(slot_id), float(dx_px), float(dy_px), float(price_dx_px))
+        return self._save_group_and_payload(group, template_id, page_slug)
+
+    @_guard
+    def align_link_group(self, template_id, page_slug: str, group_id: str,
+                         target: str = "prices_x", anchor_slot_id=None) -> dict:
+        _m, _p, groups, _si = self._effective_link_groups(template_id, page_slug)
+        group = self._link_group_by_id(groups, group_id)
+        if group is None:
+            return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
+        if anchor_slot_id is not None and not any(
+                int(p.slot_id) == int(anchor_slot_id) for p in group.pairs):
+            return {"ok": False, "error": "slot de ancla inexistente: %s" % anchor_slot_id}
+        anchor = int(anchor_slot_id) if anchor_slot_id is not None else None
+        group = links_model.align_group(group, str(target or "prices_x"), anchor)
+        return self._save_group_and_payload(group, template_id, page_slug)
+
+    @_guard
+    def reset_link_pair(self, template_id, page_slug: str, group_id: str, slot_id: int) -> dict:
+        group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
+        if error:
+            return {"ok": False, "error": error}
+        group = links_model.reset_pair(group, int(slot_id))
+        return self._save_group_and_payload(group, template_id, page_slug)
+
+    # ------------------------------------------------------------------ #
+    # Reemplazo de fuentes estilo Photoshop (familia + peso)               #
+    # ------------------------------------------------------------------ #
+    @_guard
+    def get_project_fonts_and_installed(self, template_id=None) -> dict:
+        installed = fonts_check.scan_installed_fonts()
+        families = fonts_check.list_installed_font_families(installed)
+        overrides = fonts_check.load_font_overrides(self.db_path)
+        wanted = None if template_id is None else int(template_id)
+        counts: dict[str, dict] = {}
+        for entry in self._manifests():
+            manifest = entry["manifest"]
+            tid = int((manifest.get("template") or {}).get("id") or 0)
+            if wanted is not None and tid != wanted:
+                continue
+            for page in manifest.get("pages") or []:
+                for pl in page.get("price_layers") or []:
+                    names = {str(r["font_name"])
+                             for r in (pl.get("style_runs") or []) if r.get("font_name")}
+                    for name in names:
+                        rec = counts.setdefault(name, {"layer_count": 0, "template_ids": set()})
+                        rec["layer_count"] += 1
+                        rec["template_ids"].add(tid)
+        details = fonts_check.check_fonts(list(counts), installed)["details"]
+        used_fonts = []
+        for name in sorted(counts):
+            info = fonts_check.classify_font_style(name)
+            det = details.get(name) or {}
+            used_fonts.append({
+                "source_font": name,
+                "family_base": info["family_base"],
+                "weight": info["weight"],
+                "italic": bool(info["italic"]),
+                "style_key": info["style_key"],
+                "installed": bool(det.get("installed")),
+                "matched_name": det.get("matched_name"),
+                "override": (overrides.get(name)
+                             or overrides.get(fonts_check._strip_subset(name))),
+                "template_ids": sorted(counts[name]["template_ids"]),
+                "layer_count": int(counts[name]["layer_count"]),
+            })
+        installed_families = []
+        for family in sorted(families):
+            styles = {}
+            for style, data in sorted((families[family] or {}).items()):
+                styles[style] = {
+                    "postscript": data.get("postscript"),
+                    "weight": data.get("weight"),
+                    "italic": bool(data.get("italic")),
+                    "subfamily": data.get("subfamily"),
+                }
+            installed_families.append({"family": family, "styles": styles})
+        return {"ok": True, "used_fonts": used_fonts,
+                "installed_families": installed_families, "overrides": overrides}
+
+    @_guard
+    def preview_font_family_mapping(self, source_fonts: list, target_family: str) -> dict:
+        res = fonts_check.map_fonts_to_family(list(source_fonts or []),
+                                              str(target_family or ""))
+        return {"ok": True, **res}
+
+    @_guard
+    def save_font_overrides(self, overrides: dict, template_id=None) -> dict:
+        overrides = overrides or {}
+        installed = fonts_check.scan_installed_fonts()
+        validated = {}
+        for key, value in overrides.items():
+            target = value.get("target_postscript") if isinstance(value, dict) else value
+            if value is None or not str(target or "").strip():
+                validated[str(key)] = None
+                continue
+            det = fonts_check.check_fonts([str(target)], installed)["details"].get(
+                str(target)) or {}
+            if not det.get("installed"):
+                return {"ok": False, "error": "fuente destino no instalada: %s" % target}
+            validated[str(key)] = value
+        conn = sqlite3.connect(self.db_path)
+        try:
+            saved = fonts_check.save_font_overrides(conn, validated)
+        finally:
+            conn.close()
+        preview_engine.invalidate_font_overrides_cache()
+        SE.invalidate_font_overrides_cache()
+        self._session_dirty = True
+        return {"ok": True, "overrides": saved, "count": len(saved)}
+
+    @_guard
+    def reset_font_overrides(self, source_font=None, template_id=None) -> dict:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            remaining = fonts_check.reset_font_overrides(conn, source_font)
+        finally:
+            conn.close()
+        preview_engine.invalidate_font_overrides_cache()
+        SE.invalidate_font_overrides_cache()
+        self._session_dirty = True
+        return {"ok": True, "overrides": remaining}
 
     # ------------------------------------------------------------------ #
     # Export (solo formato; el motor interno es invisible al usuario)     #

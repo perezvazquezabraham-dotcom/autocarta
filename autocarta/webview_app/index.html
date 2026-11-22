@@ -84,6 +84,11 @@
 
       <!-- Contexto derecho en Vista Previa: atajos discretos + specs CMYK -->
       <div class="subbar-right preview-only">
+        <button type="button" id="btnOpenFontReplace" class="guides-btn font-access-btn" title="Cambiar fuentes de la carta por otras instaladas en tu PC">
+          <span class="font-access-aa" aria-hidden="true">Aa</span>
+          <span>Fuentes</span>
+          <span id="fontReplaceDot" class="font-access-dot" hidden></span>
+        </button>
         <span class="shortcut-hint">Alt+Rueda: Zoom · Espacio+Clic: Mover</span>
         <span id="pageSpecsLabel" class="spec-meta">21.5 × 30 cm · 300 DPI · CMYK</span>
       </div>
@@ -285,14 +290,32 @@
           <div class="links-hud-left">
             <svg class="hud-lock-svg" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.1 2.7 10 3.3 10.3 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <span class="links-hud-title">Modo mover</span>
+            <span class="links-hud-note">Fondo bloqueado · Solo textos y precios</span>
           </div>
+
           <div class="links-hud-controls">
+            <div id="linkScopeToggle" class="hud-seg" role="group" aria-label="Alcance del movimiento">
+              <button type="button" id="btnLinkScopeProduct" class="hud-seg-btn is-active" data-link-scope="product" aria-pressed="true" title="Arrastra un platillo y su precio juntos en X e Y">Producto individual</button>
+              <button type="button" id="btnLinkScopeGroup" class="hud-seg-btn" data-link-scope="group" aria-pressed="false" title="Arrastra todos los platillos y precios de esa columna juntos">Bloque completo</button>
+            </div>
+
+            <div class="hud-field-group" title="Desplazamiento del producto seleccionado en píxeles">
+              <label class="hud-field"><span>X</span><input type="number" id="linkOffX" class="hud-input" step="1" value="0" aria-label="Desplazamiento X del producto en píxeles" /></label>
+              <label class="hud-field"><span>Y</span><input type="number" id="linkOffY" class="hud-input" step="1" value="0" aria-label="Desplazamiento Y del producto en píxeles" /></label>
+              <label class="hud-field"><span>Precio X</span><input type="number" id="linkOffPriceX" class="hud-input hud-input-wide" step="1" value="0" aria-label="Desplazamiento horizontal solo del precio en píxeles" /></label>
+            </div>
+
+            <button type="button" id="btnLinkAlignPrices" class="hud-btn" title="Alinear los precios de la columna con el precio del producto seleccionado">Alinear precios</button>
+            <button type="button" id="btnLinkAlignDishes" class="hud-btn" title="Alinear los platillos de la columna con el producto seleccionado">Alinear productos</button>
+
             <div id="spacingScrub" class="scrub-pill" title="Mantén clic izquierdo y arrastra hacia los lados o arriba/abajo para ajustar el espaciado proporcional">
               <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V13.5M8 2.5L5.5 5M8 2.5L10.5 5M8 13.5L5.5 11M8 13.5L10.5 11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span>Espaciado</span>
               <strong id="linksSpacingVal" class="hud-readout">0 px</strong>
             </div>
-            <button type="button" id="btnLinksReset" class="hud-btn hud-reset" disabled title="Restaurar posiciones originales">Restaurar</button>
+
+            <button type="button" id="btnLinksResetPair" class="hud-btn hud-reset" disabled title="Restaurar solo el platillo y precio seleccionados">Restaurar producto</button>
+            <button type="button" id="btnLinksReset" class="hud-btn hud-reset" disabled title="Restaurar posiciones originales de toda la columna">Restaurar bloque</button>
           </div>
         </div>
 
@@ -401,6 +424,7 @@
         <div id="exportFontFallbackBox" class="spell-warn-box font-fallback-box" hidden>
           <p id="exportFontFallbackMsg"></p>
           <div class="font-fallback-controls">
+            <button type="button" id="btnExportFontReplace" class="secondary-btn">Reemplazar fuentes...</button>
             <button type="button" id="btnSwitchJpgOnly" class="secondary-btn" hidden>Cambiar a solo JPG</button>
             <label id="lblAllowFontFallbackJpg" class="check-row" hidden>
               <input type="checkbox" id="chkAllowFontFallbackJpg" />
@@ -827,6 +851,77 @@
       <div class="modal-foot">
         <button type="button" id="btnQuickInfoClose" class="secondary-btn">Entendido, seguir editando</button>
         <button type="button" id="btnQuickInfoCompile" class="primary-btn">Preparar fondos con Photoshop</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: REEMPLAZAR FUENTES (estilo Photoshop, conserva peso/estilo)
+       ================================================================ -->
+  <div id="fontReplaceModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide font-replace-card" role="dialog" aria-modal="true" aria-labelledby="fontReplaceTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="fontReplaceTitle" class="modal-title">Reemplazar fuentes</h2>
+          <p class="modal-sub">Cambia una fuente de la carta por otra instalada en tu PC conservando su peso (Bold con Bold, Medium con Medium). Los cambios se ven en Vista Previa y al exportar JPG/PDF.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="fontReplaceModal" aria-label="Cerrar">×</button>
+      </div>
+
+      <div class="modal-body">
+        <section class="font-quick-block">
+          <h3 class="font-block-title">Reemplazo rápido por familia completa</h3>
+          <div class="form-block two-col">
+            <div>
+              <label class="form-label" for="fontSourceFamily">Familia de origen</label>
+              <select id="fontSourceFamily" class="modal-select"></select>
+            </div>
+            <div>
+              <label class="form-label" for="fontTargetFamily">Familia instalada destino</label>
+              <select id="fontTargetFamily" class="modal-select"></select>
+            </div>
+          </div>
+          <div id="fontFamilyPreview" class="font-family-preview" hidden></div>
+          <div class="font-quick-actions">
+            <label class="check-row font-break-row">
+              <input type="checkbox" id="fontBreakRule" />
+              <span>Romper regla de estilo (ej. Medium → Bold)</span>
+            </label>
+            <button type="button" id="btnApplyFamilyMapping" class="secondary-btn" disabled>Preparar reemplazo de la familia</button>
+          </div>
+        </section>
+
+        <section class="font-table-block">
+          <h3 class="font-block-title">Fuentes usadas en la carta</h3>
+          <div class="font-replace-table-wrap">
+            <table class="font-replace-table">
+              <thead>
+                <tr>
+                  <th>Fuente original (estilo)</th>
+                  <th>Estado</th>
+                  <th>Familia destino</th>
+                  <th>Estilo destino</th>
+                </tr>
+              </thead>
+              <tbody id="fontReplaceTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <div id="fontStyleBreakWarn" class="font-style-break-warn" hidden>
+          <p>Vas a cambiar el grosor/estilo tipográfico (por ejemplo Medium → Bold). Esto cambia el aspecto visual y puede hacer que algunos textos ocupen más ancho o salten de línea. ¿Confirmas aplicar este reemplazo?</p>
+          <div class="font-style-break-actions">
+            <button type="button" id="btnFontBreakCancel" class="secondary-btn">Cancelar</button>
+            <button type="button" id="btnFontBreakConfirm" class="primary-btn">Confirmar y aplicar</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot font-replace-foot">
+        <button type="button" id="btnResetFontOverrides" class="secondary-btn is-danger-outline">Restablecer fuentes originales</button>
+        <span class="font-replace-foot-spacer"></span>
+        <button type="button" class="secondary-btn" data-close-modal="fontReplaceModal">Cancelar</button>
+        <button type="button" id="btnApplyFontOverrides" class="primary-btn">Aplicar cambios</button>
       </div>
     </div>
   </div>

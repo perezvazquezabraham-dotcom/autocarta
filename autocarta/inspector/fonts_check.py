@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import struct
 
 _FONT_EXTS = {".ttf", ".otf", ".ttc", ".otc"}
@@ -305,3 +306,186 @@ def list_installed_font_families(installed: dict | None = None) -> dict:
             "subfamily": font.get("subfamily") or font.get("typo_subfamily"),
         }
     return families
+
+
+_STYLE_FALLBACK_ORDER = (
+    "Bold", "Regular", "Medium", "SemiBold", "ExtraBold", "Black",
+    "Light", "Thin", "ExtraLight", "Bold Italic", "Medium Italic", "Italic",
+)
+
+
+def map_fonts_to_family(source_fonts: list, target_family: str,
+                        installed: dict | None = None) -> dict:
+    """Mapea cada fuente origen al mismo peso/cursiva dentro de una familia destino."""
+    if installed is None:
+        installed = scan_installed_fonts()
+    families = list_installed_font_families(installed)
+    family = str(target_family or "")
+    target = families.get(family) or {}
+    if not target:
+        for cand, styles in families.items():
+            if str(cand).casefold() == family.casefold():
+                family, target = cand, styles
+                break
+    available = sorted(target)
+    mappings, missing = [], []
+    for source in source_fonts or []:
+        source = str(source)
+        info = classify_font_style(source)
+        key = info["style_key"]
+        hit = target.get(key)
+        if hit is not None:
+            mappings.append({
+                "source_font": source, "style_key": key,
+                "matched": True, "target_postscript": hit.get("postscript"),
+                "target_style": key, "warning": None, "rule_broken": False,
+                "fallback_style": None, "fallback_postscript": None,
+            })
+            continue
+        fallback_style = next((s for s in _STYLE_FALLBACK_ORDER if s in target),
+                              available[0] if available else None)
+        fallback = target.get(fallback_style) if fallback_style else None
+        mappings.append({
+            "source_font": source, "style_key": key,
+            "matched": False, "target_postscript": None,
+            "target_style": None,
+            "warning": "La familia %s no tiene estilo %s" % (family, key),
+            "rule_broken": True,
+            "fallback_style": fallback_style,
+            "fallback_postscript": (fallback or {}).get("postscript"),
+        })
+        missing.append(key)
+    return {"target_family": family, "mappings": mappings,
+            "missing_styles": missing, "available_styles": available}
+
+
+_FONT_OVERRIDES_TABLE = "font_overrides"
+
+
+def ensure_font_overrides_table(conn) -> None:
+    """Crea la tabla de overrides de fuentes de forma idempotente."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS %s ("
+        "source_font TEXT PRIMARY KEY, "
+        "target_postscript TEXT NOT NULL, "
+        "target_family TEXT, "
+        "target_style TEXT, "
+        "rule_broken INTEGER NOT NULL DEFAULT 0, "
+        "updated_at TEXT)" % _FONT_OVERRIDES_TABLE
+    )
+    conn.commit()
+
+
+def _font_override_from_row(row) -> dict:
+    return {
+        "source_font": str(row[0]),
+        "target_postscript": str(row[1]),
+        "target_family": row[2],
+        "target_style": row[3],
+        "rule_broken": bool(row[4]),
+        "updated_at": row[5],
+    }
+
+
+def _load_font_overrides_from_conn(conn) -> dict:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (_FONT_OVERRIDES_TABLE,),
+    ).fetchone()
+    if not exists:
+        return {}
+    rows = conn.execute(
+        "SELECT source_font, target_postscript, target_family, target_style, "
+        "rule_broken, updated_at FROM %s ORDER BY source_font" % _FONT_OVERRIDES_TABLE
+    ).fetchall()
+    return {str(row[0]): _font_override_from_row(row) for row in rows}
+
+
+def load_font_overrides(db_path_or_conn) -> dict:
+    """Carga los overrides desde una BD en modo solo lectura; tabla ausente -> {}."""
+    if isinstance(db_path_or_conn, sqlite3.Connection):
+        return _load_font_overrides_from_conn(db_path_or_conn)
+    path = str(db_path_or_conn or "")
+    if not path or not os.path.isfile(path):
+        return {}
+    from urllib.parse import quote
+    uri = "file:" + quote(os.path.abspath(path).replace("\\", "/"), safe="/:") + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        return _load_font_overrides_from_conn(conn)
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
+def save_font_overrides(conn, overrides: dict) -> dict:
+    """Guarda/reemplaza overrides; valor None o sin PostScript elimina la clave."""
+    from datetime import datetime
+    ensure_font_overrides_table(conn)
+    now = datetime.now().isoformat(timespec="seconds")
+    for key, value in (overrides or {}).items():
+        source = str(key)
+        target = value.get("target_postscript") if isinstance(value, dict) else value
+        if value is None or not str(target or "").strip():
+            conn.execute(
+                "DELETE FROM %s WHERE source_font=?" % _FONT_OVERRIDES_TABLE, (source,))
+            continue
+        conn.execute(
+            "INSERT OR REPLACE INTO %s (source_font, target_postscript, target_family, "
+            "target_style, rule_broken, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+            % _FONT_OVERRIDES_TABLE,
+            (source, str(target),
+             str(value.get("target_family") or "") if isinstance(value, dict) else "",
+             str(value.get("target_style") or "") if isinstance(value, dict) else "",
+             int(bool(value.get("rule_broken"))) if isinstance(value, dict) else 0,
+             now),
+        )
+    conn.commit()
+    return _load_font_overrides_from_conn(conn)
+
+
+def reset_font_overrides(conn, source_font: str | None = None) -> dict:
+    """Borra un override o todos; devuelve los restantes."""
+    ensure_font_overrides_table(conn)
+    if source_font is None:
+        conn.execute("DELETE FROM %s" % _FONT_OVERRIDES_TABLE)
+    else:
+        conn.execute(
+            "DELETE FROM %s WHERE source_font=?" % _FONT_OVERRIDES_TABLE,
+            (str(source_font),))
+    conn.commit()
+    return _load_font_overrides_from_conn(conn)
+
+
+def resolve_font_override(font_name, overrides: dict) -> str | None:
+    """PostScript destino para un nombre de fuente (acepta prefijo subset)."""
+    if not overrides or not font_name:
+        return None
+    clean = _strip_subset(str(font_name))
+    for key in (str(font_name), clean):
+        entry = overrides.get(key)
+        if entry:
+            target = entry.get("target_postscript") if isinstance(entry, dict) else entry
+            if target:
+                return str(target)
+    for key, entry in overrides.items():
+        if _strip_subset(str(key)) == clean:
+            target = entry.get("target_postscript") if isinstance(entry, dict) else entry
+            if target:
+                return str(target)
+    return None
+
+
+def apply_font_overrides_to_runs(style_runs: list, overrides: dict) -> list:
+    """Devuelve copias de los style_runs con ``font_name`` sustituido."""
+    if not overrides:
+        return list(style_runs or [])
+    out = []
+    for run in style_runs or []:
+        target = resolve_font_override(run.get("font_name"), overrides)
+        if target:
+            run = dict(run)
+            run["font_name"] = target
+        out.append(run)
+    return out

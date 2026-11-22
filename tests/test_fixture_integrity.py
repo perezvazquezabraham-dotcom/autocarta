@@ -24,7 +24,7 @@ SYNTHETIC_FIXTURE = os.path.join(ROOT, "tests", "fixtures", "synthetic_catalog.s
 SYNTHETIC_SHA256 = "7cc9167b839edb02ed921ec61671fad064699164281044c763fc468c66681963"
 
 LOCAL_MVC_BOUND = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
-LOCAL_MVC_BOUND_SHA256 = "8c8131cf73e1c57121457e9f768286fe39bb2958083d3edf3ecac4d6f2928a22"
+LOCAL_MVC_BOUND_SHA256 = "8871d566b8e4ff707eae44b8e8ba187e2bf63fc02a00b6cab5dfb64bbce9cce3"
 
 
 def _sha256(path: str) -> str:

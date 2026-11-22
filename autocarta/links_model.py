@@ -33,6 +33,7 @@ class LinkPair:
     dx_offset: float = 0.0
     dy_offset: float = 0.0
     locked: bool = True
+    price_dx_offset: float = 0.0
 
 
 @dataclass
@@ -252,11 +253,16 @@ def _group_to_dict(group: LinkGroup) -> dict:
 
 
 def _group_from_dict(data: dict) -> LinkGroup:
+    pairs = []
+    for raw in data["pairs"]:
+        pair = dict(raw)
+        pair["price_dx_offset"] = float(pair.get("price_dx_offset") or 0.0)
+        pairs.append(LinkPair(**pair))
     return LinkGroup(
         group_id=data["group_id"],
         template_id=int(data["template_id"]),
         page_slug=data["page_slug"],
-        pairs=[LinkPair(**pair) for pair in data["pairs"]],
+        pairs=pairs,
         spacing_delta_px=float(data.get("spacing_delta_px", 0.0)),
         dish_baseline_deltas=list(data.get("dish_baseline_deltas") or []),
         price_baseline_deltas=list(data.get("price_baseline_deltas") or []),
@@ -297,3 +303,104 @@ def load_link_groups(conn, template_id: int, page_slug: str) -> list[LinkGroup]:
         (int(template_id), page_slug),
     ).fetchall()
     return [_group_from_dict(json.loads(row[0])) for row in rows]
+
+
+def _pair_by_slot(group: LinkGroup, slot_id: int) -> LinkPair | None:
+    return next((p for p in group.pairs if int(p.slot_id) == int(slot_id)), None)
+
+
+def _replace_pair(group: LinkGroup, slot_id: int, **changes) -> LinkGroup:
+    pairs = []
+    for pair in group.pairs:
+        pairs.append(replace(pair, **changes) if int(pair.slot_id) == int(slot_id) else replace(pair))
+    return replace(group, pairs=pairs)
+
+
+def apply_pair_move(group: LinkGroup, slot_id: int, delta_x: float = 0.0,
+                    delta_y: float = 0.0, move_price_with_x: bool = True) -> LinkGroup:
+    """Mueve un solo par: plato en (dx,dy) y precio en X solo si se liga."""
+    pair = _pair_by_slot(group, slot_id)
+    if pair is None:
+        return replace(group, pairs=[replace(p) for p in group.pairs])
+    dx, dy = float(delta_x), float(delta_y)
+    price_bbox = pair.price_bbox
+    if (dx and move_price_with_x) or (dy and pair.locked):
+        price_bbox = _shift_bbox(price_bbox, dy=dy if pair.locked else 0.0,
+                                 dx=dx if move_price_with_x else 0.0)
+    return _replace_pair(
+        group, slot_id,
+        dish_bbox=_shift_bbox(pair.dish_bbox, dy=dy, dx=dx),
+        price_bbox=price_bbox,
+        dx_offset=pair.dx_offset + dx,
+        dy_offset=pair.dy_offset + dy,
+        price_dx_offset=pair.price_dx_offset - (dx if not move_price_with_x else 0.0),
+    )
+
+
+def apply_price_x_move(group: LinkGroup, slot_id: int,
+                       delta_x_price: float) -> LinkGroup:
+    """Mueve solo la X del precio de un par; su Y sigue ligada al plato."""
+    pair = _pair_by_slot(group, slot_id)
+    if pair is None:
+        return replace(group, pairs=[replace(p) for p in group.pairs])
+    return _replace_pair(
+        group, slot_id,
+        price_bbox=_shift_bbox(pair.price_bbox, dx=float(delta_x_price)),
+        price_dx_offset=pair.price_dx_offset + float(delta_x_price),
+    )
+
+
+def set_pair_offsets(group: LinkGroup, slot_id: int, dx: float, dy: float,
+                     price_dx: float) -> LinkGroup:
+    """Deja un par exactamente en (dx_offset, dy_offset, X total del precio)."""
+    pair = _pair_by_slot(group, slot_id)
+    if pair is None:
+        return replace(group, pairs=[replace(p) for p in group.pairs])
+    dx, dy, price_dx = float(dx), float(dy), float(price_dx)
+    dish_dx = dx - float(pair.dx_offset)
+    dish_dy = dy - float(pair.dy_offset)
+    price_dx_total = price_dx - (float(pair.dx_offset) + float(pair.price_dx_offset))
+    return _replace_pair(
+        group, slot_id,
+        dish_bbox=_shift_bbox(pair.dish_bbox, dy=dish_dy, dx=dish_dx),
+        price_bbox=_shift_bbox(pair.price_bbox,
+                               dy=dish_dy if pair.locked else 0.0, dx=price_dx_total),
+        dx_offset=dx, dy_offset=dy, price_dx_offset=price_dx - dx,
+    )
+
+
+def align_group(group: LinkGroup, target: str = "prices_x",
+                anchor_slot_id: int | None = None) -> LinkGroup:
+    """Alinea precios o platos a la X del ancla sin mover la otra columna."""
+    if not group.pairs:
+        return replace(group)
+    anchor = (_pair_by_slot(group, anchor_slot_id) if anchor_slot_id is not None else None)
+    if anchor is None:
+        anchor = min(group.pairs, key=lambda p: (p.line_index, p.slot_id))
+    out = group
+    for pair in list(group.pairs):
+        if target == "prices_x":
+            out = set_pair_offsets(
+                out, pair.slot_id, pair.dx_offset, pair.dy_offset,
+                anchor.dx_offset + anchor.price_dx_offset)
+        elif target == "dishes_x":
+            out = set_pair_offsets(
+                out, pair.slot_id, anchor.dx_offset, pair.dy_offset,
+                anchor.dx_offset + pair.price_dx_offset)
+    return out
+
+
+def reset_pair(group: LinkGroup, slot_id: int) -> LinkGroup:
+    """Restaura un par a (0, 0, 0) recuperando sus bboxes originales."""
+    pair = _pair_by_slot(group, slot_id)
+    if pair is None:
+        return replace(group, pairs=[replace(p) for p in group.pairs])
+    dx, dy = float(pair.dx_offset), float(pair.dy_offset)
+    price_total_dx = dx + float(pair.price_dx_offset)
+    return _replace_pair(
+        group, slot_id,
+        dish_bbox=_shift_bbox(pair.dish_bbox, dy=-dy, dx=-dx),
+        price_bbox=_shift_bbox(pair.price_bbox,
+                               dy=-dy if pair.locked else 0.0, dx=-price_total_dx),
+        dx_offset=0.0, dy_offset=0.0, price_dx_offset=0.0,
+    )

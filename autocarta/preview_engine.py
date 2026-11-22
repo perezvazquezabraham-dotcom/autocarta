@@ -33,6 +33,7 @@ from autocarta.engines import standalone_renderer as SR
 from autocarta.engines.text_edit import adjust_ranges
 from autocarta.exporter import icc_profiles as IP
 from autocarta.exporter import standalone_exporter as SE
+from autocarta.inspector import fonts_check
 
 DEFAULT_MAX_HEIGHT = 1100
 JPEG_QUALITY = 88
@@ -149,6 +150,8 @@ class PreviewCache:
         self._geometries: dict = {}
         self._db_Catalog: dict = {}
         self._link_overrides: dict = {}
+        self._font_overrides: dict = {}
+        self._dish_columns: dict = {}
         self._applied_pages: dict = {}
         self._guides: dict = {}
         self._lock = threading.RLock()
@@ -291,8 +294,40 @@ class PreviewCache:
             self._evict(self._db_Catalog, limit=32)
         return snap
 
+    def font_overrides(self, db_path: str, db_sig: tuple) -> dict:
+        """Overrides de fuentes cacheados por la firma de la BD (0 lecturas)."""
+        with self._lock:
+            cached = self._font_overrides.get(db_sig)
+        if cached is not None:
+            return cached
+        try:
+            overrides = fonts_check.load_font_overrides(db_path)
+        except Exception:
+            overrides = {}
+        with self._lock:
+            self._font_overrides[db_sig] = overrides
+            self._evict(self._font_overrides, limit=16)
+        return overrides
+
+    def dish_columns(self, key: tuple, compute) -> dict:
+        """Banda X de platos por pagina: re-escanea el fondo solo una vez."""
+        with self._lock:
+            cached = self._dish_columns.get(key)
+        if cached is not None:
+            return cached
+        out = compute()
+        with self._lock:
+            self._dish_columns[key] = out
+            self._evict(self._dish_columns, limit=32)
+        return out
+
 
 _CACHE = PreviewCache()
+
+
+def invalidate_font_overrides_cache() -> None:
+    with _CACHE._lock:
+        _CACHE._font_overrides.clear()
 
 # --------------------------------------------------------------------------- #
 # Pre-warmer predictivo en segundo plano (1 solo worker acotado, thread-safe) #
@@ -486,6 +521,8 @@ def _scale_calibration(cal: dict, f: float) -> dict:
     for key, value in cal.items():
         if key in ("first_baseline_dy", "left_dx", "center_dx", "right_dx"):
             out[key] = float(value) * f
+        elif key in ("line_dx_offsets", "line_dy_offsets"):
+            out[key] = {int(k): float(v) * f for k, v in (value or {}).items()}
         elif key == "baseline_deltas":
             out[key] = [float(v) * f for v in value]
         elif key == "drop_shadow" and isinstance(value, dict):
@@ -651,6 +688,14 @@ def _saved_link_calibration(manifest: dict, page: dict, db_path: str,
             "dy": float(pair.dy_offset or 0.0),
             "spacing": float(group.spacing_delta_px or 0.0),
             "baseline_deltas": [float(d) for d in (group.price_baseline_deltas or [])],
+            "pair_offsets": {
+                int(p.line_index): {
+                    "dx_dish": float(p.dx_offset),
+                    "dy": float(p.dy_offset),
+                    "dx_price": float(p.dx_offset) + float(p.price_dx_offset),
+                }
+                for p in group.pairs
+            },
         }
     with _CACHE._lock:
         _CACHE._link_overrides[cache_key] = out
@@ -710,6 +755,18 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
         else:
             if dy or "first_baseline_dy" in cal:
                 cal["first_baseline_dy"] = float(cal.get("first_baseline_dy") or 0.0) + dy
+        pair_offsets = delta.get("pair_offsets") or {}
+        if pair_offsets:
+            spacing = float(delta.get("spacing") or 0.0)
+            line_dx, line_dy = {}, {}
+            for key, off in pair_offsets.items():
+                k = int(key)
+                line_dx[k] = float(off.get("dx_price", dx)) - dx
+                line_dy[k] = float(off.get("dy", dy)) - (dy + k * spacing)
+            if any(line_dx.values()):
+                cal["line_dx_offsets"] = line_dx
+            if any(line_dy.values()):
+                cal["line_dy_offsets"] = line_dy
         layer["calibration"] = cal
     return manifest, page
 
@@ -727,6 +784,10 @@ def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
         cal.get("size_ratio"),
         cal.get("first_baseline_dy"),
         tuple(float(v) for v in (cal.get("baseline_deltas") or ())),
+        tuple(sorted((int(k), float(v)) for k, v in
+                     (cal.get("line_dx_offsets") or {}).items())),
+        tuple(sorted((int(k), float(v)) for k, v in
+                     (cal.get("line_dy_offsets") or {}).items())),
         cal.get("rendered_lines"),
     )
 
@@ -796,6 +857,12 @@ def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
                     lead = 1.2 * float(run["font_size"])
                 y += lead * float(layer["size_ratio"]) * scale
         baselines = {k: v for k, v in baselines.items() if k in non_empty}
+        line_dy = cal.get("line_dy_offsets") or {}
+        if line_dy:
+            baselines = {
+                k: v + float(line_dy.get(k, line_dy.get(str(k), 0)) or 0.0)
+                for k, v in baselines.items()
+            }
         res = {"baselines": baselines, "font_px": font_px, "y0": y0}
         with _CACHE._lock:
             _CACHE._geometries[gkey] = res
@@ -908,32 +975,40 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
 
 
 def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
-                      db_path: str) -> dict:
+                       db_path: str) -> dict:
     """Banda X ajustada del texto de plato (px pagina), por capa de precio."""
-    try:
-        bg_path = _bg_path(manifest_path, manifest, page)
-        if not os.path.isfile(bg_path):
+    manifest_key, _ = _CACHE.manifest_with_key(manifest_path)
+    cache_key = (manifest_key, str(page.get("slug") or page.get("name") or ""))
+
+    def compute():
+        try:
+            bg_path = _bg_path(manifest_path, manifest, page)
+            if not os.path.isfile(bg_path):
+                return {}
+            bg = _CACHE.background(bg_path)
+            f = float(bg["scale"])
+            base_ratio = _page_base_ratio(manifest, page)
+            out = {}
+            for pl in page.get("price_layers") or []:
+                geom = price_layer_geometry(pl, base_ratio)
+                if not geom:
+                    continue
+                baselines = [float(v) for _k, v in sorted(geom["baselines"].items())]
+                left = float((pl.get("bbox") or {}).get("left") or 0.0)
+                layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f,
+                                          left, bg_entry=bg)
+                if layout:
+                    out[int(pl.get("layer_index"))] = (layout["x0"] / f, layout["x1"] / f)
+            return out
+        except Exception:
             return {}
-        bg = _CACHE.background(bg_path)
-        f = float(bg["scale"])
-        base_ratio = _page_base_ratio(manifest, page)
-        out = {}
-        for pl in page.get("price_layers") or []:
-            geom = price_layer_geometry(pl, base_ratio)
-            if not geom:
-                continue
-            baselines = [float(v) for _k, v in sorted(geom["baselines"].items())]
-            left = float((pl.get("bbox") or {}).get("left") or 0.0)
-            layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f, left, bg_entry=bg)
-            if layout:
-                out[int(pl.get("layer_index"))] = (layout["x0"] / f, layout["x1"] / f)
-        return out
-    except Exception:
-        return {}
+
+    return _CACHE.dish_columns(cache_key, compute)
+
 
 
 def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
-                          shifts: list[float], dx_view: float,
+                          shifts: list[float], dx_view,
                           bg_entry: dict | None = None) -> tuple[int, int, int, int] | None:
     """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio.
 
@@ -945,9 +1020,13 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
     if x1 <= x0:
         return None
     int_shifts = tuple(int(round(s)) for s in shifts)
-    int_dx = int(round(dx_view))
+    if isinstance(dx_view, (list, tuple)):
+        int_dxs = tuple(int(round(dx_view[k] if k < len(dx_view) else 0))
+                        for k in range(len(layout["rows"])))
+    else:
+        int_dxs = (int(round(dx_view)),) * len(layout["rows"])
     rows_key = tuple(layout["rows"])
-    move_key = (block0, block1, x0, x1, rows_key, int_shifts, int_dx)
+    move_key = (block0, block1, x0, x1, rows_key, int_shifts, int_dxs)
     if bg_entry is not None:
         with _CACHE._lock:
             cached_move = bg_entry.get("_dish_moves", {}).get(move_key)
@@ -992,9 +1071,9 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
                 bg_entry.setdefault("_dish_erased", {})[erase_key] = arr[block0:block1, x0:x1].copy()
 
     dy0, dy1, dx0, dx1 = block0, block1, x0, x1
-    for strip, (y0, _y1), sh in zip(strips, layout["rows"], int_shifts):
+    for strip, (y0, _y1), sh, idx_dx in zip(strips, layout["rows"], int_shifts, int_dxs):
         ty0 = y0 + sh
-        tx0 = x0 + int_dx
+        tx0 = x0 + idx_dx
         ty0 = max(0, min(h - strip.shape[0], ty0))
         tx0 = max(0, min(w - strip.shape[1], tx0))
         ty1 = ty0 + strip.shape[0]
@@ -1170,6 +1249,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         orig_page = page
 
         db_sig = _db_signature(db_path)
+        font_overrides = _CACHE.font_overrides(db_path, db_sig)
         overrides = {} if show_original else _saved_link_calibration(
             manifest, page, db_path, db_sig=db_sig
         )
@@ -1255,13 +1335,20 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                             bb0 = orig_pl.get("bbox") or {}
                             left0 = float(bb0.get("left") or 0.0)
                             right0 = float(bb0.get("right") or page_w)
-                            dx_view = max(-left0, min(page_w - right0, delta["dx"])) * f
+                            pair_offsets = delta.get("pair_offsets") or {}
+                            dx_views = ([
+                                max(-left0, min(page_w - right0,
+                                                (pair_offsets.get(k) or {}).get("dx_dish", 0.0))) * f
+                                for k in keys
+                            ] if pair_offsets else [
+                                max(-left0, min(page_w - right0, delta["dx"])) * f
+                            ] * len(keys))
                             layout = _dish_ink_layout(bg["cmyk"], baselines,
                                                       geom0["font_px"], f, left0,
                                                       bg_entry=bg)
                             if layout:
                                 drect = _move_dish_with_price(
-                                    arr, bg["cmyk"], layout, shifts, dx_view, bg_entry=bg
+                                    arr, bg["cmyk"], layout, shifts, dx_views, bg_entry=bg
                                 )
                                 if drect is not None:
                                     dirty_rects.append(drect)
@@ -1276,6 +1363,9 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                     cal = pl.get("calibration") or {}
                     font_ratio = float(cal.get("size_ratio") or base_ratio)
                     layer = _scale_layer(pl, update, f, font_ratio)
+                    if font_overrides:
+                        layer["style_runs"] = fonts_check.apply_font_overrides_to_runs(
+                            layer["style_runs"], font_overrides)
                     if is_composite:
                         d_inpaint = _inpaint_composite_bbox(arr, layer["bbox"])
                         if d_inpaint is not None:

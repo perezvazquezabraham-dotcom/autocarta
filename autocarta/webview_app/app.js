@@ -25,8 +25,17 @@
     guidesData: null,
     linksUnlocked: false,
     linkGroups: [],
+    linkMoveMode: "product", // "product" | "group"
     selectedProductId: null,
     selectedGroupId: null,
+    selectedSlotId: null,
+    linkPageW: 0,
+    linkPageH: 0,
+    fontsOverview: null,
+    pendingFontOverrides: null,
+    fontFamilyPreview: null,
+    fontModalBusy: false,
+    fontBreakConfirmed: false,
     spaceHeld: false,
     zoom: 1.0,
     panX: 0,
@@ -1598,6 +1607,7 @@
 
     // 4. Badges de desbordamiento en segundo plano (no bloquea el render)
     loadOverflowFlags();
+    refreshFontOverview();
   }
 
   // ---------- Globals (Complementos enlazados) ----------
@@ -1960,7 +1970,7 @@
     await compilePageViews();
   }
 
-  async function renderLiveProof() {
+  async function renderLiveProof(opts = {}) {
     const seq = ++proofSeq;
     const img = $("previewImage");
     const loader = $("previewLoader");
@@ -2026,6 +2036,7 @@
           } else {
             fontWarnEl.textContent = fwarns[0];
           }
+          appendFontWarnReplaceBtn(fontWarnEl, fwarns);
           fontWarnEl.hidden = false;
         } else {
           fontWarnEl.hidden = true;
@@ -2049,7 +2060,7 @@
     if (state.guidesEnabled) {
       await loadAndRenderGuides();
     }
-    await loadAndRenderLinks();
+    if (!opts || !opts.skipReloadLinks) await loadAndRenderLinks();
   }
 
   async function compilePageViews(ev) {
@@ -2088,10 +2099,45 @@
       return;
     }
     state.linkGroups = res.groups || [];
+    state.linkPageW = Number(res.width) || (state.activePage && state.activePage.width) || 0;
+    state.linkPageH = Number(res.height) || (state.activePage && state.activePage.height) || 0;
     if (!state.selectedGroupId && state.linkGroups.length) {
       state.selectedGroupId = state.linkGroups[0].group_id;
     }
+    if (state.selectedSlotId && !findLinkPair(state.selectedSlotId)) {
+      state.selectedSlotId = null;
+    }
     renderLinksOverlay();
+  }
+
+  function findLinkPair(slotId) {
+    if (slotId === null || slotId === undefined) return null;
+    for (const group of state.linkGroups) {
+      const pair = (group.pairs || []).find((p) => String(p.slot_id) === String(slotId));
+      if (pair) return { group, pair };
+    }
+    return null;
+  }
+
+  function selectedLinkPair() {
+    return state.selectedSlotId !== null ? findLinkPair(state.selectedSlotId) : null;
+  }
+
+  function applyLinkPayload(res) {
+    const groups = res && (res.groups || res.link_groups);
+    if (!Array.isArray(groups)) return false;
+    state.linkGroups = groups;
+    if (res.width) state.linkPageW = Number(res.width);
+    if (res.height) state.linkPageH = Number(res.height);
+    if (state.selectedGroupId && !state.linkGroups.some((g) => g.group_id === state.selectedGroupId)) {
+      state.selectedGroupId = state.linkGroups.length ? state.linkGroups[0].group_id : null;
+    }
+    if (state.selectedSlotId && !findLinkPair(state.selectedSlotId)) {
+      state.selectedSlotId = null;
+      state.selectedProductId = null;
+    }
+    renderLinksOverlay();
+    return true;
   }
 
   const LOCK_SHACKLE_CLOSED = "M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7";
@@ -2099,6 +2145,7 @@
 
   function setLinksMode(unlocked) {
     state.linksUnlocked = !!unlocked;
+    if (state.linksUnlocked) state.linkMoveMode = "product";
     const btn = $("btnLinksUnlock");
     if (btn) {
       btn.classList.toggle("is-active", state.linksUnlocked);
@@ -2146,15 +2193,7 @@
     if (!overlay) return;
     overlay.innerHTML = "";
     overlay.classList.toggle("is-unlocked", state.linksUnlocked);
-
-    const activeGroup = activeLinkGroup();
-    if ($("linksSpacingVal")) {
-      const sp = Math.round(Number((activeGroup && activeGroup.spacing_delta_px) || 0));
-      $("linksSpacingVal").textContent = `${sp >= 0 ? "+" : ""}${sp} px`;
-    }
-    if ($("btnLinksReset")) {
-      $("btnLinksReset").disabled = !hasLinkModifications(activeGroup);
-    }
+    syncLinkHudState();
 
     for (const group of state.linkGroups) {
       const pairs = group.pairs || [];
@@ -2165,24 +2204,28 @@
         const maxX = Math.max((dBox.x ?? 0.1) + (dBox.w ?? 0.4), (pBox.x ?? 0.6) + (pBox.w ?? 0.15));
         const topY = Math.min(dBox.y ?? (pair.baseline_y - 0.015), pBox.y ?? (pair.baseline_y - 0.015));
         const height = Math.max(dBox.h ?? 0.022, pBox.h ?? 0.022, 0.018);
-        const isSel = state.selectedProductId !== null && pair.product_id === state.selectedProductId;
+        const isSel = state.selectedSlotId !== null && String(pair.slot_id) === String(state.selectedSlotId);
+        const groupMode = state.linkMoveMode === "group";
 
         const hit = document.createElement("div");
         hit.className = "link-row-hit" + (isSel ? " is-selected" : "");
+        hit.dataset.slotId = String(pair.slot_id);
+        hit.dataset.groupId = String(group.group_id);
         hit.style.left = `${Math.max(0, minX * 100)}%`;
         hit.style.top = `${Math.max(0, topY * 100)}%`;
         hit.style.width = `${Math.min(100, Math.max(8, (maxX - minX) * 100))}%`;
         hit.style.height = `${Math.min(100, height * 100)}%`;
         hit.title = state.linksUnlocked
-          ? `${pair.display_name || "Platillo"} — Arrastra para mover producto y precio juntos`
+          ? `${pair.display_name || "Platillo"} — Arrastra ${groupMode ? "toda la columna (platillos y precios)" : "para mover este platillo y su precio"}`
           : `${pair.display_name || "Platillo"} — Clic para enfocar`;
 
-        hit.addEventListener("mousedown", (ev) => {
-          if (state.spaceHeld) return;
+        hit.addEventListener("pointerdown", (ev) => {
+          if (ev.button !== 0 || state.spaceHeld) return;
           ev.stopPropagation();
-          selectProductRow(pair.product_id, group.group_id);
+          ev.preventDefault();
+          selectLinkPair(pair, group);
           if (!state.linksUnlocked) return;
-          startLinkDrag(ev, group);
+          startLinkDrag(ev, group, pair, state.linkMoveMode);
         });
         overlay.appendChild(hit);
 
@@ -2191,6 +2234,25 @@
           line.className = "link-baseline-guide";
           line.style.top = `${pair.baseline_y * 100}%`;
           overlay.appendChild(line);
+        }
+
+        // Sub-manejador dedicado: solo desplaza el precio en X
+        if (state.linksUnlocked && typeof pBox.x === "number") {
+          const priceHandle = document.createElement("div");
+          priceHandle.className = "link-price-x-handle";
+          priceHandle.style.left = `${(pBox.x + (pBox.w || 0)) * 100}%`;
+          priceHandle.style.top = `${(pBox.y + (pBox.h || 0) / 2) * 100}%`;
+          priceHandle.title = "Arrastra horizontalmente para mover solo el precio en X (ligado en Y a su platillo)";
+          priceHandle.setAttribute("aria-label", priceHandle.title);
+          priceHandle.innerHTML = '<svg viewBox="0 0 16 16" fill="none"><path d="M2 8H14M2 8L4.8 5.2M2 8L4.8 10.8M14 8L11.2 5.2M14 8L11.2 10.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+          priceHandle.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0 || state.spaceHeld) return;
+            ev.stopPropagation();
+            ev.preventDefault();
+            selectLinkPair(pair, group);
+            startLinkDrag(ev, group, pair, "price");
+          });
+          overlay.appendChild(priceHandle);
         }
 
         // Manejador discreto al borde derecho entre renglón 1 y 2 (nunca tapa texto)
@@ -2202,9 +2264,10 @@
           handle.style.top = `${((y1 + y2) / 2) * 100}%`;
           handle.textContent = "↕";
           handle.title = "Mantén presionado y arrastra verticalmente para ajustar el espaciado proporcional";
-          handle.addEventListener("mousedown", (ev) => {
-            if (state.spaceHeld) return;
+          handle.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0 || state.spaceHeld) return;
             ev.stopPropagation();
+            ev.preventDefault();
             state.selectedGroupId = group.group_id;
             startSpacingDrag(ev, group);
           });
@@ -2214,72 +2277,503 @@
     }
   }
 
-  function selectProductRow(productId, groupId = null) {
-    state.selectedProductId = productId;
-    if (groupId) state.selectedGroupId = groupId;
+  function syncPreviewTableSelection() {
+    const pid = state.selectedProductId;
     document.querySelectorAll("#previewTableBody tr[data-pid]").forEach((tr) => {
-      const isOn = Number(tr.dataset.pid) === Number(productId);
+      const isOn = pid !== null && Number(tr.dataset.pid) === Number(pid);
       applySelectionRow(tr, isOn, false);
     });
+  }
+
+  function selectLinkPair(pair, group = null) {
+    state.selectedSlotId = pair ? pair.slot_id : null;
+    state.selectedProductId = pair ? pair.product_id : null;
+    if (group) state.selectedGroupId = group.group_id;
+    syncPreviewTableSelection();
     renderLinksOverlay();
   }
 
-  function startLinkDrag(ev, group) {
+  function selectProductRow(productId, groupId = null) {
+    state.selectedProductId = productId;
+    if (groupId) state.selectedGroupId = groupId;
+    const found = state.linkGroups
+      .flatMap((g) => g.pairs || [])
+      .find((p) => productId !== null && p.product_id === productId);
+    state.selectedSlotId = found ? found.slot_id : null;
+    syncPreviewTableSelection();
+    renderLinksOverlay();
+  }
+
+  function syncLinkHudState() {
+    if ($("linksSpacingVal")) {
+      const sp = Math.round(Number((activeLinkGroup() && activeLinkGroup().spacing_delta_px) || 0));
+      $("linksSpacingVal").textContent = `${sp >= 0 ? "+" : ""}${sp} px`;
+    }
+    if ($("btnLinksReset")) {
+      $("btnLinksReset").disabled = !hasLinkModifications(activeLinkGroup());
+    }
+    document.querySelectorAll("[data-link-scope]").forEach((btn) => {
+      const on = btn.dataset.linkScope === state.linkMoveMode;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+
+    const sel = selectedLinkPair();
+    const pair = sel ? sel.pair : null;
+    ["btnLinkAlignPrices", "btnLinkAlignDishes"].forEach((id) => {
+      if ($(id)) $(id).disabled = !pair;
+    });
+    if ($("btnLinksResetPair")) {
+      const modified = !!pair && (Math.abs(Number(pair.dx_offset || 0)) > 0.5
+        || Math.abs(Number(pair.dy_offset || 0)) > 0.5
+        || Math.abs(Number(pair.price_dx_offset || 0)) > 0.5);
+      $("btnLinksResetPair").disabled = !modified;
+    }
+    const setVal = (id, value) => {
+      const el = $(id);
+      if (!el || document.activeElement === el) return;
+      el.value = String(Math.round(Number(value) || 0));
+    };
+    setVal("linkOffX", pair && pair.dx_offset);
+    setVal("linkOffY", pair && pair.dy_offset);
+    setVal("linkOffPriceX", pair && pair.price_dx_offset);
+  }
+
+  // ---------- Arrastre fluido a 60 FPS (sin RPC hasta soltar) ----------
+  let linkDragState = null;
+  let linkNudgeState = null;
+
+  function linkOverlayScale(overlay) {
     const paper = $("specimenPaper");
-    const rect = paper.getBoundingClientRect();
+    if (!paper || !overlay || !overlay.offsetWidth) return 1;
+    return paper.getBoundingClientRect().width / overlay.offsetWidth || 1;
+  }
+
+  function makeLinkGhost(box, isPrice) {
+    const el = document.createElement("div");
+    el.className = "link-drag-ghost" + (isPrice ? " is-price" : "");
+    el.style.left = `${Math.max(0, (box && box.x) || 0) * 100}%`;
+    el.style.top = `${Math.max(0, (box && box.y) || 0) * 100}%`;
+    el.style.width = `${Math.max(0, (box && box.w) || 0) * 100}%`;
+    el.style.height = `${Math.max(0.004, (box && box.h) || 0) * 100}%`;
+    return el;
+  }
+
+  function clearLinkDragPreview() {
+    const overlay = $("linksOverlay");
+    if (overlay) {
+      overlay.querySelectorAll(".link-drag-ghost, .link-drag-guide-v, .link-drag-guide-h").forEach((el) => el.remove());
+    }
+    document.querySelectorAll(".link-drag-label").forEach((el) => el.remove());
+  }
+
+  function startLinkDrag(ev, group, pair, mode) {
+    if (!state.activeTemplate || !state.activePage || !pair || !group) return;
+    const overlay = $("linksOverlay");
+    const paper = $("specimenPaper");
+    if (!overlay || !paper) return;
+    const paperRect = paper.getBoundingClientRect();
+    const scale = linkOverlayScale(overlay) || 1;
+    const pageW = state.linkPageW || (state.activePage && state.activePage.width) || 2953;
+    const pageH = state.linkPageH || (state.activePage && state.activePage.height) || 4134;
     const startX = ev.clientX;
     const startY = ev.clientY;
-    const pageW = group.page_width || (state.activePage && state.activePage.width) || 2953;
-    const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
+    const priceOnly = mode === "price";
+    const groupMode = mode === "group";
+    const affected = groupMode ? (group.pairs || []) : [pair];
+
+    const ghosts = [];
+    affected.forEach((p) => {
+      if (!priceOnly && p.dish_box) {
+        const g = makeLinkGhost(p.dish_box, false);
+        overlay.appendChild(g);
+        ghosts.push(g);
+      }
+      if (p.price_box) {
+        const g = makeLinkGhost(p.price_box, true);
+        overlay.appendChild(g);
+        ghosts.push(g);
+      }
+    });
+
+    const dBox = pair.dish_box || pair.price_box || {};
+    const vGuide = document.createElement("div");
+    vGuide.className = "link-drag-guide-v";
+    vGuide.style.left = `${Math.max(0, (dBox.x || 0) * 100)}%`;
+    overlay.appendChild(vGuide);
+    const hGuide = document.createElement("div");
+    hGuide.className = "link-drag-guide-h";
+    const guideY = typeof pair.baseline_y === "number" ? pair.baseline_y : (dBox.y || 0) + (dBox.h || 0);
+    hGuide.style.top = `${Math.max(0, guideY * 100)}%`;
+    overlay.appendChild(hGuide);
+
+    const label = document.createElement("div");
+    label.className = "link-drag-label";
+    document.body.appendChild(label);
+
     setProofInteracting(true);
 
-    const onCancel = () => {
-      setProofInteracting(false);
+    let dxScreen = 0;
+    let dyScreen = 0;
+    let dxPx = 0;
+    let dyPx = 0;
+    let raf = 0;
+    let finished = false;
+
+    const applyFrame = () => {
+      raf = 0;
+      const lx = dxScreen / scale;
+      const ly = dyScreen / scale;
+      const tf = `translate3d(${lx}px, ${ly}px, 0)`;
+      ghosts.forEach((g) => { g.style.transform = tf; });
+      const sy = priceOnly ? 0 : dyPx;
+      label.textContent = priceOnly
+        ? `Precio X ${dxPx >= 0 ? "+" : ""}${dxPx} px`
+        : `X ${dxPx >= 0 ? "+" : ""}${dxPx} px · Y ${sy >= 0 ? "+" : ""}${sy} px`;
     };
-    const onUp = async (upEv) => {
-      setProofInteracting(false);
-      const dxScreen = upEv.clientX - startX;
-      const dyScreen = upEv.clientY - startY;
-      if (Math.abs(dxScreen) < 3 && Math.abs(dyScreen) < 3) return;
-      const dxPx = Math.round((dxScreen / Math.max(1, rect.width)) * pageW);
-      const dyPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
-      const res = await api(
-        "move_link_group",
-        state.activeTemplate.id,
-        state.activePage.slug,
-        group.group_id,
-        dxPx,
-        dyPx,
-        true
-      );
-      if (res.ok) {
-        toast(`Liga movida (${dxPx >= 0 ? "+" : ""}${dxPx} px X, ${dyPx >= 0 ? "+" : ""}${dyPx} px Y)`, false, "links_move");
-        await renderLiveProof();
-      } else {
-        toast(res.error || "No se pudo mover la liga", true, "links_move");
+
+    const schedule = () => {
+      if (!raf) raf = requestAnimationFrame(applyFrame);
+    };
+
+    const moveLabel = (clientX, clientY) => {
+      label.style.left = `${Math.max(6, Math.min(window.innerWidth - 12, clientX + 16))}px`;
+      label.style.top = `${Math.max(6, Math.min(window.innerHeight - 12, clientY + 18))}px`;
+    };
+
+    const detach = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      window.removeEventListener("keydown", onKey, true);
+      if (raf) cancelAnimationFrame(raf);
+    };
+
+    const onMove = (moveEv) => {
+      let dx = moveEv.clientX - startX;
+      let dy = moveEv.clientY - startY;
+      if (priceOnly || moveEv.shiftKey) {
+        if (priceOnly || Math.abs(dx) >= Math.abs(dy)) dy = 0;
+        else dx = 0;
       }
+      dxScreen = dx;
+      dyScreen = priceOnly ? 0 : dy;
+      dxPx = Math.round((dxScreen / Math.max(1, paperRect.width)) * pageW);
+      dyPx = Math.round((dyScreen / Math.max(1, paperRect.height)) * pageH);
+      label.style.display = "";
+      moveLabel(moveEv.clientX, moveEv.clientY);
+      schedule();
     };
-    attachDragTerminators(onUp, onCancel);
+
+    const onKey = (keyEv) => {
+      if (keyEv.key !== "Escape") return;
+      keyEv.preventDefault();
+      keyEv.stopImmediatePropagation();
+      finish(true);
+    };
+
+    const finish = (cancelled) => {
+      if (finished) return;
+      finished = true;
+      detach();
+      setProofInteracting(false);
+      clearLinkDragPreview();
+      if (cancelled) return;
+      if (!dxPx && !dyPx) return;
+      commitLinkMove(group, pair, mode, dxPx, dyPx);
+    };
+
+    const onUp = (upEv) => {
+      const movedX = upEv.clientX - startX;
+      const movedY = upEv.clientY - startY;
+      if (priceOnly) {
+        dyScreen = 0;
+        dxScreen = movedX;
+      } else if (upEv.shiftKey) {
+        if (Math.abs(movedX) >= Math.abs(movedY)) {
+          dxScreen = movedX;
+          dyScreen = 0;
+        } else {
+          dxScreen = 0;
+          dyScreen = movedY;
+        }
+      } else {
+        dxScreen = movedX;
+        dyScreen = movedY;
+      }
+      dxPx = Math.round((dxScreen / Math.max(1, paperRect.width)) * pageW);
+      dyPx = Math.round((dyScreen / Math.max(1, paperRect.height)) * pageH);
+      if (Math.abs(movedX) < 2 && Math.abs(movedY) < 2) {
+        dxPx = 0;
+        dyPx = 0;
+      }
+      finish(false);
+    };
+
+    const onCancel = () => finish(true);
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    window.addEventListener("keydown", onKey, true);
+
+    applyFrame();
+    moveLabel(startX, startY);
+  }
+
+  async function commitLinkMove(group, pair, mode, dxPx, dyPx) {
+    if (!state.activeTemplate || !state.activePage) return;
+    const tplId = state.activeTemplate.id;
+    const pageSlug = state.activePage.slug;
+    let res;
+    if (mode === "price") {
+      res = await api("move_link_price_x", tplId, pageSlug, group.group_id, pair.slot_id, dxPx);
+    } else if (mode === "group") {
+      res = await api("move_link_group", tplId, pageSlug, group.group_id, dxPx, dyPx, true);
+    } else {
+      res = await api("move_link_pair", tplId, pageSlug, group.group_id, pair.slot_id, dxPx, dyPx, true);
+    }
+    if (res && res.ok) {
+      applyLinkPayload(res);
+      const summary = mode === "price"
+        ? `Precio X ${dxPx >= 0 ? "+" : ""}${dxPx} px`
+        : `Movido (${dxPx >= 0 ? "+" : ""}${dxPx} px X, ${dyPx >= 0 ? "+" : ""}${dyPx} px Y)`;
+      toast(summary, false, "links_move");
+      await renderLiveProof({ skipReloadLinks: true });
+    } else {
+      toast((res && res.error) || "No se pudo mover la liga", true, "links_move");
+    }
+  }
+
+  function buildLinkNudgeGhosts() {
+    const sel = selectedLinkPair();
+    const overlay = $("linksOverlay");
+    if (!sel || !overlay) return [];
+    const n = linkNudgeState;
+    const ghosts = [];
+    if (!n.priceOnly && sel.pair.dish_box) {
+      const g = makeLinkGhost(sel.pair.dish_box, false);
+      overlay.appendChild(g);
+      ghosts.push(g);
+    }
+    if (sel.pair.price_box) {
+      const g = makeLinkGhost(sel.pair.price_box, true);
+      overlay.appendChild(g);
+      ghosts.push(g);
+    }
+    return ghosts;
+  }
+
+  function updateLinkNudgePreview() {
+    const n = linkNudgeState;
+    if (!n) return;
+    const overlay = $("linksOverlay");
+    const paper = $("specimenPaper");
+    if (!overlay || !paper) return;
+    if (!n.ghosts || !n.ghosts.length) n.ghosts = buildLinkNudgeGhosts();
+    const scale = linkOverlayScale(overlay) || 1;
+    const pageW = state.linkPageW || 2953;
+    const pageH = state.linkPageH || 4134;
+    const paperRect = paper.getBoundingClientRect();
+    const tx = ((n.dx / pageW) * paperRect.width) / scale;
+    const ty = ((n.dy / pageH) * paperRect.height) / scale;
+    const tf = `translate3d(${tx}px, ${ty}px, 0)`;
+    (n.ghosts || []).forEach((g) => { g.style.transform = tf; });
+  }
+
+  function queueLinkNudge(dx, dy, priceOnly) {
+    const sel = selectedLinkPair();
+    if (!sel) return;
+    if (linkNudgeState && (String(linkNudgeState.slotId) !== String(sel.pair.slot_id)
+      || linkNudgeState.priceOnly !== priceOnly)) {
+      flushLinkNudge();
+    }
+    if (!linkNudgeState) {
+      linkNudgeState = {
+        dx: 0, dy: 0, priceOnly,
+        groupId: sel.group.group_id,
+        slotId: sel.pair.slot_id,
+        timer: null,
+        ghosts: [],
+      };
+    }
+    const n = linkNudgeState;
+    n.dx += dx;
+    n.dy += dy;
+    clearTimeout(n.timer);
+    n.timer = setTimeout(flushLinkNudge, 120);
+    updateLinkNudgePreview();
+  }
+
+  async function flushLinkNudge() {
+    const n = linkNudgeState;
+    if (!n) return;
+    linkNudgeState = null;
+    clearTimeout(n.timer);
+    (n.ghosts || []).forEach((g) => g.remove());
+    if (!state.activeTemplate || !state.activePage) return;
+    const dx = Math.round(n.dx);
+    const dy = Math.round(n.dy);
+    if (!dx && !dy) return;
+    const res = n.priceOnly
+      ? await api("move_link_price_x", state.activeTemplate.id, state.activePage.slug, n.groupId, n.slotId, dx)
+      : await api("move_link_pair", state.activeTemplate.id, state.activePage.slug, n.groupId, n.slotId, dx, dy, true);
+    if (res && res.ok) {
+      applyLinkPayload(res);
+      await renderLiveProof({ skipReloadLinks: true });
+    } else if (res && res.error) {
+      toast(res.error, true, "links_nudge");
+    }
+  }
+
+  function handleLinkArrowNudge(keyEv) {
+    if (!state.linksUnlocked || state.view !== "preview") return false;
+    if (document.querySelector(".modal-backdrop:not([hidden])")) return false;
+    const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const dir = dirs[keyEv.key];
+    if (!dir) return false;
+    const priceOnly = keyEv.altKey && (keyEv.key === "ArrowLeft" || keyEv.key === "ArrowRight");
+    if (keyEv.altKey && !priceOnly) return false;
+    if (!selectedLinkPair()) return false;
+    const step = keyEv.shiftKey ? 10 : 1;
+    keyEv.preventDefault();
+    queueLinkNudge(dir[0] * step, priceOnly ? 0 : dir[1] * step, priceOnly);
+    return true;
+  }
+
+  async function applyLinkPrecisionOffsets() {
+    const sel = selectedLinkPair();
+    if (!sel || !state.activeTemplate || !state.activePage) {
+      toast("Selecciona primero un platillo en la vista previa", true, "links_offsets");
+      return;
+    }
+    const dx = Math.round(Number($("linkOffX") && $("linkOffX").value) || 0);
+    const dy = Math.round(Number($("linkOffY") && $("linkOffY").value) || 0);
+    const priceDx = Math.round(Number($("linkOffPriceX") && $("linkOffPriceX").value) || 0);
+    const res = await api(
+      "set_link_pair_offsets",
+      state.activeTemplate.id,
+      state.activePage.slug,
+      sel.group.group_id,
+      sel.pair.slot_id,
+      dx,
+      dy,
+      priceDx
+    );
+    if (res && res.ok) {
+      applyLinkPayload(res);
+      await renderLiveProof({ skipReloadLinks: true });
+    } else {
+      toast((res && res.error) || "No se pudo aplicar el desplazamiento", true, "links_offsets");
+    }
+  }
+
+  async function alignLinkGroupTo(target) {
+    const sel = selectedLinkPair();
+    if (!sel || !state.activeTemplate || !state.activePage) {
+      toast("Selecciona primero un platillo", true, "links_align");
+      return;
+    }
+    const res = await api(
+      "align_link_group",
+      state.activeTemplate.id,
+      state.activePage.slug,
+      sel.group.group_id,
+      target,
+      sel.pair.slot_id
+    );
+    if (res && res.ok) {
+      applyLinkPayload(res);
+      toast(target === "prices_x" ? "Precios alineados" : "Platillos alineados", false, "links_align");
+      await renderLiveProof({ skipReloadLinks: true });
+    } else {
+      toast((res && res.error) || "No se pudo alinear la columna", true, "links_align");
+    }
+  }
+
+  async function resetSelectedLinkPair() {
+    const sel = selectedLinkPair();
+    if (!sel || !state.activeTemplate || !state.activePage) return;
+    if ($("btnLinksResetPair")) $("btnLinksResetPair").disabled = true;
+    const res = await api(
+      "reset_link_pair",
+      state.activeTemplate.id,
+      state.activePage.slug,
+      sel.group.group_id,
+      sel.pair.slot_id
+    );
+    if (res && res.ok) {
+      applyLinkPayload(res);
+      toast("Producto restaurado a su posición original", false, "links_reset_pair");
+      await renderLiveProof({ skipReloadLinks: true });
+    } else {
+      toast((res && res.error) || "No se pudo restaurar el producto", true, "links_reset_pair");
+    }
+  }
+
+  function setLinkMoveMode(mode) {
+    state.linkMoveMode = mode === "group" ? "group" : "product";
+    renderLinksOverlay();
   }
 
   function startSpacingDrag(ev, group) {
     const paper = $("specimenPaper");
+    if (!paper) return;
     const rect = paper.getBoundingClientRect();
     const startY = ev.clientY;
-    const pageH = group.page_height || (state.activePage && state.activePage.height) || 4134;
+    const pageH = state.linkPageH || (state.activePage && state.activePage.height) || 4134;
     setProofInteracting(true);
+    let finished = false;
 
-    const onCancel = () => {
-      setProofInteracting(false);
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      window.removeEventListener("keydown", onKey, true);
     };
-    const onUp = async (upEv) => {
+    const onMove = (moveEv) => {
+      const preview = Math.round(((moveEv.clientY - startY) / Math.max(1, rect.height)) * pageH);
+      if ($("linksSpacingVal")) {
+        const base = Math.round(Number((group.spacing_delta_px) || 0));
+        $("linksSpacingVal").textContent = `${base + preview >= 0 ? "+" : ""}${base + preview} px`;
+      }
+    };
+    const onKey = (keyEv) => {
+      if (keyEv.key !== "Escape") return;
+      keyEv.preventDefault();
+      keyEv.stopImmediatePropagation();
+      cancel();
+    };
+    const cancel = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      setProofInteracting(false);
+      renderLinksOverlay();
+    };
+    const onUp = (upEv) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
       setProofInteracting(false);
       const dyScreen = upEv.clientY - startY;
-      if (Math.abs(dyScreen) < 3) return;
+      if (Math.abs(dyScreen) < 3) {
+        renderLinksOverlay();
+        return;
+      }
       const deltaPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
-      await nudgeGroupSpacing(group.group_id, deltaPx);
+      nudgeGroupSpacing(group.group_id, deltaPx);
     };
-    attachDragTerminators(onUp, onCancel);
+    const onCancel = () => cancel();
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+    window.addEventListener("keydown", onKey, true);
   }
 
   async function nudgeGroupSpacing(groupId, deltaPx) {
@@ -3970,6 +4464,503 @@
     if (allowLabel) allowLabel.hidden = !onlyJpg;
     if (allowChk && !onlyJpg) allowChk.checked = false;
     box.hidden = false;
+  }
+
+  // ---------- Reemplazo de fuentes (estilo Photoshop) ----------
+  function fontUsedList() {
+    const ov = state.fontsOverview;
+    return ov && Array.isArray(ov.used_fonts) ? ov.used_fonts : [];
+  }
+
+  function fontInstalledList() {
+    const ov = state.fontsOverview;
+    return ov && Array.isArray(ov.installed_families) ? ov.installed_families : [];
+  }
+
+  function fontInstalledByFamily() {
+    const map = {};
+    fontInstalledList().forEach((fam) => {
+      if (fam && fam.family) map[fam.family] = fam;
+    });
+    return map;
+  }
+
+  function fontMissingCount() {
+    const overrides = (state.fontsOverview && state.fontsOverview.overrides) || {};
+    return fontUsedList().filter((f) => !f.installed && !f.override && !overrides[f.source_font]).length;
+  }
+
+  function fontOverrideCount() {
+    const ov = state.fontsOverview;
+    return ov && ov.overrides ? Object.keys(ov.overrides).length : 0;
+  }
+
+  function updateFontReplaceIndicator() {
+    const dot = $("fontReplaceDot");
+    const btn = $("btnOpenFontReplace");
+    if (!dot) return;
+    const missing = fontMissingCount();
+    const replaced = fontOverrideCount();
+    dot.hidden = missing === 0 && replaced === 0;
+    dot.classList.toggle("is-warn", missing > 0);
+    dot.title = missing > 0
+      ? `${missing} fuente(s) faltante(s) en este equipo`
+      : (replaced > 0 ? `${replaced} reemplazo(s) de fuente activo(s)` : "");
+    if (btn) {
+      btn.title = missing > 0
+        ? `Faltan ${missing} fuente(s). Cambia fuentes de la carta por otras instaladas en tu PC`
+        : "Cambiar fuentes de la carta por otras instaladas en tu PC";
+    }
+  }
+
+  async function refreshFontOverview() {
+    if (!state.activeTemplate) {
+      state.fontsOverview = null;
+      updateFontReplaceIndicator();
+      return null;
+    }
+    const res = await api("get_project_fonts_and_installed", state.activeTemplate.id);
+    state.fontsOverview = res && res.ok ? res : null;
+    updateFontReplaceIndicator();
+    const warnEl = $("previewFontWarn");
+    if (warnEl && !warnEl.hidden && fontMissingCount() > 0) appendFontWarnReplaceBtn(warnEl, []);
+    return state.fontsOverview;
+  }
+
+  function appendFontWarnReplaceBtn(el, warns) {
+    if (!el) return;
+    const text = Array.isArray(warns) ? warns.join(" ") : "";
+    const fontish = /fuent|font|tipograf/i.test(text);
+    if (!fontish && fontMissingCount() === 0) return;
+    if (el.querySelector("#btnPreviewFontReplace")) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.id = "btnPreviewFontReplace";
+    b.className = "font-warn-btn";
+    b.textContent = "Reemplazar fuentes...";
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      openFontReplaceModal();
+    });
+    el.appendChild(b);
+    el.classList.add("has-action");
+  }
+
+  function fontUsedForFamily(familyBase) {
+    return fontUsedList().filter((f) => String(f.family_base || f.source_font) === String(familyBase));
+  }
+
+  function fontTargetFamilyOptions(select, selected) {
+    if (!select) return;
+    select.innerHTML = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Elegir familia instalada";
+    select.appendChild(placeholder);
+    fontInstalledList().forEach((fam) => {
+      const styles = fam && fam.styles ? Object.keys(fam.styles).length : 0;
+      const opt = document.createElement("option");
+      opt.value = fam.family;
+      opt.textContent = `${fam.family} — ${styles} estilo${styles === 1 ? "" : "s"}`;
+      select.appendChild(opt);
+    });
+    if (selected && fontInstalledList().some((f) => f.family === selected)) select.value = selected;
+  }
+
+  function fontSourceFamilyOptions(select, selected) {
+    if (!select) return;
+    select.innerHTML = "";
+    const seen = [];
+    fontUsedList().forEach((f) => {
+      const fam = f.family_base || f.source_font;
+      if (!seen.includes(fam)) seen.push(fam);
+    });
+    seen.forEach((fam) => {
+      const count = fontUsedForFamily(fam).length;
+      const opt = document.createElement("option");
+      opt.value = fam;
+      opt.textContent = `${fam} — ${count} estilo${count === 1 ? "" : "s"} en la carta`;
+      select.appendChild(opt);
+    });
+    if (selected && seen.includes(selected)) select.value = selected;
+  }
+
+  function renderFontFamilyPreview() {
+    const box = $("fontFamilyPreview");
+    const applyBtn = $("btnApplyFamilyMapping");
+    if (!box) return;
+    const res = state.fontFamilyPreview;
+    if (!res) {
+      box.hidden = true;
+      box.innerHTML = "";
+      if (applyBtn) applyBtn.disabled = true;
+      return;
+    }
+    box.innerHTML = "";
+    const mappings = Array.isArray(res.mappings) ? res.mappings : [];
+    const missing = Array.isArray(res.missing_styles) ? res.missing_styles : [];
+    mappings.forEach((m) => {
+      const row = document.createElement("div");
+      row.className = "font-map-row" + (m.matched ? "" : " is-warn");
+      const flow = document.createElement("span");
+      flow.className = "font-map-flow";
+      flow.textContent = `${m.source_font} → ${m.matched ? (m.target_postscript || m.target_style) : "sin equivalente"}`;
+      const small = document.createElement("small");
+      small.textContent = `  ${m.source_style || ""}${m.target_style ? ` → ${m.target_style}` : ""}`;
+      flow.appendChild(small);
+      const status = document.createElement("span");
+      status.className = "font-map-status";
+      if (m.matched) {
+        status.textContent = "Estilo coincide";
+      } else {
+        status.textContent = m.warning || `La familia ${res.target_family} no tiene ese estilo`;
+      }
+      row.append(flow, status);
+      box.appendChild(row);
+    });
+    if (missing.length) {
+      const note = document.createElement("p");
+      note.className = "font-family-note is-warn";
+      note.textContent = `La familia ${res.target_family} no tiene: ${missing.join(", ")}. Elige otro estilo o activa "Romper regla de estilo".`;
+      box.appendChild(note);
+    }
+    const available = Array.isArray(res.available_styles) ? res.available_styles : [];
+    if (!mappings.length) {
+      const empty = document.createElement("p");
+      empty.className = "font-family-empty";
+      empty.textContent = available.length
+        ? `La familia destino tiene ${available.length} estilo(s), pero ninguno coincide con la familia origen.`
+        : "Elige una familia de origen y una familia instalada destino.";
+      box.appendChild(empty);
+    }
+    box.hidden = false;
+    if (applyBtn) applyBtn.disabled = !mappings.some((m) => m.matched);
+  }
+
+  async function previewFontFamilyMapping() {
+    const srcSel = $("fontSourceFamily");
+    const tgtSel = $("fontTargetFamily");
+    if (!srcSel || !tgtSel) return;
+    const sourceFamily = srcSel.value;
+    const targetFamily = tgtSel.value;
+    if (!sourceFamily || !targetFamily) {
+      state.fontFamilyPreview = null;
+      renderFontFamilyPreview();
+      return;
+    }
+    const sourceFonts = fontUsedForFamily(sourceFamily).map((f) => f.source_font);
+    if (!sourceFonts.length) {
+      state.fontFamilyPreview = null;
+      renderFontFamilyPreview();
+      return;
+    }
+    const res = await api("preview_font_family_mapping", sourceFonts, targetFamily);
+    state.fontFamilyPreview = res && res.ok ? res : null;
+    if (!res || !res.ok) toast((res && res.error) || "No se pudo previsualizar el reemplazo", true, "fonts_preview");
+    renderFontFamilyPreview();
+  }
+
+  function applyFontFamilyMappingToPending() {
+    const res = state.fontFamilyPreview;
+    if (!res || !Array.isArray(res.mappings)) return;
+    state.pendingFontOverrides = collectPendingFontOverrides();
+    let applied = 0;
+    res.mappings.forEach((m) => {
+      if (!m.matched || !m.source_font) return;
+      const targetPostscript = m.target_postscript;
+      if (!targetPostscript) return;
+      const targetStyle = m.target_style || m.source_style || "";
+      const ruleBroken = String(m.source_style || "").toLowerCase() !== String(targetStyle).toLowerCase();
+      state.pendingFontOverrides[m.source_font] = {
+        target_postscript: targetPostscript,
+        target_family: res.target_family,
+        target_style: targetStyle,
+        rule_broken: ruleBroken,
+      };
+      applied += 1;
+    });
+    renderFontReplaceTable();
+    if (applied) toast(`Preparado el reemplazo de ${applied} fuente(s). Revisa la tabla y aplica los cambios.`, false, "fonts_prepare");
+  }
+
+  function fontStyleLabel(styleKey, entry) {
+    const raw = (entry && (entry.subfamily || entry.postscript)) || styleKey;
+    return String(raw);
+  }
+
+  function fillFontStyleSelect(select, family, font, preferredStyle, ruleBroken, noteEl) {
+    if (!select) return;
+    select.innerHTML = "";
+    const fam = fontInstalledByFamily()[family];
+    const styles = fam && fam.styles ? fam.styles : null;
+    if (!styles) {
+      select.disabled = true;
+      if (noteEl) noteEl.textContent = "";
+      return;
+    }
+    select.disabled = false;
+    const keys = Object.keys(styles).sort((a, b) => {
+      const wa = Number((styles[a] && styles[a].weight) || 0);
+      const wb = Number((styles[b] && styles[b].weight) || 0);
+      return wa === wb ? a.localeCompare(b) : wa - wb;
+    });
+    const sourceStyle = String(font.style_key || "regular");
+    const hasSame = keys.some((k) => k.toLowerCase() === sourceStyle.toLowerCase());
+    if (!hasSame) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = `Sin estilo ${sourceStyle}`;
+      opt.disabled = !ruleBroken;
+      select.appendChild(opt);
+    }
+    keys.forEach((k) => {
+      const opt = document.createElement("option");
+      opt.value = k;
+      const entry = styles[k] || {};
+      const weight = entry.weight ? ` · ${entry.weight}` : "";
+      opt.textContent = `${fontStyleLabel(k, entry)}${weight}`;
+      const sameStyle = k.toLowerCase() === sourceStyle.toLowerCase();
+      opt.disabled = !ruleBroken && !sameStyle;
+      select.appendChild(opt);
+    });
+    const preferred = preferredStyle || (hasSame ? sourceStyle : "");
+    if (preferred && keys.some((k) => k.toLowerCase() === String(preferred).toLowerCase())) {
+      const match = keys.find((k) => k.toLowerCase() === String(preferred).toLowerCase());
+      select.value = match;
+    } else {
+      select.value = "";
+    }
+    if (noteEl) {
+      if (!hasSame) {
+        noteEl.textContent = ruleBroken
+          ? `La familia ${family} no tiene el estilo ${sourceStyle}. Se aplicará el estilo que elijas (cambia el grosor tipográfico).`
+          : `La familia ${family} no tiene el estilo ${sourceStyle}. Elige otro estilo o activa "Romper regla de estilo".`;
+      } else {
+        noteEl.textContent = "";
+      }
+    }
+  }
+
+  function refreshFontRowStatus(tr) {
+    if (!tr) return;
+    const badge = tr.querySelector(".font-status-badge");
+    if (!badge) return;
+    const font = fontUsedList().find((f) => f.source_font === tr.dataset.sourceFont);
+    if (!font) return;
+    const family = (tr.querySelector(".font-row-family") || {}).value || "";
+    const style = (tr.querySelector(".font-row-style") || {}).value || "";
+    const originalFamily = font.matched_name || font.family_base || "";
+    const unchanged = family && family === originalFamily
+      && String(style).toLowerCase() === String(font.style_key || "").toLowerCase();
+    const replaced = !!family && !unchanged;
+    badge.className = "font-status-badge "
+      + (replaced ? "is-replaced" : (font.installed ? "is-installed" : "is-missing"));
+    badge.textContent = replaced ? "Reemplazada" : (font.installed ? "Instalada" : "Faltante");
+  }
+
+  function buildFontReplaceRow(font, pending) {
+    const tr = document.createElement("tr");
+    tr.dataset.sourceFont = font.source_font;
+    const override = pending[font.source_font];
+
+    const tdSrc = document.createElement("td");
+    tdSrc.className = "font-source-cell";
+    const strong = document.createElement("strong");
+    strong.textContent = font.source_font;
+    const small = document.createElement("small");
+    const styleText = font.style_key || "regular";
+    small.textContent = `${styleText}${font.italic ? " · cursiva" : ""}${font.weight ? ` · ${font.weight}` : ""}`;
+    tdSrc.append(strong, small);
+
+    const tdStatus = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = "font-status-badge";
+    tdStatus.appendChild(badge);
+
+    const tdFamily = document.createElement("td");
+    const famSelect = document.createElement("select");
+    famSelect.className = "font-row-family";
+    const noReplace = document.createElement("option");
+    noReplace.value = "";
+    noReplace.textContent = "Sin reemplazo";
+    famSelect.appendChild(noReplace);
+    fontInstalledList().forEach((fam) => {
+      const styles = fam && fam.styles ? Object.keys(fam.styles).length : 0;
+      const opt = document.createElement("option");
+      opt.value = fam.family;
+      opt.textContent = `${fam.family} (${styles})`;
+      famSelect.appendChild(opt);
+    });
+    const defaultFamily = override && override.target_family
+      ? override.target_family
+      : (font.matched_name && fontInstalledByFamily()[font.matched_name] ? font.matched_name : "");
+    famSelect.value = defaultFamily;
+    tdFamily.appendChild(famSelect);
+
+    const tdStyle = document.createElement("td");
+    const styleSelect = document.createElement("select");
+    styleSelect.className = "font-row-style";
+    const note = document.createElement("div");
+    note.className = "font-row-note";
+    tdStyle.append(styleSelect, note);
+
+    famSelect.addEventListener("change", () => {
+      const preferred = override && override.target_family === famSelect.value ? override.target_style : null;
+      fillFontStyleSelect(styleSelect, famSelect.value, font, preferred, $("fontBreakRule") && $("fontBreakRule").checked, note);
+      refreshFontRowStatus(tr);
+    });
+    styleSelect.addEventListener("change", () => refreshFontRowStatus(tr));
+
+    tr.append(tdSrc, tdStatus, tdFamily, tdStyle);
+    const ruleBroken = !!($("fontBreakRule") && $("fontBreakRule").checked);
+    fillFontStyleSelect(styleSelect, defaultFamily, font,
+      override && override.target_family === defaultFamily ? override.target_style : null,
+      ruleBroken, note);
+    refreshFontRowStatus(tr);
+    return tr;
+  }
+
+  function renderFontReplaceTable() {
+    const tbody = $("fontReplaceTableBody");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    const used = fontUsedList();
+    const pending = state.pendingFontOverrides || {};
+    if (!used.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      td.className = "font-family-empty";
+      td.textContent = "No se detectaron fuentes en esta carta.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    used.forEach((font) => tbody.appendChild(buildFontReplaceRow(font, pending)));
+  }
+
+  function collectPendingFontOverrides() {
+    const pending = {};
+    const installed = fontInstalledByFamily();
+    document.querySelectorAll("#fontReplaceTableBody tr[data-source-font]").forEach((tr) => {
+      const font = fontUsedList().find((f) => f.source_font === tr.dataset.sourceFont);
+      if (!font) return;
+      const famSelect = tr.querySelector(".font-row-family");
+      const styleSelect = tr.querySelector(".font-row-style");
+      const family = famSelect ? famSelect.value : "";
+      const styleKey = styleSelect ? styleSelect.value : "";
+      if (!family || !styleKey) return;
+      const fam = installed[family];
+      const entry = fam && fam.styles ? fam.styles[styleKey] : null;
+      if (!entry) return;
+      const originalFamily = font.matched_name || font.family_base || "";
+      const sameStyle = String(styleKey).toLowerCase() === String(font.style_key || "").toLowerCase();
+      if (family === originalFamily && sameStyle) return;
+      pending[font.source_font] = {
+        target_postscript: entry.postscript || "",
+        target_family: family,
+        target_style: styleKey,
+        rule_broken: !sameStyle,
+      };
+    });
+    return pending;
+  }
+
+  function renderFontReplaceModal() {
+    const srcSel = $("fontSourceFamily");
+    const tgtSel = $("fontTargetFamily");
+    const currentOverride = state.pendingFontOverrides || {};
+    const firstOverride = Object.values(currentOverride)[0];
+    fontSourceFamilyOptions(srcSel, srcSel ? srcSel.value : null);
+    fontTargetFamilyOptions(tgtSel, firstOverride && firstOverride.target_family);
+    state.fontFamilyPreview = null;
+    renderFontFamilyPreview();
+    renderFontReplaceTable();
+    if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
+    if (srcSel && tgtSel && srcSel.value && tgtSel.value) previewFontFamilyMapping();
+  }
+
+  function setFontModalBusy(busy) {
+    state.fontModalBusy = !!busy;
+    const modal = $("fontReplaceModal");
+    if (!modal) return;
+    modal.querySelectorAll("input, select, button, textarea").forEach((el) => { el.disabled = busy; });
+    const card = modal.querySelector(".modal-card");
+    if (card) card.classList.toggle("is-busy", busy);
+    if (!busy) {
+      renderFontFamilyPreview();
+      syncLinkHudState();
+    }
+  }
+
+  async function openFontReplaceModal() {
+    if (state.fontModalBusy) return;
+    if (!state.activeTemplate) {
+      toast("Abre una carta para reemplazar sus fuentes", true);
+      return;
+    }
+    const overview = await refreshFontOverview();
+    if (!overview) {
+      toast("No se pudieron leer las fuentes del proyecto", true);
+      return;
+    }
+    state.pendingFontOverrides = { ...(overview.overrides || {}) };
+    state.fontBreakConfirmed = false;
+    if ($("fontBreakRule")) $("fontBreakRule").checked = false;
+    renderFontReplaceModal();
+    openModal("fontReplaceModal");
+  }
+
+  async function saveFontOverrides(confirmed) {
+    if (state.fontModalBusy) return;
+    if (!state.activeTemplate) return;
+    const pending = collectPendingFontOverrides();
+    state.pendingFontOverrides = pending;
+    const breaking = Object.values(pending).filter((o) => o.rule_broken);
+    if (breaking.length && !confirmed && !state.fontBreakConfirmed) {
+      if ($("fontStyleBreakWarn")) {
+        $("fontStyleBreakWarn").hidden = false;
+        $("fontStyleBreakWarn").scrollIntoView({ block: "nearest" });
+      }
+      return;
+    }
+    setFontModalBusy(true);
+    const res = await api("save_font_overrides", pending, state.activeTemplate.id);
+    setFontModalBusy(false);
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudieron guardar los reemplazos de fuente", true, "fonts_save");
+      return;
+    }
+    state.fontBreakConfirmed = false;
+    if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
+    state.pendingFontOverrides = { ...(res.overrides || pending) };
+    if (state.fontsOverview) state.fontsOverview.overrides = state.pendingFontOverrides;
+    updateFontReplaceIndicator();
+    closeModal("fontReplaceModal");
+    const count = Number(res.count) || Object.keys(state.pendingFontOverrides).length;
+    toast(count
+      ? `Fuentes reemplazadas: ${count}. Se ven en Vista Previa y al exportar.`
+      : "Sin reemplazos activos. Se usarán las fuentes originales.");
+    await renderLiveProof();
+  }
+
+  async function resetFontOverrides() {
+    if (state.fontModalBusy || !state.activeTemplate) return;
+    setFontModalBusy(true);
+    const res = await api("reset_font_overrides", null, state.activeTemplate.id);
+    setFontModalBusy(false);
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudieron restablecer las fuentes", true, "fonts_reset");
+      return;
+    }
+    state.pendingFontOverrides = {};
+    state.fontBreakConfirmed = false;
+    if ($("fontBreakRule")) $("fontBreakRule").checked = false;
+    if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
+    await refreshFontOverview();
+    renderFontReplaceModal();
+    toast("Fuentes originales restablecidas", false, "fonts_reset");
+    await renderLiveProof();
   }
 
   async function refreshExportPreflight() {
@@ -5851,10 +6842,41 @@
       $("btnLinksReset").disabled = true;
       const res = await api("reset_link_group", state.activeTemplate.id, state.activePage.slug, grp.group_id);
       if (res.ok) {
+        applyLinkPayload(res);
         toast("Posiciones originales restauradas", false, "links_reset");
-        await renderLiveProof();
+        await renderLiveProof({ skipReloadLinks: true });
       }
     });
+
+    // Alcance del movimiento: producto individual | bloque completo
+    document.querySelectorAll("[data-link-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => setLinkMoveMode(btn.dataset.linkScope));
+    });
+
+    // Precisión numérica del producto seleccionado
+    const precisionIds = ["linkOffX", "linkOffY", "linkOffPriceX"];
+    precisionIds.forEach((id) => {
+      const input = $(id);
+      if (!input) return;
+      input.addEventListener("change", applyLinkPrecisionOffsets);
+      input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        input.blur();
+      });
+    });
+
+    if ($("btnLinkAlignPrices")) $("btnLinkAlignPrices").addEventListener("click", () => alignLinkGroupTo("prices_x"));
+    if ($("btnLinkAlignDishes")) $("btnLinkAlignDishes").addEventListener("click", () => alignLinkGroupTo("dishes_x"));
+    if ($("btnLinksResetPair")) $("btnLinksResetPair").addEventListener("click", resetSelectedLinkPair);
+
+    // Micro-ajuste con flechas (Shift = 10 px, Alt + Izq/Der = solo precio en X)
+    document.addEventListener("keydown", (e) => {
+      const el = document.activeElement;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;
+      if (e.ctrlKey || e.metaKey) return;
+      handleLinkArrowNudge(e);
+    }, true);
 
     // Guías toggle
     $("btnGuides").addEventListener("click", async () => {
@@ -5907,7 +6929,7 @@
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
     // Modales críticos: solo se cierran con × / Cancelar (nunca por clic fuera)
-    const noBackdropClose = new Set(["importModal", "exportModal", "closeConfirmModal"]);
+    const noBackdropClose = new Set(["importModal", "exportModal", "closeConfirmModal", "fontReplaceModal"]);
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
       bd.addEventListener("click", (e) => {
         if (e.target !== bd) return;
@@ -6010,6 +7032,52 @@
         syncExportFontFallbackBox();
       });
     }
+
+    // Reemplazo de fuentes (modal estilo Photoshop)
+    if ($("btnOpenFontReplace")) $("btnOpenFontReplace").addEventListener("click", openFontReplaceModal);
+    if ($("btnExportFontReplace")) {
+      $("btnExportFontReplace").addEventListener("click", () => {
+        closeModal("exportModal");
+        openFontReplaceModal();
+      });
+    }
+    if ($("fontSourceFamily")) {
+      $("fontSourceFamily").addEventListener("change", () => {
+        state.pendingFontOverrides = collectPendingFontOverrides();
+        previewFontFamilyMapping();
+      });
+    }
+    if ($("fontTargetFamily")) $("fontTargetFamily").addEventListener("change", previewFontFamilyMapping);
+    if ($("btnApplyFamilyMapping")) $("btnApplyFamilyMapping").addEventListener("click", applyFontFamilyMappingToPending);
+    if ($("fontBreakRule")) {
+      $("fontBreakRule").addEventListener("change", () => {
+        const ruleBroken = !!$("fontBreakRule").checked;
+        document.querySelectorAll("#fontReplaceTableBody tr[data-source-font]").forEach((tr) => {
+          const font = fontUsedList().find((f) => f.source_font === tr.dataset.sourceFont);
+          const famSel = tr.querySelector(".font-row-family");
+          const styleSel = tr.querySelector(".font-row-style");
+          if (!font || !famSel || !styleSel) return;
+          fillFontStyleSelect(styleSel, famSel.value, font, styleSel.value, ruleBroken, tr.querySelector(".font-row-note"));
+          refreshFontRowStatus(tr);
+        });
+        state.pendingFontOverrides = collectPendingFontOverrides();
+      });
+    }
+    if ($("btnApplyFontOverrides")) $("btnApplyFontOverrides").addEventListener("click", () => saveFontOverrides(false));
+    if ($("btnFontBreakCancel")) {
+      $("btnFontBreakCancel").addEventListener("click", () => {
+        state.fontBreakConfirmed = false;
+        if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
+      });
+    }
+    if ($("btnFontBreakConfirm")) {
+      $("btnFontBreakConfirm").addEventListener("click", () => {
+        state.fontBreakConfirmed = true;
+        if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
+        saveFontOverrides(true);
+      });
+    }
+    if ($("btnResetFontOverrides")) $("btnResetFontOverrides").addEventListener("click", resetFontOverrides);
 
     // Importación: asistente de 3 pasos / actualización rápida de precios
     if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));
@@ -6221,7 +7289,8 @@
         const modal = document.querySelector(".modal-backdrop:not([hidden])");
         if (modal) {
           const busy = (state.isImporting && modal.id === "importModal")
-            || (state.isExporting && modal.id === "exportModal");
+            || (state.isExporting && modal.id === "exportModal")
+            || (state.fontModalBusy && modal.id === "fontReplaceModal");
           if (!busy) modal.hidden = true;
           e.preventDefault();
           return;
