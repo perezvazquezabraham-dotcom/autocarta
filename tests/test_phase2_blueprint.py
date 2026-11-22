@@ -629,6 +629,29 @@ class TestRealIntegration(unittest.TestCase):
                 text = text[:rep["start"]] + rep["new"] + text[rep["end"]:]
             self.assertEqual(text, upd["new_text"])
 
+    def test_10_chilaquiles_standalone_regression(self):
+        """Regresion (e404665): capas de 1 solo precio en Pag 9-10 deben seguir
+        siendo standalone y auto-emparejar los 6 chilaquiles por nombre y precio."""
+        bp = next(b for b in self.bps if "Desayunos 2027 (8-10)" in b["file_entry"]["filename"])
+        expected = {
+            ("Pag 9", "$205", "Chilaquiles KETO"): 55,
+            ("Pag 9", "$171", "Chilaquiles con pollo (30 g)"): 53,
+            ("Pag 9", "$123", "Media orden de chilaquiles"): 54,
+            ("Pag 10", "$258", "Chilaquiles Yucatecos"): 57,
+            ("Pag 10", "$258", "Rancheros"): 56,
+            ("Pag 10", "$201", "Chilaquiles morita"): 58,
+        }
+        found = {}
+        for s in bp["slots"]:
+            if s["page_name"] in ("Pag 9", "Pag 10") and not s["is_inline"]:
+                key = (s["page_name"], s["original_token"], s["matched_dish_text"])
+                found[key] = (s["status"], s["product_id"])
+        for key, expected_pid in expected.items():
+            self.assertIn(key, found, f"Falta slot de chilaquiles {key}; encontrados={list(found)}")
+            status, pid = found[key]
+            self.assertEqual(status, "auto_matched", f"{key}: status={status}")
+            self.assertEqual(pid, expected_pid, f"{key}: pid={pid} != {expected_pid}")
+
 
 if __name__ == "__main__":
     unittest.main()

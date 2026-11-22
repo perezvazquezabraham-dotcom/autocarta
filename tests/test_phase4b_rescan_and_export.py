@@ -28,6 +28,8 @@ import time
 import unittest
 from datetime import datetime, timezone
 
+import pytest
+
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -426,6 +428,7 @@ class TestIntegrationReal4B(unittest.TestCase):
         self.assertEqual((st_before.st_size, st_before.st_mtime_ns),
                          (st_after.st_size, st_after.st_mtime_ns))
 
+    @pytest.mark.slow
     def test_export_fast_five_pages_under_15s_validated(self):
         out = os.path.join(OUT4B, "test_fast")
         rep = SE.export_from_manifest(
@@ -494,6 +497,7 @@ class TestIntegrationReal4B(unittest.TestCase):
                               cwd=ROOT, capture_output=True, text=True, timeout=240)
         return proc
 
+    @pytest.mark.slow
     def test_cli_rescan_export_fast_validate(self):
         # rescan sobre copia temporal con decisiones manuales previas
         store = BlueprintStore(self.db_copy)

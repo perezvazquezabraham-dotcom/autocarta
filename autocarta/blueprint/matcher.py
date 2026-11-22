@@ -696,7 +696,9 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
         cap = max(120.0, 2.2 * _median_advance(nv["recs"]))
         entries = []
         for pv in pvs:
-            standalone = len(pv["tokens"]) == 1 and not pv["pure"]
+            # Una capa con un unico token de precio es siempre standalone
+            # aunque is_pure_price_column() devuelva True (p. ej. "$205\r").
+            standalone = len(pv["tokens"]) == 1
             for t in pv["tokens"]:
                 entries.append({"pv": pv, "t": t, "y": pv["recs"][t["line_index"]]["y"],
                                 "standalone": standalone})
@@ -764,7 +766,9 @@ def _overlap_x(a: dict, b: dict) -> float:
 def _pair_name_layer(pv: dict, name_layers: list):
     pl = pv["layer"]
     pb = pl["bbox"]
-    standalone = len(pv["tokens"]) == 1 and not pv["pure"]
+    # Una capa de 1 solo token es precio suelto (tarjeta/bloque vertical),
+    # no una columna multiprecio lado-a-lado.
+    standalone = len(pv["tokens"]) == 1
     best, best_score = None, None
     for nv in name_layers:
         nl = nv["layer"]

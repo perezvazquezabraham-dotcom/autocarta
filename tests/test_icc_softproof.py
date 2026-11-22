@@ -19,6 +19,7 @@ import tempfile
 import unittest
 
 import numpy as np
+import pytest
 from PIL import Image, ImageCms
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -163,6 +164,7 @@ class TestBridgeSoftProofing(unittest.TestCase):
         self.assertTrue(boot["ok"], boot.get("error"))
         self.assertEqual(len(boot["icc_profiles"]), 5)
 
+    @pytest.mark.slow
     def test_render_preview_with_icc_profile(self):
         result = self.bridge.render_preview(
             7, "Puebla", "pag5", icc_profile="FOGRA51")

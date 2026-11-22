@@ -23,6 +23,9 @@ from autocarta.ui.api import STATIC_DIR, create_server
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE_ROOT = os.path.dirname(PROJECT_ROOT)
+# TODO(P1): Desacoplar esta prueba de out/phase2/mvc_bound.sqlite (fixture
+# mutable que se contamina al probar la app en dev) construyendo una BD limpia
+# en TemporaryDirectory durante setUp.
 ORIG_DB_PATH = os.path.join(PROJECT_ROOT, "out", "phase2", "mvc_bound.sqlite")
 ORIG_EXCEL_PATH = os.path.join(WORKSPACE_ROOT, "Precios Carta 2027-MVC (12 %).xlsx")
 

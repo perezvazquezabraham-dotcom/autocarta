@@ -699,11 +699,49 @@ class TestStaticAndThreadAudit(unittest.TestCase):
         files.append(os.path.join(ROOT, "autocarta", "desktop_main.py"))
         return files
 
+    # Excepcion documentada y acotada: asociacion de archivos .autocarta
+    # exclusivamente en HKCU (0 admin, 0 HKLM) dentro de desktop_main.py.
+    ALLOWED_HKCU_REGISTRY_FN = ("desktop_main.py", "register_autocarta_association")
+    ALLOWED_HKCU_SUBKEYS = (
+        r"Software\Classes\.autocarta",
+        r"Software\Classes\AutoCarta.Project",
+        r"Software\Classes\AutoCarta.Project\shell\open\command",
+    )
+
     def test_no_forbidden_imports_or_registry_or_hosts(self):
         for path in self._files():
             with open(path, encoding="utf-8") as fh:
                 text = fh.read()
             tree = ast.parse(text, filename=path)
+            # Nunca se permite HKEY_LOCAL_MACHINE en ningun archivo desktop.
+            self.assertNotIn("HKEY_LOCAL_MACHINE", text,
+                             f"{path}: uso prohibido de HKEY_LOCAL_MACHINE")
+
+            allowed_calls: set[int] = set()
+            if os.path.basename(path) == self.ALLOWED_HKCU_REGISTRY_FN[0]:
+                for fn in (n for n in ast.walk(tree)
+                           if isinstance(n, ast.FunctionDef)
+                           and n.name == self.ALLOWED_HKCU_REGISTRY_FN[1]):
+                    for sub in ast.walk(fn):
+                        if not (isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Attribute)
+                                and sub.func.attr in self.FORBIDDEN_CALLS):
+                            continue
+                        if sub.func.attr in ("CreateKey", "CreateKeyEx"):
+                            self.assertGreaterEqual(
+                                len(sub.args), 2,
+                                f"{path}: {sub.func.attr} sin argumentos esperados")
+                            root_arg, subkey_arg = sub.args[0], sub.args[1]
+                            self.assertTrue(
+                                isinstance(root_arg, ast.Attribute)
+                                and root_arg.attr == "HKEY_CURRENT_USER",
+                                f"{path}: {sub.func.attr} debe usar solo HKEY_CURRENT_USER")
+                            self.assertTrue(
+                                isinstance(subkey_arg, ast.Constant)
+                                and subkey_arg.value in self.ALLOWED_HKCU_SUBKEYS,
+                                f"{path}: subclave de registro no permitida: {ast.dump(subkey_arg)}")
+                        allowed_calls.add(id(sub))
+
             for node in ast.walk(tree):
                 mods = []
                 if isinstance(node, ast.Import):
@@ -716,6 +754,8 @@ class TestStaticAndThreadAudit(unittest.TestCase):
                     self.assertFalse(m.startswith("autocarta.ui"),
                                      f"{path}: importa la API HTTP {m}")
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if node.func.attr in self.FORBIDDEN_CALLS and id(node) in allowed_calls:
+                        continue
                     self.assertNotIn(node.func.attr, self.FORBIDDEN_CALLS,
                                      f"{path}: escritura de registro")
             self.assertIsNone(self.HOST_PATTERN.search(text),

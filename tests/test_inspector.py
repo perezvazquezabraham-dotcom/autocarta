@@ -9,6 +9,8 @@ import struct
 import time
 import unittest
 
+import pytest
+
 from autocarta.inspector import tiff_psd_inspector as M
 from autocarta.inspector.fonts_check import _strip_subset, _norm
 
@@ -273,6 +275,7 @@ class TestIntegrationRealTif(unittest.TestCase):
     def test_runtime_fast(self):
         self.assertLess(self.elapsed, 20.0)
 
+    @pytest.mark.slow
     def test_memory_bounded(self):
         self.assertGreater(self.r["stats"]["peak_memory_mb"], 0)
         self.assertLess(self.r["stats"]["peak_memory_mb"], 512.0)

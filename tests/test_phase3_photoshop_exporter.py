@@ -21,6 +21,8 @@ import unittest
 from decimal import Decimal
 from unittest import mock
 
+import pytest
+
 from autocarta.blueprint.validator import plan_updates
 from autocarta.engines import photoshop_bridge as PB
 from autocarta.engines.ps_dialogs import ps_pids
@@ -352,6 +354,7 @@ class TestPhase3IntegrationArtifacts(unittest.TestCase):
             with open(path, "rb") as f:
                 self.assertEqual(f.read(3), b"\xff\xd8\xff", path)
 
+    @pytest.mark.slow
     def test_d_editable_26_of_26_prices_2027(self):
         self.assertTrue(os.path.exists(EDITABLE))
         prices = self.verification["prices"]
@@ -362,6 +365,7 @@ class TestPhase3IntegrationArtifacts(unittest.TestCase):
         self.assertTrue(self.verification["ok"], self.verification["problems"])
         self.assertEqual(self.verification["problems"], [])
 
+    @pytest.mark.slow
     def test_e_editable_zero_myriad_fallback_futura75_preserved(self):
         fonts = self.verification["fonts"]
         self.assertEqual(fonts["myriad_fallbacks"], [])

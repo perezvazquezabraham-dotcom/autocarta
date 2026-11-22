@@ -88,6 +88,7 @@ def test_write_report_json_option_and_memory_handoff(tmp_path):
         assert jpg.info.get("icc_profile"), "El JPG debe incluir perfil sRGB ICC embebido"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not os.path.isfile(MASTER_COMIDAS), reason="Maestro 2.70 GB no disponible")
 def test_monster_2_7gb_speed_and_bit_exact_quality(tmp_path):
     """Reto de rendimiento extremo sobre Carta Comidas 2027 Zacatlán (2.70 GB) a 300 DPI reales."""
