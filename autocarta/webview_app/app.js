@@ -77,6 +77,7 @@
     skipHomeOnStart: false,
     homeShowingAll: false,
     hasCompletedInitialBoot: false,
+    lastPreflightMissingFonts: [],
   };
 
   // ---------- Layout persistente de la Hoja de Cálculo ----------
@@ -778,6 +779,25 @@
     else toast((res && res.error) || "No se pudo guardar el proyecto", true);
   }
 
+  async function requestDeleteHomeProject(btn, proj) {
+    if (!btn.classList.contains("is-armed")) {
+      btn.classList.add("is-armed");
+      clearTimeout(btn._armTimer);
+      btn._armTimer = setTimeout(() => btn.classList.remove("is-armed"), 4000);
+      return;
+    }
+    btn.classList.remove("is-armed");
+    clearTimeout(btn._armTimer);
+    const res = await api("delete_brand", proj.brand_code);
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudo eliminar el proyecto", true);
+      return;
+    }
+    toast("Proyecto eliminado");
+    await loadBootstrap();
+    await enterHomeView(true);
+  }
+
   function renderHomeProjects(animate = true) {
     const grid = $("homeRecentGrid");
     if (!grid) return;
@@ -855,6 +875,17 @@
         exportProjectArchive(proj.brand_code, proj.brand_name);
       });
 
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className = "home-card-delete";
+      deleteBtn.title = "Eliminar proyecto";
+      deleteBtn.setAttribute("aria-label", `Eliminar proyecto ${proj.brand_name || proj.brand_code}`);
+      deleteBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 4.5h9M6 4.5V3.3h4v1.2M4.6 4.5l.5 8.2c0 .5.4.8.9.8h3.9c.5 0 .9-.3.9-.8l.5-8.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="del-label">¿Eliminar?</span>`;
+      deleteBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        requestDeleteHomeProject(deleteBtn, proj);
+      });
+
       const M = motionLib();
       if (M && !prefersReducedMotion()) {
         card.addEventListener("pointerenter", () => {
@@ -873,6 +904,7 @@
       grid.appendChild(wrap);
       wrap.appendChild(card);
       wrap.appendChild(archiveBtn);
+      wrap.appendChild(deleteBtn);
     }
 
     if (animate && !prefersReducedMotion()) {
@@ -1175,7 +1207,7 @@
       for (const profile of profiles) {
         const opt = document.createElement("option");
         opt.value = profile.value;
-        opt.textContent = selectId === "iccSelect" ? shortIccLabel(profile.label) : profile.label;
+        opt.textContent = shortIccLabel(profile.label);
         if (opt.value === state.activeIcc) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -2511,12 +2543,17 @@
       const letter = colLetter(2 + i);
       const key = `cat:${c.code}`;
       const isAct = state.activeCategory && c.code === state.activeCategory.code;
-      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}<span class="col-resize-handle" data-col-key="${escapeHtml(key)}"></span></th>`;
+      const delBtn = cats.length > 1
+        ? `<button type="button" class="col-hdr-btn is-danger" data-col-hdr-delete="${escapeHtml(c.code)}" title="Eliminar columna" aria-label="Eliminar columna">×</button>`
+        : "";
+      const actions = `<span class="col-hdr-actions"><button type="button" class="col-hdr-btn" data-col-hdr-rename="${escapeHtml(c.code)}" title="Renombrar columna" aria-label="Renombrar columna"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.9 2.6l2.5 2.5M3.2 10.3l7.7-7.7 1.8 1.8-7.7 7.7-2.4.6.6-2.4z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${delBtn}</span>`;
+      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}${actions}<span class="col-resize-handle" data-col-key="${escapeHtml(key)}"></span></th>`;
     });
     const varLetter = colLetter(2 + cats.length);
     headHtml += `<th class="col-var-sheet" data-col-key="var"${colWidthStyle("var")}>${varLetter} · Variación<span class="col-resize-handle" data-col-key="var"></span></th></tr>`;
     thead.innerHTML = headHtml;
     wireColumnResizeHandles(thead);
+    bindColumnHeaderActions(thead);
 
     tbody.innerHTML = "";
     let lastSection = null;
@@ -2636,6 +2673,70 @@
     thead.querySelectorAll(".col-resize-handle").forEach((handle) => {
       handle.addEventListener("mousedown", (e) => startColumnResize(e, handle));
     });
+  }
+
+  function bindColumnHeaderActions(thead) {
+    thead.querySelectorAll("[data-col-hdr-rename]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const th = btn.closest("th");
+        const cat = state.categories.find((c) => c.code === btn.dataset.colHdrRename);
+        if (th && cat) beginRenameCategory(th, cat);
+      });
+    });
+    thead.querySelectorAll("[data-col-hdr-delete]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!armConfirm(btn, "¿Borrar?")) return;
+        const cat = state.categories.find((c) => c.code === btn.dataset.colHdrDelete);
+        if (!cat || !state.activeBrand) return;
+        const brandCode = state.activeBrand.code;
+        const res = await api("delete_category", brandCode, cat.code);
+        if (!res || !res.ok) {
+          toast((res && res.error) || "No se pudo eliminar la columna", true);
+          return;
+        }
+        toast("Columna eliminada");
+        await loadBootstrap();
+        await selectBrand(brandCode, true);
+      });
+    });
+  }
+
+  function beginRenameCategory(th, cat) {
+    if (th.querySelector(".col-hdr-inline-input")) return;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "col-hdr-inline-input";
+    input.value = cat.name || cat.code;
+    th.appendChild(input);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const cleanup = () => {
+      if (input.parentNode) input.parentNode.removeChild(input);
+    };
+    const save = async () => {
+      if (finished) return;
+      finished = true;
+      const newName = input.value.trim();
+      cleanup();
+      if (!newName || newName === (cat.name || cat.code) || !state.activeBrand) return;
+      const res = await api("rename_category", state.activeBrand.code, cat.code, newName);
+      if (!res || !res.ok) {
+        toast((res && res.error) || "No se pudo renombrar la columna", true);
+        return;
+      }
+      cat.name = newName;
+      renderCategoryPills();
+      renderSheetGrid();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); save(); }
+      else if (e.key === "Escape") { e.preventDefault(); finished = true; cleanup(); }
+    });
+    input.addEventListener("blur", save);
   }
 
   function startColumnResize(e, handle) {
@@ -2823,6 +2924,56 @@
       <span class="stat-chip">Suma: <strong>$${Math.round(sum).toLocaleString("es-MX")}</strong></span>
       <span class="stat-chip">Variación media: <strong>${Number(varPct) >= 0 ? "+" : ""}${varPct}%</strong></span>
     `;
+  }
+
+  async function pasteGridIntoSheet(text) {
+    const start = state.selStart
+      || (state.selectedCells[0] ? { r: state.selectedCells[0].r, c: state.selectedCells[0].c } : null);
+    if (!start) return false;
+
+    const rows = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+    if (rows.length && rows[rows.length - 1] === "") rows.pop();
+    if (!rows.length) return false;
+
+    const visibleIndices = [];
+    state.sheetRows.forEach((row, idx) => {
+      if (rowMatchesSheetFilter(row)) visibleIndices.push(idx);
+    });
+    const startPos = visibleIndices.indexOf(start.r);
+    if (startPos < 0) return false;
+
+    const updates = [];
+    rows.forEach((line, dr) => {
+      const rIdx = visibleIndices[startPos + dr];
+      if (rIdx === undefined) return;
+      const row = state.sheetRows[rIdx];
+      line.split("\t").forEach((token, dc) => {
+        const cat = state.categories[start.c + dc];
+        if (!cat || !row) return;
+        const entry = row.pricesByCat[cat.code];
+        if (!entry || !entry.product_price_id) return;
+        const num = parseNumeric(String(token).replace(/[$,\s]/g, ""));
+        if (num === null) return;
+        updates.push({ product_price_id: entry.product_price_id, new_price: num });
+      });
+    });
+    if (!updates.length) return false;
+
+    // bulk_edit_cells aplica una sola fórmula; apply_paste es la vía batch por celda.
+    const matches = updates.map((u) => ({
+      product_price_id: u.product_price_id,
+      new_price: String(u.new_price),
+      valid: true,
+    }));
+    const res = await api("apply_paste", matches);
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudo pegar desde Excel", true);
+      return true;
+    }
+    await refreshActiveContext();
+    updateSheetSelectionVisuals();
+    toast(`${updates.length} ${updates.length === 1 ? "precio pegado" : "precios pegados"} desde Excel`);
+    return true;
   }
 
   function startInlineSheetEdit(td, initialChar = null) {
@@ -3524,6 +3675,35 @@
     return { scope, catCode, icc, templateIds, pageSlugs };
   }
 
+  function syncExportFontFallbackBox() {
+    const box = $("exportFontFallbackBox");
+    const msg = $("exportFontFallbackMsg");
+    const switchBtn = $("btnSwitchJpgOnly");
+    const allowLabel = $("lblAllowFontFallbackJpg");
+    const allowChk = $("chkAllowFontFallbackJpg");
+    if (!box) return;
+    const missing = Array.isArray(state.lastPreflightMissingFonts)
+      ? state.lastPreflightMissingFonts.filter(Boolean)
+      : [];
+    if (!missing.length) {
+      box.hidden = true;
+      if (allowChk) allowChk.checked = false;
+      return;
+    }
+    const pdf = !!($("expFmtPdf") && $("expFmtPdf").checked);
+    const tif = !!($("expFmtTif") && $("expFmtTif").checked);
+    const onlyJpg = !pdf && !tif;
+    if (msg) {
+      msg.textContent = onlyJpg
+        ? `Falta instalar ${missing.join(", ")}. Puedes generar el JPG de revisión usando una fuente similar:`
+        : `Falta instalar ${missing.join(", ")} para exportar PDF/TIF de imprenta. Para revisar precios rápido, puedes exportar solo JPG con fuente de respaldo.`;
+    }
+    if (switchBtn) switchBtn.hidden = onlyJpg;
+    if (allowLabel) allowLabel.hidden = !onlyJpg;
+    if (allowChk && !onlyJpg) allowChk.checked = false;
+    box.hidden = false;
+  }
+
   async function refreshExportPreflight() {
     const bar = $("exportPreflightBar");
     if (!bar) return;
@@ -3532,6 +3712,8 @@
     if (!catCode || !templateIds.length) {
       bar.hidden = true;
       bar.innerHTML = "";
+      state.lastPreflightMissingFonts = [];
+      syncExportFontFallbackBox();
       return;
     }
     const res = await api("get_export_preflight", templateIds, catCode, pageSlugs, icc);
@@ -3539,6 +3721,8 @@
     if (!res || !res.ok) {
       bar.hidden = true;
       bar.innerHTML = "";
+      state.lastPreflightMissingFonts = [];
+      syncExportFontFallbackBox();
       return;
     }
 
@@ -3560,6 +3744,8 @@
       badges.push(`<span class="preflight-badge is-warn" title="${escapeHtml(tip)}">${overflowCount} desborde(s)</span>`);
     }
     const missingFonts = Array.isArray(res.missing_fonts) ? res.missing_fonts.filter(Boolean) : [];
+    state.lastPreflightMissingFonts = missingFonts;
+    syncExportFontFallbackBox();
     if (missingFonts.length > 0) {
       const fList = missingFonts.slice(0, 2).join(", ");
       badges.push(
@@ -3630,6 +3816,7 @@
         pdf_cmyk: wantPdf,
         tif_editable: wantTif,
         include_changes_xlsx: Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked),
+        allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
         page_slugs: pageSlugs,
         output_dir: chosenOutputDir,
         open_folder: true,
@@ -4210,27 +4397,26 @@
     if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = "";
   }
 
-  async function chooseXlsxFile() {
-    const res = await api("pick_excel_file");
-    if (!res || !res.ok || !res.path) return;
-    const prev = await api("preview_excel_columns", res.path);
+  async function setPickedXlsxFile(path) {
+    if (!path) return false;
+    const prev = await api("preview_excel_columns", path);
     if (!prev || !prev.ok) {
       toast((prev && prev.error) || "No se pudo leer el archivo", true);
-      return;
+      return false;
     }
     const columns = Array.isArray(prev.columns) ? prev.columns : [];
     const nameCol = pickExcelColumn(columns, ["platillo", "nombre", "producto", "descripcion", "dish", "name", "item"], 0);
     const priceCol = pickExcelColumn(columns, ["precio", "price", "pvp", "importe", "costo", "valor"], columns.length > 1 ? 1 : 0);
     if (!nameCol || !priceCol) {
       toast("No se detectaron las columnas de platillo y precio", true);
-      return;
+      return false;
     }
     const nameValue = nameCol.name || nameCol.letter;
     const priceValue = priceCol.name || priceCol.letter;
-    state.pickedXlsxPath = res.path;
+    state.pickedXlsxPath = path;
     state.pendingXlsxImport = {
-      path: res.path,
-      fileName: startOfFile(res.path),
+      path,
+      fileName: startOfFile(path),
       nameCol: nameValue,
       priceCol: priceValue,
       sheetName: prev.sheet_name || null,
@@ -4240,6 +4426,13 @@
     if ($("btnClearXlsx")) $("btnClearXlsx").hidden = false;
     if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = `Platillo: ${nameValue} · Precio: ${priceValue}`;
     updateQuickApplyState();
+    return true;
+  }
+
+  async function chooseXlsxFile() {
+    const res = await api("pick_excel_file");
+    if (!res || !res.ok || !res.path) return;
+    await setPickedXlsxFile(res.path);
   }
 
   function clearXlsxSelection() {
@@ -4733,18 +4926,8 @@
     setTimeout(tick, 400);
   }
 
-  async function pickDesignFiles() {
-    const res = await api("pick_design_files");
-    const paths = res && res.ok
-      ? (Array.isArray(res.paths) && res.paths.length ? res.paths : (res.path ? [res.path] : []))
-      : [];
-    if (!paths.length) {
-      if (res && res.error && !/cancel/i.test(res.error)) toast(res.error, true);
-      return;
-    }
-    analysisPollToken += 1;
-    state.analysisJobId = null;
-    state.pickedDesignFiles = paths.map((path) => ({
+  function buildDesignFileRow(path) {
+    return {
       file_path: path,
       file_name: startOfFile(path),
       size_mb: 0,
@@ -4769,7 +4952,21 @@
       page_mode: null,
       selected_folders: [],
       userPageMode: false,
-    }));
+    };
+  }
+
+  async function pickDesignFiles() {
+    const res = await api("pick_design_files");
+    const paths = res && res.ok
+      ? (Array.isArray(res.paths) && res.paths.length ? res.paths : (res.path ? [res.path] : []))
+      : [];
+    if (!paths.length) {
+      if (res && res.error && !/cancel/i.test(res.error)) toast(res.error, true);
+      return;
+    }
+    analysisPollToken += 1;
+    state.analysisJobId = null;
+    state.pickedDesignFiles = paths.map(buildDesignFileRow);
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if ($("designBrandName") && !$("designBrandName").value.trim()) {
       $("designBrandName").value = startOfFile(paths[0]).replace(/\.[^.]+$/, "").slice(0, 28);
@@ -4778,6 +4975,94 @@
     renderDesignMenuTable();
     updateImportChrome();
     await runDesignAnalysis(paths);
+  }
+
+  async function applyDroppedDesignFiles(paths) {
+    const designPaths = (paths || []).filter((p) => /\.(psd|psb|tif|tiff|ai)$/i.test(String(p)));
+    if (!designPaths.length) return;
+    for (const path of designPaths) {
+      if (!state.pickedDesignFiles.some((r) => sameDesignPath(r.file_path, path))) {
+        state.pickedDesignFiles.push(buildDesignFileRow(path));
+      }
+    }
+    if ($("designImportResult")) $("designImportResult").hidden = true;
+    if ($("designBrandName") && !$("designBrandName").value.trim()) {
+      $("designBrandName").value = startOfFile(designPaths[0]).replace(/\.[^.]+$/, "").slice(0, 28);
+    }
+    renderDesignFileList();
+    renderDesignMenuTable();
+    updateImportChrome();
+    await runDesignAnalysis(designPaths);
+  }
+
+  window.__acNativeDropPaths = async function (paths) {
+    const list = (Array.isArray(paths) ? paths : [paths])
+      .filter((p) => typeof p === "string" && p.trim())
+      .map((p) => p.trim());
+    document.querySelectorAll(".is-dragover").forEach((el) => el.classList.remove("is-dragover"));
+    if (!list.length) return;
+
+    const designPaths = list.filter((p) => /\.(psd|psb|tif|tiff|ai)$/i.test(p));
+    const excelPath = list.find((p) => /\.(xlsx|xls)$/i.test(p));
+    const archivePath = list.find((p) => /\.autocarta$/i.test(p));
+
+    if ($("importModal") && !$("importModal").hidden) {
+      if (state.importView === "wizard" && state.wizardStep === 1) {
+        await applyDroppedDesignFiles(designPaths);
+        return;
+      }
+      if (state.importView === "quick" || (state.importView === "wizard" && state.wizardStep === 2)) {
+        if (excelPath) {
+          setPriceTab("xlsx");
+          await setPickedXlsxFile(excelPath);
+        }
+        return;
+      }
+    }
+
+    if (document.body.dataset.view === "home") {
+      if (archivePath) {
+        const res = await api("import_project_file", archivePath);
+        if (!res || !res.ok) {
+          toast((res && res.error) || "No se pudo abrir el proyecto", true);
+          return;
+        }
+        showCenterSuccess("Proyecto cargado");
+        await loadBootstrap({ openEditor: true });
+        if (res.brand_code) await selectBrand(res.brand_code, true);
+        return;
+      }
+      if (designPaths.length) {
+        openNewProjectWizard();
+        state.pickedDesignFiles = [];
+        await applyDroppedDesignFiles(designPaths);
+      }
+    }
+  };
+
+  function bindDropHighlight(el) {
+    if (!el) return;
+    ["dragenter", "dragover"].forEach((evt) => {
+      el.addEventListener(evt, (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        el.classList.add("is-dragover");
+      });
+    });
+    el.addEventListener("dragleave", (e) => {
+      if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+      el.classList.remove("is-dragover");
+    });
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      el.classList.remove("is-dragover");
+    });
+  }
+
+  function initNativeDrop() {
+    bindDropHighlight($("wizardUploadHero"));
+    bindDropHighlight(document.querySelector('[data-price-panel="xlsx"]'));
+    bindDropHighlight($("homeWorkspace"));
   }
 
   async function commitDesignImportBatch() {
@@ -5229,6 +5514,20 @@
     $("expIccSelect").addEventListener("change", refreshExportPreflight);
     $("btnRunExport").addEventListener("click", runExport);
 
+    ["expFmtJpg", "expFmtPdf", "expFmtTif"].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("change", syncExportFontFallbackBox);
+    });
+    if ($("btnSwitchJpgOnly")) {
+      $("btnSwitchJpgOnly").addEventListener("click", () => {
+        if ($("expFmtPdf")) $("expFmtPdf").checked = false;
+        if ($("expFmtTif")) $("expFmtTif").checked = false;
+        if ($("expFmtJpg")) $("expFmtJpg").checked = true;
+        if ($("chkAllowFontFallbackJpg")) $("chkAllowFontFallbackJpg").checked = true;
+        syncExportFontFallbackBox();
+      });
+    }
+
     // Importación: asistente de 3 pasos / actualización rápida de precios
     if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));
     if ($("btnOpenImportSheet")) $("btnOpenImportSheet").addEventListener("click", () => openImportQuick("xlsx"));
@@ -5568,16 +5867,34 @@
       toast(`Copiadas ${state.selectedCells.length} celda(s)`, false, "copy_cells");
     });
 
-    // Ctrl+V directo en Hoja de Cálculo abre el pegado de precios con la mini hoja
+    // Ctrl+V directo: pega una matriz desde Excel en las celdas seleccionadas.
     document.addEventListener("paste", (e) => {
       if (state.view !== "sheet") return;
-      if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) return;
-      const text = (e.clipboardData || window.clipboardData).getData("text");
-      if (text && text.trim()) {
-        e.preventDefault();
-        openImportQuick("paste");
-        fillMiniGridFromText(text);
+      if (document.querySelector(".modal-backdrop:not([hidden])")) return;
+      const el = document.activeElement;
+      const tag = el && el.tagName;
+      const isInlineEditor = !!(el && el.classList && el.classList.contains("sheet-inline-input"));
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (!isInlineEditor) return;
       }
+      const text = (e.clipboardData || window.clipboardData).getData("text");
+      if (!text || !text.trim()) return;
+      if (isInlineEditor) {
+        if (!/[\t\r\n]/.test(text)) return;
+        const td = el.closest("td.cell-editable");
+        if (td) {
+          state.selStart = { r: Number(td.dataset.r), c: Number(td.dataset.c) };
+          state.selEnd = { r: state.selStart.r, c: state.selStart.c };
+        }
+      }
+      if (state.selStart || state.selectedCells.length) {
+        e.preventDefault();
+        pasteGridIntoSheet(text);
+        return;
+      }
+      e.preventDefault();
+      openImportQuick("paste");
+      fillMiniGridFromText(text);
     });
 
     // Doctor modal actions
@@ -5612,6 +5929,7 @@
   // ---------- Init ----------
   loadSheetLayout();
   setSheetZoom(state.sheetZoom);
+  initNativeDrop();
 
   window.__acRequestCloseConfirm = () => { openModal("closeConfirmModal"); };
   window.addEventListener("beforeunload", (e) => {

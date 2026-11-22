@@ -62,6 +62,40 @@ def resolve_font_path(font_name: str) -> str:
     return SR.resolve_font_path(font_name, _installed())
 
 
+_FONT_FALLBACK_STATE: dict = {"allowed": False, "used": set()}
+
+
+def _fallback_font_path() -> str:
+    def key(value) -> str:
+        return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
+
+    fonts = _installed().get("fonts") or []
+    for wanted in ("Arial", "Segoe UI", "Calibri", "Liberation Sans", "DejaVu Sans"):
+        needle = key(wanted)
+        for entry in fonts:
+            names = [entry.get(k) for k in ("postscript", "family", "typo_family", "full")]
+            if any(needle and needle in key(name) for name in names):
+                path = entry.get("file")
+                if path and os.path.isfile(path):
+                    return path
+    for entry in fonts:
+        path = entry.get("file")
+        if path and os.path.isfile(path) and os.path.splitext(path)[1].lower() in (".ttf", ".otf"):
+            return path
+    raise FileNotFoundError("ninguna fuente instalada para respaldo JPG")
+
+
+def _resolve_font_for_render(font_name: str) -> str:
+    try:
+        return resolve_font_path(font_name)
+    except FileNotFoundError:
+        state = _FONT_FALLBACK_STATE
+        if not state.get("allowed"):
+            raise
+        state.setdefault("used", set()).add(str(font_name))
+        return _fallback_font_path()
+
+
 def _font(path: str, size: float) -> ImageFont.FreeTypeFont:
     key = (path, round(float(size), 2))
     f = _FONT_CACHE.get(key)
@@ -102,7 +136,7 @@ def _run_at(runs: list, i: int) -> dict:
 def _any_installed_font_path(sr: list) -> str:
     for r in sr:
         try:
-            return resolve_font_path(r["font_name"])
+            return _resolve_font_for_render(r["font_name"])
         except FileNotFoundError:
             continue
     raise FileNotFoundError("ninguna fuente de la capa esta instalada")
@@ -117,7 +151,7 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
         run = _run_at(sr, ls + k)
         size = float(run["font_size"]) * size_ratio * scale
         try:
-            fpath = resolve_font_path(run["font_name"])
+            fpath = _resolve_font_for_render(run["font_name"])
         except FileNotFoundError:
             # runs de solo whitespace (p. ej. MyriadPro en "\r \r") sin fuente
             # instalada: el avance del espacio no dibuja glifos visibles.
@@ -537,6 +571,8 @@ class ExportOptions:
     target_icc_profile: str | bytes | None = None
     size_ratio: float = 1.0
     ascii_arrow: bool = False
+    allow_font_fallback: bool = False
+    temp_background_dirs: list = field(default_factory=list)
 
 
 @dataclass
@@ -554,6 +590,7 @@ class ExportReport:
     total_s: float = 0.0
     highlight_regions: dict = field(default_factory=dict)
     page_size_px: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -581,6 +618,22 @@ def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) ->
 
 def export_manifest(manifest: dict | str, out_dir: str,
                     options: ExportOptions | None = None) -> ExportReport:
+    global _FONT_FALLBACK_STATE
+    previous = _FONT_FALLBACK_STATE
+    opts = options or ExportOptions()
+    _FONT_FALLBACK_STATE = {
+        "allowed": bool(opts.allow_font_fallback and not opts.export_print_pdf
+                        and not opts.export_flat_tiff),
+        "used": set(),
+    }
+    try:
+        return _export_manifest_impl(manifest, out_dir, options)
+    finally:
+        _FONT_FALLBACK_STATE = previous
+
+
+def _export_manifest_impl(manifest: dict | str, out_dir: str,
+                          options: ExportOptions | None = None) -> ExportReport:
     t_total = time.perf_counter()
     if isinstance(manifest, str):
         with open(manifest, encoding="utf-8") as f:
@@ -596,6 +649,10 @@ def export_manifest(manifest: dict | str, out_dir: str,
     pages = sorted(manifest["pages"], key=lambda p: _page_number(p, 0))
     extra = list(manifest.get("protected_paths") or [])
     protected_files = [manifest.get("source")] + [p["background"] for p in pages] + extra
+    temp_dirs = [os.path.abspath(d) for d in (opts.temp_background_dirs or [])]
+    if temp_dirs:
+        protected_files = [p for p in protected_files
+                           if p and not any(_same_or_subpath(d, p) for d in temp_dirs)]
     protected_dirs = ([os.path.dirname(manifest["source"])] if manifest.get("source") else []) \
         + [p for p in extra if os.path.isdir(p)]
     out = _guard_out_dir(out_dir, protected_files, protected_dirs)
@@ -740,12 +797,17 @@ def export_manifest(manifest: dict | str, out_dir: str,
                   else int(summary.get(k) or 0)
                   for k in ("unchanged", "blocked", "unconfirmed"))
     total = round(time.perf_counter() - t_total, 3)
+    used_fonts = sorted(_FONT_FALLBACK_STATE.get("used") or set())
+    report_warnings = (
+        ["JPG de revisión generado con fuente de respaldo para: %s"
+         % ", ".join(used_fonts)] if used_fonts else []
+    )
     report = ExportReport(
         ok=True, slug=slug, out_dir=out, pages=len(pages), files=files,
         prices_changed=prices_changed, prices_skipped=skipped,
         icc_source=icc_source_name, icc_final=icc_final_name,
         timings=stages, total_s=total, highlight_regions=regions_by_page,
-        page_size_px=page_size)
+        page_size_px=page_size, warnings=report_warnings)
     with open(os.path.join(out, slug + "_export_report.json"), "w", encoding="utf-8") as f:
         json.dump(report.to_dict(), f, ensure_ascii=False, indent=1)
     return report

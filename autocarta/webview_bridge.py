@@ -915,6 +915,73 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
+    def rename_category(self, brand_code: str, category_code: str, new_name: str) -> dict:
+        """Renombra una columna de la hoja (variante) sin tocar su codigo."""
+        cleaned = str(new_name or "").strip()
+        if not cleaned:
+            return {"ok": False, "error": "El nombre de la columna no puede estar vacío"}
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+            variant = self._variant(repo, brand["id"], category_code)
+            if variant is None:
+                return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+            needle = _norm(cleaned)
+            for row in repo.conn.execute(
+                    "SELECT id, name FROM variants WHERE brand_id=? ORDER BY id",
+                    (brand["id"],)):
+                if int(row["id"]) != int(variant["id"]) and _norm(row["name"]) == needle:
+                    return {"ok": False,
+                            "error": "Ya existe una columna con ese nombre: %s" % row["name"]}
+            repo.conn.execute("UPDATE variants SET name=? WHERE id=?",
+                              (cleaned, variant["id"]))
+            repo.conn.commit()
+            self._session_dirty = True
+            return {"ok": True, "category": {"id": int(variant["id"]),
+                                             "code": variant["code"], "name": cleaned}}
+        finally:
+            repo.close()
+
+    @_guard
+    def delete_category(self, brand_code: str, category_code: str) -> dict:
+        """Baja de una columna de precios preservando las plantillas de la marca."""
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+            variant = self._variant(repo, brand["id"], category_code)
+            if variant is None:
+                return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+            variants = repo.conn.execute(
+                "SELECT id FROM variants WHERE brand_id=? ORDER BY id",
+                (brand["id"],)).fetchall()
+            if len(variants) <= 1:
+                return {"ok": False, "error": "No puedes eliminar la única columna de precios"}
+            remaining = [r for r in variants if int(r["id"]) != int(variant["id"])]
+            conn = repo.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM price_history WHERE product_price_id IN"
+                    " (SELECT id FROM product_prices WHERE variant_id=?)", (variant["id"],))
+                conn.execute("DELETE FROM product_prices WHERE variant_id=?", (variant["id"],))
+                conn.execute("DELETE FROM menus WHERE variant_id=?", (variant["id"],))
+                conn.execute("UPDATE templates SET variant_id=? WHERE variant_id=?",
+                             (remaining[0]["id"], variant["id"]))
+                conn.execute("DELETE FROM variants WHERE id=?", (variant["id"],))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            self._session_dirty = True
+            return {"ok": True, "deleted_code": variant["code"]}
+        finally:
+            repo.close()
+
+    @_guard
     def list_sheet_rows(self, brand_code: str, category_code: str, menu: str | None = None,
                         compare_category_code: str | None = None,
                         query: str | None = None) -> dict:
@@ -1306,6 +1373,8 @@ class AutoCartaBridge:
             raise
         finally:
             repo.close()
+        if applied:
+            self._session_dirty = True
         return {"ok": True, "batch_id": batch_id, "applied": len(applied),
                 "backup_path": backup, "changes": applied}
 
@@ -1896,6 +1965,7 @@ class AutoCartaBridge:
 
         formats = dict(formats or {})
         want_jpg = bool(formats.get("jpg", True))
+        allow_font_fallback_jpg = bool(formats.get("allow_font_fallback_jpg", False))
         want_highlight = bool(formats.get("highlight_changes", False))
         want_pdf = bool(formats.get("pdf_cmyk", True))
         want_editable = bool(formats.get("tif_editable", False))
@@ -2047,6 +2117,23 @@ class AutoCartaBridge:
                     bg = page.get("background") or page.get("background_path") or ""
                     page["background_path"] = bg if os.path.isabs(str(bg)) \
                         else os.path.join(base, str(bg))
+                fullres_dir = None
+                fullres_manifest = None
+                if (data.get("generated_by") == "autocarta.onboarding"
+                        and float(data.get("dpi") or 300.0) < 250.0
+                        and not want_editable):
+                    master = workspace.resolve_template_path(
+                        trow, self._settings().get("masters_root"))
+                    if master.get("exists"):
+                        from autocarta import onboarding as _onb
+                        fullres_dir = os.path.join(staging, "_fullres_%d" % tid)
+                        try:
+                            fullres_manifest = _onb.build_fullres_export_manifest(
+                                data, master["path"], fullres_dir)
+                        except Exception as exc:
+                            warnings.append("%s: exportación 300 DPI no disponible (%s)"
+                                            % (trow["name"], exc))
+                export_manifest_data = fullres_manifest or data
                 opts = SE.ExportOptions(
                     export_review_jpg=want_jpg,
                     highlight_changes=want_highlight,
@@ -2056,24 +2143,33 @@ class AutoCartaBridge:
                     ascii_arrow=True,
                     target_icc_profile=None
                     if _norm(icc_profile) in ("", "original", "none") else icc_profile,
+                    allow_font_fallback=(allow_font_fallback_jpg and want_jpg
+                                         and not want_pdf and not want_editable),
+                    temp_background_dirs=[fullres_dir] if fullres_dir else [],
                 )
                 try:
-                    report = SE.export_from_manifest(data, self.db_path, staging, opts)
-                    reports.append(("standalone", trow, report, data))
-                    files.extend(report.files)
-                except FileNotFoundError as fexc:
-                    raw_msg = str(fexc)
-                    if "fuente no instalada:" in raw_msg.lower():
-                        fname = raw_msg.split(":", 1)[-1].strip()
-                        errors.append(
-                            "Falta instalar la fuente '%s' en Windows para exportar '%s' con fidelidad de imprenta. "
-                            "Instálala (doble clic en su archivo .ttf/.otf) y vuelve a exportar."
-                            % (fname, trow["name"])
-                        )
-                    else:
-                        errors.append("%s: %s" % (trow["name"], raw_msg))
-                except Exception as texc:
-                    errors.append("%s: %s" % (trow["name"], texc))
+                    try:
+                        report = SE.export_from_manifest(
+                            export_manifest_data, self.db_path, staging, opts)
+                        reports.append(("standalone", trow, report, export_manifest_data))
+                        files.extend(report.files)
+                        warnings.extend(getattr(report, "warnings", []) or [])
+                    except FileNotFoundError as fexc:
+                        raw_msg = str(fexc)
+                        if "fuente no instalada:" in raw_msg.lower():
+                            fname = raw_msg.split(":", 1)[-1].strip()
+                            errors.append(
+                                "Falta instalar la fuente '%s' en Windows para exportar '%s' con fidelidad de imprenta. "
+                                "Instálala (doble clic en su archivo .ttf/.otf) y vuelve a exportar."
+                                % (fname, trow["name"])
+                            )
+                        else:
+                            errors.append("%s: %s" % (trow["name"], raw_msg))
+                    except Exception as texc:
+                        errors.append("%s: %s" % (trow["name"], texc))
+                finally:
+                    if fullres_dir:
+                        shutil.rmtree(fullres_dir, ignore_errors=True)
         except Exception as exc:
             errors.append(str(exc))
 
@@ -2238,6 +2334,13 @@ class AutoCartaBridge:
                             detected_dpi = int(round(float(raw_dpi)))
                         except (TypeError, ValueError):
                             pass
+                    if manifest.get("generated_by") == "autocarta.onboarding":
+                        master = workspace.resolve_template_path(
+                            trow, self._settings().get("masters_root"))
+                        if master.get("exists"):
+                            src_dpi = float(manifest.get("source_dpi") or 0.0)
+                            detected_dpi = (int(round(src_dpi)) if src_dpi >= 250.0
+                                            else 300)
                 mpages = manifest.get("pages") or []
                 if wanted:
                     mpages = [

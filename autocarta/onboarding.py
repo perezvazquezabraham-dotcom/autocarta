@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -1017,7 +1018,20 @@ def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
         icc_name = ""
     return {"path": bg_path, "width": new_w, "height": new_h,
             "dpi": effective_dpi, "icc_name": icc_name,
-            "scale": total_scale}
+            "scale": total_scale,
+            "source_dpi": round(float(dpi), 2),
+            "source_width": int(round(w / base_scale)) if base_scale else w,
+            "source_height": int(round(h / base_scale)) if base_scale else h,
+            "preview_scale": float(total_scale)}
+
+
+def _preview_scale_meta(info: dict) -> dict:
+    return {
+        "source_dpi": float(info.get("source_dpi") or 300.0),
+        "source_width": int(info.get("source_width") or info.get("width") or 0),
+        "source_height": int(info.get("source_height") or info.get("height") or 0),
+        "preview_scale": float(info.get("scale") or 1.0),
+    }
 
 
 def _extract_preview_background(file_path: str, out_dir: str,
@@ -1221,6 +1235,10 @@ def _rasterize_ai_preview_pages(file_path: str, out_dir: str, inspected: dict | 
                     "dpi": round(eff_dpi, 4),
                     "icc_name": icc_name,
                     "scale": scale,
+                    "source_dpi": 300.0,
+                    "source_width": int(round(pix.width / scale)) if scale else pix.width,
+                    "source_height": int(round(pix.height / scale)) if scale else pix.height,
+                    "preview_scale": float(scale),
                 })
     except Exception:
         pass
@@ -1273,6 +1291,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "width": info["width"], "height": info["height"],
                     "dpi": info["dpi"], "color_mode": "CMYK",
                     "icc_profile_name": info["icc_name"],
+                    "source_dpi": float(info.get("source_dpi") or 300.0),
                 },
                 "price_layers": p_layers,
             })
@@ -1291,6 +1310,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "width": first_info["width"], "height": first_info["height"],
             "dpi": first_info["dpi"],
             "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
+            **_preview_scale_meta(first_info),
             "pages": manifest_pages,
         }
         manifest_path = os.path.join(out_dir, "manifest.json")
@@ -1347,6 +1367,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "width": info["width"], "height": info["height"],
                     "dpi": info["dpi"], "color_mode": "CMYK",
                     "icc_profile_name": info["icc_name"],
+                    "source_dpi": float(info.get("source_dpi") or 300.0),
                 },
                 "price_layers": p_layers,
             })
@@ -1364,6 +1385,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "width": first_info["width"], "height": first_info["height"],
             "dpi": first_info["dpi"],
             "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
+            **_preview_scale_meta(first_info),
             "pages": manifest_pages,
         }
         _apply_blank_background_status(manifest, bg_status)
@@ -1405,6 +1427,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "width": info["width"], "height": info["height"],
                     "dpi": info["dpi"], "color_mode": "CMYK",
                     "icc_profile_name": info["icc_name"],
+                    "source_dpi": float(info.get("source_dpi") or 300.0),
                 },
                 "price_layers": p_layers,
             })
@@ -1421,6 +1444,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             },
             "width": info["width"], "height": info["height"], "dpi": info["dpi"],
             "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+            **_preview_scale_meta(info),
             "pages": manifest_pages,
             "preview_note": (
                 "Vista rápida: %d páginas comparten el fondo visible."
@@ -1454,6 +1478,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         },
         "width": info["width"], "height": info["height"], "dpi": info["dpi"],
         "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+        **_preview_scale_meta(info),
         "pages": [{
             "name": single_name, "slug": _page_slug(single_name, 1),
             "background": os.path.basename(info["path"]),
@@ -1462,6 +1487,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 "width": info["width"], "height": info["height"],
                 "dpi": info["dpi"], "color_mode": "CMYK",
                 "icc_profile_name": info["icc_name"],
+                "source_dpi": float(info.get("source_dpi") or 300.0),
             },
             "price_layers": p_layers,
         }],
@@ -1472,6 +1498,193 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
     meta["compiled_pages"] = 1
     return manifest_path
+
+
+def _scale_price_layers_for_fullres(layers: list | None, k: float) -> list:
+    out = copy.deepcopy(layers or [])
+    if not out or abs(k - 1.0) < 1e-9:
+        return out
+    for layer in out:
+        bbox = layer.get("bbox")
+        if isinstance(bbox, dict):
+            for key in ("top", "left", "bottom", "right"):
+                if bbox.get(key) is not None:
+                    try:
+                        bbox[key] = int(round(float(bbox[key]) * k))
+                    except (TypeError, ValueError):
+                        pass
+        tr = layer.get("transform")
+        if isinstance(tr, (list, tuple)) and len(tr) >= 6:
+            scaled = []
+            for value in tr[:6]:
+                try:
+                    scaled.append(round(float(value) * k, 6))
+                except (TypeError, ValueError):
+                    scaled.append(value)
+            layer["transform"] = scaled + list(tr[6:])
+    return out
+
+
+def _save_fullres_bg(image: Image.Image, path: str, dpi: float, icc) -> None:
+    kwargs = {"format": "TIFF", "compression": "tiff_lzw", "dpi": (dpi, dpi)}
+    if icc:
+        kwargs["icc_profile"] = bytes(icc)
+    image.save(path, **kwargs)
+
+
+def build_fullres_export_manifest(manifest: dict, master_path: str,
+                                  work_dir: str) -> dict | None:
+    """Reconstruye un manifest 300 DPI desde el maestro sin downsampling.
+
+    Las coordenadas ``bbox``/``transform`` del manifest de vista previa estan
+    en pixeles de pantalla (escala ``preview_scale``); font_size, leading y
+    efectos ya estan en pixeles del documento original y no se tocan.
+    """
+    if not isinstance(manifest, dict) or not master_path or not os.path.isfile(master_path):
+        return None
+    ext = os.path.splitext(master_path)[1].lower()
+    if ext not in (".tif", ".tiff", ".psd", ".psb", ".ai"):
+        return None
+    preview_w = int(manifest.get("width") or 0)
+    preview_h = int(manifest.get("height") or 0)
+    preview_scale = float(manifest.get("preview_scale") or 0.0)
+    if preview_w <= 0 or preview_h <= 0 or preview_scale <= 0:
+        return None
+    source_dpi = float(manifest.get("source_dpi") or 0.0)
+    if source_dpi < 50.0:
+        source_dpi = 300.0
+    full_w = int(manifest.get("source_width") or 0) or int(round(preview_w / preview_scale))
+    full_h = int(manifest.get("source_height") or 0) or int(round(preview_h / preview_scale))
+    if full_w <= 0 or full_h <= 0:
+        return None
+    full = copy.deepcopy(manifest)
+    pages = full.get("pages") or []
+    if not pages:
+        return None
+    try:
+        os.makedirs(work_dir, exist_ok=True)
+    except OSError:
+        return None
+
+    is_ai = ext == ".ai"
+    artboards = (full.get("structure") == "artboards"
+                 or any(isinstance(p.get("rect"), dict) for p in pages))
+    full_dpi = 300.0 if is_ai else source_dpi
+    icc = _default_cmyk_icc()
+    icc_name = str(full.get("icc_profile_name") or "")
+
+    def _set_icc_name():
+        nonlocal icc_name
+        if icc:
+            try:
+                icc_name = _icc.icc_name(bytes(icc)) or icc_name
+            except Exception:
+                pass
+
+    def _page_info(page, bg_name, fw, fh, p_preview_w, p_preview_h):
+        page["background"] = bg_name
+        page["background_path"] = os.path.join(work_dir, bg_name)
+        page["background_exists"] = True
+        bi = page.get("background_info") if isinstance(page.get("background_info"), dict) else {}
+        bi.update({"width": int(fw), "height": int(fh), "dpi": round(full_dpi, 2),
+                   "color_mode": "CMYK", "source_dpi": round(full_dpi, 2),
+                   "preview_scale": 1.0})
+        if icc_name:
+            bi["icc_profile_name"] = icc_name
+        page["background_info"] = bi
+        denom = float(p_preview_w) if p_preview_w else preview_scale * full_w
+        k = float(fw) / denom if denom else 1.0
+        page["price_layers"] = _scale_price_layers_for_fullres(
+            page.get("price_layers"), k)
+
+    if is_ai:
+        _set_icc_name()
+        try:
+            import pymupdf  # type: ignore
+
+            with pymupdf.open(master_path) as doc:
+                rendered = []
+                for page in doc:
+                    mat = pymupdf.Matrix(300.0 / 72.0, 300.0 / 72.0)
+                    pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csCMYK, alpha=False)
+                    image = Image.frombytes("CMYK", (pix.width, pix.height), pix.samples)
+                    if _is_blank_composite(image):
+                        return None
+                    rendered.append(image)
+                if len(rendered) != len(pages) and len(rendered) != 1:
+                    return None
+        except Exception:
+            return None
+        for idx, page in enumerate(pages):
+            image = rendered[idx] if len(rendered) == len(pages) else rendered[0]
+            bg_name = "full_pag_%02d_bg.tif" % (idx + 1)
+            _save_fullres_bg(image, os.path.join(work_dir, bg_name), full_dpi, icc)
+            bi = page.get("background_info") or {}
+            _page_info(page, bg_name, image.width, image.height,
+                       int(bi.get("width") or preview_w),
+                       int(bi.get("height") or preview_h))
+        full["width"] = rendered[0].width
+        full["height"] = rendered[0].height
+    else:
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = None
+        try:
+            with Image.open(master_path) as im0:
+                detected_dpi = _image_dpi(im0)
+                full_dpi = detected_dpi if detected_dpi >= 50.0 else 300.0
+                rgb_source = im0.mode != "CMYK"
+                source_icc = im0.info.get("icc_profile")
+                image = im0.convert("CMYK") if rgb_source else im0.copy()
+            if not rgb_source and source_icc:
+                icc = source_icc
+        except Exception:
+            return None
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+        if _is_blank_composite(image):
+            return None
+        _set_icc_name()
+
+        if artboards:
+            for idx, page in enumerate(pages, start=1):
+                rect = page.get("rect") or {}
+                try:
+                    x0 = max(0, min(image.width, int(round(float(rect.get("left", 0))))))
+                    y0 = max(0, min(image.height, int(round(float(rect.get("top", 0))))))
+                    x1 = max(x0, min(image.width, int(round(float(rect.get("right", 0))))))
+                    y1 = max(y0, min(image.height, int(round(float(rect.get("bottom", 0))))))
+                except (TypeError, ValueError):
+                    x0 = y0 = x1 = y1 = 0
+                if x1 > x0 and y1 > y0:
+                    crop = image.crop((x0, y0, x1, y1))
+                else:
+                    try:
+                        cw = max(1, int(round(float(rect.get("width", 100)))))
+                        ch = max(1, int(round(float(rect.get("height", 100)))))
+                    except (TypeError, ValueError):
+                        cw, ch = 1, 1
+                    crop = Image.new("CMYK", (cw, ch), (0, 0, 0, 0))
+                bg_name = "full_pag_%02d_bg.tif" % idx
+                _save_fullres_bg(crop, os.path.join(work_dir, bg_name), full_dpi, icc)
+                bi = page.get("background_info") or {}
+                _page_info(page, bg_name, crop.width, crop.height,
+                           int(bi.get("width") or preview_w),
+                           int(bi.get("height") or preview_h))
+        else:
+            _save_fullres_bg(image, os.path.join(work_dir, "full_bg.tif"), full_dpi, icc)
+            for page in pages:
+                bi = page.get("background_info") or {}
+                _page_info(page, "full_bg.tif", full_w, full_h,
+                           int(bi.get("width") or preview_w),
+                           int(bi.get("height") or preview_h))
+        full["width"] = full_w
+        full["height"] = full_h
+
+    full["dpi"] = round(full_dpi, 2)
+    full["source_dpi"] = round(full_dpi, 2)
+    full["preview_scale"] = 1.0
+    full["full_res_export"] = True
+    return full
 
 
 def _attach_preview_manifest(compiled_root, template_id, file_path, template,

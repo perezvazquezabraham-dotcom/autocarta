@@ -5,6 +5,7 @@ Carga ``index.html`` directamente desde disco en Edge WebView2 mediante
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -63,5 +64,36 @@ def launch_webview_app(
             return True
 
     window.events.closing += _on_closing
+
+    def _install_native_drop_hook():
+        try:
+            if not (hasattr(webview, "dom") and hasattr(window, "dom")):
+                return
+
+            def _on_drop(event):
+                try:
+                    payload = event if isinstance(event, dict) else getattr(event, "__dict__", {})
+                    transfer = payload.get("dataTransfer") or {}
+                    files = transfer.get("files") or []
+                    paths = []
+                    for item in files:
+                        path = (item.get("pywebviewFullPath") if isinstance(item, dict)
+                                else getattr(item, "pywebviewFullPath", None))
+                        if path:
+                            paths.append(str(path))
+                    if paths:
+                        window.evaluate_js(
+                            "window.__acNativeDropPaths && window.__acNativeDropPaths(%s)"
+                            % json.dumps(paths)
+                        )
+                except Exception:
+                    pass
+
+            window.dom.document.on(
+                "drop", webview.dom.DOMEventHandler(_on_drop, prevent_default=False))
+        except Exception:
+            pass
+
+    window.events.loaded += _install_native_drop_hook
     webview.start(gui="edgechromium", debug=bool(debug))
     return 0

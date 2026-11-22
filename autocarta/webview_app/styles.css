@@ -2000,6 +2000,57 @@ body.links-active .specimen-img {
   background: var(--brand-primary-tint);
   color: var(--brand-primary-ink);
 }
+.col-hdr-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: 4px;
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out);
+}
+.sheet-table thead th:hover .col-hdr-actions,
+.sheet-table thead th:focus-within .col-hdr-actions {
+  opacity: 1;
+}
+.col-hdr-btn {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  line-height: 1;
+  font-size: 13px;
+}
+.col-hdr-btn:hover {
+  background: rgba(67, 105, 91, 0.16);
+  color: var(--ink-primary);
+}
+.col-hdr-btn.is-danger:hover {
+  background: var(--danger);
+  color: #FFFFFF;
+}
+.col-hdr-btn.is-armed {
+  width: auto;
+  padding: 0 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  background: var(--danger);
+  color: #FFFFFF;
+}
+.col-hdr-btn svg { width: 11px; height: 11px; }
+.col-hdr-inline-input {
+  width: 88px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--brand-primary);
+  border-radius: 4px;
+  font-size: 11.5px;
+  color: var(--ink-primary);
+  background: var(--surface-white);
+}
 .lock-ico {
   display: inline-block;
   width: 12px;
@@ -2611,7 +2662,7 @@ body.links-active .specimen-img {
 .toast-stack {
   position: fixed;
   right: 20px;
-  bottom: 20px;
+  bottom: 48px;
   z-index: 80;
   display: flex;
   flex-direction: column;
@@ -2632,6 +2683,42 @@ body.links-active .specimen-img {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/* Aviso de fuente faltante con salida JPG de revisión */
+.font-fallback-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn);
+  font-size: 12.5px;
+}
+.font-fallback-box p {
+  margin: 0;
+  line-height: 1.4;
+}
+.font-fallback-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.font-fallback-box .check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.font-fallback-box .check-row input {
+  margin: 0;
+}
+
 
 /* Aviso discreto de fuente faltante en vista previa interactiva */
 .preview-font-warn {
@@ -3303,6 +3390,64 @@ body[data-reduced-motion="true"] *::after {
   outline-offset: 2px;
   opacity: 1;
   pointer-events: auto;
+}
+
+.home-card-delete {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  height: 28px;
+  min-width: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  background: rgba(251, 250, 247, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(23, 33, 29, 0.12);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms var(--ease-out), background 160ms var(--ease-out), color 160ms var(--ease-out);
+}
+.home-card-delete svg { width: 13px; height: 13px; }
+.home-card-delete .del-label { display: none; }
+.home-card-delete.is-armed {
+  display: inline-flex;
+  opacity: 1;
+  pointer-events: auto;
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #FFFFFF;
+}
+.home-card-delete.is-armed .del-label { display: inline; }
+.home-project-wrap:hover .home-card-delete,
+.home-project-wrap:focus-within .home-card-delete {
+  opacity: 1;
+  pointer-events: auto;
+}
+.home-card-delete:hover { background: #FFFFFF; color: var(--danger); }
+.home-card-delete.is-armed:hover { background: var(--danger); color: #FFFFFF; }
+.home-card-delete:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Resalte al arrastrar archivos sobre zonas de importación */
+.wizard-upload-hero.is-dragover,
+.price-panel.is-dragover,
+#homeWorkspace.is-dragover {
+  outline: 2px dashed var(--brand-primary);
+  outline-offset: 3px;
+  background: var(--brand-primary-tint);
 }
 
 .home-project-card {

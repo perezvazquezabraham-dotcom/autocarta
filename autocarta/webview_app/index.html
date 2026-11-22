@@ -392,6 +392,17 @@
       <div class="modal-body">
         <div id="exportPreflightBar" class="preflight-bar" hidden></div>
 
+        <div id="exportFontFallbackBox" class="spell-warn-box font-fallback-box" hidden>
+          <p id="exportFontFallbackMsg"></p>
+          <div class="font-fallback-controls">
+            <button type="button" id="btnSwitchJpgOnly" class="secondary-btn" hidden>Cambiar a solo JPG</button>
+            <label id="lblAllowFontFallbackJpg" class="check-row" hidden>
+              <input type="checkbox" id="chkAllowFontFallbackJpg" />
+              <span>Exportar JPG de revisión con fuente de respaldo</span>
+            </label>
+          </div>
+        </div>
+
         <div class="form-block">
           <label class="form-label">Formatos de salida</label>
           <div class="check-pill-row">
