@@ -36,6 +36,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WEBVIEW2_CLIENT_KEY = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 _DEFAULT_FONTS = ("Futura-75Bold", "Futura-65Medium")
 _INVISIBLE_FONTS = {"AdobeInvisFont"}
+_AUTHENTICODE_CACHE: dict[tuple[str, int], tuple[str, str]] = {}
 
 
 def _check(name, status, detail, **data):
@@ -297,6 +298,13 @@ def _check_compiled_portability(workspace_dir):
 
 
 def _authenticode(path):
+    try:
+        key = (os.path.abspath(path), int(os.path.getmtime(path)))
+    except OSError:
+        key = (os.path.abspath(path), -1)
+    cached = _AUTHENTICODE_CACHE.get(key)
+    if cached is not None:
+        return cached
     cmd = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
            "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
            "$s.Status.ToString() + '|' + $s.SignerCertificate.Subject"
@@ -305,10 +313,14 @@ def _authenticode(path):
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
                              creationflags=_NO_WINDOW)
     except Exception as exc:
-        return "desconocido (%r)" % exc, ""
+        result = ("desconocido (%r)" % exc, "")
+        _AUTHENTICODE_CACHE[key] = result
+        return result
     line = (out.stdout or "").strip().splitlines()
     status, _, subject = (line[-1] if line else "").partition("|")
-    return status.strip() or "desconocido", subject.strip()
+    result = (status.strip() or "desconocido", subject.strip())
+    _AUTHENTICODE_CACHE[key] = result
+    return result
 
 
 def _check_psf_runtime(workspace_dir):

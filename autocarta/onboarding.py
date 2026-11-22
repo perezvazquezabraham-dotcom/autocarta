@@ -826,9 +826,53 @@ def _fast_tiff_preview_extract(file_path: str, max_px: int):
         return None
 
 
-def _load_preview_composite(file_path: str, inspected: dict | None = None):
-    """Carga el composite del archivo para generar vistas previas (ruta rapida TIFF o Pillow)."""
+_BLANK_COMPOSITE_WARNING = (
+    "Este archivo se guardó en Photoshop con las páginas ocultas o sin "
+    "'Maximizar compatibilidad', por lo que no incluye imagen de vista previa. "
+    "Tus platillos y precios sí se importaron correctamente."
+)
+
+
+def _is_blank_composite(image: Image.Image) -> bool:
+    try:
+        arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+    except Exception:
+        return False
+    return bool(arr.size) and float(arr.mean()) > 251.0 and float(arr.std()) < 3.0
+
+
+def _psd_embedded_thumbnail(file_path: str):
+    from io import BytesIO
+    try:
+        with Image.open(file_path) as im:
+            raw = im.info.get("thumbnail")
+            if isinstance(raw, (bytes, bytearray)) and raw:
+                thumb = Image.open(BytesIO(bytes(raw)))
+                thumb.load()
+                return thumb.convert("CMYK")
+    except Exception:
+        pass
+    return None
+
+
+def _apply_blank_background_status(manifest: dict, status: dict) -> None:
+    if not status.get("background_blank"):
+        return
+    warning = status.get("preview_warning") or _BLANK_COMPOSITE_WARNING
+    manifest["background_blank"] = True
+    manifest["preview_warning"] = warning
+    manifest.setdefault("warnings", []).append(warning)
+
+
+def _load_preview_composite(file_path: str, inspected: dict | None = None,
+                            status: dict | None = None):
+    """Carga el composite del archivo para generar vistas previas (ruta rapida TIFF o Pillow).
+
+    ``status`` recibe ``background_blank`` / ``preview_warning`` cuando el
+    composite extraido es blanco puro (PSD guardado sin vista previa visible).
+    """
     fast = _fast_tiff_preview_extract(file_path, _PREVIEW_MAX_PX)
+    result = None
     if fast is not None:
         image, dpi, scale, icc = fast
         rgb_source = image.mode != "CMYK"
@@ -836,29 +880,40 @@ def _load_preview_composite(file_path: str, inspected: dict | None = None):
             image = image.convert("CMYK")
         if rgb_source or not icc:
             icc = _default_cmyk_icc()
-        return image, dpi, scale, icc
+        result = (image, dpi, scale, icc)
 
-    prev_max = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = None
-    try:
-        with Image.open(file_path) as im:
-            source_mode = im.mode
-            dpi = _image_dpi(im)
-            icc = im.info.get("icc_profile")
-            rgb_source = source_mode not in ("CMYK",)
-            image = im.convert("CMYK") if rgb_source else im.copy()
-            if rgb_source or not icc:
-                icc = _default_cmyk_icc()
-            return image, dpi, 1.0, icc
-    except Exception:
-        w = int((inspected or {}).get("width") or 800)
-        h = int((inspected or {}).get("height") or 1000)
-        dpi = float((inspected or {}).get("dpi") or 300.0)
-        icc = _default_cmyk_icc()
-        image = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
-        return image, dpi, 1.0, icc
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_max
+    if result is None:
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = None
+        try:
+            with Image.open(file_path) as im:
+                source_mode = im.mode
+                dpi = _image_dpi(im)
+                icc = im.info.get("icc_profile")
+                rgb_source = source_mode not in ("CMYK",)
+                image = im.convert("CMYK") if rgb_source else im.copy()
+                if rgb_source or not icc:
+                    icc = _default_cmyk_icc()
+                result = (image, dpi, 1.0, icc)
+        except Exception:
+            w = int((inspected or {}).get("width") or 800)
+            h = int((inspected or {}).get("height") or 1000)
+            dpi = float((inspected or {}).get("dpi") or 300.0)
+            icc = _default_cmyk_icc()
+            image = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
+            result = (image, dpi, 1.0, icc)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+
+    image, dpi, scale, icc = result
+    if _is_blank_composite(image):
+        thumb = _psd_embedded_thumbnail(file_path)
+        if thumb is not None and not _is_blank_composite(thumb):
+            image = thumb
+        elif status is not None:
+            status["background_blank"] = True
+            status["preview_warning"] = _BLANK_COMPOSITE_WARNING
+    return image, dpi, scale, icc
 
 
 def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
@@ -888,11 +943,21 @@ def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
 
 
 def _extract_preview_background(file_path: str, out_dir: str,
-                                inspected: dict | None = None) -> dict:
+                                 inspected: dict | None = None,
+                                 status: dict | None = None) -> dict:
     """Escribe ``pag_01_bg.tif`` (CMYK <=1600 px, con ICC) y su geometria."""
     bg_path = os.path.join(out_dir, "pag_01_bg.tif")
-    image, dpi, base_scale, icc = _load_preview_composite(file_path, inspected)
+    image, dpi, base_scale, icc = _load_preview_composite(
+        file_path, inspected, status=status)
     return _save_preview_cmyk_tif(image, bg_path, dpi, base_scale, icc)
+
+
+def _page_slug(page_name: str, idx: int) -> str:
+    match = _PAGE_RE.match(_clean(page_name) or "")
+    if match:
+        return "pag%d" % int(match.group(1))
+    return re.sub(r"[^a-z0-9]+", "", (_clean(page_name) or "").lower()) or ("pag%d" % idx)
+
 
 
 def _rel_manifest_path(manifest_path: str, compiled_root) -> str:
@@ -1158,7 +1223,9 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     artboards = [ab for ab in ((inspected or {}).get("artboards") or [])
                  if isinstance(ab.get("rect"), dict)]
     if artboards:
-        base_im, dpi, base_scale, icc = _load_preview_composite(file_path, inspected)
+        bg_status: dict = {}
+        base_im, dpi, base_scale, icc = _load_preview_composite(
+            file_path, inspected, status=bg_status)
         comp_w, comp_h = base_im.size
         manifest_pages = []
         first_info = None
@@ -1220,13 +1287,65 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
             "pages": manifest_pages,
         }
+        _apply_blank_background_status(manifest, bg_status)
         manifest_path = os.path.join(out_dir, "manifest.json")
         _write_manifest_atomic(manifest_path, manifest)
         meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
         meta["compiled_pages"] = len(manifest_pages)
         return manifest_path
 
-    info = _extract_preview_background(file_path, out_dir, inspected=inspected)
+    grouped_pages = _group_pages(inspected) if inspected else []
+    if _detect_structure(inspected) == "pag_folders" and len(grouped_pages) > 1:
+        bg_status: dict = {}
+        info = _extract_preview_background(file_path, out_dir,
+                                           inspected=inspected, status=bg_status)
+        manifest_pages = []
+        for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
+            p_slots = [s for s in all_slots if s.get("page_name") == page_name]
+            p_layers = _build_price_layers_for_page(
+                p_slots, layers_by_index, float(info.get("scale") or 1.0)
+            )
+            manifest_pages.append({
+                "name": page_name,
+                "slug": _page_slug(page_name, idx),
+                "background": os.path.basename(info["path"]),
+                "background_exists": True,
+                "background_info": {
+                    "width": info["width"], "height": info["height"],
+                    "dpi": info["dpi"], "color_mode": "CMYK",
+                    "icc_profile_name": info["icc_name"],
+                },
+                "price_layers": p_layers,
+            })
+        manifest = {
+            "manifest_version": 1,
+            "generated_by": "autocarta.onboarding",
+            "template": {
+                "id": int(template_id),
+                "name": os.path.basename(file_path),
+                "brand_id": template.get("brand_id"),
+                "variant_id": template.get("variant_id"),
+                "menu_type": template.get("menu_type"),
+                "source_name": os.path.basename(file_path),
+            },
+            "width": info["width"], "height": info["height"], "dpi": info["dpi"],
+            "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+            "pages": manifest_pages,
+            "preview_note": (
+                "Las %d páginas comparten el fondo del composite visible; "
+                "cada página muestra únicamente sus propios precios." % len(manifest_pages)
+            ),
+        }
+        _apply_blank_background_status(manifest, bg_status)
+        manifest_path = os.path.join(out_dir, "manifest.json")
+        _write_manifest_atomic(manifest_path, manifest)
+        meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
+        meta["compiled_pages"] = len(manifest_pages)
+        return manifest_path
+
+    bg_status: dict = {}
+    info = _extract_preview_background(file_path, out_dir, inspected=inspected,
+                                       status=bg_status)
     p_layers = _build_price_layers_for_page(
         all_slots, layers_by_index, float(info.get("scale") or 1.0)
     )
@@ -1255,6 +1374,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "price_layers": p_layers,
         }],
     }
+    _apply_blank_background_status(manifest, bg_status)
     manifest_path = os.path.join(out_dir, "manifest.json")
     _write_manifest_atomic(manifest_path, manifest)
     meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)

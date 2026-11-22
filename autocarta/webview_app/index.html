@@ -89,6 +89,8 @@
       <!-- Cinta compacta en Hoja de Cálculo: [Edición + Buscar] | [Importar + Exportar] -->
       <div class="subbar-right sheet-only">
         <div class="ribbon-group">
+          <button type="button" id="btnAddRow" class="tool-btn" title="Agregar un platillo a la hoja">+ Fila</button>
+          <button type="button" id="btnAddColumn" class="tool-btn" title="Agregar sucursal, canal o temporada">+ Columna</button>
           <button type="button" id="btnAutosuma" class="tool-btn" title="Autosuma sobre la selección">Σ Autosuma</button>
           <button type="button" id="btnPercent" class="tool-btn" title="Ajuste porcentual sobre la selección">% Porcentaje</button>
           <button type="button" id="btnPlus" class="tool-btn icon-only" title="Sumar monto fijo" aria-label="Sumar">
@@ -240,11 +242,14 @@
         <div class="proofing-top-bar">
           <div class="floating-capsule capsule-top">
             <div class="capsule-left-group">
-              <label class="icc-select-wrap" aria-label="Perfil de color CMYK">
-                <span class="icc-tag">ICC</span>
-                <select id="iccSelect" class="native-select icc-select"></select>
-                <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </label>
+              <div class="icc-picker" id="iccPicker">
+                <button type="button" id="btnIccPicker" class="icc-picker-btn" aria-haspopup="listbox" aria-expanded="false" title="Perfil de color CMYK">
+                  <span class="icc-tag">ICC</span>
+                  <span id="iccPickerLabel" class="icc-picker-label">Coated FOGRA39</span>
+                  <svg class="chev" viewBox="0 0 12 12" fill="none"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+                <select id="iccSelect" class="native-select icc-select" hidden></select>
+              </div>
 
               <button type="button" id="btnZoomReset" class="zoom-pill" title="Zoom (Alt + Rueda para acercar/alejar, Espacio + Arrastrar para mover; clic para restablecer 100%)">100%</button>
             </div>
@@ -263,6 +268,7 @@
               </button>
             </div>
           </div>
+          <div id="iccPickerPop" class="icc-picker-pop" role="listbox" aria-label="Perfil de color CMYK" hidden></div>
         </div>
 
         <!-- Barra contextual compacta de Ligas (sin emoji, estilo trazado + scrubby DaVinci/PS) -->
@@ -305,12 +311,11 @@
           </div>
         </div>
 
-        <!-- Aviso discreto de resolución de trabajo vs exportación -->
-        <p class="proofing-hd-note">Vista previa rápida de trabajo · Al exportar se genera en alta definición (300 DPI CMYK).</p>
-
-        <!-- Dos controles inferiores separados: cápsula compacta de Páginas | botón Exportar puro (sin marco blanco) -->
+        <!-- Controles inferiores: cápsula de Páginas | aviso de exportación | botón Exportar -->
         <div class="proofing-bottom-bar">
           <div class="floating-capsule capsule-pages" id="pagePaginator" aria-label="Páginas de la carta"></div>
+
+          <p class="proofing-hd-note">Vista previa · Exporta en 300 DPI CMYK</p>
 
           <button type="button" id="btnOpenExportPreview" class="primary-btn floating-export-btn">
             <svg viewBox="0 0 16 16" fill="none"><path d="M8 2.5V10.5M8 10.5L4.8 7.3M8 10.5L11.2 7.3M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -328,8 +333,8 @@
       <div class="formula-bar">
         <div class="formula-left-rail">
           <div class="cell-ref-box" id="formulaRefBox">C1</div>
-          <div class="fx-label">fx</div>
         </div>
+        <div class="fx-label">fx</div>
         <input type="text" id="formulaInput" class="formula-input" placeholder="Escribe un precio o fórmula (ej. =B1*1.12, +10%, -5) y pulsa Enter…" autocomplete="off" />
         <div id="formulaPreviewBadge" class="formula-preview-badge" hidden></div>
         <div id="selectionSummaryInline" class="selection-inline"></div>
@@ -356,6 +361,11 @@
           <button type="button" class="filter-chip" data-sheet-filter="unlinked">Sin vínculo</button>
         </div>
         <div class="sheet-footer-right">
+          <div class="sheet-zoom" role="group" aria-label="Zoom de la hoja de cálculo">
+            <button type="button" id="sheetZoomOut" class="sheet-zoom-btn" title="Alejar" aria-label="Alejar">-</button>
+            <span id="sheetZoomLabel" class="sheet-zoom-label">100%</span>
+            <button type="button" id="sheetZoomIn" class="sheet-zoom-btn" title="Acercar" aria-label="Acercar">+</button>
+          </div>
           <span class="sync-indicator"><span class="sync-dot"></span>Sincronizado con Vista Previa</span>
           <span class="currency-note">MXN</span>
         </div>
@@ -390,7 +400,7 @@
             <label class="check-card">
               <input type="checkbox" id="expFmtPdf" checked />
               <span class="check-box"></span>
-              <span class="check-text"><strong>PDF</strong><small>Imprenta CMYK 300 DPI</small></span>
+              <span class="check-text"><strong>PDF</strong><small>Imprenta 300 DPI</small></span>
             </label>
             <label class="check-card">
               <input type="checkbox" id="expFmtTif" />
@@ -430,7 +440,7 @@
 
         <div class="form-block two-col">
           <div>
-            <label class="form-label" for="expCategorySelect">Categoría / Tarifa</label>
+            <label class="form-label" for="expCategorySelect">Lista de precios / Sucursal</label>
             <select id="expCategorySelect" class="modal-select"></select>
           </div>
           <div>
@@ -467,177 +477,158 @@
   </div>
 
   <!-- ================================================================
-       MODAL: IMPORTAR (Pegar Excel / Subir XLSX / Abrir PSD-TIF-AI nuevo)
+       MODAL: IMPORTAR (asistente de 3 pasos / actualización rápida de precios)
        ================================================================ -->
   <div id="importModal" class="modal-backdrop" hidden>
-    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
-      <div class="modal-head">
-        <div>
-          <h2 id="importModalTitle" class="modal-title">Importar datos o carta nueva</h2>
-          <p class="modal-sub">Pega desde Excel, sube cualquier archivo .xlsx o abre un diseño nuevo sin Excel.</p>
+    <div class="modal-card modal-wide wizard-card" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+      <div class="modal-head wizard-head">
+        <div class="wizard-head-main">
+          <h2 id="importModalTitle" class="modal-title">Nuevo proyecto</h2>
+          <p id="importModalSub" class="modal-sub">Crea una carta en tres pasos.</p>
         </div>
-        <button type="button" class="icon-close" data-close-modal="importModal" aria-label="Cerrar">×</button>
+        <div class="wizard-head-actions">
+          <button type="button" id="btnShowManage" class="link-btn" hidden>Gestionar cartas</button>
+          <button type="button" class="icon-close" data-close-modal="importModal" aria-label="Cerrar">×</button>
+        </div>
       </div>
 
-      <div class="modal-tabs">
-        <button type="button" class="mtab is-active" data-import-tab="paste">Pegar desde Excel</button>
-        <button type="button" class="mtab" data-import-tab="xlsx">Subir Excel (.xlsx)</button>
-        <button type="button" class="mtab" data-import-tab="design">Nueva carta (.psd / .tif / .ai)</button>
-        <button type="button" class="mtab" data-import-tab="manage">Gestionar cartas</button>
+      <div id="wizardSteps" class="wizard-steps" aria-label="Pasos del asistente">
+        <span class="wizard-step is-active" data-wizard-step="1"><b>1</b> Carta</span>
+        <span class="wizard-step" data-wizard-step="2"><b>2</b> Precios</span>
+        <span class="wizard-step" data-wizard-step="3"><b>3</b> Proyecto</span>
       </div>
 
       <div class="modal-body">
-        <!-- Tab 1: Pegar desde Excel -->
-        <div class="import-panel" data-import-panel="paste">
-          <label class="form-label" for="pasteTextarea">Pega columnas desde Excel (platillo + precio, o solo precios)</label>
-          <textarea id="pasteTextarea" class="paste-area" rows="5" placeholder="Capricho del chef	165&#10;Mixto con jamón serrano	175"></textarea>
-          <div class="inline-actions">
-            <button type="button" id="btnPreviewPaste" class="secondary-btn">Previsualizar cambios</button>
-            <span id="pasteStats" class="muted-note"></span>
+        <!-- Paso 1: Carta -->
+        <section class="wizard-panel" data-wizard-panel="1">
+          <div class="step-head">
+            <h3 class="step-title">Sube tu carta o menú</h3>
+            <p class="step-sub">Elige uno o varios diseños (.psd, .psb, .tif, .ai)</p>
           </div>
-          <div id="pastePreviewList" class="diff-preview-list" hidden></div>
-        </div>
+          <button type="button" id="btnPickDesignFile" class="primary-btn wizard-primary-action">Sube tu carta o menú</button>
+          <p id="designFileListEmpty" class="muted-note">Aún no has elegido archivos.</p>
+          <div id="designFileList" class="design-file-list"></div>
+        </section>
 
-        <!-- Tab 2: Subir Excel universal -->
-        <div class="import-panel" data-import-panel="xlsx" hidden>
-          <div class="file-pick-row">
-            <button type="button" id="btnPickXlsx" class="secondary-btn">Elegir archivo .xlsx…</button>
-            <span id="pickedXlsxPath" class="muted-note">Ningún archivo seleccionado</span>
+        <!-- Paso 2: Precios (también se usa en modo rápido) -->
+        <section class="wizard-panel" data-wizard-panel="2" hidden>
+          <div class="step-head">
+            <h3 class="step-title">Importa tu hoja de cálculo</h3>
           </div>
-          <div id="xlsxMappingBox" class="xlsx-mapping-box" hidden>
-            <div class="form-block three-col">
-              <div>
-                <label class="form-label" for="xlsxSheetSelect">Hoja</label>
-                <select id="xlsxSheetSelect" class="modal-select"></select>
-              </div>
-              <div>
-                <label class="form-label" for="xlsxNameCol">Columna de Platillo</label>
-                <select id="xlsxNameCol" class="modal-select"></select>
-              </div>
-              <div>
-                <label class="form-label" for="xlsxPriceCol">Columna de Precio</label>
-                <select id="xlsxPriceCol" class="modal-select"></select>
-              </div>
-            </div>
-            <button type="button" id="btnPreviewXlsx" class="secondary-btn">Previsualizar emparejamiento</button>
-            <div id="xlsxPreviewList" class="diff-preview-list" hidden></div>
+          <div class="price-tabs" role="tablist" aria-label="Origen de precios">
+            <button type="button" class="quick-tab is-active" data-price-tab="xlsx" role="tab" aria-selected="true">Importar archivo</button>
+            <button type="button" class="quick-tab" data-price-tab="paste" role="tab" aria-selected="false">Pegar columnas</button>
           </div>
-        </div>
 
-        <!-- Tab 3: Abrir carta nueva sin Excel + Exportar Excel maestro -->
-        <div class="import-panel" data-import-panel="design" hidden>
-          <div class="form-block">
-            <label class="form-label">Abrir uno o varios diseños sin Excel (.psd, .psb, .tif, .ai)</label>
+          <div class="price-panel" data-price-panel="xlsx">
             <div class="file-pick-row">
-              <button type="button" id="btnPickDesign" class="secondary-btn">Elegir diseños…</button>
-              <span id="pickedDesignPath" class="muted-note">Ningún archivo seleccionado</span>
+              <button type="button" id="btnPickXlsx" class="secondary-btn">Elegir archivo .xlsx</button>
+              <span id="pickedXlsxPath" class="muted-note">Ningún archivo seleccionado</span>
+              <button type="button" id="btnClearXlsx" class="link-btn" hidden>Quitar</button>
             </div>
-            <p class="muted-note">El análisis corre en segundo plano mientras respondes las preguntas de abajo.</p>
+            <p id="xlsxAutoHint" class="muted-note"></p>
           </div>
 
-          <div class="form-block three-col">
-            <div>
-              <label class="form-label" for="impBrandName">Marca</label>
-              <input type="text" id="impBrandName" class="modal-input" list="brandNameList" placeholder="Elige o escribe una marca" />
-              <datalist id="brandNameList"></datalist>
-            </div>
-            <div>
-              <label class="form-label" for="impCategoryName">Tarifa principal</label>
-              <input type="text" id="impCategoryName" class="modal-input" value="General" />
-            </div>
-            <div>
-              <label class="form-label" for="impMenuType">Menú principal (referencia)</label>
-              <select id="impMenuType" class="modal-select">
-                <option value="general">General</option>
-                <option value="desayunos">Desayunos</option>
-                <option value="comidas">Comidas</option>
-                <option value="bebidas">Bebidas</option>
-                <option value="cenas">Cenas</option>
-                <option value="postres">Postres</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="form-block">
-            <label class="form-label">¿Dividir por sucursales / canales / temporadas?</label>
-            <div class="inline-actions">
-              <button type="button" id="btnAddExtraCat" class="secondary-btn">+ Agregar sucursal/canal</button>
-              <span class="muted-note">Opcional: incluye el % en el nombre (ej. "Uber Eats +25%").</span>
-            </div>
-            <div id="extraCatsList" class="extra-cats-list"></div>
-          </div>
-
-          <details class="subtle-details">
-            <summary>Opciones regionales: MXN (por defecto)</summary>
-            <div class="form-block two-col" style="margin-top:10px">
-              <div>
-                <label class="form-label" for="impCurrency">Moneda</label>
-                <select id="impCurrency" class="modal-select">
-                  <option value="MXN" selected>MXN</option>
-                  <option value="USD">USD</option>
-                  <option value="EUR">EUR</option>
-                </select>
-              </div>
-              <div>
-                <label class="form-label" for="impRounding">Redondeo al ajustar %</label>
-                <select id="impRounding" class="modal-select">
-                  <option value="none" selected>Sin redondeo</option>
-                  <option value="psychological_mvc">Redondeo MVC</option>
-                  <option value="nearest">Entero</option>
-                </select>
-              </div>
-            </div>
-          </details>
-
-          <div class="form-block">
-            <label class="form-label">Archivos seleccionados</label>
-            <div id="designFilesEmpty" class="muted-note">Elige uno o varios diseños para analizarlos en paralelo.</div>
-            <div class="design-files-wrap">
-              <table class="design-files-table" id="designFilesTable" hidden>
+          <div class="price-panel" data-price-panel="paste" hidden>
+            <div class="mini-grid-wrap">
+              <table id="pasteMiniGrid" class="mini-grid" aria-label="Precios para pegar">
                 <thead>
-                  <tr>
-                    <th>Archivo</th>
-                    <th>Menú</th>
-                    <th>Idioma / Precios</th>
-                  </tr>
+                  <tr><th>Platillo</th><th>Precio</th><th class="mini-col-del"></th></tr>
                 </thead>
                 <tbody></tbody>
               </table>
             </div>
-          </div>
-
-          <div class="inline-actions">
-            <button type="button" id="btnRunImportDesign" class="primary-btn" disabled>Confirmar e importar</button>
-            <span id="designImportHint" class="muted-note"></span>
-          </div>
-          <div id="designImportResult" class="result-box" hidden></div>
-
-          <hr class="modal-divider" />
-          <div class="export-xlsx-strip">
-            <div>
-              <strong>¿Te entregaron solo el archivo de diseño sin Excel?</strong>
-              <p class="muted-note">Genera un archivo .xlsx ordenado con todos los platillos y precios de la marca activa.</p>
+            <div class="mini-grid-foot">
+              <span class="muted-note">Pega desde Excel con Ctrl+V o escribe directamente.</span>
+              <button type="button" id="btnClearMiniGrid" class="link-btn">Borrar todo</button>
             </div>
-            <button type="button" id="btnExportMasterXlsx" class="secondary-btn">Exportar Excel maestro</button>
+            <textarea id="pasteTextarea" hidden></textarea>
           </div>
-        </div>
+        </section>
 
-        <!-- Tab 4: Gestionar cartas de la marca activa -->
-        <div class="import-panel" data-import-panel="manage" hidden>
+        <!-- Paso 3: Proyecto -->
+        <section class="wizard-panel" data-wizard-panel="3" hidden>
+          <div class="step-head">
+            <h3 class="step-title">Tu proyecto</h3>
+          </div>
+          <div class="form-block">
+            <label class="form-label" for="designBrandName">Nombre de tu marca o proyecto</label>
+            <input type="text" id="designBrandName" class="modal-input" list="brandNameSuggestions" placeholder="Ej. Café Plaza" autocomplete="off" />
+            <datalist id="brandNameSuggestions"></datalist>
+          </div>
+
+          <div class="form-block">
+            <label class="form-label">Menú detectado</label>
+            <div class="design-files-wrap design-menu-wrap">
+              <table class="design-files-table is-menu-only" id="designFilesTable" hidden>
+                <thead>
+                  <tr><th>Archivo</th><th>Menú</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div id="designFilesEmpty" class="muted-note" hidden></div>
+          </div>
+
+          <div class="form-block">
+            <label class="form-label">¿Dividir por sucursales, canales o temporadas?</label>
+            <div id="designExtraCats" class="extra-cats-list"></div>
+            <button type="button" id="btnAddExtraCat" class="ghost-btn add-cat-btn">+ Agregar sucursal / canal</button>
+          </div>
+
+          <div class="form-block">
+            <label id="btnCurrencyCompact" class="currency-compact" for="designCurrency">
+              <span class="currency-compact-tag">Moneda</span>
+              <span class="currency-compact-value">
+                <select id="designCurrency" class="currency-compact-select">
+                  <option value="MXN" selected>MXN</option>
+                  <option value="USD">USD</option>
+                  <option value="EUR">EUR</option>
+                </select>
+                <svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+            </label>
+          </div>
+
+          <div id="designImportResult" class="result-box" hidden></div>
+        </section>
+
+        <!-- Gestión de cartas -->
+        <section id="managePanel" class="wizard-panel" hidden>
           <div class="manage-toolbar">
             <div>
               <strong id="manageBrandTitle">Cartas de la marca</strong>
-              <p class="muted-note">Elimina una carta o la marca completa. Se crea un respaldo automático antes de borrar.</p>
+              <p class="muted-note">Elimina una carta o la marca completa.</p>
             </div>
             <button type="button" id="btnDeleteBrand" class="ghost-danger-btn">Eliminar marca</button>
           </div>
-          <div id="manageTemplateList" class="manage-list"></div>
+          <div id="manageList" class="manage-list"></div>
+        </section>
+      </div>
+
+      <!-- Pie del asistente -->
+      <div id="wizardFoot" class="modal-foot wizard-foot">
+        <button type="button" id="btnWizBack" class="secondary-btn" hidden>← Atrás</button>
+        <div class="wizard-foot-right">
+          <button type="button" id="btnWizNext1" class="primary-btn" disabled>Siguiente</button>
+          <button type="button" id="btnWizSkipExcel" class="secondary-btn" hidden>No tengo hoja de cálculo, créame una</button>
+          <button type="button" id="btnWizNext2" class="primary-btn" hidden>Siguiente</button>
+          <button type="button" id="btnRunImportDesign" class="primary-btn" hidden disabled>Crear proyecto</button>
         </div>
       </div>
 
-      <div class="modal-foot">
-        <button type="button" class="secondary-btn" data-close-modal="importModal">Cerrar</button>
-        <button type="button" id="btnConfirmImport" class="primary-btn" disabled>Aplicar cambios</button>
+      <!-- Pie del modo rápido -->
+      <div id="quickFoot" class="modal-foot wizard-foot" hidden>
+        <button type="button" id="btnQuickAddDesign" class="ghost-btn">Agregar carta nueva</button>
+        <div class="wizard-foot-right">
+          <button type="button" id="btnApplyPrices" class="primary-btn" disabled>Aplicar precios</button>
+        </div>
+      </div>
+
+      <!-- Pie de gestión -->
+      <div id="manageFoot" class="modal-foot wizard-foot" hidden>
+        <button type="button" id="btnManageBack" class="secondary-btn">← Volver</button>
+        <button type="button" class="primary-btn" data-close-modal="importModal">Cerrar</button>
       </div>
     </div>
   </div>
@@ -692,6 +683,56 @@
   </div>
 
   <!-- ================================================================
+       MODAL: AGREGAR PLATILLO (FILA)
+       ================================================================ -->
+  <div id="addProductModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-compact" role="dialog" aria-modal="true" aria-labelledby="addProductTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="addProductTitle" class="modal-title">Agregar platillo</h2>
+          <p class="modal-sub">Escribe el nombre y el precio inicial para la categoría activa.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="addProductModal" aria-label="Cerrar">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-block">
+          <label class="form-label" for="newProductName">Nombre del platillo</label>
+          <input type="text" id="newProductName" class="modal-input" placeholder="Ej. Café de olla" autocomplete="off" />
+        </div>
+        <div class="form-block">
+          <label class="form-label" for="newProductPrice">Precio inicial</label>
+          <input type="number" id="newProductPrice" class="modal-input" placeholder="0" step="0.01" min="0" />
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="secondary-btn" data-close-modal="addProductModal">Cancelar</button>
+        <button type="button" id="btnCreateProduct" class="primary-btn">Agregar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: CONFIRMAR SALIDA
+       ================================================================ -->
+  <div id="closeConfirmModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-compact" role="dialog" aria-modal="true" aria-labelledby="closeConfirmTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="closeConfirmTitle" class="modal-title">¿Seguro que quieres salir?</h2>
+        </div>
+      </div>
+      <div class="modal-body">
+        <p class="modal-sub">Tus ediciones ya se guardaron automáticamente, pero aún tienes cambios sin exportar. Puedes guardar una versión de respaldo antes de salir o salir ahora.</p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="secondary-btn" data-close-modal="closeConfirmModal">Cancelar</button>
+        <button type="button" id="btnCloseSaveAndExit" class="secondary-btn">Guardar versión y salir</button>
+        <button type="button" id="btnCloseConfirmExit" class="primary-btn">Salir</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
        MODAL: DOCTOR & ESPACIO DE TRABAJO
        ================================================================ -->
   <div id="doctorModal" class="modal-backdrop" hidden>
@@ -699,7 +740,7 @@
       <div class="modal-head">
         <div>
           <h2 id="doctorModalTitle" class="modal-title">Diagnóstico y respaldo</h2>
-          <p class="modal-sub">Verificación local de fuentes, archivos maestros, SQLite y respaldo portátil.</p>
+          <p class="modal-sub">Revisa que todo funcione bien y guarda copias de seguridad de tus cartas.</p>
         </div>
         <button type="button" class="icon-close" data-close-modal="doctorModal" aria-label="Cerrar">×</button>
       </div>
@@ -714,9 +755,9 @@
           <div id="snapshotsList" class="snapshots-list"></div>
         </div>
         <div class="doctor-actions">
-          <button type="button" id="btnRebindMasters" class="secondary-btn">Vincular carpeta de maestros…</button>
-          <button type="button" id="btnBackupZip" class="secondary-btn">Crear respaldo .zip</button>
-          <button type="button" id="btnDiagZip" class="secondary-btn">Exportar diagnóstico .zip</button>
+          <button type="button" id="btnRebindMasters" class="secondary-btn">Ubicar carpeta de diseños...</button>
+          <button type="button" id="btnBackupZip" class="secondary-btn">Guardar copia de seguridad</button>
+          <button type="button" id="btnDiagZip" class="secondary-btn">Exportar reporte de soporte</button>
         </div>
       </div>
       <div class="modal-foot">
@@ -727,6 +768,11 @@
 
   <!-- Popover flotante para sugerencias de ortografía -->
   <div id="spellPopover" class="spell-popover" hidden></div>
+
+  <!-- Notificación central de importación completada -->
+  <div id="centerSuccessOverlay" class="center-success-overlay" hidden>
+    <div id="centerSuccessToast" class="center-success-toast" role="status" aria-live="polite"></div>
+  </div>
 
   <!-- Notificaciones Toast -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>

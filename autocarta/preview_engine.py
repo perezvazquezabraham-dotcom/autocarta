@@ -1132,7 +1132,10 @@ def _inpaint_composite_bbox(arr: np.ndarray, bbox: dict, pad: int = 2) -> tuple[
         ring = np.concatenate(samples, axis=0)
         fill = np.median(ring, axis=0).astype(arr.dtype)
     else:
-        fill = np.zeros(arr.shape[2], dtype=arr.dtype)
+        overall = np.median(arr.reshape(-1, arr.shape[2]), axis=0).astype(arr.dtype)
+        if not np.any(overall):
+            return None
+        fill = overall
     arr[y0:y1, x0:x1] = fill
     return (y0, y1, x0, x1)
 
@@ -1212,6 +1215,9 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
 
         regions = []
         font_warnings: list[str] = []
+        preview_warning = page.get("preview_warning") or manifest.get("preview_warning")
+        if preview_warning and preview_warning not in font_warnings:
+            font_warnings.append(preview_warning)
         if not page_layers:
             bg_srgb_arr = _CACHE.background_srgb_array(bg, target_icc)
             rgb_arr = bg_srgb_arr

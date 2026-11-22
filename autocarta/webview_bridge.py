@@ -191,6 +191,8 @@ class AutoCartaBridge:
         self.exports_root = os.path.abspath(str(exports_root)) if exports_root \
             else os.path.join(ws, "exports")
         self.window = window
+        self._allow_close = False
+        self._session_dirty = False
         self._analysis_lock = threading.Lock()
         self._analysis_jobs = {}
         self._thumb_cache = {}
@@ -766,8 +768,101 @@ class AutoCartaBridge:
                 (cleaned, cleaned, int(product_id)),
             )
             repo.conn.commit()
+            self._session_dirty = True
             return {"ok": True, "batch_id": batch_id, "product_id": int(product_id),
                     "old_name": old_name, "new_name": cleaned}
+        finally:
+            repo.close()
+
+    @_guard
+    def add_product(self, brand_code: str, menu: str, display_name: str, price=None,
+                    section: str | None = None, portion: str | None = None) -> dict:
+        """Alta segura de producto desde la hoja: mismo nombre y precio en todas las variantes."""
+        code = str(brand_code or "").strip()
+        cleaned = str(display_name or "").strip()
+        menu_type = str(menu or "").strip()
+        if not code:
+            return {"ok": False, "error": "La marca no puede estar vacía"}
+        if not cleaned:
+            return {"ok": False, "error": "El nombre del platillo no puede estar vacío"}
+        if not menu_type:
+            return {"ok": False, "error": "El menú no puede estar vacío"}
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, code)
+            if brand is None:
+                return {"ok": False, "error": "marca inexistente: %s" % code}
+            variants = repo.conn.execute(
+                "SELECT id FROM variants WHERE brand_id=? ORDER BY id", (brand["id"],)
+            ).fetchall()
+            if not variants:
+                return {"ok": False, "error": "La marca no tiene variantes de precio"}
+            raw_price = _decimal(price)
+            final_price = "0" if raw_price is None else _fmt_price(raw_price)
+            conn = repo.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                batch_id = repo.create_batch(
+                    "product_create", "Alta de producto desde hoja: %s" % cleaned,
+                    {"brand_code": brand["code"], "menu": menu_type,
+                     "section": section or "General", "price": final_price})
+                cur = conn.execute(
+                    "INSERT INTO products(brand_id,menu_type,section,canonical_name,"
+                    "display_name,portion,created_at,updated_at)"
+                    " VALUES(?,?,?,?,?,?,datetime('now'),datetime('now'))",
+                    (brand["id"], menu_type, section or "General", cleaned, cleaned,
+                     portion or ""))
+                pid = int(cur.lastrowid)
+                for variant in variants:
+                    price_id = repo.insert_price(
+                        pid, variant["id"], "default", active=1,
+                        current_price=final_price, raw_excel_price=final_price,
+                        final_price=final_price)
+                    after = dict(repo.get_price(pid, variant["id"], "default"))
+                    repo.record_history(batch_id, price_id, None, after, "added",
+                                        product_created=True)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            self._session_dirty = True
+            return {"ok": True, "product_id": pid, "display_name": cleaned}
+        finally:
+            repo.close()
+
+    @_guard
+    def delete_product(self, product_id: int) -> dict:
+        """Baja física y auditable de un platillo y todo su historial de precios."""
+        pid = int(product_id)
+        self._backup_db("pre_delete_product")
+        repo = self._repo()
+        try:
+            conn = repo.conn
+            product = conn.execute(
+                "SELECT id, display_name FROM products WHERE id=?", (pid,)
+            ).fetchone()
+            if product is None:
+                return {"ok": False, "error": "producto inexistente: %s" % pid}
+            tables = self._table_names(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                batch_id = repo.create_batch(
+                    "product_delete", "Baja de producto: %s" % product["display_name"],
+                    {"product_id": pid, "display_name": product["display_name"]})
+                conn.execute(
+                    "DELETE FROM price_history WHERE product_price_id IN"
+                    " (SELECT id FROM product_prices WHERE product_id=?)", (pid,))
+                if "price_bindings" in tables:
+                    conn.execute("DELETE FROM price_bindings WHERE product_id=?", (pid,))
+                conn.execute("DELETE FROM blueprint_slots WHERE product_id=?", (pid,))
+                conn.execute("DELETE FROM product_prices WHERE product_id=?", (pid,))
+                conn.execute("DELETE FROM products WHERE id=?", (pid,))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            self._session_dirty = True
+            return {"ok": True, "deleted_product_id": pid}
         finally:
             repo.close()
 
@@ -854,6 +949,7 @@ class AutoCartaBridge:
                 " product_prices WHERE id=?)", (int(product_price_id),)).fetchone()["brand_id"],
                 None)
             updated = self._row_by_id(repo, product_price_id, page_map)
+            self._session_dirty = True
             return {"ok": True, "batch_id": result["batch_id"],
                     "product_price_id": int(product_price_id),
                     "old_price": result["old_price"], "new_price": result["new_price"],
@@ -936,6 +1032,7 @@ class AutoCartaBridge:
                 except Exception:
                     repo.conn.rollback()
                     raise
+            self._session_dirty = True
             return {"ok": True, "batch_id": batch_id, "applied": len(ids) - len(errors),
                     "changed": len(items), "items": items, "errors": errors}
         finally:
@@ -1007,6 +1104,7 @@ class AutoCartaBridge:
                 except Exception:
                     repo.conn.rollback()
                     raise
+            self._session_dirty = True
             return {"ok": True, "batch_id": batch_id,
                     "applied": sum(1 for item in plan["items"] if item["valid"]),
                     "items": items, "errors": errors}
@@ -1629,6 +1727,7 @@ class AutoCartaBridge:
             links_model.save_link_group(repo.conn, group)
         finally:
             repo.close()
+        self._session_dirty = True
         return self.get_page_link_groups(template_id, page_slug)
 
     @_guard
@@ -1970,6 +2069,8 @@ class AutoCartaBridge:
                 pass
         if ok_final and want_open_folder:
             opened_folder = bool(self._open_dir_in_os(out_dir))
+        if ok_final:
+            self._session_dirty = False
 
         return {"ok": ok_final, "out_dir": out_dir, "files": file_list,
                 "qa_ok": qa_ok, "opened_folder": opened_folder,
@@ -2243,6 +2344,22 @@ class AutoCartaBridge:
         items.append(entry)
         self._save_snapshots_index(items)
         return {"ok": True, "snapshot": entry}
+
+    @_guard
+    def confirm_app_close(self, save_version_name: str | None = None) -> dict:
+        """Cierre confirmado: guarda la version opcional y autoriza destruir la ventana."""
+        name = str(save_version_name or "").strip()
+        if name:
+            saved = self.save_named_snapshot(name)
+            if not saved.get("ok"):
+                return saved
+        self._allow_close = True
+        if self.window is not None:
+            try:
+                threading.Timer(0.05, self.window.destroy).start()
+            except Exception:
+                pass
+        return {"ok": True}
 
     @_guard
     def restore_named_snapshot(self, snapshot_id: str) -> dict:
@@ -2906,6 +3023,7 @@ class AutoCartaBridge:
                     warnings.append("%s: 0 precios detectados (¿es portada?)" % os.path.basename(fpath))
 
         ok_count = sum(1 for r in results if r.get("ok") and r.get("template_id") is not None)
+        self._session_dirty = True
         return {
             "ok": ok_count > 0,
             "brand_code": brand_code,

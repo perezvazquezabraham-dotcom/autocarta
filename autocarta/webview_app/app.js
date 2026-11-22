@@ -47,16 +47,26 @@
     selectedCells: [], // [{rowIdx, colCode, product_price_id}]
 
     // Import modal state
-    importTab: "paste",
-    pendingPasteMatches: [],
+    importView: "wizard", // "wizard" | "quick" | "manage"
+    wizardStep: 1,
+    manageReturnMode: "wizard",
+    manageReturnStep: 1,
+    priceTab: "xlsx",
     pickedXlsxPath: null,
-    pendingXlsxAction: null,
+    pendingXlsxImport: null,
+    pendingPriceSource: null, // "xlsx" | "paste"
     pickedDesignFiles: [],
     extraCats: [],
+    miniGridRows: [],
     analysisJobId: null,
 
     // Quick filter de la hoja: all | edited | spell | overflow | unlinked
     sheetFilter: "all",
+
+    // Personalización de la hoja (Excel): anchos, alturas y zoom
+    sheetColWidths: {},
+    sheetRowHeights: {},
+    sheetZoom: 1,
 
     // Controles Pro + Pantalla de Inicio (proyectos recientes)
     overflowFlags: {}, // product_price_id -> item de desbordamiento
@@ -68,6 +78,33 @@
     homeShowingAll: false,
     hasCompletedInitialBoot: false,
   };
+
+  // ---------- Layout persistente de la Hoja de Cálculo ----------
+  const SHEET_LAYOUT_KEY = "autocarta.sheet.layout.v1";
+
+  function loadSheetLayout() {
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(SHEET_LAYOUT_KEY) || "{}");
+      state.sheetColWidths = raw.cols && typeof raw.cols === "object" ? raw.cols : {};
+      state.sheetRowHeights = raw.rows && typeof raw.rows === "object" ? raw.rows : {};
+      const z = Number(raw.zoom);
+      state.sheetZoom = Number.isFinite(z) ? Math.max(0.8, Math.min(1.35, z)) : 1;
+    } catch (_e) {
+      state.sheetColWidths = {};
+      state.sheetRowHeights = {};
+      state.sheetZoom = 1;
+    }
+  }
+
+  function saveSheetLayout() {
+    try {
+      window.localStorage.setItem(SHEET_LAYOUT_KEY, JSON.stringify({
+        cols: state.sheetColWidths,
+        rows: state.sheetRowHeights,
+        zoom: state.sheetZoom,
+      }));
+    } catch (_e) { /* almacenamiento no disponible */ }
+  }
 
   // ---------- Async sequencing (descarta respuestas obsoletas) ----------
   let proofSeq = 0;
@@ -394,7 +431,6 @@
   function getRowParts(tr) {
     return {
       swatch: tr.querySelector(".psel-swatch"),
-      dot: tr.querySelector(".psel-dot"),
       label: tr.querySelector(".psel-label"),
       fill: tr.querySelector(".psel-fill"),
     };
@@ -415,7 +451,6 @@
         swatchAnim: null,
         labelAnim: null,
         fillAnim: null,
-        dotAnim: null,
         hoverAnims: [],
       };
       rowMotionMap.set(tr, st);
@@ -427,8 +462,7 @@
     stopAnim(st.swatchAnim);
     stopAnim(st.labelAnim);
     stopAnim(st.fillAnim);
-    stopAnim(st.dotAnim);
-    st.swatchAnim = st.labelAnim = st.fillAnim = st.dotAnim = null;
+    st.swatchAnim = st.labelAnim = st.fillAnim = null;
     if (st.hoverAnims && st.hoverAnims.length) {
       st.hoverAnims.forEach(stopAnim);
       st.hoverAnims = [];
@@ -451,7 +485,6 @@
       el.swatch.style.transform = isOn ? `translateX(${PSEL_PULL}px)` : "translateX(0px)";
       el.label.style.transform = isOn ? `translateX(${-PSEL_PULL}px)` : "translateX(0px)";
       el.fill.style.clipPath = isOn ? "inset(0% 0% 0% 0%)" : "inset(0% 100% 0% 0%)";
-      if (el.dot) el.dot.style.transform = "scale(1)";
       return;
     }
     if (prevOn === isOn) return;
@@ -460,7 +493,6 @@
 
     const snapT = { type: "spring", stiffness: 620, damping: 21 };
     const releaseT = { type: "spring", stiffness: 520, damping: 19, delay: 0.11 };
-    const popT = { type: "spring", stiffness: 600, damping: 18 };
     const fillT = { duration: 0.38, ease: [0.32, 0.72, 0, 1] };
 
     if (isOn) {
@@ -489,13 +521,6 @@
       },
     });
 
-    if (el.dot) {
-      st.dotAnim = M.animate(
-        el.dot,
-        { scale: isOn ? [0.35, 1] : [0.72, 1] },
-        isOn ? { ...popT, delay: lead } : popT
-      );
-    }
   }
 
   function bindSelectionRowHover(tr) {
@@ -503,7 +528,6 @@
     if (!el.swatch || !el.label) return;
     const st = getRowMotionState(tr);
     const teaseT = { type: "spring", stiffness: 380, damping: 24 };
-    const popT = { type: "spring", stiffness: 600, damping: 18 };
     const softT = { type: "spring", stiffness: 500, damping: 32 };
 
     tr.addEventListener("pointerenter", () => {
@@ -517,7 +541,7 @@
             M.animate(el.swatch, { x: PSEL_TEASE }, teaseT),
             M.animate(el.label, { x: -PSEL_TEASE }, teaseT),
           ];
-          if (el.dot) st.hoverAnims.push(M.animate(el.dot, { scale: 1.16 }, popT));
+
         }
       }
     });
@@ -533,7 +557,6 @@
           M.animate(el.swatch, { x: 0, scale: 1 }, teaseT),
           M.animate(el.label, { x: 0, scale: 1 }, teaseT),
         );
-        if (el.dot) st.hoverAnims.push(M.animate(el.dot, { scale: 1 }, popT));
       } else {
         st.hoverAnims.push(
           M.animate(el.swatch, { scale: 1 }, softT),
@@ -726,13 +749,7 @@
   }
 
   function openNewProjectWizard() {
-    openModal("importModal");
-    if (typeof window.__acSwitchImportTab === "function") {
-      window.__acSwitchImportTab("design");
-    } else {
-      const tabBtn = document.querySelector('[data-import-tab="design"]');
-      if (tabBtn) tabBtn.click();
-    }
+    openImportWizard();
   }
 
   function renderHomeProjects(animate = true) {
@@ -999,6 +1016,7 @@
         state.activeIcc = ui.icc_profile;
         if ($("iccSelect")) $("iccSelect").value = state.activeIcc;
         if ($("expIccSelect")) $("expIccSelect").value = state.activeIcc;
+        updateIccPickerSelection();
         contextChanged = true;
       }
     }
@@ -1099,26 +1117,103 @@
   }
 
   function renderIccDropdowns() {
-    const profiles = state.iccProfiles.length
+    const source = state.iccProfiles.length
       ? state.iccProfiles
       : [{ name: "Coated FOGRA39" }, { name: "GRACoL 2006 Coated1" }, { name: "US Web Coated (SWOP) v2" }, { name: "PSO Coated v3 (FOGRA51)" }, { name: "Japan Web Coated (Ad)" }];
+    const profiles = source.map((p) => {
+      if (typeof p === "string") return { value: p, label: p };
+      const value = p.name || p.id || String(p);
+      return { value, label: p.label || value };
+    });
 
     for (const selectId of ["iccSelect", "expIccSelect"]) {
       const sel = $(selectId);
       sel.innerHTML = "";
-      for (const p of profiles) {
-        const rawName = p.name || p.id || p;
+      for (const profile of profiles) {
         const opt = document.createElement("option");
-        opt.value = rawName;
-        opt.textContent = selectId === "iccSelect" ? shortIccLabel(p.label || rawName) : (p.label || rawName);
+        opt.value = profile.value;
+        opt.textContent = selectId === "iccSelect" ? shortIccLabel(profile.label) : profile.label;
         if (opt.value === state.activeIcc) opt.selected = true;
         sel.appendChild(opt);
       }
-      if (profiles.length && !profiles.some((p) => (p.name || p) === state.activeIcc)) {
-        state.activeIcc = profiles[0].name || profiles[0];
+      if (profiles.length && !profiles.some((p) => p.value === state.activeIcc)) {
+        state.activeIcc = profiles[0].value;
         sel.value = state.activeIcc;
       }
     }
+    renderIccPicker(profiles);
+  }
+
+  function renderIccPicker(profiles) {
+    const pop = $("iccPickerPop");
+    if (!pop) return;
+    const active = String(state.activeIcc || "");
+    pop.innerHTML = (profiles || []).map((profile) => {
+      const isActive = profile.value === active;
+      return `<button type="button" class="icc-picker-opt${isActive ? " is-active" : ""}" role="option" data-icc-value="${escapeHtml(profile.value)}" aria-selected="${isActive ? "true" : "false"}">
+        <span>${escapeHtml(shortIccLabel(profile.label || profile.value))}</span>
+        <svg class="icc-picker-check" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>`;
+    }).join("");
+    updateIccPickerSelection();
+  }
+
+  function updateIccPickerSelection() {
+    const pop = $("iccPickerPop");
+    if (!pop) return;
+    const active = String(state.activeIcc || "");
+    let activeLabel = "";
+    pop.querySelectorAll("[data-icc-value]").forEach((btn) => {
+      const isActive = btn.dataset.iccValue === active;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      if (isActive) {
+        const text = btn.querySelector("span");
+        if (text) activeLabel = text.textContent;
+      }
+    });
+    if ($("iccPickerLabel")) {
+      $("iccPickerLabel").textContent = activeLabel || shortIccLabel(active) || "Coated FOGRA39";
+    }
+  }
+
+  function openIccPicker() {
+    const pop = $("iccPickerPop");
+    const btn = $("btnIccPicker");
+    if (!pop || !btn) return;
+    pop.hidden = false;
+    btn.setAttribute("aria-expanded", "true");
+    const M = motionLib();
+    if (M && !prefersReducedMotion()) {
+      M.animate(
+        pop,
+        { opacity: [0, 1], y: [-6, 0], scale: [0.98, 1] },
+        { type: "spring", visualDuration: 0.24, bounce: 0 }
+      );
+    }
+  }
+
+  function closeIccPicker() {
+    const pop = $("iccPickerPop");
+    if (!pop) return;
+    pop.hidden = true;
+    if ($("btnIccPicker")) $("btnIccPicker").setAttribute("aria-expanded", "false");
+  }
+
+  function toggleIccPicker() {
+    const pop = $("iccPickerPop");
+    if (!pop) return;
+    if (pop.hidden) openIccPicker();
+    else closeIccPicker();
+  }
+
+  function selectIccProfile(value) {
+    closeIccPicker();
+    const sel = $("iccSelect");
+    if (!sel) return;
+    sel.value = value;
+    sel.dispatchEvent(new Event("change", { bubbles: true }));
+    updateIccPickerSelection();
   }
 
   function renderBrandSelect() {
@@ -1256,6 +1351,7 @@
     const nav = $("menuPills");
     const sig = state.menus.join("|");
     nav.classList.toggle("is-empty", !state.menus.length);
+    nav.classList.toggle("is-single", state.menus.length <= 1);
 
     if (!state.menus.length) {
       nav.innerHTML = "";
@@ -1644,7 +1740,7 @@
   }
 
   function renderManageList() {
-    const list = $("manageTemplateList");
+    const list = $("manageList") || $("manageTemplateList");
     if (!list) return;
     const brand = state.activeBrand || state.brands[0] || null;
     const title = $("manageBrandTitle");
@@ -1666,7 +1762,7 @@
           <button type="button" class="secondary-btn" id="btnManageImportNew">Importar carta nueva</button>
         </div>`;
       const newBtn = $("btnManageImportNew");
-      if (newBtn) newBtn.addEventListener("click", () => switchImportTab("design"));
+      if (newBtn) newBtn.addEventListener("click", openImportWizard);
       return;
     }
     list.innerHTML = templates.map((t) => {
@@ -1696,7 +1792,7 @@
         }
         toast(`Carta eliminada${res.template_name ? `: ${res.template_name}` : ""}`);
         await loadBootstrap();
-        if (state.importTab === "manage") renderManageList();
+        renderManageList();
       });
     });
   }
@@ -1714,7 +1810,7 @@
     }
     toast(`Marca eliminada: ${res.deleted_brand_code || brand.code}`);
     await loadBootstrap();
-    if (state.importTab === "manage") renderManageList();
+    renderManageList();
   }
 
   async function renderLiveProof() {
@@ -2123,7 +2219,6 @@
       tr.innerHTML = `
         <td class="col-idx-cell">
           <span class="psel-swatch">
-            <span class="psel-dot" aria-hidden="true"></span>
             <span class="row-idx">${String(idx).padStart(2, "0")}</span>
           </span>
         </td>
@@ -2215,7 +2310,7 @@
         const delayFn = typeof M.stagger === "function" ? M.stagger(0.036, { startDelay: 0.02 }) : 0;
         M.animate(
           enteredRows,
-          { opacity: [0, 1], x: [startX, 0], filter: ["blur(3px)", "blur(0px)"] },
+          { opacity: [0, 1], x: [startX, 0] },
           { type: "spring", stiffness: 310, damping: 26, delay: delayFn }
         );
         if (swatches.length) {
@@ -2314,23 +2409,33 @@
     const scrollLeft = wrap ? wrap.scrollLeft : 0;
     const thead = $("sheetTableHead");
     const tbody = $("sheetTableBody");
+    const table = $("sheetTable");
     const cats = state.categories;
     const totalCols = 3 + cats.length + 1; // # | A Platillo | B Actual | C..N cats | Variación
+
+    if (table) table.style.setProperty("--sheet-z", String(state.sheetZoom));
+
+    const colWidthStyle = (key) => {
+      const w = Number(state.sheetColWidths[key]);
+      return w > 0 ? ` style="width:${w}px;"` : "";
+    };
 
     // Header
     const lockSvg = `<svg class="lock-ico" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7" stroke="currentColor" stroke-width="1.4"/></svg>`;
     let headHtml = `<tr>
-      <th class="col-num">#</th>
-      <th class="col-dish-sheet">A · Platillo</th>
-      <th class="col-locked" title="Precio escaneado del archivo original (solo lectura)">${lockSvg}B · Actual</th>`;
+      <th class="col-num" data-col-key="num"${colWidthStyle("num")}>#<span class="col-resize-handle" data-col-key="num"></span></th>
+      <th class="col-dish-sheet" data-col-key="dish"${colWidthStyle("dish")}>A · Platillo<span class="col-resize-handle" data-col-key="dish"></span></th>
+      <th class="col-locked" data-col-key="locked"${colWidthStyle("locked")} title="Precio escaneado del archivo original (solo lectura)">${lockSvg}B · Actual<span class="col-resize-handle" data-col-key="locked"></span></th>`;
     cats.forEach((c, i) => {
       const letter = colLetter(2 + i);
+      const key = `cat:${c.code}`;
       const isAct = state.activeCategory && c.code === state.activeCategory.code;
-      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}">${letter} · ${escapeHtml(c.name || c.code)}</th>`;
+      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}<span class="col-resize-handle" data-col-key="${escapeHtml(key)}"></span></th>`;
     });
     const varLetter = colLetter(2 + cats.length);
-    headHtml += `<th class="col-var-sheet">${varLetter} · Variación</th></tr>`;
+    headHtml += `<th class="col-var-sheet" data-col-key="var"${colWidthStyle("var")}>${varLetter} · Variación<span class="col-resize-handle" data-col-key="var"></span></th></tr>`;
     thead.innerHTML = headHtml;
+    wireColumnResizeHandles(thead);
 
     tbody.innerHTML = "";
     let lastSection = null;
@@ -2357,6 +2462,11 @@
       }
 
       const tr = document.createElement("tr");
+      const rowKey = `${row.product_id}::${row.price_label || ""}`;
+      const storedRowH = Number(state.sheetRowHeights[rowKey]);
+      const globalRowH = Number(state.sheetRowHeights["*"]);
+      if (storedRowH > 0) tr.style.height = `${storedRowH}px`;
+      else if (globalRowH > 0) tr.style.height = `${globalRowH}px`;
       const spell = state.spellFlags[row.product_id];
       const pageShort = row.page_name ? row.page_name.replace(/pag\s*/i, "P.") : "";
       const flaggedEntry = cats
@@ -2364,7 +2474,11 @@
         .find((e) => e && state.overflowFlags[e.product_price_id]);
 
       let html = `
-        <td class="col-num">${rIdx + 1}</td>
+        <td class="col-num">
+          <span class="row-num-text">${rIdx + 1}</span>
+          <button type="button" class="row-del-btn" title="Eliminar producto">×</button>
+          <span class="row-resize-handle" data-row-key="${escapeHtml(rowKey)}" title="Arrastra para ajustar la altura · Shift para todas las filas"></span>
+        </td>
         <td class="col-dish-sheet">
           <div class="dish-flex-row">
             <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
@@ -2424,6 +2538,11 @@
         td.addEventListener("dblclick", () => startInlineSheetEdit(td));
       });
 
+      const delBtn = tr.querySelector(".row-del-btn");
+      if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); requestDeleteProduct(delBtn, row.product_id); });
+      const rowHandle = tr.querySelector(".row-resize-handle");
+      if (rowHandle) rowHandle.addEventListener("mousedown", (e) => startRowResize(e, rowHandle, tr));
+
       tbody.appendChild(tr);
     });
 
@@ -2431,6 +2550,125 @@
       wrap.scrollTop = scrollTop;
       wrap.scrollLeft = scrollLeft;
     }
+  }
+
+  function wireColumnResizeHandles(thead) {
+    thead.querySelectorAll(".col-resize-handle").forEach((handle) => {
+      handle.addEventListener("mousedown", (e) => startColumnResize(e, handle));
+    });
+  }
+
+  function startColumnResize(e, handle) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const key = handle.dataset.colKey;
+    const th = handle.closest("th");
+    if (!key || !th) return;
+    const startX = e.clientX;
+    const startW = th.getBoundingClientRect().width;
+    const minW = key === "num" ? 44 : 60;
+    const maxW = key === "num" ? 140 : 520;
+
+    const onMove = (ev) => {
+      const w = Math.round(Math.max(minW, Math.min(maxW, startW + ev.clientX - startX)));
+      th.style.width = `${w}px`;
+      state.sheetColWidths[key] = w;
+    };
+    const cleanup = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onCancel);
+    };
+    const onUp = () => {
+      cleanup();
+      saveSheetLayout();
+    };
+    const onCancel = () => {
+      cleanup();
+      saveSheetLayout();
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onCancel);
+  }
+
+  function startRowResize(e, handle, tr) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const key = handle.dataset.rowKey;
+    if (!key) return;
+    const startY = e.clientY;
+    const startH = tr.getBoundingClientRect().height;
+    const applyAll = !!e.shiftKey;
+
+    const onMove = (ev) => {
+      const h = Math.round(Math.max(28, Math.min(260, startH + ev.clientY - startY)));
+      if (applyAll) {
+        document.querySelectorAll("#sheetTableBody tr").forEach((row) => {
+          if (!row.classList.contains("sheet-section-row")) row.style.height = `${h}px`;
+        });
+        state.sheetRowHeights["*"] = h;
+      } else {
+        tr.style.height = `${h}px`;
+        state.sheetRowHeights[key] = h;
+      }
+    };
+    const cleanup = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onCancel);
+    };
+    const onUp = () => {
+      cleanup();
+      saveSheetLayout();
+    };
+    const onCancel = () => {
+      cleanup();
+      saveSheetLayout();
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onCancel);
+  }
+
+  function requestDeleteProduct(btn, productId) {
+    if (!btn.classList.contains("is-confirming")) {
+      btn.classList.add("is-confirming");
+      btn.textContent = "¿Borrar?";
+      clearTimeout(btn._confirmTimer);
+      btn._confirmTimer = setTimeout(() => {
+        btn.classList.remove("is-confirming");
+        btn.textContent = "×";
+      }, 3000);
+      return;
+    }
+    clearTimeout(btn._confirmTimer);
+    btn.disabled = true;
+    btn.textContent = "…";
+    api("delete_product", productId).then((res) => {
+      if (res && res.ok) {
+        toast("Platillo eliminado");
+        refreshActiveContext();
+      } else {
+        btn.disabled = false;
+        btn.classList.remove("is-confirming");
+        btn.textContent = "×";
+        toast((res && res.error) || "No se pudo eliminar el platillo", true, "del_product");
+      }
+    });
+  }
+
+  // ---------- Zoom de la Hoja de Cálculo ----------
+  function setSheetZoom(next) {
+    const clamped = Math.max(0.8, Math.min(1.35, Math.round(next * 100) / 100));
+    state.sheetZoom = clamped;
+    const table = $("sheetTable");
+    if (table) table.style.setProperty("--sheet-z", String(clamped));
+    const label = $("sheetZoomLabel");
+    if (label) label.textContent = `${Math.round(clamped * 100)}%`;
+    saveSheetLayout();
   }
 
   let isSelectingSheet = false;
@@ -2584,6 +2822,188 @@
     return applied;
   }
 
+  // ---------- Fórmulas entre columnas de la Hoja (B4, C4, SUM/SUMA) ----------
+  function sheetColNumber(letters) {
+    let n = 0;
+    for (const ch of String(letters || "").toUpperCase()) {
+      n = n * 26 + (ch.charCodeAt(0) - 64);
+    }
+    return n;
+  }
+
+  function sheetFormulaHasRefs(expr) {
+    const text = String(expr || "").trim();
+    if (!text.startsWith("=")) return false;
+    return /[A-Za-z]{1,3}\$?\d+/.test(text) || /\b(SUM|SUMA|AVG|PROMEDIO|MIN|MAX)\s*\(/i.test(text);
+  }
+
+  function sheetRefValue(letters, rowNumber) {
+    const row = state.sheetRows[Number(rowNumber) - 1];
+    if (!row) throw new Error(`La fila ${rowNumber} no existe en la hoja.`);
+    const colNum = sheetColNumber(letters);
+    if (colNum === 1) throw new Error("La columna A contiene nombres, no números.");
+    if (colNum === 2) {
+      const v = parseNumeric(row.base_price);
+      if (v === null) throw new Error(`La celda ${String(letters).toUpperCase()}${rowNumber} no tiene precio.`);
+      return v;
+    }
+    const cat = state.categories[colNum - 3];
+    if (!cat) throw new Error(`La columna ${String(letters).toUpperCase()} no existe en la hoja.`);
+    const entry = row.pricesByCat[cat.code];
+    const raw = entry ? (entry.active_price ?? entry.base_price) : row.base_price;
+    const v = parseNumeric(raw);
+    if (v === null) throw new Error(`La celda ${String(letters).toUpperCase()}${rowNumber} no tiene precio.`);
+    return v;
+  }
+
+  function evaluateSheetFormula(expr, targetRowIdx) {
+    const text = String(expr || "").replace(/^\s*=/, "").trim();
+    let i = 0;
+    const n = text.length;
+    const ws = () => { while (i < n && /\s/.test(text[i])) i += 1; };
+    const error = (near) => { throw new Error(`Fórmula no válida cerca de "${near}".`); };
+
+    const parseSum = (args) => {
+      let total = 0;
+      for (const arg of args) total += arg;
+      return total;
+    };
+
+    const expandRange = (c1, r1, c2, r2) => {
+      const lo = sheetColNumber(c1);
+      const hi = sheetColNumber(c2);
+      const rLo = Math.min(Number(r1), Number(r2));
+      const rHi = Math.max(Number(r1), Number(r2));
+      const values = [];
+      for (let c = Math.min(lo, hi); c <= Math.max(lo, hi); c += 1) {
+        for (let r = rLo; r <= rHi; r += 1) {
+          values.push(sheetRefValue(colLetter(c - 1), r));
+        }
+      }
+      return values;
+    };
+
+    const parsePrimary = () => {
+      ws();
+      if (i >= n) error("final");
+      const ch = text[i];
+      if (ch === "(") {
+        i += 1;
+        const v = parseExpr();
+        ws();
+        if (text[i] !== ")") error(text.slice(i));
+        i += 1;
+        return v;
+      }
+      const rest = text.slice(i);
+      const fn = rest.match(/^([A-Za-z][A-Za-z0-9_.]*)\s*\(/);
+      if (fn) {
+        i += fn[0].length;
+        const args = [];
+        ws();
+        if (text[i] === ")") {
+          i += 1;
+        } else {
+          for (;;) {
+            ws();
+            const range = text.slice(i).match(/^([A-Za-z]{1,3})(\d+)\s*:\s*([A-Za-z]{1,3})(\d+)/);
+            if (range) {
+              i += range[0].length;
+              args.push(...expandRange(range[1], range[2], range[3], range[4]));
+            } else {
+              args.push(parseExpr());
+            }
+            ws();
+            if (text[i] === ",") { i += 1; continue; }
+            if (text[i] === ")") { i += 1; break; }
+            error(text.slice(i));
+          }
+        }
+        const name = fn[1].toUpperCase();
+        if (name === "SUM" || name === "SUMA") return parseSum(args);
+        if (name === "AVG" || name === "PROMEDIO") return args.length ? parseSum(args) / args.length : 0;
+        if (name === "MAX" || name === "MAXIMO" || name === "MÁXIMO") return Math.max(...args);
+        if (name === "MIN" || name === "MINIMO" || name === "MÍNIMO") return Math.min(...args);
+        throw new Error(`Función no soportada: ${fn[1]}`);
+      }
+      const cell = rest.match(/^([A-Za-z]{1,3})(\d+)/);
+      if (cell) {
+        i += cell[0].length;
+        return sheetRefValue(cell[1], cell[2]);
+      }
+      const num = rest.match(/^(\d+(?:\.\d+)?)/);
+      if (num) {
+        i += num[0].length;
+        return Number(num[0]);
+      }
+      error(rest.slice(0, 8));
+      return 0;
+    };
+
+    const parsePostfix = () => {
+      let v = parsePrimary();
+      ws();
+      while (i < n && text[i] === "%") {
+        i += 1;
+        v /= 100;
+        ws();
+      }
+      return v;
+    };
+
+    const parseUnary = () => {
+      ws();
+      if (text[i] === "+" || text[i] === "-") {
+        const op = text[i];
+        i += 1;
+        const v = parseUnary();
+        return op === "-" ? -v : v;
+      }
+      return parsePostfix();
+    };
+
+    const parseTerm = () => {
+      let v = parseUnary();
+      ws();
+      while (i < n) {
+        const ch = text[i];
+        if (ch === "*") {
+          i += 1;
+          v *= parseUnary();
+        } else if (ch === "/") {
+          i += 1;
+          const d = parseUnary();
+          if (!d) throw new Error("División por cero no permitida.");
+          v /= d;
+        } else {
+          break;
+        }
+        ws();
+      }
+      return v;
+    };
+
+    const parseExpr = () => {
+      let v = parseTerm();
+      ws();
+      while (i < n) {
+        const ch = text[i];
+        if (ch === "+") { i += 1; v += parseTerm(); }
+        else if (ch === "-") { i += 1; v -= parseTerm(); }
+        else break;
+        ws();
+      }
+      return v;
+    };
+
+    const result = parseExpr();
+    ws();
+    if (i < n) error(text.slice(i));
+    if (!Number.isFinite(result)) throw new Error("El resultado de la fórmula no es válido.");
+    if (result < 0) throw new Error("El precio no puede ser negativo.");
+    return Math.round(result * 100) / 100;
+  }
+
   async function applyFormulaToSelection(expr) {
     if (!state.selectedCells.length) {
       toast("Selecciona una o más celdas editables primero", true);
@@ -2592,6 +3012,37 @@
     const cells = state.selectedCells.slice();
     const ids = cells.map((c) => c.product_price_id);
     const bridge = bridgeApi();
+
+    if (sheetFormulaHasRefs(expr)) {
+      let okCount = 0;
+      let lastError = null;
+      for (const cell of cells) {
+        let value;
+        try {
+          value = evaluateSheetFormula(expr, cell.r);
+        } catch (err) {
+          toast(err.message || "Fórmula inválida", true, "formula_refs");
+          return;
+        }
+        const res = await api("edit_cell", cell.product_price_id, String(value), state.roundingRule);
+        if (res.ok) {
+          cell.entry.active_price = res.new_price;
+          okCount += 1;
+        } else {
+          lastError = res.error || lastError;
+        }
+      }
+      if (okCount) {
+        $("formulaPreviewBadge").hidden = true;
+        toast(`Aplicado a ${okCount} celda(s)`);
+        renderSheetGrid();
+        updateSheetSelectionVisuals();
+        loadOverflowFlags();
+      } else {
+        toast(lastError || "No se pudo aplicar la fórmula", true);
+      }
+      return;
+    }
 
     if (bridge && typeof bridge.bulk_edit_cells === "function") {
       const bulkRes = await api("bulk_edit_cells", ids, expr, state.roundingRule);
@@ -3012,7 +3463,8 @@
     }
 
     const badges = [];
-    badges.push(`<span class="preflight-badge">${Number(res.pages_count) || 0} páginas</span>`);
+    const pageCount = Number(res.pages_count) || 0;
+    badges.push(`<span class="preflight-badge">${pageCount} ${pageCount === 1 ? "página" : "páginas"}</span>`);
     badges.push(`<span class="preflight-badge">${Number(res.changed_prices_count) || 0} precios cambiados</span>`);
     const unlinked = Number(res.unlinked_products_count) || 0;
     badges.push(`<span class="preflight-badge${unlinked > 0 ? " is-warn" : ""}">${unlinked} sin vínculo</span>`);
@@ -3141,11 +3593,30 @@
     }
     const errs = res.errors || [];
     const warns = res.warnings || [];
+    const checks = res.checks || [];
+    const byName = (name) => checks.find((check) => check.name === name) || {};
+    const disk = byName("disk_space");
+    const fonts = byName("fonts");
+    const db = byName("sqlite_db");
+    const allClear = res.ok && !errs.length && !warns.length;
+    const diskText = disk.free_gb !== undefined && disk.free_gb !== null
+      ? `${Number(disk.free_gb).toFixed(1)} GB libres`
+      : "Sin datos";
+    const missingFonts = Array.isArray(fonts.missing) ? fonts.missing.length : 0;
+    const fontsText = missingFonts
+      ? `Faltan ${missingFonts} ${missingFonts === 1 ? "fuente" : "fuentes"}`
+      : `Fuentes listas${fonts.installed_font_count ? ` (${fonts.installed_font_count} instaladas)` : ""}`;
+    const linkedCards = Number(db.templates_linked) || 0;
+    const missingCards = Number(db.templates_missing) || 0;
+    const cardsText = missingCards
+      ? `${linkedCards} vinculadas · ${missingCards} por ubicar`
+      : `${linkedCards} vinculadas`;
     $("doctorReportBox").innerHTML = `
-      <div><strong>Estado:</strong> ${res.ok && !errs.length ? "Saludable" : "Con observaciones"}</div>
-      <div class="muted-note" style="margin-top:4px">Errores: ${errs.length} · Avisos: ${warns.length}</div>
-      ${errs.map((e) => `<div style="color:var(--danger);margin-top:4px">• ${escapeHtml(e)}</div>`).join("")}
-      ${warns.map((w) => `<div style="color:var(--warn);margin-top:4px">• ${escapeHtml(w)}</div>`).join("")}
+      <div class="doctor-summary-row"><span>Estado general</span><strong>${allClear ? "Todo funciona bien" : "Revisa las observaciones"}</strong></div>
+      <div class="doctor-summary-row"><span>Espacio en disco</span><strong>${escapeHtml(diskText)}</strong></div>
+      <div class="doctor-summary-row"><span>Fuentes</span><strong>${escapeHtml(fontsText)}</strong></div>
+      <div class="doctor-summary-row"><span>Cartas vinculadas</span><strong>${escapeHtml(cardsText)}</strong></div>
+      ${allClear ? "" : `<p class="muted-note" style="margin:8px 0 0">Si algo no se ve bien, guarda una copia de seguridad y comparte el reporte de soporte.</p>`}
     `;
   }
 
@@ -3241,6 +3712,44 @@
   }
 
 
+  // ---------- Agregar platillo (fila) ----------
+  function openAddProductModal() {
+    if (!state.activeBrand) {
+      toast("Selecciona una marca primero", true);
+      return;
+    }
+    $("newProductName").value = "";
+    $("newProductPrice").value = "";
+    openModal("addProductModal");
+    setTimeout(() => $("newProductName").focus(), 30);
+  }
+
+  async function createProductFromModal() {
+    if (!state.activeBrand) return;
+    const name = $("newProductName").value.trim();
+    const price = parseNumeric($("newProductPrice").value);
+    if (!name) {
+      toast("Escribe el nombre del platillo", true);
+      return;
+    }
+    if (price === null || price < 0) {
+      toast("Escribe un precio inicial válido", true);
+      return;
+    }
+    const btn = $("btnCreateProduct");
+    btn.disabled = true;
+    const section = state.activeCategory ? (state.activeCategory.name || state.activeCategory.code) : "";
+    const res = await api("add_product", state.activeBrand.code, state.activeMenu, name, price, section);
+    btn.disabled = false;
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudo agregar el platillo", true);
+      return;
+    }
+    closeModal("addProductModal");
+    toast(`Platillo agregado: ${name}`, false, "add_product");
+    await refreshActiveContext();
+  }
+
   // ---------- Nueva tarifa / sucursal / canal ----------
   function openVariantModal() {
     if (!state.activeBrand) return;
@@ -3293,41 +3802,495 @@
     if (created) await selectCategory(created.code);
   }
 
-  // ---------- Asistente multi-archivo (Nueva carta) ----------
+  // ---------- Asistente de importación (3 pasos / modo rápido de precios) ----------
   const DESIGN_MENU_VALUES = [
     "desayunos", "comidas", "bebidas", "cenas", "postres",
     "cocteleria", "vinos", "kids", "general",
   ];
+  const MINI_GRID_MIN_ROWS = 6;
 
-  function designMenuChoices(extra) {
-    const values = new Set(DESIGN_MENU_VALUES);
-    (state.menus || []).forEach((m) => values.add(String(m).toLowerCase()));
-    if (extra) values.add(String(extra).toLowerCase());
-    const ordered = DESIGN_MENU_VALUES.filter((m) => values.has(m));
-    const rest = [...values].filter((m) => !ordered.includes(m)).sort();
-    return ordered.concat(rest);
+  function startOfFile(path) {
+    return String(path || "").split(/[\\/]/).pop() || String(path || "");
   }
 
   function populateDesignDefaults() {
-    const brandList = $("brandNameList");
+    const brandList = $("brandNameSuggestions");
     if (brandList) {
       brandList.innerHTML = state.brands
         .map((b) => `<option value="${escapeHtml(b.name || b.code)}"></option>`)
         .join("");
     }
-    const menuSel = $("impMenuType");
-    if (menuSel) {
-      const current = menuSel.value || (state.activeMenu || "general");
-      const values = designMenuChoices(current);
-      menuSel.innerHTML = values
-        .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(prettyMenu(m))}</option>`)
-        .join("");
-      menuSel.value = values.includes(current) ? current : "general";
+    if (state.importView !== "manage" && $("btnShowManage")) {
+      $("btnShowManage").hidden = !(state.templates && state.templates.length);
     }
   }
 
+  function updateImportChrome() {
+    const view = state.importView;
+    const isWizard = view === "wizard";
+    const isQuick = view === "quick";
+    const isManage = view === "manage";
+
+    if ($("wizardSteps")) $("wizardSteps").hidden = !isWizard;
+    document.querySelectorAll("[data-wizard-panel]").forEach((panel) => {
+      const step = Number(panel.dataset.wizardPanel);
+      panel.hidden = !((isWizard && step === state.wizardStep) || (isQuick && step === 2));
+    });
+    if ($("managePanel")) $("managePanel").hidden = !isManage;
+    if ($("wizardFoot")) $("wizardFoot").hidden = !isWizard;
+    if ($("quickFoot")) $("quickFoot").hidden = !isQuick;
+    if ($("manageFoot")) $("manageFoot").hidden = !isManage;
+
+    if ($("importModalTitle")) {
+      $("importModalTitle").textContent = isQuick
+        ? "Actualizar precios"
+        : isManage ? "Gestionar cartas" : "Nuevo proyecto";
+    }
+    if ($("importModalSub")) {
+      $("importModalSub").textContent = isQuick
+        ? "Aplica precios a la marca activa."
+        : isManage ? "Elimina una carta o la marca completa." : "Crea una carta en tres pasos.";
+    }
+
+    document.querySelectorAll("[data-wizard-step]").forEach((el) => {
+      const step = Number(el.dataset.wizardStep);
+      el.classList.toggle("is-active", isWizard && step === state.wizardStep);
+      el.classList.toggle("is-done", isWizard && step < state.wizardStep);
+    });
+
+    if ($("btnShowManage")) {
+      $("btnShowManage").hidden = isManage || !(state.templates && state.templates.length);
+    }
+    if ($("btnWizBack")) $("btnWizBack").hidden = !isWizard || state.wizardStep === 1;
+    if ($("btnWizNext1")) {
+      $("btnWizNext1").hidden = !isWizard || state.wizardStep !== 1;
+      $("btnWizNext1").disabled = !state.pickedDesignFiles.length;
+    }
+    if ($("btnWizSkipExcel")) $("btnWizSkipExcel").hidden = !isWizard || state.wizardStep !== 2;
+    if ($("btnWizNext2")) $("btnWizNext2").hidden = !isWizard || state.wizardStep !== 2;
+    if ($("btnRunImportDesign")) {
+      $("btnRunImportDesign").hidden = !isWizard || state.wizardStep !== 3;
+      $("btnRunImportDesign").disabled = !state.pickedDesignFiles.length;
+    }
+    if (isQuick) updateQuickApplyState();
+  }
+
+  function showWizardStep(step, animate = true) {
+    const prev = state.wizardStep;
+    state.importView = "wizard";
+    state.wizardStep = step;
+    if (step === 2) {
+      setPriceTab(state.priceTab);
+      renderMiniGrid();
+    }
+    if (step === 3) renderDesignMenuTable();
+    updateImportChrome();
+
+    if (!animate || step === prev) return;
+    const panel = document.querySelector(`[data-wizard-panel="${step}"]`);
+    if (!panel || prefersReducedMotion()) return;
+    const M = motionLib();
+    if (!M) return;
+    const dir = step > prev ? 1 : -1;
+    M.animate(
+      panel,
+      { opacity: [0, 1], x: [dir * 18, 0] },
+      { type: "spring", visualDuration: 0.32, bounce: 0 }
+    );
+  }
+
+  function openImportWizard() {
+    state.importView = "wizard";
+    state.wizardStep = 1;
+    state.manageReturnMode = "wizard";
+    openModal("importModal");
+    populateDesignDefaults();
+    renderExtraCats();
+    renderDesignFileList();
+    renderDesignMenuTable();
+    renderMiniGrid();
+    if ($("designImportResult")) $("designImportResult").hidden = true;
+    updateImportChrome();
+  }
+
+  function openImportQuick(tab = "xlsx") {
+    if (!state.activeBrand) {
+      openImportWizard();
+      return;
+    }
+    state.importView = "quick";
+    state.manageReturnMode = "quick";
+    openModal("importModal");
+    populateDesignDefaults();
+    setPriceTab(tab === "paste" ? "paste" : "xlsx");
+    renderMiniGrid();
+    if ($("designImportResult")) $("designImportResult").hidden = true;
+    updateImportChrome();
+  }
+
+  function openManageView() {
+    state.manageReturnMode = state.importView === "quick" ? "quick" : "wizard";
+    state.manageReturnStep = state.wizardStep;
+    state.importView = "manage";
+    updateImportChrome();
+    renderManageList();
+  }
+
+  function closeManageView() {
+    if (state.manageReturnMode === "quick") {
+      openImportQuick(state.priceTab);
+      return;
+    }
+    state.importView = "wizard";
+    state.wizardStep = state.manageReturnStep || 1;
+    updateImportChrome();
+  }
+
+  function closeImportModalAnimated() {
+    const modal = $("importModal");
+    if (!modal || modal.hidden) return Promise.resolve();
+    const card = modal.querySelector(".modal-card");
+    const M = motionLib();
+    if (!card || !M || prefersReducedMotion()) {
+      modal.hidden = true;
+      if (card) { card.style.opacity = ""; card.style.transform = ""; }
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        modal.hidden = true;
+        card.style.opacity = "";
+        card.style.transform = "";
+        resolve();
+      };
+      try {
+        const anim = M.animate(
+          card,
+          { opacity: [1, 0], scale: [1, 0.96], y: [0, 8] },
+          { duration: 0.2, ease: [0.22, 1, 0.36, 1] }
+        );
+        if (anim && anim.finished && typeof anim.finished.then === "function") {
+          anim.finished.then(finish, finish);
+        }
+      } catch (_) {
+        finish();
+      }
+      setTimeout(finish, 260);
+    });
+  }
+
+  function showCenterSuccess(message) {
+    const overlay = $("centerSuccessOverlay");
+    const pill = $("centerSuccessToast");
+    if (!overlay || !pill) {
+      toast(message);
+      return;
+    }
+    pill.textContent = message;
+    pill.style.opacity = "";
+    pill.style.transform = "";
+    overlay.hidden = false;
+    const M = motionLib();
+    if (M && !prefersReducedMotion()) {
+      M.animate(
+        pill,
+        { opacity: [0, 1], scale: [0.9, 1], y: [10, 0] },
+        { type: "spring", visualDuration: 0.42, bounce: 0.22 }
+      );
+    }
+    clearTimeout(showCenterSuccess._timer);
+    showCenterSuccess._timer = setTimeout(() => {
+      const finish = () => {
+        overlay.hidden = true;
+        pill.style.opacity = "";
+        pill.style.transform = "";
+      };
+      if (!M || prefersReducedMotion()) { finish(); return; }
+      try {
+        const anim = M.animate(
+          pill,
+          { opacity: [1, 0], scale: [1, 0.96], y: [0, 8] },
+          { type: "spring", visualDuration: 0.24, bounce: 0 }
+        );
+        if (anim && anim.finished && typeof anim.finished.then === "function") {
+          anim.finished.then(finish, finish);
+        }
+        setTimeout(finish, 320);
+      } catch (_) {
+        finish();
+      }
+    }, 2200);
+  }
+
+  function resetImportState() {
+    analysisPollToken += 1;
+    state.analysisJobId = null;
+    state.pickedDesignFiles = [];
+    state.extraCats = [];
+    state.pendingXlsxImport = null;
+    state.pickedXlsxPath = null;
+    state.pendingPriceSource = null;
+    state.miniGridRows = [];
+    if ($("designBrandName")) $("designBrandName").value = "";
+    clearXlsxPickedDisplay();
+    renderDesignFileList();
+    renderDesignMenuTable();
+    renderExtraCats();
+    resetMiniGrid();
+    updateQuickApplyState();
+  }
+
+  function setPriceTab(tab) {
+    state.priceTab = tab === "paste" ? "paste" : "xlsx";
+    document.querySelectorAll("[data-price-tab]").forEach((btn) => {
+      const active = btn.dataset.priceTab === state.priceTab;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll("[data-price-panel]").forEach((panel) => {
+      panel.hidden = panel.dataset.pricePanel !== state.priceTab;
+    });
+    updateQuickApplyState();
+  }
+
+  function ensureMiniGridRows() {
+    while (state.miniGridRows.length < MINI_GRID_MIN_ROWS) {
+      state.miniGridRows.push({ name: "", price: "" });
+    }
+  }
+
+  function hasMiniGridData() {
+    return state.miniGridRows.some(
+      (row) => String(row.name || "").trim() || String(row.price || "").trim()
+    );
+  }
+
+  function renderMiniGrid() {
+    const table = $("pasteMiniGrid");
+    if (!table) return;
+    ensureMiniGridRows();
+    const tbody = table.querySelector("tbody");
+    if (!tbody) return;
+    tbody.innerHTML = state.miniGridRows.map((row, idx) => `
+      <tr data-mini-row="${idx}">
+        <td><input type="text" class="mini-cell mini-name" data-mini-field="name" value="${escapeHtml(row.name || "")}" autocomplete="off" /></td>
+        <td class="mini-price-cell"><div class="mini-price-box"><span>$</span><input type="text" class="mini-cell mini-price" data-mini-field="price" inputmode="decimal" value="${escapeHtml(row.price || "")}" autocomplete="off" /></div></td>
+        <td><button type="button" class="mini-row-del" data-mini-del="${idx}" aria-label="Limpiar fila" title="Limpiar fila">×</button></td>
+      </tr>`).join("");
+  }
+
+  function syncPasteTextarea() {
+    const ta = $("pasteTextarea");
+    if (!ta) return "";
+    const lines = state.miniGridRows
+      .map((row) => ({
+        name: String(row.name || "").trim(),
+        price: String(row.price || "").trim(),
+      }))
+      .filter((row) => row.name || row.price)
+      .map((row) => (row.name && row.price ? `${row.name}\t${row.price}` : (row.name || row.price)));
+    ta.value = lines.join("\n");
+    if (!lines.length && state.pendingPriceSource === "paste") state.pendingPriceSource = null;
+    updateQuickApplyState();
+    return ta.value;
+  }
+
+  function resetMiniGrid() {
+    state.miniGridRows = Array.from({ length: MINI_GRID_MIN_ROWS }, () => ({ name: "", price: "" }));
+    if ($("pasteTextarea")) $("pasteTextarea").value = "";
+    if (state.pendingPriceSource === "paste") state.pendingPriceSource = null;
+    renderMiniGrid();
+    updateQuickApplyState();
+  }
+
+  function normalizeHeaderText(value) {
+    return String(value || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "");
+  }
+
+  function pickExcelColumn(columns, needles, fallbackIndex) {
+    const list = Array.isArray(columns) ? columns : [];
+    for (const col of list) {
+      if (!col) continue;
+      const name = normalizeHeaderText(col.name || col.letter || "");
+      if (needles.some((needle) => name.includes(needle))) return col;
+    }
+    return list[fallbackIndex] || null;
+  }
+
+  function clearXlsxPickedDisplay() {
+    if ($("pickedXlsxPath")) $("pickedXlsxPath").textContent = "Ningún archivo seleccionado";
+    if ($("btnClearXlsx")) $("btnClearXlsx").hidden = true;
+    if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = "";
+  }
+
+  async function chooseXlsxFile() {
+    const res = await api("pick_excel_file");
+    if (!res || !res.ok || !res.path) return;
+    const prev = await api("preview_excel_columns", res.path);
+    if (!prev || !prev.ok) {
+      toast((prev && prev.error) || "No se pudo leer el archivo", true);
+      return;
+    }
+    const columns = Array.isArray(prev.columns) ? prev.columns : [];
+    const nameCol = pickExcelColumn(columns, ["platillo", "nombre", "producto", "descripcion", "dish", "name", "item"], 0);
+    const priceCol = pickExcelColumn(columns, ["precio", "price", "pvp", "importe", "costo", "valor"], columns.length > 1 ? 1 : 0);
+    if (!nameCol || !priceCol) {
+      toast("No se detectaron las columnas de platillo y precio", true);
+      return;
+    }
+    const nameValue = nameCol.name || nameCol.letter;
+    const priceValue = priceCol.name || priceCol.letter;
+    state.pickedXlsxPath = res.path;
+    state.pendingXlsxImport = {
+      path: res.path,
+      fileName: startOfFile(res.path),
+      nameCol: nameValue,
+      priceCol: priceValue,
+      sheetName: prev.sheet_name || null,
+    };
+    state.pendingPriceSource = "xlsx";
+    if ($("pickedXlsxPath")) $("pickedXlsxPath").textContent = state.pendingXlsxImport.fileName;
+    if ($("btnClearXlsx")) $("btnClearXlsx").hidden = false;
+    if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = `Platillo: ${nameValue} · Precio: ${priceValue}`;
+    updateQuickApplyState();
+  }
+
+  function clearXlsxSelection() {
+    const wasSource = state.pendingPriceSource === "xlsx";
+    state.pickedXlsxPath = null;
+    state.pendingXlsxImport = null;
+    if (wasSource) state.pendingPriceSource = hasMiniGridData() ? "paste" : null;
+    clearXlsxPickedDisplay();
+    updateQuickApplyState();
+  }
+
+  function clearPendingPriceData() {
+    state.pendingPriceSource = null;
+    state.pendingXlsxImport = null;
+    state.pickedXlsxPath = null;
+    clearXlsxPickedDisplay();
+    state.miniGridRows = [];
+    resetMiniGrid();
+  }
+
+  function fillMiniGridFromText(text) {
+    const lines = String(text || "").replace(/\r/g, "").split("\n").filter((line) => line.trim() !== "");
+    if (!lines.length) return;
+    state.miniGridRows = lines.map((line) => {
+      const cells = line.split("\t");
+      if (cells.length >= 2) {
+        return {
+          name: String(cells[0] || "").trim(),
+          price: String(cells[1] || "").replace(/[$€\s]/g, "").trim(),
+        };
+      }
+      const only = String(cells[0] || "").trim();
+      if (/^[$€]?\s*[\d.,]+$/.test(only)) {
+        return { name: "", price: only.replace(/[$€\s]/g, "") };
+      }
+      return { name: only, price: "" };
+    });
+    ensureMiniGridRows();
+    state.pendingPriceSource = "paste";
+    renderMiniGrid();
+    syncPasteTextarea();
+  }
+
+  function updateQuickApplyState() {
+    const btn = $("btnApplyPrices");
+    if (!btn) return;
+    const has = state.priceTab === "xlsx"
+      ? !!(state.pendingXlsxImport && state.pendingXlsxImport.path)
+      : hasMiniGridData();
+    btn.disabled = !state.activeBrand || !has;
+  }
+
+  async function applyPriceSource(brandCode, categoryCode) {
+    // El puente real expone import_universal_excel y preview_paste/apply_paste.
+    if (!brandCode || !categoryCode) return null;
+    if (state.pendingPriceSource === "xlsx" && state.pendingXlsxImport) {
+      const pending = state.pendingXlsxImport;
+      return await api(
+        "import_universal_excel",
+        pending.path, brandCode, categoryCode,
+        pending.nameCol, pending.priceCol, pending.sheetName, null, false
+      );
+    }
+    if (state.pendingPriceSource === "paste") {
+      const raw = syncPasteTextarea();
+      if (!raw.trim()) return null;
+      const prev = await api("preview_paste", raw, brandCode, categoryCode, null, 0);
+      if (!prev || !prev.ok) return prev || { ok: false, error: "No se pudo previsualizar el pegado" };
+      const matches = (prev.matches || []).filter((match) => match.valid !== false);
+      if (!matches.length) return { ok: false, error: "No se encontraron precios para actualizar" };
+      return await api("apply_paste", matches);
+    }
+    return null;
+  }
+
+  async function applyQuickPrices() {
+    const brand = state.activeBrand;
+    const category = state.activeCategory || state.categories[0];
+    if (!brand || !category) {
+      toast("Abre una marca con carta para aplicar precios", true);
+      return;
+    }
+    const btn = $("btnApplyPrices");
+    if (state.priceTab === "xlsx") {
+      const pending = state.pendingXlsxImport;
+      if (!pending) {
+        toast("Elige un archivo .xlsx", true);
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "Aplicando…"; }
+      const res = await api(
+        "import_universal_excel",
+        pending.path, brand.code, category.code,
+        pending.nameCol, pending.priceCol, pending.sheetName, null, false
+      );
+      if (btn) btn.textContent = "Aplicar precios";
+      if (!res || !res.ok) {
+        toast((res && res.error) || "No se pudieron aplicar los precios", true);
+        updateQuickApplyState();
+        return;
+      }
+    } else {
+      const raw = syncPasteTextarea();
+      if (!raw.trim()) {
+        toast("Pega o escribe los precios", true);
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "Aplicando…"; }
+      const prev = await api("preview_paste", raw, brand.code, category.code, null, 0);
+      const matches = prev && prev.ok ? (prev.matches || []).filter((match) => match.valid !== false) : [];
+      const res = matches.length ? await api("apply_paste", matches) : prev;
+      if (btn) btn.textContent = "Aplicar precios";
+      if (!res || !res.ok || !matches.length) {
+        toast((res && res.error) || "No se encontraron precios para actualizar", true);
+        updateQuickApplyState();
+        return;
+      }
+    }
+    closeModal("importModal");
+    toast("Precios actualizados");
+    await refreshActiveContext();
+  }
+
+  function closeDesignMenuPops() {
+    const table = $("designFilesTable");
+    if (!table) return;
+    table.querySelectorAll(".menu-select-pop").forEach((pop) => { pop.hidden = true; });
+    table.querySelectorAll("[data-design-menu-btn]").forEach((btn) => btn.setAttribute("aria-expanded", "false"));
+  }
+
   function renderExtraCats() {
-    const list = $("extraCatsList");
+    const list = $("designExtraCats");
     if (!list) return;
     list.innerHTML = "";
     state.extraCats.forEach((entry, idx) => {
@@ -3337,7 +4300,7 @@
       const name = document.createElement("input");
       name.type = "text";
       name.className = "modal-input extra-cat-name";
-      name.placeholder = "Ej. Puebla, Teziutlán, Uber Eats +25%";
+      name.placeholder = "Ej. Teziutlán o Uber Eats +25%";
       name.value = entry.name || "";
       name.addEventListener("input", () => { entry.name = name.value; });
 
@@ -3378,7 +4341,7 @@
   function addExtraCategory() {
     state.extraCats.push({ name: "", pct: 0 });
     renderExtraCats();
-    const inputs = $("extraCatsList").querySelectorAll(".extra-cat-name");
+    const inputs = $("designExtraCats").querySelectorAll(".extra-cat-name");
     const last = inputs[inputs.length - 1];
     if (last) last.focus();
   }
@@ -3437,75 +4400,61 @@
     return { cls: "is-running", text: "En cola…" };
   }
 
-  function renderDesignFilesTable() {
-    const table = $("designFilesTable");
-    const empty = $("designFilesEmpty");
-    const runBtn = $("btnRunImportDesign");
-    if (!table || !empty || !runBtn) return;
-
-    if (!state.pickedDesignFiles.length) {
-      table.hidden = true;
-      empty.hidden = false;
-      runBtn.disabled = true;
-      $("designImportHint").textContent = "";
-      return;
-    }
-
-    table.hidden = false;
-    empty.hidden = true;
-    runBtn.disabled = false;
+  function renderDesignFileList() {
+    const list = $("designFileList");
+    const empty = $("designFileListEmpty");
     const total = state.pickedDesignFiles.length;
-    $("designImportHint").textContent = total === 1
-      ? "Se importará 1 archivo con los ajustes de arriba."
-      : `Se importarán ${total} archivos en un solo lote.`;
+    if (list) {
+      list.innerHTML = total ? state.pickedDesignFiles.map((row) => {
+        const badge = designStatus(row);
+        return `<div class="design-file-row">
+          <span class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</span>
+          <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.text)}">${escapeHtml(badge.text)}</span>
+        </div>`;
+      }).join("") : "";
+    }
+    if (empty) empty.hidden = total > 0;
+    if ($("btnWizNext1")) $("btnWizNext1").disabled = !total;
+    if ($("btnRunImportDesign")) $("btnRunImportDesign").disabled = !total;
+  }
 
-    const tbody = table.querySelector("tbody");
-    tbody.innerHTML = state.pickedDesignFiles.map((row, idx) => {
-      const badge = designStatus(row);
-      const choices = designMenuChoices(row.menu_type);
-      const current = String(row.menu_type || "general").toLowerCase();
-      const menuOptions = choices.map((m) => {
-        const selected = !row.customOpen && m === current ? " selected" : "";
-        return `<option value="${escapeHtml(m)}"${selected}>${escapeHtml(prettyMenu(m))}</option>`;
-      }).join("");
-      const otherSelected = row.customOpen ? " selected" : "";
-      const sizeText = row.size_mb ? `${Number(row.size_mb).toFixed(1)} MB` : (row.format || "");
-      return `
-        <tr data-design-index="${idx}">
-          <td>
-            <div class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</div>
-            <div class="design-file-meta">${escapeHtml(sizeText)}</div>
-            <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.text)}">${escapeHtml(badge.text)}</span>
-          </td>
-          <td>
-            <select class="modal-select" data-design-menu="${idx}">
-              ${menuOptions}
-              <option value="__other__"${otherSelected}>Otro…</option>
-            </select>
-            ${row.customOpen ? `<input type="text" class="modal-input design-other-input" data-design-custom="${idx}" placeholder="Nombre del menú" value="${escapeHtml(row.customMenu || "")}" />` : ""}
-          </td>
-          <td>
-            <select class="modal-select" data-design-lang="${idx}">
-              <option value="es"${row.langMode !== "en_share" && row.langMode !== "en_own" ? " selected" : ""}>ES (Principal)</option>
-              <option value="en_share"${row.langMode === "en_share" ? " selected" : ""}>EN (Compartir precios con ES)</option>
-              <option value="en_own"${row.langMode === "en_own" ? " selected" : ""}>EN (Precios propios)</option>
-            </select>
-          </td>
-        </tr>`;
-    }).join("");
-
-    tbody.querySelectorAll("[data-design-menu]").forEach((select) => {
-      select.addEventListener("change", () => {
-        const idx = Number(select.dataset.designMenu);
+  function bindDesignMenuTableEvents(tbody) {
+    tbody.querySelectorAll("[data-design-menu-btn]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const wrap = btn.closest("[data-design-menu-wrap]");
+        const pop = wrap && wrap.querySelector(".menu-select-pop");
+        if (!pop) return;
+        const willOpen = pop.hidden;
+        closeDesignMenuPops();
+        if (willOpen) {
+          pop.hidden = false;
+          btn.setAttribute("aria-expanded", "true");
+        }
+      });
+    });
+    tbody.querySelectorAll("[data-design-menu-opt]").forEach((opt) => {
+      opt.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const idx = Number(opt.dataset.designMenuOpt);
         const row = state.pickedDesignFiles[idx];
         if (!row) return;
         row.userMenu = true;
-        if (select.value === "__other__") {
+        if (opt.dataset.value === "__other__") {
           row.customOpen = true;
-          renderDesignFilesTable();
+          row.customMenu = row.customMenu || "";
         } else {
           row.customOpen = false;
-          row.menu_type = select.value;
+          row.menu_type = opt.dataset.value;
+          row.customMenu = "";
+        }
+        renderDesignMenuTable();
+        if (row.customOpen) {
+          const input = document.querySelector(`[data-design-custom="${idx}"]`);
+          if (input) {
+            input.focus();
+            input.select();
+          }
         }
       });
     });
@@ -3516,42 +4465,64 @@
         if (!row) return;
         row.userMenu = true;
         row.customMenu = input.value;
-      });
-    });
-    tbody.querySelectorAll("[data-design-lang]").forEach((select) => {
-      select.addEventListener("change", () => {
-        const idx = Number(select.dataset.designLang);
-        const row = state.pickedDesignFiles[idx];
-        if (!row) return;
-        row.userLang = true;
-        row.langMode = select.value;
+        const label = input.closest(".menu-select").querySelector(".menu-select-label");
+        if (label) label.textContent = input.value.trim() || "Otros";
       });
     });
   }
 
+  function renderDesignMenuTable() {
+    const table = $("designFilesTable");
+    const empty = $("designFilesEmpty");
+    const total = state.pickedDesignFiles.length;
+    if (!table) return;
+    table.hidden = !total;
+    if (empty) empty.hidden = total > 0;
+    if ($("btnRunImportDesign")) $("btnRunImportDesign").disabled = !total;
+    if (!total) return;
+
+    const tbody = table.querySelector("tbody");
+    if (!tbody) return;
+    tbody.innerHTML = state.pickedDesignFiles.map((row, idx) => {
+      const current = String(row.menu_type || "general").toLowerCase();
+      const label = row.customOpen
+        ? (String(row.customMenu || "").trim() || "Otros")
+        : prettyMenu(row.menu_type || "general");
+      const options = DESIGN_MENU_VALUES.map((menu) => {
+        const selected = !row.customOpen && menu === current ? " is-selected" : "";
+        return `<button type="button" class="menu-select-opt${selected}" role="option" data-design-menu-opt="${idx}" data-value="${escapeHtml(menu)}">${escapeHtml(prettyMenu(menu))}</button>`;
+      }).join("");
+      return `
+        <tr data-design-index="${idx}">
+          <td><div class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</div></td>
+          <td>
+            <div class="menu-select" data-design-menu-wrap="${idx}">
+              <button type="button" class="menu-select-btn" data-design-menu-btn="${idx}" aria-haspopup="listbox" aria-expanded="false">
+                <span class="menu-select-label">${escapeHtml(label)}</span>
+                <svg viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <div class="menu-select-pop" role="listbox" hidden>
+                ${options}
+                <button type="button" class="menu-select-opt${row.customOpen ? " is-selected" : ""}" role="option" data-design-menu-opt="${idx}" data-value="__other__">Otros</button>
+              </div>
+              ${row.customOpen ? `<input type="text" class="modal-input design-other-input" data-design-custom="${idx}" placeholder="Nombre del menú" value="${escapeHtml(row.customMenu || "")}" />` : ""}
+            </div>
+          </td>
+        </tr>`;
+    }).join("");
+    bindDesignMenuTableEvents(tbody);
+  }
+
   function updateDesignAnalysisCells() {
+    renderDesignFileList();
     const table = $("designFilesTable");
     if (!table) return;
     const tbody = table.querySelector("tbody");
     state.pickedDesignFiles.forEach((row, idx) => {
       const tr = tbody.querySelector(`tr[data-design-index="${idx}"]`);
-      if (!tr) return;
-      const badge = designStatus(row);
-      const badgeEl = tr.querySelector(".design-status-badge");
-      if (badgeEl) {
-        badgeEl.className = `design-status-badge ${badge.cls}`;
-        badgeEl.textContent = badge.text;
-        badgeEl.title = badge.text;
-      }
-      const meta = tr.querySelector(".design-file-meta");
-      if (meta) meta.textContent = row.size_mb ? `${Number(row.size_mb).toFixed(1)} MB` : (row.format || "");
-      const menuSel = tr.querySelector("[data-design-menu]");
-      if (menuSel && !row.userMenu && !row.customOpen) {
-        const target = String(row.menu_type || "general").toLowerCase();
-        if ([...menuSel.options].some((o) => o.value === target)) menuSel.value = target;
-      }
-      const langSel = tr.querySelector("[data-design-lang]");
-      if (langSel && !row.userLang) langSel.value = row.langMode || "es";
+      if (!tr || row.userMenu || row.customOpen) return;
+      const label = tr.querySelector(".menu-select-label");
+      if (label) label.textContent = prettyMenu(row.menu_type || "general");
     });
   }
 
@@ -3591,10 +4562,9 @@
     }
     analysisPollToken += 1;
     state.analysisJobId = null;
-    const defaultMenu = ($("impMenuType") && $("impMenuType").value) || "general";
     state.pickedDesignFiles = paths.map((path) => ({
       file_path: path,
-      file_name: path.split(/[\\/]/).pop() || path,
+      file_name: startOfFile(path),
       size_mb: 0,
       status: "pending",
       structure: null,
@@ -3602,9 +4572,9 @@
       dishes_count: 0,
       prices_count: 0,
       multi_price_dishes: 0,
-      suggested_menu: defaultMenu,
+      suggested_menu: "general",
       suggested_language: "es",
-      menu_type: defaultMenu,
+      menu_type: "general",
       langMode: "es",
       userMenu: false,
       userLang: false,
@@ -3613,19 +4583,26 @@
       warnings: [],
       error: null,
     }));
-    $("pickedDesignPath").textContent = paths.length === 1 ? paths[0] : `${paths.length} archivos seleccionados`;
-    $("designImportResult").hidden = true;
-    if (!$("impBrandName").value.trim()) {
-      const base = String(paths[0]).split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
-      $("impBrandName").value = base.slice(0, 28);
+    if ($("designImportResult")) $("designImportResult").hidden = true;
+    if ($("designBrandName") && !$("designBrandName").value.trim()) {
+      $("designBrandName").value = startOfFile(paths[0]).replace(/\.[^.]+$/, "").slice(0, 28);
     }
-    renderDesignFilesTable();
+    renderDesignFileList();
+    renderDesignMenuTable();
+    updateImportChrome();
     await runDesignAnalysis(paths);
   }
 
   async function commitDesignImportBatch() {
     if (!state.pickedDesignFiles.length) {
       toast("Elige al menos un diseño para importar", true);
+      return;
+    }
+    const brandName = $("designBrandName") ? $("designBrandName").value.trim() : "";
+    if (!brandName) {
+      toast("Escribe el nombre de tu marca", true);
+      showWizardStep(3);
+      if ($("designBrandName")) $("designBrandName").focus();
       return;
     }
     const files = state.pickedDesignFiles.map((row) => {
@@ -3643,37 +4620,47 @@
       .map((entry) => ({
         name: String(entry.name).trim(),
         pct: Number(entry.pct) || 0,
-        rounding: $("impRounding").value || "none",
+        rounding: "none",
       }));
     const config = {
-      brand_name: $("impBrandName").value.trim() || null,
-      primary_category: $("impCategoryName").value.trim() || "General",
+      brand_name: brandName,
+      primary_category: "General",
       extra_categories: extraCategories,
-      currency: ($("impCurrency").value || "MXN").toUpperCase(),
+      currency: ($("designCurrency") ? $("designCurrency").value : "MXN").toUpperCase(),
       files,
     };
 
     const btn = $("btnRunImportDesign");
-    btn.disabled = true;
-    btn.textContent = "Importando…";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Creando…";
+    }
     const res = await api("commit_design_import_batch", state.analysisJobId, config);
-    btn.textContent = "Confirmar e importar";
-    btn.disabled = false;
 
-    const box = $("designImportResult");
-    box.hidden = false;
     if (!res || !res.ok) {
-      box.innerHTML = `<strong style="color:var(--danger)">No se pudo importar</strong><br/><span class="muted-note">${escapeHtml((res && res.error) || "Revisa los archivos e inténtalo de nuevo.")}</span>`;
+      if (btn) {
+        btn.textContent = "Crear proyecto";
+        btn.disabled = false;
+      }
+      const box = $("designImportResult");
+      if (box) {
+        box.hidden = false;
+        box.innerHTML = `<strong style="color:var(--danger)">No se pudo importar</strong><br/><span class="muted-note">${escapeHtml((res && res.error) || "Revisa los archivos e inténtalo de nuevo.")}</span>`;
+      }
       toast((res && res.error) || "No se pudo importar el lote", true);
       return;
     }
 
-    box.innerHTML = `
-      <strong>Listo: ${Number(res.templates_imported) || 0} de ${Number(res.total_files) || files.length} archivo(s)</strong>
-      <div class="muted-note">${Number(res.total_dishes) || 0} platillos · ${Number(res.total_prices) || 0} precios · ${Number(res.total_slots) || 0} posiciones</div>
-      ${(res.warnings || []).slice(0, 3).map((w) => `<div class="muted-note">Aviso: ${escapeHtml(w)}</div>`).join("")}
-    `;
-    toast("Importación completada");
+    // Los precios del Paso 2 se aplican antes de cerrar, usando la marca recién creada.
+    const priceRes = state.pendingPriceSource
+      ? await applyPriceSource(res.brand_code, res.primary_category || "General")
+      : null;
+    const dishCount = Number(res.total_dishes) || 0;
+    const successText = `Importación completada · ${dishCount} platillo${dishCount === 1 ? "" : "s"}`;
+
+    await closeImportModalAnimated();
+    showCenterSuccess(successText);
+    resetImportState();
 
     await loadBootstrap({ openEditor: true });
     if (res.brand_code) {
@@ -3682,11 +4669,9 @@
         || state.categories[0];
       if (cat) await selectCategory(cat.code);
     }
-    closeModal("importModal");
-    state.analysisJobId = null;
-    state.pickedDesignFiles = [];
-    state.extraCats = [];
-    renderDesignFilesTable();
+    if (priceRes && !priceRes.ok) {
+      toast(priceRes.error || "No se pudieron aplicar los precios", true);
+    }
   }
 
   // ---------- Event Wiring ----------
@@ -3761,8 +4746,29 @@
     $("iccSelect").addEventListener("change", async (e) => {
       state.activeIcc = e.target.value;
       $("expIccSelect").value = state.activeIcc;
+      updateIccPickerSelection();
       await renderLiveProof();
       scheduleUiStateSave();
+    });
+    if ($("btnIccPicker")) {
+      $("btnIccPicker").addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleIccPicker();
+      });
+    }
+    if ($("iccPickerPop")) {
+      $("iccPickerPop").addEventListener("click", (e) => {
+        const opt = e.target.closest("[data-icc-value]");
+        if (!opt) return;
+        e.stopPropagation();
+        selectIccProfile(opt.dataset.iccValue);
+      });
+    }
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#iccPicker") && !e.target.closest("#iccPickerPop")) closeIccPicker();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeIccPicker();
     });
 
     // Zoom estilo Photoshop: clic en 100% restablece; Alt + Rueda acerca hacia el cursor;
@@ -3971,6 +4977,38 @@
       if (e.key === "Enter") { e.preventDefault(); createVariant(); }
     });
 
+    // Agregar / eliminar filas y columnas de la Hoja de Cálculo
+    $("btnAddRow").addEventListener("click", openAddProductModal);
+    $("btnAddColumn").addEventListener("click", openVariantModal);
+    $("btnCreateProduct").addEventListener("click", createProductFromModal);
+    $("newProductName").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); $("newProductPrice").focus(); }
+    });
+    $("newProductPrice").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); createProductFromModal(); }
+    });
+
+    // Zoom de la hoja (- 100% + y Ctrl + rueda)
+    $("sheetZoomOut").addEventListener("click", () => setSheetZoom(state.sheetZoom - 0.05));
+    $("sheetZoomIn").addEventListener("click", () => setSheetZoom(state.sheetZoom + 0.05));
+    $("sheetGridWrap").addEventListener("wheel", (e) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      setSheetZoom(state.sheetZoom + (e.deltaY < 0 ? 0.05 : -0.05));
+    }, { passive: false });
+
+    // Confirmación de salida de la aplicación
+    $("btnCloseSaveAndExit").addEventListener("click", async () => {
+      const res = await api("confirm_app_close", "Antes de salir");
+      closeModal("closeConfirmModal");
+      if (res && res.ok === false) toast(res.error || "No se pudo confirmar la salida", true);
+    });
+    $("btnCloseConfirmExit").addEventListener("click", async () => {
+      const res = await api("confirm_app_close");
+      closeModal("closeConfirmModal");
+      if (res && res.ok === false) toast(res.error || "No se pudo cerrar la aplicación", true);
+    });
+
     // Export modal triggers (avisa si hay faltas de ortografía sin revisar)
     const openExportGuarded = () => {
       openModal("exportModal");
@@ -3999,170 +5037,70 @@
     $("expIccSelect").addEventListener("change", refreshExportPreflight);
     $("btnRunExport").addEventListener("click", runExport);
 
-    // Import modal triggers & tabs (Importar vive en Hoja de Cálculo)
-    const openImport = () => { openModal("importModal"); };
-    if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", openImport);
-    $("btnOpenImportSheet").addEventListener("click", openImport);
-    $("btnEmptyImport").addEventListener("click", () => {
-      openImport();
-      switchImportTab("design");
-    });
+    // Importación: asistente de 3 pasos / actualización rápida de precios
+    if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));
+    if ($("btnOpenImportSheet")) $("btnOpenImportSheet").addEventListener("click", () => openImportQuick("xlsx"));
+    if ($("btnEmptyImport")) $("btnEmptyImport").addEventListener("click", openImportWizard);
+    if ($("btnShowManage")) $("btnShowManage").addEventListener("click", openManageView);
+    if ($("btnManageBack")) $("btnManageBack").addEventListener("click", closeManageView);
+    if ($("btnDeleteBrand")) $("btnDeleteBrand").addEventListener("click", deleteActiveBrand);
 
-    function switchImportTab(tab) {
-      state.importTab = tab;
-      document.querySelectorAll("[data-import-tab]").forEach((b) => b.classList.toggle("is-active", b.dataset.importTab === tab));
-      document.querySelectorAll("[data-import-panel]").forEach((p) => { p.hidden = p.dataset.importPanel !== tab; });
-      const confirmBtn = $("btnConfirmImport");
-      confirmBtn.hidden = tab === "design";
-      confirmBtn.disabled = (tab === "paste" && !state.pendingPasteMatches.length)
-        || (tab === "xlsx" && !state.pendingXlsxAction)
-        || tab === "manage";
-      if (tab === "design") {
-        populateDesignDefaults();
-        renderExtraCats();
-        renderDesignFilesTable();
-      }
-      if (tab === "manage") {
-        if ($("btnDeleteBrand")) disarmButton($("btnDeleteBrand"));
-        renderManageList();
-      }
+    if ($("btnWizNext1")) $("btnWizNext1").addEventListener("click", () => {
+      if (state.pickedDesignFiles.length) showWizardStep(2);
+    });
+    if ($("btnWizBack")) $("btnWizBack").addEventListener("click", () => showWizardStep(Math.max(1, state.wizardStep - 1)));
+    if ($("btnWizNext2")) $("btnWizNext2").addEventListener("click", () => showWizardStep(3));
+    if ($("btnWizSkipExcel")) $("btnWizSkipExcel").addEventListener("click", () => {
+      clearPendingPriceData();
+      showWizardStep(3);
+    });
+    if ($("btnPickDesignFile")) $("btnPickDesignFile").addEventListener("click", pickDesignFiles);
+    if ($("btnAddExtraCat")) $("btnAddExtraCat").addEventListener("click", addExtraCategory);
+    if ($("btnRunImportDesign")) $("btnRunImportDesign").addEventListener("click", commitDesignImportBatch);
+    if ($("btnQuickAddDesign")) $("btnQuickAddDesign").addEventListener("click", openImportWizard);
+
+    document.querySelectorAll("[data-price-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => setPriceTab(btn.dataset.priceTab));
+    });
+    if ($("btnPickXlsx")) $("btnPickXlsx").addEventListener("click", chooseXlsxFile);
+    if ($("btnClearXlsx")) $("btnClearXlsx").addEventListener("click", clearXlsxSelection);
+    if ($("btnClearMiniGrid")) $("btnClearMiniGrid").addEventListener("click", resetMiniGrid);
+    if ($("btnApplyPrices")) $("btnApplyPrices").addEventListener("click", applyQuickPrices);
+
+    if ($("pasteMiniGrid")) {
+      $("pasteMiniGrid").addEventListener("input", (e) => {
+        const input = e.target.closest("[data-mini-field]");
+        if (!input) return;
+        const tr = input.closest("tr");
+        const row = state.miniGridRows[Number(tr.dataset.miniRow)];
+        if (!row) return;
+        row[input.dataset.miniField] = input.value;
+        if (input.value.trim()) state.pendingPriceSource = "paste";
+        syncPasteTextarea();
+      });
+      $("pasteMiniGrid").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-mini-del]");
+        if (!btn) return;
+        const row = state.miniGridRows[Number(btn.dataset.miniDel)];
+        if (!row) return;
+        row.name = "";
+        row.price = "";
+        renderMiniGrid();
+        syncPasteTextarea();
+      });
+      $("pasteMiniGrid").addEventListener("paste", (e) => {
+        const text = (e.clipboardData || window.clipboardData).getData("text");
+        if (!text || !text.trim()) return;
+        e.preventDefault();
+        fillMiniGridFromText(text);
+      });
     }
-    document.querySelectorAll("[data-import-tab]").forEach((b) => {
-      b.addEventListener("click", () => switchImportTab(b.dataset.importTab));
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("[data-design-menu-wrap]")) closeDesignMenuPops();
     });
-    $("btnDeleteBrand").addEventListener("click", deleteActiveBrand);
-
-    // Import Tab 1: Paste (respeta la celda y categoría seleccionadas en la hoja)
-    $("btnPreviewPaste").addEventListener("click", async () => {
-      const raw = $("pasteTextarea").value;
-      if (!raw.trim() || !state.activeBrand || !state.activeCategory) return;
-      const sel = state.selStart;
-      const targetCat = (sel && state.categories[sel.c]) || state.activeCategory;
-      const startRow = sel ? sel.r : 0;
-      const res = await api(
-        "preview_paste",
-        raw,
-        state.activeBrand.code,
-        targetCat.code,
-        state.activeMenu,
-        startRow
-      );
-      const list = $("pastePreviewList");
-      if (!res.ok) {
-        toast(res.error || "No se pudo previsualizar el pegado", true);
-        return;
-      }
-      state.pendingPasteMatches = (res.matches || []).filter((m) => m.valid !== false);
-      const catName = targetCat.name || targetCat.code;
-      $("pasteStats").textContent = `${state.pendingPasteMatches.length} cambio(s) · ${catName} desde fila ${startRow + 1}`;
-      list.innerHTML = state.pendingPasteMatches.map((m) => `
-        <div class="diff-row">
-          <span>${escapeHtml(m.display_name)}</span>
-          <strong>${formatMoney(m.old_price)} → ${formatMoney(m.new_price)}</strong>
-        </div>
-      `).join("");
-      list.hidden = false;
-      $("btnConfirmImport").disabled = !state.pendingPasteMatches.length;
-    });
-
-    // Import Tab 2: Universal Excel (.xlsx)
-    $("btnPickXlsx").addEventListener("click", async () => {
-      const res = await api("pick_excel_file");
-      if (!res.ok || !res.path) return;
-      state.pickedXlsxPath = res.path;
-      $("pickedXlsxPath").textContent = res.path;
-      const prev = await api("preview_excel_columns", res.path);
-      if (!prev.ok) {
-        toast(prev.error || "No se pudo leer el Excel", true);
-        return;
-      }
-      const sSel = $("xlsxSheetSelect");
-      const nSel = $("xlsxNameCol");
-      const pSel = $("xlsxPriceCol");
-      sSel.innerHTML = (prev.sheets || []).map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
-      const colOpts = (prev.columns || []).map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
-      nSel.innerHTML = colOpts;
-      pSel.innerHTML = colOpts;
-      if ((prev.columns || []).length > 1) pSel.selectedIndex = 1;
-      $("xlsxMappingBox").hidden = false;
-    });
-
-    $("btnPreviewXlsx").addEventListener("click", async () => {
-      if (!state.pickedXlsxPath) return;
-      const res = await api(
-        "import_universal_excel",
-        state.pickedXlsxPath,
-        state.activeBrand.code,
-        state.activeCategory.code,
-        $("xlsxNameCol").value,
-        $("xlsxPriceCol").value,
-        $("xlsxSheetSelect").value,
-        state.activeMenu,
-        true
-      );
-      if (!res.ok) { toast(res.error || "Error al analizar Excel", true); return; }
-      const list = $("xlsxPreviewList");
-      const changed = res.changed || res.matched || [];
-      list.innerHTML = changed.slice(0, 60).map((m) => `
-        <div class="diff-row">
-          <span>${escapeHtml(m.display_name || m.name)}</span>
-          <strong>${formatMoney(m.old_price)} → ${formatMoney(m.new_price)}</strong>
-        </div>
-      `).join("") || `<div class="diff-row">Sin cambios detectados</div>`;
-      list.hidden = false;
-      state.pendingXlsxAction = true;
-      $("btnConfirmImport").disabled = !changed.length;
-    });
-
-    // Import Tab 3: uno o varios diseños, análisis en paralelo
-    $("btnPickDesign").addEventListener("click", pickDesignFiles);
-    $("btnAddExtraCat").addEventListener("click", addExtraCategory);
-    $("btnRunImportDesign").addEventListener("click", commitDesignImportBatch);
-
-    $("btnExportMasterXlsx").addEventListener("click", async () => {
-      if (!state.activeBrand) return;
-      const res = await api("export_excel_from_catalog", state.activeBrand.code, state.activeMenu);
-      if (res.ok) {
-        toast(`Excel maestro creado (${res.rows_written || 0} filas)`);
-        const box = $("designImportResult");
-        box.hidden = false;
-        box.innerHTML = `<strong>Excel maestro guardado:</strong><br/><span class="muted-note">${escapeHtml(res.path)}</span>`;
-      } else {
-        toast(res.error || "No se pudo exportar el Excel", true);
-      }
-    });
-
-    // Confirm Import button (routes by active tab)
-    $("btnConfirmImport").addEventListener("click", async () => {
-      if (state.importTab === "paste") {
-        const res = await api("apply_paste", state.pendingPasteMatches);
-        if (res.ok) {
-          toast(`Aplicados ${res.applied} precios desde Excel`);
-          closeModal("importModal");
-          await refreshActiveContext();
-        } else {
-          toast(res.error || "Error al aplicar pegado", true);
-        }
-      } else if (state.importTab === "xlsx") {
-        const res = await api(
-          "import_universal_excel",
-          state.pickedXlsxPath,
-          state.activeBrand.code,
-          state.activeCategory.code,
-          $("xlsxNameCol").value,
-          $("xlsxPriceCol").value,
-          $("xlsxSheetSelect").value,
-          state.activeMenu,
-          false
-        );
-        if (res.ok) {
-          toast("Excel aplicado correctamente");
-          closeModal("importModal");
-          await refreshActiveContext();
-        } else {
-          toast(res.error || "Error al aplicar Excel", true);
-        }
-      }
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeDesignMenuPops();
     });
 
     // Sheet Ribbon tools
@@ -4247,7 +5185,21 @@
       const badge = $("formulaPreviewBadge");
       const expr = $("formulaInput").value.trim();
       const bridge = bridgeApi();
-      if (!expr || !state.selectedCells.length || !bridge || typeof bridge.preview_formula_live !== "function") {
+      if (!expr || !state.selectedCells.length) {
+        badge.hidden = true;
+        return;
+      }
+      if (sheetFormulaHasRefs(expr)) {
+        try {
+          const value = evaluateSheetFormula(expr, state.selectedCells[0].r);
+          badge.textContent = `→ ${formatMoney(value)}`;
+          badge.hidden = false;
+        } catch (_e) {
+          badge.hidden = true;
+        }
+        return;
+      }
+      if (!bridge || typeof bridge.preview_formula_live !== "function") {
         badge.hidden = true;
         return;
       }
@@ -4424,17 +5376,15 @@
       toast(`Copiadas ${state.selectedCells.length} celda(s)`, false, "copy_cells");
     });
 
-    // Ctrl+V directo en Hoja de Cálculo abre pegado inteligente con preview
+    // Ctrl+V directo en Hoja de Cálculo abre el pegado de precios con la mini hoja
     document.addEventListener("paste", (e) => {
       if (state.view !== "sheet") return;
       if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) return;
       const text = (e.clipboardData || window.clipboardData).getData("text");
       if (text && text.trim()) {
         e.preventDefault();
-        openModal("importModal");
-        switchImportTab("paste");
-        $("pasteTextarea").value = text;
-        $("btnPreviewPaste").click();
+        openImportQuick("paste");
+        fillMiniGridFromText(text);
       }
     });
 
@@ -4448,22 +5398,36 @@
       const f = await api("pick_folder");
       if (!f.ok || !f.path) return;
       const res = await api("rebind_masters_folder", f.path);
-      if (res.ok) { toast("Carpeta de maestros vinculada"); openDoctorModal(); }
-      else { toast(res.error || "Error al vincular carpeta", true); }
+      if (res.ok) { toast("Carpeta de diseños vinculada"); openDoctorModal(); }
+      else { toast(res.error || "No se pudo ubicar la carpeta", true); }
     });
     $("btnBackupZip").addEventListener("click", async () => {
       const res = await api("backup_workspace_zip");
-      if (res.ok) toast(`Respaldo creado: ${res.zip || "backups/"}`);
-      else toast(res.error || "Error al respaldar", true);
+      if (res.ok) toast(`Copia de seguridad creada: ${res.zip || "backups/"}`);
+      else toast(res.error || "No se pudo guardar la copia", true);
     });
     $("btnDiagZip").addEventListener("click", async () => {
       const res = await api("export_diagnostic_zip");
-      if (res.ok) toast(`Diagnóstico guardado: ${res.zip}`);
-      else toast(res.error || "Error al exportar diagnóstico", true);
+      if (res.ok) toast(`Reporte de soporte guardado: ${res.zip}`);
+      else toast(res.error || "No se pudo exportar el reporte", true);
     });
   }
 
   // ---------- Init ----------
+  loadSheetLayout();
+  setSheetZoom(state.sheetZoom);
+
+  window.__acRequestCloseConfirm = () => { openModal("closeConfirmModal"); };
+  window.addEventListener("beforeunload", (e) => {
+    if (document.querySelector(".sheet-inline-input")) {
+      window.__acRequestCloseConfirm();
+      e.preventDefault();
+      e.returnValue = "";
+      return "";
+    }
+    return undefined;
+  });
+
   bindEvents();
   initPreviewSplitter();
   setupLiquidObservers();

@@ -50,5 +50,18 @@ def launch_webview_app(
         text_select=True,
     )
     bridge.window = window
+
+    def _on_closing():
+        if getattr(bridge, "_allow_close", False):
+            return True
+        if not getattr(bridge, "_session_dirty", False):
+            return True
+        try:
+            window.evaluate_js("window.__acRequestCloseConfirm && window.__acRequestCloseConfirm()")
+            return False
+        except Exception:
+            return True
+
+    window.events.closing += _on_closing
     webview.start(gui="edgechromium", debug=bool(debug))
     return 0

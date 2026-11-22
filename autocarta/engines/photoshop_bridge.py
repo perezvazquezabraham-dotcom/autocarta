@@ -319,7 +319,8 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
             stop.wait(0.5)
 
     t0 = time.perf_counter()
-    proc = subprocess.Popen([exe, launcher])
+    proc = subprocess.Popen([exe, launcher],
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     th = threading.Thread(target=watchdog, daemon=True)
     th.start()
 
