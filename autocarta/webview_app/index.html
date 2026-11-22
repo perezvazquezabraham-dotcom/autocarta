@@ -463,6 +463,24 @@
           </div>
         </div>
 
+        <details id="exportAdvanced" class="export-advanced">
+          <summary class="export-advanced-summary">Ajustes adicionales</summary>
+          <div class="export-advanced-body">
+            <label class="check-row">
+              <input type="checkbox" id="expOrganizeByMenu" />
+              <span>Organizar carpetas por menú (Desayunos / Comidas / Bebidas)</span>
+            </label>
+            <div class="form-block export-odd-even-block">
+              <label class="form-label" for="expOddEvenMode">Archivos Impares / Pares</label>
+              <select id="expOddEvenMode" class="modal-input">
+                <option value="default" selected>Por archivo (como están organizados)</option>
+                <option value="separate">Separar en carpetas Impares y Pares</option>
+                <option value="interleave">Combinar en orden corrido (Pág. 1, 2, 3, 4…)</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
         <div id="exportSpellWarning" class="export-spell-warning" hidden>
           <strong id="exportSpellWarningText">Hay palabras con avisos de ortografía sin revisar.</strong>
           <p class="export-spell-explain">
@@ -515,6 +533,7 @@
               <span>Sube tu carta o menú</span>
             </button>
             <p class="wizard-upload-hint">Elige uno o varios diseños · PSD, PSB, TIF o AI</p>
+            <button type="button" id="btnPickProjectFolder" class="link-btn wizard-folder-link">O elegir carpeta de proyecto (Desayunos / Comidas / Bebidas)…</button>
           </div>
           <p id="designFileListEmpty" class="muted-note" hidden></p>
           <div id="designFileList" class="design-file-list"></div>

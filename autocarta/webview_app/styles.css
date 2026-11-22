@@ -3192,6 +3192,65 @@ body[data-reduced-motion="true"] *::after {
 
 .export-extra-opt { font-size: 12px; }
 
+/* Ajustes adicionales (colapsable) */
+.export-advanced {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-canvas);
+  overflow: hidden;
+}
+.export-advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.export-advanced-summary::-webkit-details-marker { display: none; }
+.export-advanced-summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--ink-muted);
+  border-bottom: 1.5px solid var(--ink-muted);
+  transform: rotate(45deg);
+  transition: transform 160ms ease;
+  margin-left: 8px;
+}
+.export-advanced[open] .export-advanced-summary::after { transform: rotate(-135deg); }
+.export-advanced-summary:hover { color: var(--brand-primary); }
+.export-advanced-summary:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px rgba(67, 105, 91, 0.25);
+}
+.export-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--surface-white);
+}
+.export-advanced-body .check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.export-advanced-body .check-row input {
+  margin: 0;
+  accent-color: var(--brand-primary);
+  flex-shrink: 0;
+}
+.export-odd-even-block { gap: 6px; }
+.export-odd-even-block .form-label { font-size: 11.5px; }
+
 .snapshots-box {
   display: flex;
   flex-direction: column;
@@ -3798,6 +3857,16 @@ body[data-reduced-motion="true"] *::after {
 }
 .wizard-primary-action svg { width: 18px; height: 18px; flex-shrink: 0; }
 .wizard-upload-hint { margin: 0; font-size: 12px; color: var(--ink-muted); }
+.wizard-folder-link {
+  margin-top: -2px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+}
+.wizard-folder-link:hover { color: var(--brand-primary); text-decoration-color: currentColor; }
 
 .design-file-list { display: flex; flex-direction: column; gap: 6px; }
 .design-file-row {

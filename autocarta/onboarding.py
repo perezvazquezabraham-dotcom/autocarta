@@ -60,7 +60,9 @@ _MENU_KEYWORDS = (
     ("postres", ("postre", "dessert", "dulce")),
     ("vinos", ("vino", "wine", "licor")),
     ("kids", ("kids", "infantil", "ninos", "nino")),
-    ("bebidas", ("bebida", "drink", "barra", "coctel", "cafeteria", "cafe")),
+    ("bebidas", ("bebida", "drink", "barra", "coctel", "cocteleria", "cafeteria",
+                 "cafe", "jugo", "cheve", "cerveza", "malteada", "refresco",
+                 "licor", "mezcal", "tequila")),
 )
 
 _EN_KEYWORDS_RE = re.compile(
@@ -98,6 +100,8 @@ def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
     """Filtra basura tipica de disenos reales (lineas de puros precios o IND/PAQ)."""
     clean = _clean(text)
     if not clean:
+        return True
+    if re.search(r"lorem\s+ipsum|consectetur|adipiscing", clean, re.IGNORECASE):
         return True
     tokens = extract_price_tokens(clean)
     if for_heading and tokens:
@@ -189,12 +193,23 @@ def _collect_corpus_strings(inspect_result: dict | None) -> list[str]:
     return out
 
 
-def _infer_menu_type(file_path: str, inspect_result: dict | None = None) -> str:
-    name = _matcher.strip_accents(os.path.basename(str(file_path or ""))).lower()
-    for menu_code, keys in _MENU_KEYWORDS:
-        for key in keys:
-            if key in name:
-                return menu_code
+def _infer_menu_type(file_path: str, inspect_result: dict | None = None,
+                     label: str | None = None) -> str:
+    def _match(text) -> str | None:
+        name = _matcher.strip_accents(str(text or "")).lower()
+        for menu_code, keys in _MENU_KEYWORDS:
+            for key in keys:
+                if key in name:
+                    return menu_code
+        return None
+
+    if label:
+        hit = _match(label)
+        if hit:
+            return hit
+    hit = _match(os.path.basename(str(file_path or "")))
+    if hit:
+        return hit
     if inspect_result:
         corpus = _matcher.strip_accents(" \n ".join(_collect_corpus_strings(inspect_result))).lower()
         best_menu, best_hits = "general", 0
@@ -1911,6 +1926,12 @@ def _resolve_single_price_slot_dish_and_label(
             o_text = ((other.get("text") or {}).get("text") or "")
             if extract_price_tokens(o_text):
                 continue
+            try:
+                o_recs = _matcher.line_records(other)
+            except Exception:
+                o_recs = []
+            if _decorative_heading(other, o_recs):
+                continue
             o_clean = _strip_price_labels(_clean(o_text))
             if not o_clean or _is_junk_text(o_clean):
                 continue
@@ -1975,6 +1996,136 @@ def _resolve_single_price_slot_dish_and_label(
     if raw_dish and not _is_junk_text(raw_dish):
         return raw_dish, dish_path, plabel
     return "", dish_path, plabel
+
+
+_RESUME_DOTS_RE = re.compile(r"\.{3,}")
+
+
+def _layer_body_font_size(layer: dict) -> float:
+    runs = ((layer.get("text") or {}).get("engine") or {}).get("style_runs") or []
+    sizes = sorted(float(r.get("font_size") or 0) for r in runs if (r.get("font_size") or 0) > 0)
+    return sizes[len(sizes) // 2] if sizes else 0.0
+
+
+def _is_price_only_line(text: str) -> bool:
+    clean = _clean(text)
+    if not clean or not extract_price_tokens(clean):
+        return False
+    clean = _ALL_LABEL_WORDS_RE.sub(" ", clean)
+    return not re.sub(r"[\$€+\d.,\s]", "", clean)
+
+
+def _decorative_heading(layer: dict, recs: list) -> bool:
+    """Cabecera decorativa: letra muy grande frente al cuerpo del menu."""
+    nonempty = [r for r in recs if r["text"].strip()]
+    if not nonempty:
+        return True
+    if len(nonempty) <= 2 and _matcher._is_heading_layer(layer, recs):
+        return True
+    return max(float(r.get("size") or 0) for r in nonempty) >= 100.0
+
+
+def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
+    """Renglones de nombre real de una capa de texto multi-linea."""
+    try:
+        recs = _matcher.line_records(layer)
+    except Exception:
+        return []
+    nonempty = [r for r in recs if r["text"].strip()]
+    if not nonempty:
+        return []
+    sizes = sorted(float(r.get("size") or 0) for r in nonempty if (r.get("size") or 0) > 0)
+    med = sizes[len(sizes) // 2] if sizes else 0.0
+    out = []
+    for r in nonempty:
+        line = _clean(r["text"])
+        if not line or extract_price_tokens(line):
+            continue
+        if med and float(r.get("size") or 0) < med * 0.7:
+            continue
+        cleaned = _strip_price_labels(_RESUME_DOTS_RE.sub(" ", line))
+        if not cleaned or _is_junk_text(cleaned):
+            continue
+        out.append((int(r["i"]), cleaned, float(r.get("y") or 0.0)))
+    return out
+
+
+def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tuple[str, str]]:
+    """Empareja cada renglon de precio con su renglon de nombre en paralelo.
+
+    Los disenos reales guardan nombres y precios en capas de texto distintas
+    con un salto de linea por renglon. Se alinean por indice de renglon y por
+    banda horizontal, ignorando cabeceras decorativas de gran tamano.
+    """
+    price_layers = []
+    name_layers = []
+    for layer in active:
+        text = ((layer.get("text") or {}).get("text") or "")
+        if not text.strip():
+            continue
+        try:
+            recs = _matcher.line_records(layer)
+        except Exception:
+            continue
+        nonempty = [r for r in recs if r["text"].strip()]
+        if not nonempty:
+            continue
+        price_lines = [r for r in nonempty if _is_price_only_line(r["text"])]
+        if price_lines and len(price_lines) >= 0.7 * len(nonempty):
+            price_layers.append((layer, price_lines))
+            continue
+        if extract_price_tokens(text) or _decorative_heading(layer, recs):
+            continue
+        names = _name_like_lines(layer)
+        if len(names) >= 2:
+            name_layers.append((layer, names))
+
+    pairs: dict[tuple[int, int], tuple[str, str]] = {}
+    for player, price_lines in price_layers:
+        p_box = player.get("bbox") or {}
+        p_left = float(p_box.get("left") or 0.0)
+        p_right = float(p_box.get("right") or p_left)
+        p_top = float(p_box.get("top") or 0.0)
+        p_bottom = float(p_box.get("bottom") or p_top)
+        p_parent = _matcher.parent_group(player.get("path") or "")
+        best = None
+        for nlayer, names in name_layers:
+            if nlayer.get("index") == player.get("index"):
+                continue
+            if len(names) < len(price_lines):
+                continue
+            n_parent = _matcher.parent_group(nlayer.get("path") or "")
+            if p_parent and n_parent and p_parent != n_parent:
+                continue
+            n_box = nlayer.get("bbox") or {}
+            n_left = float(n_box.get("left") or 0.0)
+            n_right = float(n_box.get("right") or n_left)
+            n_top = float(n_box.get("top") or 0.0)
+            n_bottom = float(n_box.get("bottom") or n_top)
+            if max(p_top, n_top) >= min(p_bottom, n_bottom):
+                continue
+            if n_right <= p_left:
+                gap = p_left - n_right
+            elif n_left >= p_right:
+                gap = n_left - p_right
+            else:
+                continue
+            if gap > 500.0:
+                continue
+            first_dy = abs(float(price_lines[0].get("y") or 0.0) - names[0][2])
+            score = (gap, first_dy)
+            if best is None or score < best[0]:
+                best = (score, names, nlayer)
+        if best is None:
+            continue
+        names, nlayer = best[1], best[2]
+        for pline, (_nidx, ntext, _ny) in zip(price_lines, names):
+            pairs[(player.get("index"), int(pline["i"]))] = (
+                ntext, nlayer.get("path") or ""
+            )
+    return pairs
+
+
 def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         category_name: str) -> tuple[list, list, list]:
     """Extrae (detections, sections, warnings) resolviendo lineas multi-precio."""
@@ -1997,6 +2148,14 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
         slots = _matcher._build_page(page_name, active, cat, menu_type,
                                      page_warnings, [])
         warnings.extend(page_warnings)
+        parallel_pairs = _parallel_price_name_pairs(active)
+        for slot in slots:
+            pair = parallel_pairs.get(
+                (slot.get("layer_index"), slot.get("line_index"))
+            )
+            if pair:
+                slot["matched_dish_text"] = pair[0]
+                slot["dish_layer_path"] = pair[1]
         used_paths = set()
 
         # Agrupar slots activos por (layer_index, line_index) para detectar multi-precio en linea
@@ -3128,8 +3287,23 @@ def preview_excel_columns(xlsx_path, sheet_name=None) -> dict:
     for r in rows[hdr_idx + 1:hdr_idx + 6]:
         cells = list(r[:width])
         samples.append(cells + [None] * (width - len(cells)))
+
+    def _find(pattern, exclude=None):
+        for j, cell in enumerate(header):
+            low = _clean(cell).lower()
+            if exclude and re.search(exclude, low):
+                continue
+            if re.search(pattern, low):
+                return j
+        return None
+
+    pkg_pat = r"c\s*/\s*pq|paquete|combo"
     return {"ok": True, "sheets": sheets, "sheet_name": target,
-            "header_row": hdr_idx + 1, "columns": columns, "samples": samples}
+            "header_row": hdr_idx + 1, "columns": columns, "samples": samples,
+            "header": list(header),
+            "price_col": _find(r"precio|price", exclude=pkg_pat),
+            "package_price_col": _find(pkg_pat),
+            "family_col": _find(r"familia|categoria|seccion|grupo|tipo")}
 
 
 def _resolve_column(value, header: tuple) -> int:
@@ -3149,100 +3323,248 @@ def _resolve_column(value, header: tuple) -> int:
     raise ValueError("columna no encontrada: %r" % value)
 
 
-def _catalog_rows(repo: CatalogRepository, brand_code, category_code, menu_type) -> list:
-    brand = repo.get_brand(brand_code)
+def _lookup_norm(value) -> str:
+    return _matcher.strip_accents(_clean(value)).lower()
+
+
+def _find_catalog_brand(repo, value):
+    needle = _lookup_norm(value)
+    if not needle:
+        return None
+    for row in repo.conn.execute("SELECT * FROM brands ORDER BY id"):
+        if any(_lookup_norm(row[k]) == needle for k in ("code", "name") if row[k] is not None):
+            return row
+    return None
+
+
+def _find_catalog_variant(repo, brand_id, value):
+    needle = _lookup_norm(value)
+    if not needle:
+        return None
+    for row in repo.conn.execute(
+            "SELECT * FROM variants WHERE brand_id=? ORDER BY id", (brand_id,)):
+        if any(_lookup_norm(row[k]) == needle for k in ("code", "name") if row[k] is not None):
+            return row
+    return None
+
+
+def _catalog_rows(repo: CatalogRepository, brand_code, category_code, menu_type,
+                  include_all_variants: bool = False) -> list:
+    brand = _find_catalog_brand(repo, brand_code)
     if brand is None:
         raise ValueError("marca no existe: %s" % brand_code)
-    variant = repo.get_variant(brand["id"], category_code)
+    variant = _find_catalog_variant(repo, brand["id"], category_code)
     if variant is None:
         raise ValueError("categoria no existe: %s" % category_code)
     sql = ("SELECT p.id, p.canonical_name, p.display_name, p.menu_type, p.section, "
-           "pp.id AS price_id, pp.current_price, pp.final_price "
+           "pp.id AS price_id, pp.price_label, pp.current_price, pp.final_price "
            "FROM products p JOIN product_prices pp ON pp.product_id=p.id "
-           "WHERE p.brand_id=? AND pp.variant_id=? AND pp.active_in_variant=1")
-    params = [brand["id"], variant["id"]]
+           "WHERE p.brand_id=? AND pp.active_in_variant=1")
+    params = [brand["id"]]
+    if not include_all_variants:
+        sql += " AND pp.variant_id=?"
+        params.append(variant["id"])
     if menu_type:
         sql += " AND p.menu_type=?"
         params.append(menu_type)
-    out, seen = [], set()
-    for r in repo.conn.execute(sql + " ORDER BY p.id", params):
-        if r["id"] in seen:
-            continue
-        seen.add(r["id"])
+    out = []
+    for r in repo.conn.execute(sql + " ORDER BY p.id, pp.id", params):
         d = dict(r)
         d["norm"] = _matcher.normalize_name(r["canonical_name"])
         out.append(d)
     return out
 
 
+_PORTION_TAIL_RE = re.compile(r"\(.*$")
+
+
+def _excel_core(name) -> str:
+    """Nombre sin porciones ni articulos, para comparar raices truncadas."""
+    text = _matcher.strip_accents(_clean(name)).lower()
+    text = _PORTION_TAIL_RE.sub(" ", text)
+    text = re.sub(r"[^a-z0-9 ]+", " ", text)
+    return " ".join(t for t in text.split() if t not in ("el", "la", "los", "las"))
+
+
+def _excel_match_score(excel_name, prod, family_text="", row_menu="") -> float:
+    score = _matcher.name_similarity(
+        _matcher.normalize_name(excel_name), prod["norm"])
+    e_core = _excel_core(excel_name)
+    p_core = _excel_core(prod.get("canonical_name") or prod.get("display_name"))
+    if e_core == p_core:
+        score = max(score, 0.95)
+    if len(e_core) >= 10 and len(p_core) >= 10:
+        if e_core.startswith(p_core) or p_core.startswith(e_core):
+            score = max(score, 0.93)
+        else:
+            shared = 0
+            for a, b in zip(e_core, p_core):
+                if a != b:
+                    break
+                shared += 1
+            if shared >= 10:
+                score = max(score, 0.90)
+    e_toks, p_toks = e_core.split(), p_core.split()
+    if len(e_toks) == 1 and len(p_toks) > 1:
+        family_norm = _excel_core(family_text)
+        section_norm = _excel_core(prod.get("section") or "")
+        family_ok = bool(family_norm and section_norm and family_norm == section_norm
+                         and p_toks[0] == e_toks[0])
+        if p_toks != e_toks and not family_ok:
+            score -= 0.30
+    if row_menu and _lookup_norm(prod.get("menu_type")) == row_menu:
+        score += 0.06
+    return min(score, 1.0)
+
+
+def _sheet_columns(pv, name_col, price_col, package_price_col, family_col):
+    header = tuple(_clean(c) for c in (pv.get("header") or ()))
+
+    def _try(value):
+        if value is None:
+            return None
+        try:
+            return _resolve_column(value, header)
+        except ValueError:
+            return None
+
+    def _find(pattern, exclude=None):
+        for j, cell in enumerate(header):
+            low = cell.lower()
+            if exclude and re.search(exclude, low):
+                continue
+            if re.search(pattern, low):
+                return j
+        return None
+
+    pkg_pat = r"c\s*/\s*pq|paquete|combo"
+    ni = _try(name_col)
+    if ni is None:
+        ni = _find(r"producto|platillo|nombre|name|dish|item")
+    pi = _try(price_col)
+    if pi is None:
+        pi = pv.get("price_col")
+    if pi is None:
+        pi = _find(r"precio|price", exclude=pkg_pat)
+    pki = _try(package_price_col)
+    if pki is None:
+        pki = pv.get("package_price_col")
+    fi = _try(family_col)
+    if fi is None:
+        fi = pv.get("family_col")
+    if ni is None or pi is None:
+        return None
+    return ni, pi, pki, fi
+
+
 def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                            name_col, price_col, sheet_name=None, menu_type=None,
-                           dry_run=True) -> dict:
+                           dry_run=True, all_sheets: bool = False,
+                           package_price_col=None, family_col=None) -> dict:
     """Mapea columnas arbitrarias al catalogo por nombre fuzzy y aplica precios."""
-    preview = preview_excel_columns(xlsx_path, sheet_name)
-    if not preview.get("ok"):
-        return {"ok": False, "error": preview.get("error")}
-    target = preview["sheet_name"]
-    wb = load_workbook(xlsx_path, data_only=True, read_only=True)
-    try:
-        rows = [tuple(r) for r in wb[target].iter_rows(values_only=True)]
-    finally:
-        wb.close()
-    hdr_idx = preview["header_row"] - 1
-    header = rows[hdr_idx] if hdr_idx < len(rows) else ()
-    try:
-        ni = _resolve_column(name_col, header)
-        pi = _resolve_column(price_col, header)
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
+    sheets = []
+    if all_sheets:
+        base = preview_excel_columns(xlsx_path)
+        if not base.get("ok"):
+            return {"ok": False, "error": base.get("error")}
+        for sh in (base.get("sheets") or []):
+            pv = preview_excel_columns(xlsx_path, sh)
+            cols = _sheet_columns(pv, name_col, price_col, package_price_col, family_col)
+            if pv.get("ok") and cols:
+                sheets.append((sh, pv, cols))
+    else:
+        pv = preview_excel_columns(xlsx_path, sheet_name)
+        if not pv.get("ok"):
+            return {"ok": False, "error": pv.get("error")}
+        cols = _sheet_columns(pv, name_col, price_col, package_price_col, family_col)
+        if not cols:
+            return {"ok": False, "error": "columnas de nombre/precio no encontradas"}
+        sheets.append((pv["sheet_name"], pv, cols))
+    if not sheets:
+        return {"ok": False, "error": "ninguna hoja con columnas de nombre/precio"}
 
     report = {
-        "ok": True, "dry_run": bool(dry_run), "sheet_name": target,
-        "name_col": ni, "price_col": pi, "matched": 0,
-        "changed": [], "unchanged": [], "unmatched": [], "skipped": 0,
-        "batch_id": None,
+        "ok": True, "dry_run": bool(dry_run), "sheet_name": sheets[0][0],
+        "sheets": [s[0] for s in sheets],
+        "name_col": sheets[0][2][0], "price_col": sheets[0][2][1],
+        "package_price_col": sheets[0][2][2], "family_col": sheets[0][2][3],
+        "matched": 0, "changed": [], "unchanged": [], "unmatched": [],
+        "skipped": 0, "batch_id": None, "menu_counts": {}, "dual_prices": 0,
     }
     repo = CatalogRepository(db_path)
     try:
         try:
-            catalog = _catalog_rows(repo, brand_code, category_code, menu_type)
+            cross_variant = all_sheets or any(c[2][3] is not None for c in sheets)
+            catalog = _catalog_rows(repo, brand_code, category_code, menu_type,
+                                    include_all_variants=cross_variant)
         except ValueError as exc:
             report["ok"] = False
             report["error"] = str(exc)
             return report
+        products, price_rows = {}, {}
+        for r in catalog:
+            products.setdefault(r["id"], r)
+            price_rows.setdefault(r["id"], []).append(r)
 
         changes = []
-        for excel_row, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
-            name = _clean(row[ni]) if ni < len(row) else ""
-            price = _price_value(row[pi]) if pi < len(row) else None
-            if not name or price is None:
-                report["skipped"] += 1
-                continue
-            norm = _matcher.normalize_name(name)
-            best, best_sim = None, 0.0
-            for prod in catalog:
-                sim = _matcher.name_similarity(norm, prod["norm"])
-                if sim > best_sim:
-                    best, best_sim = prod, sim
-            if best is None or best_sim < _MATCH_THRESHOLD:
-                report["unmatched"].append({"excel_row": excel_row,
-                                            "excel_name": name, "price": _price_str(price),
-                                            "similarity": round(best_sim, 4)})
-                continue
-            report["matched"] += 1
-            old = _price_value(best["final_price"] or best["current_price"])
-            entry = {
-                "excel_row": excel_row,
-                "excel_name": name, "catalog_name": best["display_name"],
-                "product_id": best["id"], "price_id": best["price_id"],
-                "old_price": _price_str(old), "new_price": _price_str(price),
-                "similarity": round(best_sim, 4),
-            }
-            if old is None or abs(price - old) >= Decimal("0.005"):
-                report["changed"].append(entry)
-                changes.append(entry)
-            else:
-                report["unchanged"].append(entry)
+        wb = load_workbook(xlsx_path, data_only=True, read_only=True)
+        try:
+            for sh, pv, cols in sheets:
+                ni, pi, pki, fi = cols
+                rows = [tuple(r) for r in wb[sh].iter_rows(values_only=True)]
+                hdr_idx = pv["header_row"] - 1
+                for excel_row, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
+                    name = _clean(row[ni]) if ni < len(row) else ""
+                    price = _price_value(row[pi]) if pi < len(row) else None
+                    if not name or price is None:
+                        report["skipped"] += 1
+                        continue
+                    pkg_price = None
+                    if pki is not None and pki < len(row):
+                        pkg_price = _price_value(row[pki])
+                    family_text = _clean(row[fi]) if fi is not None and fi < len(row) else ""
+                    row_menu = _infer_menu_type(xlsx_path, label=family_text or sh)
+                    report["menu_counts"][row_menu] = report["menu_counts"].get(row_menu, 0) + 1
+                    best, best_sim = None, 0.0
+                    for prod in products.values():
+                        sim = _excel_match_score(name, prod, family_text, row_menu)
+                        if sim > best_sim:
+                            best, best_sim = prod, sim
+                    if best is None or best_sim < _MATCH_THRESHOLD:
+                        report["unmatched"].append({
+                            "excel_row": excel_row, "excel_name": name,
+                            "price": _price_str(price), "similarity": round(best_sim, 4),
+                            "sheet": sh, "menu_type": row_menu})
+                        continue
+                    report["matched"] += 1
+                    targets = []
+                    for pr in price_rows.get(best["id"], []):
+                        if pr["price_label"] in ("default", "individual"):
+                            targets.append((pr, price))
+                        elif pr["price_label"] == "paquete" and pkg_price is not None:
+                            targets.append((pr, pkg_price))
+                    if not targets:
+                        continue
+                    if len(targets) > 1:
+                        report["dual_prices"] += 1
+                    for pr, new_price in targets:
+                        old = _price_value(pr["final_price"] or pr["current_price"])
+                        entry = {
+                            "excel_row": excel_row, "excel_name": name,
+                            "catalog_name": best["display_name"],
+                            "product_id": best["id"], "price_id": pr["price_id"],
+                            "price_label": pr["price_label"],
+                            "old_price": _price_str(old), "new_price": _price_str(new_price),
+                            "similarity": round(best_sim, 4), "sheet": sh,
+                            "menu_type": row_menu,
+                        }
+                        if old is None or abs(new_price - old) >= Decimal("0.005"):
+                            report["changed"].append(entry)
+                            changes.append(entry)
+                        else:
+                            report["unchanged"].append(entry)
+        finally:
+            wb.close()
 
         if changes and not dry_run:
             conn = repo.conn
@@ -3251,8 +3573,12 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                 batch_id = repo.create_batch(
                     "universal_excel_import", "Importación Excel universal",
                     {"file": str(xlsx_path), "brand": brand_code,
-                     "category": category_code, "sheet": target})
+                     "category": category_code, "sheets": report["sheets"]})
+                seen_ids = set()
                 for c in changes:
+                    if c["price_id"] in seen_ids:
+                        continue
+                    seen_ids.add(c["price_id"])
                     before = conn.execute("SELECT * FROM product_prices WHERE id=?",
                                           (c["price_id"],)).fetchone()
                     before = dict(before) if before else None

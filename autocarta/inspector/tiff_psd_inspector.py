@@ -783,35 +783,46 @@ def walk_8bim_blocks(f, start, end, rev, e):
         nxt = content_off + ln
         if nxt >= end:
             break
-        # padding: probar 4, 2, 0 validando la siguiente firma
-        pad = None
-        for pp in (4, 2, 0):
-            if nxt + pp > end:
-                continue
-            f.seek(nxt + pp)
-            s = f.read(4)
-            if s in (b"MIB8", b"46B8", b"8BIM", b"8B64") or nxt + pp == end:
-                pad = pp
+        # padding: algunos writers TIFF alinean bloques ISD a 8 bytes y dejan
+        # mas de 4 bytes de relleno. Buscar la siguiente firma en una ventana.
+        pos = None
+        for pp in range(0, 16):
+            if nxt + pp + 4 > end:
                 break
-        pos = nxt + (pad if pad is not None else (4 - ln % 4) % 4)
+            f.seek(nxt + pp)
+            if f.read(4) in (b"MIB8", b"46B8", b"8BIM", b"8B64"):
+                pos = nxt + pp
+                break
+        if pos is None:
+            pos = nxt + (4 - ln % 4) % 4
     return blocks
 
 
 def detect_isd_reversal(f, offset, length):
+    """Devuelve (reversed, start, wide_channels).
+
+    El head puede ser '...Data Block\x00' o variantes como
+    '...Data V0002\x00'; en ambos la firma 8BIM/MIB8 empieza tras el NUL.
+    Las variantes sin 'Block' usan longitudes de canal de 8 bytes (PSB).
+    """
     f.seek(offset)
-    head = f.read(40)
-    prefix = b"Adobe Photoshop Document Data Block\x00"
+    head = f.read(64)
+    prefix = b"Adobe Photoshop Document Data "
+    wide = head.startswith(prefix) and not head.startswith(prefix + b"Block\x00")
     if head.startswith(prefix):
-        sig = head[36:40]
-        start = offset + 36
+        nul = head.find(b"\x00", len(prefix))
+        if nul < 0:
+            nul = len(prefix) + 5
+        sig = head[nul + 1:nul + 5]
+        start = offset + nul + 1
     else:
         sig = head[0:4]
         start = offset
     if sig in (b"MIB8", b"46B8"):
-        return True, start
+        return True, start, wide
     if sig in (b"8BIM", b"8B64"):
-        return False, start
-    return None, start
+        return False, start, wide
+    return None, start, wide
 
 
 # ---------------------------------------------------------------------------
@@ -1274,6 +1285,21 @@ def parse_layer_records(f, offset, psb, e, rev):
     f.seek(offset)
     layer_count = _unpack(f, "h", e)[0]
     n = abs(layer_count)
+    rec_start = offset + 2
+    if n == 0:
+        # Variante 'V0002': el bloque Layr anteponde 4 bytes al numero de capas.
+        try:
+            f.seek(offset + 4)
+            cand = _unpack(f, "h", e)[0]
+            if cand:
+                box = _unpack(f, "iiii", e)
+                if (box[2] >= box[0] and box[3] >= box[1]
+                        and all(abs(v) < 10_000_000 for v in box)):
+                    n = abs(cand)
+                    rec_start = offset + 6
+        except Exception:
+            pass
+    f.seek(rec_start)
     records = []
     channel_bytes_skipped = 0
     for i in range(n):
@@ -1620,7 +1646,7 @@ def inspect_file(path):
                 result["icc_profile_name"] = icc_profile_name(icc) if icc else None
                 if 37724 in tags:
                     typ, cnt, isd_off = tags[37724]
-                    rev, start = detect_isd_reversal(f, isd_off, cnt)
+                    rev, start, wide = detect_isd_reversal(f, isd_off, cnt)
                     if rev is None:
                         result["warnings"].append("ImageSourceData: firma no reconocida")
                         rev = False
@@ -1629,7 +1655,7 @@ def inspect_file(path):
                     blocks = walk_8bim_blocks(f, start, isd_off + cnt, rev, fe)
                     result["isd_blocks"] = {k: v[1] for k, v in blocks.items()}
                     layers, channel_skipped, linked = _parse_photoshop_region(
-                        f, blocks, rev, fe, False, result)
+                        f, blocks, rev, fe, wide, result)
                 else:
                     result["warnings"].append("sin ImageSourceData (tag 37724)")
             elif ext in (".psd", ".psb"):

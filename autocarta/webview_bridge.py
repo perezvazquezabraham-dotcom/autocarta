@@ -11,8 +11,10 @@ compiladas).
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -50,6 +52,62 @@ def _norm(text) -> str:
 
 def _slug(text) -> str:
     return "_".join(_norm(text).replace("-", " ").split()) or "carta"
+
+
+_MENU_FOLDER_LABELS = {
+    "desayunos": "Desayunos", "comidas": "Comidas", "bebidas": "Bebidas",
+    "cenas": "Cenas", "postres": "Postres", "vinos": "Vinos", "kids": "Kids",
+}
+
+_MENU_HINTS = (
+    ("desayuno", "desayunos"), ("comida", "comidas"), ("almuerzo", "comidas"),
+    ("bebida", "bebidas"), ("barra", "bebidas"), ("coctel", "bebidas"),
+    ("cena", "cenas"), ("postre", "postres"), ("vino", "vinos"),
+    ("kids", "kids"), ("infantil", "kids"),
+)
+
+
+def _menu_folder_label(menu_type: str) -> str:
+    key = _slug(menu_type or "general")
+    return _MENU_FOLDER_LABELS.get(key, key.replace("_", " ").title())
+
+
+def _infer_menu_type_from_text(text) -> str | None:
+    low = _norm(text)
+    for hint, menu in _MENU_HINTS:
+        if re.search(r"\b" + re.escape(_norm(hint)) + r"s?\b", low):
+            return menu
+    return None
+
+
+def _page_parity(page: dict, idx: int) -> str:
+    text = str(page.get("name") or page.get("slug") or "")
+    match = re.search(r"(\d+)", text)
+    if match:
+        return "Impares" if int(match.group(1)) % 2 == 1 else "Pares"
+    low = text.lower()
+    if "frente" in low:
+        return "Impares"
+    if "reverso" in low:
+        return "Pares"
+    return "Impares" if idx % 2 == 1 else "Pares"
+
+
+def _page_sort_key(page: dict):
+    text = str(page.get("name") or page.get("slug") or "")
+    match = re.search(r"(\d+)", text)
+    num = int(match.group(1)) if match else 0
+    face = 1 if "reverso" in text.lower() else 0
+    return (num, face, text)
+
+
+def _name_parity(text) -> str | None:
+    low = str(text or "").lower()
+    if "impar" in low:
+        return "Impares"
+    if "reverso" in low or "par" in low:
+        return "Pares"
+    return None
 
 
 def _decimal(value, default=None):
@@ -1964,6 +2022,10 @@ class AutoCartaBridge:
         from autocarta.engines.ps_dialogs import ps_pids
 
         formats = dict(formats or {})
+        organize_by_menu = bool(formats.get("organize_by_menu", False))
+        odd_even_mode = str(formats.get("odd_even_mode") or "default").strip().lower()
+        if odd_even_mode not in ("default", "separate", "interleave"):
+            odd_even_mode = "default"
         want_jpg = bool(formats.get("jpg", True))
         allow_font_fallback_jpg = bool(formats.get("allow_font_fallback_jpg", False))
         want_highlight = bool(formats.get("highlight_changes", False))
@@ -2064,9 +2126,53 @@ class AutoCartaBridge:
 
         t0 = time.perf_counter()
         files, errors, reports = [], [], []
+        prepared = []
+        fullres_dirs = []
+
+        def _clone(value):
+            return json.loads(json.dumps(value))
+
+        def _run_export(data, out_path, item, temp_dirs, preserve=False):
+            opts = SE.ExportOptions(
+                export_review_jpg=want_jpg,
+                highlight_changes=want_highlight,
+                export_print_pdf=want_pdf,
+                export_flat_tiff=False,
+                jpg_quality=92,
+                ascii_arrow=True,
+                target_icc_profile=None
+                if _norm(icc_profile) in ("", "original", "none") else icc_profile,
+                allow_font_fallback=(allow_font_fallback_jpg and want_jpg
+                                     and not want_pdf and not want_editable),
+                temp_background_dirs=temp_dirs,
+                preserve_page_order=preserve or odd_even_mode == "interleave",
+            )
+            trow = item["trow"]
+            try:
+                report = SE.export_from_manifest(data, self.db_path, out_path, opts)
+                reports.append(("standalone", trow, report, data))
+                files.extend(report.files)
+                warnings.extend(getattr(report, "warnings", []) or [])
+            except FileNotFoundError as fexc:
+                raw_msg = str(fexc)
+                if "fuente no instalada:" in raw_msg.lower():
+                    fname = raw_msg.split(":", 1)[-1].strip()
+                    errors.append(
+                        "Falta instalar la fuente '%s' en Windows para exportar '%s' con fidelidad de imprenta. "
+                        "Instálala (doble clic en su archivo .ttf/.otf) y vuelve a exportar."
+                        % (fname, trow["name"])
+                    )
+                else:
+                    errors.append("%s: %s" % (trow["name"], raw_msg))
+            except Exception as texc:
+                errors.append("%s: %s" % (trow["name"], texc))
+
         try:
             for trow in tpl_rows:
                 tid = int(trow["id"])
+                base_out = (os.path.join(staging, _menu_folder_label(trow["menu_type"]))
+                            if organize_by_menu else staging)
+                os.makedirs(base_out, exist_ok=True)
                 path, manifest = self._find_manifest(tid)
                 if path is None and not want_editable:
                     errors.append("%s: sin paquete compilado" % trow["name"])
@@ -2079,8 +2185,14 @@ class AutoCartaBridge:
                         continue
                     compiled_dir = os.path.dirname(path) if path else os.path.join(
                         self.compiled_root, _slug(trow["name"]))
+                    editable_out = base_out
+                    if odd_even_mode == "separate":
+                        parity = _name_parity(trow["name"])
+                        if parity:
+                            editable_out = os.path.join(base_out, parity)
+                    os.makedirs(editable_out, exist_ok=True)
                     report = PE.export_updated_tiff(
-                        master["path"], self.db_path, tid, staging,
+                        master["path"], self.db_path, tid, editable_out,
                         compiled_dir=compiled_dir,
                         variant_id=tpl_variants[tid]["id"],
                         actions={"compile_backgrounds": True,
@@ -2134,44 +2246,69 @@ class AutoCartaBridge:
                             warnings.append("%s: exportación 300 DPI no disponible (%s)"
                                             % (trow["name"], exc))
                 export_manifest_data = fullres_manifest or data
-                opts = SE.ExportOptions(
-                    export_review_jpg=want_jpg,
-                    highlight_changes=want_highlight,
-                    export_print_pdf=want_pdf,
-                    export_flat_tiff=False,
-                    jpg_quality=92,
-                    ascii_arrow=True,
-                    target_icc_profile=None
-                    if _norm(icc_profile) in ("", "original", "none") else icc_profile,
-                    allow_font_fallback=(allow_font_fallback_jpg and want_jpg
-                                         and not want_pdf and not want_editable),
-                    temp_background_dirs=[fullres_dir] if fullres_dir else [],
-                )
-                try:
-                    try:
-                        report = SE.export_from_manifest(
-                            export_manifest_data, self.db_path, staging, opts)
-                        reports.append(("standalone", trow, report, export_manifest_data))
-                        files.extend(report.files)
-                        warnings.extend(getattr(report, "warnings", []) or [])
-                    except FileNotFoundError as fexc:
-                        raw_msg = str(fexc)
-                        if "fuente no instalada:" in raw_msg.lower():
-                            fname = raw_msg.split(":", 1)[-1].strip()
-                            errors.append(
-                                "Falta instalar la fuente '%s' en Windows para exportar '%s' con fidelidad de imprenta. "
-                                "Instálala (doble clic en su archivo .ttf/.otf) y vuelve a exportar."
-                                % (fname, trow["name"])
-                            )
-                        else:
-                            errors.append("%s: %s" % (trow["name"], raw_msg))
-                    except Exception as texc:
-                        errors.append("%s: %s" % (trow["name"], texc))
-                finally:
-                    if fullres_dir:
-                        shutil.rmtree(fullres_dir, ignore_errors=True)
+                if fullres_dir:
+                    fullres_dirs.append(fullres_dir)
+                prepared.append({"trow": trow, "tid": tid,
+                                 "data": export_manifest_data, "base_out": base_out,
+                                 "fullres_dir": fullres_dir})
+
+            if odd_even_mode == "interleave":
+                groups, order = {}, []
+                for item in prepared:
+                    key = _slug(item["trow"]["menu_type"] or "general")
+                    if key not in groups:
+                        groups[key] = []
+                        order.append(key)
+                    groups[key].append(item)
+                for key in order:
+                    group = groups[key]
+                    base_out = group[0]["base_out"]
+                    temp_dirs = [it["fullres_dir"] for it in group if it["fullres_dir"]]
+                    if len(group) >= 2:
+                        combined = _clone(group[0]["data"])
+                        pages = []
+                        for item in group:
+                            pages.extend(_clone(item["data"].get("pages") or []))
+                        pages.sort(key=_page_sort_key)
+                        for page in pages:
+                            if page.get("background_path"):
+                                page["background"] = page["background_path"]
+                        combined["pages"] = pages
+                        combined["slug"] = key
+                        combined.setdefault("template", {})["variant_id"] = \
+                            tpl_variants[int(group[0]["trow"]["id"])]["id"]
+                        _run_export(combined, base_out, group[0], temp_dirs, preserve=True)
+                    else:
+                        item = group[0]
+                        single = _clone(item["data"])
+                        single["pages"] = sorted(single.get("pages") or [],
+                                                 key=_page_sort_key)
+                        _run_export(single, base_out, item, temp_dirs, preserve=True)
+            else:
+                for item in prepared:
+                    data = item["data"]
+                    temp_dirs = [item["fullres_dir"]] if item["fullres_dir"] else []
+                    if odd_even_mode == "separate":
+                        buckets = {"Impares": [], "Pares": []}
+                        for idx, page in enumerate(data.get("pages") or [], start=1):
+                            buckets[_page_parity(page, idx)].append(_clone(page))
+                        for parity in ("Impares", "Pares"):
+                            if not buckets[parity]:
+                                continue
+                            part = _clone(data)
+                            part["pages"] = buckets[parity]
+                            part["slug"] = "%s_%s" % (
+                                _slug(part.get("slug") or item["trow"]["name"]),
+                                parity.lower())
+                            _run_export(part, os.path.join(item["base_out"], parity),
+                                        item, temp_dirs)
+                    else:
+                        _run_export(data, item["base_out"], item, temp_dirs)
         except Exception as exc:
             errors.append(str(exc))
+        finally:
+            for fullres_dir in fullres_dirs:
+                shutil.rmtree(fullres_dir, ignore_errors=True)
 
         if slug_check and not pages_matched:
             shutil.rmtree(staging, ignore_errors=True)
@@ -2975,6 +3112,49 @@ class AutoCartaBridge:
         return self._dialog("folder", directory=start_dir)
 
     @_guard
+    def pick_project_folder(self, directory: str | None = None) -> dict:
+        return self.pick_folder(directory=directory)
+
+    @_guard
+    def scan_project_folder(self, folder_path: str) -> dict:
+        root = os.path.abspath(str(folder_path or ""))
+        if not root or not os.path.isdir(root):
+            return {"ok": False, "error": "Carpeta no encontrada"}
+        skip_dirs = {".git", "__pycache__", "backups", "exports",
+                     "compiled", "node_modules"}
+        design_exts = (".psd", ".psb", ".tif", ".tiff", ".ai")
+        designs, xlsx = [], []
+        for base, dirs, names in os.walk(root):
+            dirs[:] = sorted(d for d in dirs
+                             if d.lower() not in skip_dirs and not d.startswith("."))
+            for name in sorted(names):
+                low = name.lower()
+                if (low.startswith("~$") or low.startswith(".")
+                        or low.endswith((".crdownload", ".tmp"))):
+                    continue
+                full = os.path.join(base, name)
+                rel = os.path.relpath(full, root)
+                if low.endswith(design_exts):
+                    menu_type = None
+                    parents = os.path.dirname(rel).split(os.sep)
+                    for parent in reversed([p for p in parents if p]):
+                        menu_type = _infer_menu_type_from_text(parent)
+                        if menu_type:
+                            break
+                    if not menu_type:
+                        menu_type = _infer_menu_type_from_text(os.path.splitext(name)[0])
+                    designs.append({
+                        "file_path": full, "file_name": name, "rel_path": rel,
+                        "menu_type": menu_type or "general",
+                        "size_mb": round(os.path.getsize(full) / (1024.0 * 1024.0), 2),
+                    })
+                elif low.endswith(".xlsx") and not low.startswith("resumen_cambios"):
+                    xlsx.append({"file_path": full, "file_name": name, "rel_path": rel})
+        return {"ok": True, "root": root,
+                "suggested_brand": os.path.basename(root.rstrip("\\/")),
+                "designs": designs, "xlsx": xlsx}
+
+    @_guard
     def pick_excel_file(self) -> dict:
         return self._dialog("file", file_types=("Excel (*.xlsx;*.xls)", "Todos los archivos (*.*)"))
 
@@ -3103,14 +3283,25 @@ class AutoCartaBridge:
     def import_universal_excel(self, xlsx_path: str, brand_code: str, category_code: str,
                                name_col: str, price_col: str,
                                sheet_name: str | None = None,
-                               menu: str | None = None, dry_run: bool = True) -> dict:
+                               menu: str | None = None, dry_run: bool = True,
+                               all_sheets: bool = True,
+                               package_price_col=None, family_col=None) -> dict:
         from autocarta import onboarding
         menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
-        return onboarding.import_universal_excel(
+        kwargs = dict(sheet_name=sheet_name, menu_type=menu_arg, dry_run=bool(dry_run))
+        supported = inspect.signature(onboarding.import_universal_excel).parameters
+        if "all_sheets" in supported:
+            kwargs["all_sheets"] = bool(all_sheets)
+        if "package_price_col" in supported:
+            kwargs["package_price_col"] = package_price_col
+        if "family_col" in supported:
+            kwargs["family_col"] = family_col
+        res = onboarding.import_universal_excel(
             xlsx_path, self.db_path, brand_code, category_code,
-            name_col, price_col, sheet_name=sheet_name,
-            menu_type=menu_arg, dry_run=bool(dry_run),
-        )
+            name_col, price_col, **kwargs)
+        if not dry_run and res.get("ok"):
+            self._session_dirty = True
+        return res
 
     @_guard
     def import_new_design_file(self, file_path: str, brand_name: str | None = None,

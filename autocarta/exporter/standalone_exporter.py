@@ -573,6 +573,7 @@ class ExportOptions:
     ascii_arrow: bool = False
     allow_font_fallback: bool = False
     temp_background_dirs: list = field(default_factory=list)
+    preserve_page_order: bool = False
 
 
 @dataclass
@@ -646,7 +647,8 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     def tick(key, t0):
         stages[key] = round(stages[key] + time.perf_counter() - t0, 3)
 
-    pages = sorted(manifest["pages"], key=lambda p: _page_number(p, 0))
+    pages = (list(manifest["pages"]) if opts.preserve_page_order
+             else sorted(manifest["pages"], key=lambda p: _page_number(p, 0)))
     extra = list(manifest.get("protected_paths") or [])
     protected_files = [manifest.get("source")] + [p["background"] for p in pages] + extra
     temp_dirs = [os.path.abspath(d) for d in (opts.temp_background_dirs or [])]

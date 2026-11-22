@@ -56,6 +56,7 @@
     pendingXlsxImport: null,
     pendingPriceSource: null, // "xlsx" | "paste"
     pickedDesignFiles: [],
+    autoDetectedXlsxList: [],
     extraCats: [],
     miniGridRows: [],
     analysisJobId: null,
@@ -3817,6 +3818,8 @@
         tif_editable: wantTif,
         include_changes_xlsx: Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked),
         allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
+        organize_by_menu: Boolean($("expOrganizeByMenu") && $("expOrganizeByMenu").checked),
+        odd_even_mode: ($("expOddEvenMode") && $("expOddEvenMode").value) || "default",
         page_slugs: pageSlugs,
         output_dir: chosenOutputDir,
         open_folder: true,
@@ -4300,6 +4303,7 @@
     state.extraCats = [];
     state.pendingXlsxImport = null;
     state.pickedXlsxPath = null;
+    state.autoDetectedXlsxList = [];
     state.pendingPriceSource = null;
     state.miniGridRows = [];
     if ($("designBrandName")) $("designBrandName").value = "";
@@ -4397,6 +4401,13 @@
     if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = "";
   }
 
+  function pickExcelNamePriceColumns(columns) {
+    const list = Array.isArray(columns) ? columns : [];
+    const nameCol = pickExcelColumn(list, ["platillo", "nombre", "producto", "descripcion", "dish", "name", "item"], 0);
+    const priceCol = pickExcelColumn(list, ["precio", "price", "pvp", "importe", "costo", "valor"], list.length > 1 ? 1 : 0);
+    return { nameCol, priceCol };
+  }
+
   async function setPickedXlsxFile(path) {
     if (!path) return false;
     const prev = await api("preview_excel_columns", path);
@@ -4405,8 +4416,7 @@
       return false;
     }
     const columns = Array.isArray(prev.columns) ? prev.columns : [];
-    const nameCol = pickExcelColumn(columns, ["platillo", "nombre", "producto", "descripcion", "dish", "name", "item"], 0);
-    const priceCol = pickExcelColumn(columns, ["precio", "price", "pvp", "importe", "costo", "valor"], columns.length > 1 ? 1 : 0);
+    const { nameCol, priceCol } = pickExcelNamePriceColumns(columns);
     if (!nameCol || !priceCol) {
       toast("No se detectaron las columnas de platillo y precio", true);
       return false;
@@ -4432,6 +4442,7 @@
   async function chooseXlsxFile() {
     const res = await api("pick_excel_file");
     if (!res || !res.ok || !res.path) return;
+    state.autoDetectedXlsxList = [];
     await setPickedXlsxFile(res.path);
   }
 
@@ -4439,6 +4450,7 @@
     const wasSource = state.pendingPriceSource === "xlsx";
     state.pickedXlsxPath = null;
     state.pendingXlsxImport = null;
+    state.autoDetectedXlsxList = [];
     if (wasSource) state.pendingPriceSource = hasMiniGridData() ? "paste" : null;
     clearXlsxPickedDisplay();
     updateQuickApplyState();
@@ -4448,6 +4460,7 @@
     state.pendingPriceSource = null;
     state.pendingXlsxImport = null;
     state.pickedXlsxPath = null;
+    state.autoDetectedXlsxList = [];
     clearXlsxPickedDisplay();
     state.miniGridRows = [];
     resetMiniGrid();
@@ -4490,10 +4503,34 @@
     if (!brandCode || !categoryCode) return null;
     if (state.pendingPriceSource === "xlsx" && state.pendingXlsxImport) {
       const pending = state.pendingXlsxImport;
+      const autoFiles = state.autoDetectedXlsxList || [];
+      if (autoFiles.length > 1) {
+        const imported = [];
+        for (const path of autoFiles) {
+          const prev = await api("preview_excel_columns", path);
+          if (!prev || !prev.ok) {
+            return { ok: false, error: (prev && prev.error) || `No se pudo leer ${startOfFile(path)}` };
+          }
+          const { nameCol, priceCol } = pickExcelNamePriceColumns(prev.columns);
+          if (!nameCol || !priceCol) {
+            return { ok: false, error: `No se detectaron columnas de platillo y precio en ${startOfFile(path)}` };
+          }
+          const res = await api(
+            "import_universal_excel",
+            path, brandCode, categoryCode,
+            nameCol.name || nameCol.letter, priceCol.name || priceCol.letter, null, null, false, true
+          );
+          if (!res || !res.ok) {
+            return res || { ok: false, error: `No se pudieron aplicar los precios de ${startOfFile(path)}` };
+          }
+          imported.push(res);
+        }
+        return { ok: true, results: imported };
+      }
       return await api(
         "import_universal_excel",
         pending.path, brandCode, categoryCode,
-        pending.nameCol, pending.priceCol, pending.sheetName, null, false
+        pending.nameCol, pending.priceCol, pending.sheetName, null, false, true
       );
     }
     if (state.pendingPriceSource === "paste") {
@@ -4526,7 +4563,7 @@
       const res = await api(
         "import_universal_excel",
         pending.path, brand.code, category.code,
-        pending.nameCol, pending.priceCol, pending.sheetName, null, false
+        pending.nameCol, pending.priceCol, pending.sheetName, null, false, true
       );
       if (btn) btn.textContent = "Aplicar precios";
       if (!res || !res.ok) {
@@ -4953,6 +4990,41 @@
       selected_folders: [],
       userPageMode: false,
     };
+  }
+
+  async function pickProjectFolder() {
+    const picked = await api("pick_project_folder");
+    if (!picked || !picked.ok || !picked.path) return;
+    const scan = await api("scan_project_folder", picked.path);
+    if (!scan || !scan.ok || !Array.isArray(scan.designs) || !scan.designs.length) {
+      toast("No se encontraron diseños (.psd, .psb, .tif, .ai) en esa carpeta", true);
+      return;
+    }
+    analysisPollToken += 1;
+    state.analysisJobId = null;
+    state.pickedDesignFiles = scan.designs.map((design) => {
+      const row = buildDesignFileRow(design.file_path);
+      row.menu_type = design.menu_type || "general";
+      row.userMenu = true;
+      return row;
+    });
+    state.autoDetectedXlsxList = Array.isArray(scan.xlsx) ? scan.xlsx.map((x) => x.file_path) : [];
+    if ($("designBrandName") && !$("designBrandName").value.trim() && scan.suggested_brand) {
+      $("designBrandName").value = scan.suggested_brand;
+    }
+    if ($("designImportResult")) $("designImportResult").hidden = true;
+    if (state.autoDetectedXlsxList.length) {
+      const ok = await setPickedXlsxFile(state.autoDetectedXlsxList[0]);
+      if (ok && $("xlsxAutoHint")) {
+        $("xlsxAutoHint").textContent = state.autoDetectedXlsxList.length > 1
+          ? `${state.autoDetectedXlsxList.length} archivos de precios detectados automáticamente en la carpeta del proyecto (se aplicarán todos).`
+          : "Archivo de precios detectado automáticamente en la carpeta.";
+      }
+    }
+    renderDesignFileList();
+    renderDesignMenuTable();
+    updateImportChrome();
+    await runDesignAnalysis(state.pickedDesignFiles.map((row) => row.file_path));
   }
 
   async function pickDesignFiles() {
@@ -5546,6 +5618,7 @@
       showWizardStep(3);
     });
     if ($("btnPickDesignFile")) $("btnPickDesignFile").addEventListener("click", pickDesignFiles);
+    if ($("btnPickProjectFolder")) $("btnPickProjectFolder").addEventListener("click", pickProjectFolder);
     if ($("btnAddExtraCat")) $("btnAddExtraCat").addEventListener("click", addExtraCategory);
     if ($("btnRunImportDesign")) $("btnRunImportDesign").addEventListener("click", commitDesignImportBatch);
     if ($("btnQuickAddDesign")) $("btnQuickAddDesign").addEventListener("click", openImportWizard);

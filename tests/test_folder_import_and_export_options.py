@@ -1,0 +1,218 @@
+"""Carpeta de proyecto (importar) y opciones de exportacion (menu / impar-par)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+
+import numpy as np
+import pymupdf
+import pytest
+from PIL import Image
+
+from autocarta.db.repository import CatalogRepository
+from autocarta.exporter import icc_profiles as IP
+from autocarta.webview_bridge import AutoCartaBridge
+
+REAL_ROOT = r"F:\Descargas\Documentos\03-Auto-Carta\MVP\Zacatlán"
+
+WIDTH, HEIGHT = 120, 160
+PAGE_COLORS = {
+    "Pag 1": (10, 200, 200, 0),
+    "Pag 2": (200, 10, 200, 0),
+    "Pag 3": (200, 200, 10, 0),
+    "Pag 4": (10, 10, 200, 0),
+}
+
+
+def _bridge(root, db, compiled):
+    root.mkdir(parents=True, exist_ok=True)
+    return AutoCartaBridge(workspace_dir=str(root), db_path=str(db),
+                           compiled_root=str(compiled),
+                           exports_root=str(root / "exports"))
+
+
+def _cmyk_tif(path, color):
+    icc, _ = IP.load_icc_bytes("fogra39")
+    arr = np.zeros((HEIGHT, WIDTH, 4), dtype=np.uint8)
+    arr[:, :] = color
+    Image.fromarray(arr, "CMYK").save(str(path), format="TIFF",
+                                      dpi=(300, 300), icc_profile=icc)
+    return str(path)
+
+
+def _setup_two_templates(tmp_path, tag):
+    root = tmp_path / tag
+    compiled = root / "compiled"
+    compiled.mkdir(parents=True)
+    db = root / "db.sqlite"
+    repo = CatalogRepository(str(db))
+    try:
+        brand_id = repo.ensure_brand("ZAC", "Zacatlán")
+        variant_id = repo.ensure_variant(brand_id, "Puebla", "Puebla")
+        repo.conn.commit()
+    finally:
+        repo.close()
+
+    specs = (("Desayunos Impares", ("Pag 1", "Pag 3")),
+             ("Desayunos Pares", ("Pag 2", "Pag 4")))
+    tids = []
+    conn = sqlite3.connect(str(db))
+    try:
+        for name, page_names in specs:
+            cur = conn.execute(
+                "INSERT INTO templates(brand_id,variant_id,menu_type,name,"
+                "metadata_json,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                (brand_id, variant_id, "desayunos", name, "{}"))
+            tid = int(cur.lastrowid)
+            tids.append(tid)
+            mdir = compiled / str(tid)
+            mdir.mkdir()
+            pages = []
+            for pname in page_names:
+                bg = _cmyk_tif(mdir / ("%s.tif" % pname.replace(" ", "")),
+                               PAGE_COLORS[pname])
+                pages.append({
+                    "name": pname, "slug": pname.lower().replace(" ", ""),
+                    "background": os.path.basename(bg),
+                    "background_info": {"dpi": 300, "width": WIDTH, "height": HEIGHT},
+                    "price_layers": [],
+                })
+            manifest = {
+                "manifest_version": 1, "source": None,
+                "template": {"id": tid, "variant_id": variant_id},
+                "dpi": 300, "width": WIDTH, "height": HEIGHT,
+                "slug": name.lower().replace(" ", "_"), "pages": pages,
+            }
+            (mdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        conn.commit()
+    finally:
+        conn.close()
+    return _bridge(root, db, compiled), tids, "Puebla"
+
+
+def _files_of_type(res, kind):
+    return [f for f in res["files"] if f["type"] == kind]
+
+
+# --------------------------------------------------------------------------- #
+# Project folder import                                                       #
+# --------------------------------------------------------------------------- #
+@pytest.mark.skipif(not os.path.isdir(REAL_ROOT), reason="MVP Zacatlán no disponible")
+def test_scan_real_zacatan_project_folder(tmp_path):
+    bridge = _bridge(tmp_path / "ws", tmp_path / "db.sqlite", tmp_path / "compiled")
+    res = bridge.scan_project_folder(REAL_ROOT)
+    assert res["ok"] is True, res
+    assert res["root"] == os.path.abspath(REAL_ROOT)
+    assert res["suggested_brand"] == "Zacatlán"
+    assert len(res["designs"]) == 5, res["designs"]
+    assert len(res["xlsx"]) == 2, res["xlsx"]
+
+    inferred = {}
+    for d in res["designs"]:
+        assert d["file_path"] and d["file_name"] and d["rel_path"]
+        assert d["size_mb"] > 0
+        inferred[d["file_name"]] = d["menu_type"]
+    assert inferred == {
+        "Carta Bebidas 2027 Zacatlán-MVP.tif": "bebidas",
+        "Carta Comidas 2027 Zacatlán (Impares)-MVP-001.tif": "comidas",
+        "Carta Comidas 2027 Zacatlán (Pares)-MVP.tif": "comidas",
+        "Carta Desayunos 2027 Zacatlán (Impares)-MVP.tif": "desayunos",
+        "Carta Desayunos 2027 Zacatlán (Pares)-MVP.tif": "desayunos",
+    }, inferred
+    assert {x["file_name"] for x in res["xlsx"]} == {
+        "PRECIOS_2027_ZACATLAN_COMIDAS.xlsx",
+        "PRECIOS_2027_ZACATLAN_DESAYUNOS.xlsx",
+    }
+
+
+def test_scan_project_folder_ignores_temp_files_and_infers_from_subfolder(tmp_path):
+    root = tmp_path / "Bebidas Project"
+    (root / "Desayuno").mkdir(parents=True)
+    (root / "Cena").mkdir()
+    (root / ".git").mkdir()
+    (root / "__pycache__").mkdir()
+    (root / "Bebidas").mkdir()
+    for rel in ("Desayuno/carta.tif", "Cena/carta.psd", "Bebidas/carta.ai",
+                "Desayuno/~$carta.tif", "Desayuno/.hidden.tif",
+                "Desayuno/carta.tif.crdownload", "Desayuno/carta.tif.tmp"):
+        (root / rel).write_bytes(b"x")
+    for rel in ("Resumen_Cambios.xlsx", "~$PRECIOS.xlsx", "PRECIOS.xlsx"):
+        (root / rel).write_bytes(b"x")
+    (root / ".git" / "ignored.psd").write_bytes(b"x")
+    (root / "__pycache__" / "ignored.psd").write_bytes(b"x")
+
+    bridge = _bridge(tmp_path / "ws", tmp_path / "db.sqlite", tmp_path / "compiled")
+    res = bridge.scan_project_folder(str(root))
+    assert res["ok"] is True, res
+    assert res["suggested_brand"] == "Bebidas Project"
+    assert [(d["rel_path"], d["menu_type"]) for d in res["designs"]] == [
+        (os.path.join("Bebidas", "carta.ai"), "bebidas"),
+        (os.path.join("Cena", "carta.psd"), "cenas"),
+        (os.path.join("Desayuno", "carta.tif"), "desayunos"),
+    ], res["designs"]
+    assert [x["file_name"] for x in res["xlsx"]] == ["PRECIOS.xlsx"]
+    assert bridge.scan_project_folder(str(root / "no_existe"))["ok"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Export "Ajustes adicionales"                                                #
+# --------------------------------------------------------------------------- #
+def test_export_separate_odd_even_into_menu_folders(tmp_path):
+    bridge, tids, category = _setup_two_templates(tmp_path, "separate")
+    res = bridge.export_formats(
+        tids, category,
+        formats={"jpg": True, "pdf_cmyk": True,
+                 "organize_by_menu": True, "odd_even_mode": "separate"})
+    assert res["ok"] is True, res
+
+    desayunos = os.path.join(res["out_dir"], "Desayunos")
+    for parity, expected in (("Impares", (1, 3)), ("Pares", (2, 4))):
+        folder = os.path.join(desayunos, parity)
+        assert os.path.isdir(folder), res["files"]
+        jpg_nums = sorted(
+            int(m.group(1))
+            for f in _files_of_type(res, "review_jpg")
+            if os.path.dirname(f["path"]) == folder
+            for m in [re.search(r"Pag_(\d+)", os.path.basename(f["path"]))] if m)
+        assert jpg_nums == list(expected), (parity, jpg_nums)
+        pdfs = [f for f in _files_of_type(res, "print_pdf")
+                if os.path.dirname(f["path"]) == folder]
+        assert len(pdfs) == 1, (parity, pdfs)
+        with pymupdf.open(pdfs[0]["path"]) as doc:
+            assert len(doc) == 2
+
+
+def test_export_interleave_merges_odd_even_into_one_ordered_pdf(tmp_path):
+    bridge, tids, category = _setup_two_templates(tmp_path, "interleave")
+    res = bridge.export_formats(
+        tids, category,
+        formats={"jpg": True, "pdf_cmyk": True, "icc_profile": "original",
+                 "organize_by_menu": True, "odd_even_mode": "interleave"})
+    assert res["ok"] is True, res
+
+    desayunos = os.path.join(res["out_dir"], "Desayunos")
+    pdfs = _files_of_type(res, "print_pdf")
+    assert len(pdfs) == 1, res["files"]
+    assert os.path.dirname(pdfs[0]["path"]) == desayunos, pdfs[0]
+    with pymupdf.open(pdfs[0]["path"]) as doc:
+        assert len(doc) == 4
+
+    jpgs = {}
+    for f in _files_of_type(res, "review_jpg"):
+        assert os.path.dirname(f["path"]) == desayunos, f
+        m = re.search(r"Pag_(\d+)", os.path.basename(f["path"]))
+        assert m, f
+        jpgs[int(m.group(1))] = f["path"]
+    assert sorted(jpgs) == [1, 2, 3, 4], sorted(jpgs)
+
+    with pymupdf.open(pdfs[0]["path"]) as doc:
+        for page_no in (1, 2, 3, 4):
+            pix = doc[page_no - 1].get_pixmap(dpi=36, alpha=False)
+            off = ((pix.height // 2) * pix.width + pix.width // 2) * pix.n
+            pdf_rgb = tuple(pix.samples[off:off + 3])
+            with Image.open(jpgs[page_no]) as jpg:
+                jpg_rgb = jpg.convert("RGB").getpixel((jpg.width // 2, jpg.height // 2))
+            assert all(abs(a - b) <= 40 for a, b in zip(pdf_rgb, jpg_rgb)), \
+                (page_no, pdf_rgb, jpg_rgb)
