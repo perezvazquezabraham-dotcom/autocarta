@@ -25,6 +25,7 @@ def launch_webview_app(
     exports_root: str | None = None,
     debug: bool = False,
     title: str | None = None,
+    initial_archive: str | None = None,
 ) -> int:
     """Inicia la ventana nativa de escritorio en Edge WebView2."""
     import webview
@@ -36,6 +37,7 @@ def launch_webview_app(
         db_path=db_path,
         compiled_root=compiled_root,
         exports_root=exports_root,
+        initial_archive=initial_archive,
     )
     brand_cfg = branding.load_branding(bridge.workspace_dir)
     win_title = title or f"{brand_cfg.get('app_name', 'AutoCarta')} — {brand_cfg.get('client_name', 'Grupo Café Plaza')}"

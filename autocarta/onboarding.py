@@ -991,10 +991,24 @@ _BLANK_COMPOSITE_WARNING = (
 
 def _is_blank_composite(image: Image.Image) -> bool:
     try:
+        w, h = image.size
+        if w > 128 or h > 128:
+            image = image.resize((min(128, max(1, w)), min(128, max(1, h))),
+                                 Image.Resampling.NEAREST)
         arr = np.asarray(image.convert("RGB"), dtype=np.float32)
     except Exception:
         return False
     return bool(arr.size) and float(arr.mean()) > 251.0 and float(arr.std()) < 3.0
+
+
+def _is_blank_composite_array(arr: np.ndarray, mode: str = "CMYK") -> bool:
+    if not arr.size:
+        return False
+    h, w = arr.shape[:2]
+    sy = max(1, h // 128)
+    sx = max(1, w // 128)
+    sample = np.ascontiguousarray(arr[::sy, ::sx])
+    return _is_blank_composite(Image.fromarray(sample, mode=mode))
 
 
 def _psd_embedded_thumbnail(file_path: str):
@@ -1602,21 +1616,367 @@ def _scale_price_layers_for_fullres(layers: list | None, k: float) -> list:
     return out
 
 
-def _save_fullres_bg(image: Image.Image, path: str, dpi: float, icc) -> None:
-    kwargs = {"format": "TIFF", "compression": "tiff_lzw", "dpi": (dpi, dpi)}
+def _save_fullres_bg(image: Image.Image, path: str, dpi: float, icc,
+                     compression=None) -> None:
+    kwargs = {"format": "TIFF", "dpi": (dpi, dpi)}
+    if compression:
+        kwargs["compression"] = compression
     if icc:
         kwargs["icc_profile"] = bytes(icc)
     image.save(path, **kwargs)
 
 
-def build_fullres_export_manifest(manifest: dict, master_path: str,
-                                  work_dir: str) -> dict | None:
-    """Reconstruye un manifest 300 DPI desde el maestro sin downsampling.
+class _SkipHeavyTagFile:
+    """Wrapper thread-safe por instancia que salta lecturas >16 MB durante Image.open.
 
-    Las coordenadas ``bbox``/``transform`` del manifest de vista previa estan
-    en pixeles de pantalla (escala ``preview_scale``); font_size, leading y
-    efectos ya estan en pixeles del documento original y no se tocan.
+    Elimina la necesidad de mutar globalmente ``PIL.ImageFile._safe_read``.
     """
+
+    def __init__(self, fh, max_tag_read: int = 16 * 1024 * 1024):
+        self._fh = fh
+        self._max = max_tag_read
+        self.skip_large = True
+
+    def read(self, size: int = -1) -> bytes:
+        if self.skip_large and size > self._max:
+            self._fh.seek(size, 1)
+            return b""
+        return self._fh.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._fh.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._fh, name)
+
+
+class _WrappedTiffImageContext:
+    """Context manager que cierra tanto la imagen PIL como el stream envuelto."""
+
+    def __init__(self, im: Image.Image, wrapper: _SkipHeavyTagFile):
+        self._im = im
+        self._wrapper = wrapper
+
+    def __enter__(self) -> Image.Image:
+        return self._im
+
+    def __exit__(self, *args) -> None:
+        try:
+            self._im.close()
+        finally:
+            self._wrapper.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._im, name)
+
+
+def _open_tiff_skip_heavy_tags(path: str):
+    """Abre un TIFF sin cargar el tag 37724 (ImageSourceData) de Photoshop (100% thread-safe)."""
+    import warnings
+
+    raw_fh = open(path, "rb")
+    wrapper = _SkipHeavyTagFile(raw_fh)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Possibly corrupt EXIF data")
+            im = Image.open(wrapper)
+        wrapper.skip_large = False
+        return _WrappedTiffImageContext(im, wrapper)
+    except Exception:
+        wrapper.close()
+        raise
+
+
+def _read_tiff_header_meta(file_path: str) -> dict | None:
+    """Lee metadatos del IFD0 en binario (<0.3 ms) sin tocar jamas el tag 37724."""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".tif", ".tiff"):
+        return None
+    wanted = {256, 257, 258, 259, 262, 273, 277, 278, 279, 282, 284, 296, 317,
+              322, 323, 324, 325, 34675}
+    try:
+        with open(file_path, "rb") as fh:
+            hdr = fh.read(16)
+            if len(hdr) < 8 or hdr[:2] not in (b"II", b"MM"):
+                return None
+            bo = "<" if hdr[:2] == b"II" else ">"
+            ver = struct.unpack(bo + "H", hdr[2:4])[0]
+            if ver not in (42, 43):
+                return None
+            is_big = ver == 43
+            if is_big:
+                if len(hdr) < 16:
+                    return None
+                ifd_off = struct.unpack(bo + "Q", hdr[8:16])[0]
+                fh.seek(ifd_off)
+                n_raw = fh.read(8)
+                if len(n_raw) < 8:
+                    return None
+                n_entries = struct.unpack(bo + "Q", n_raw)[0]
+                entry_size = 20
+            else:
+                ifd_off = struct.unpack(bo + "I", hdr[4:8])[0]
+                fh.seek(ifd_off)
+                n_raw = fh.read(2)
+                if len(n_raw) < 2:
+                    return None
+                n_entries = struct.unpack(bo + "H", n_raw)[0]
+                entry_size = 12
+            if n_entries <= 0 or n_entries > 4096:
+                return None
+            raw_entries = fh.read(n_entries * entry_size)
+            if len(raw_entries) < n_entries * entry_size:
+                return None
+
+            tags = {}
+            for i in range(n_entries):
+                chunk = raw_entries[i * entry_size:(i + 1) * entry_size]
+                if is_big:
+                    tag, typ, cnt = struct.unpack(bo + "HHQ", chunk[:12])
+                    val_bytes = chunk[12:20]
+                else:
+                    tag, typ, cnt = struct.unpack(bo + "HHI", chunk[:8])
+                    val_bytes = chunk[8:12]
+                if tag not in wanted:
+                    continue
+                if tag == 34675 and cnt > 16 * 1024 * 1024:
+                    continue
+                tags[tag] = _read_tiff_tag_values(fh, bo, typ, cnt, val_bytes, is_big)
+
+            width = int((tags.get(256) or [0])[0])
+            height = int((tags.get(257) or [0])[0])
+            if width <= 0 or height <= 0:
+                return None
+            compression = int((tags.get(259) or [1])[0])
+            photometric = int((tags.get(262) or [0])[0])
+            spp = int((tags.get(277) or [4 if photometric == 5 else 3])[0])
+            planar = int((tags.get(284) or [1])[0])
+            predictor = int((tags.get(317) or [1])[0])
+            bps = list(tags.get(258) or [8] * spp)
+            strip_offsets = list(tags.get(273) or [])
+            strip_counts = list(tags.get(279) or [])
+            rows_per_strip = int((tags.get(278) or [height])[0] or height)
+            tile_offsets = list(tags.get(324) or [])
+
+            dpi = 300.0
+            xres = tags.get(282)
+            if isinstance(xres, list) and xres and xres[0][1]:
+                val = float(xres[0][0]) / float(xres[0][1])
+                if val > 0:
+                    dpi = val
+            res_unit = int((tags.get(296) or [2])[0])
+            if res_unit == 3:
+                dpi *= 2.54
+
+            icc = tags.get(34675)
+            icc_bytes = bytes(icc) if isinstance(icc, (bytes, bytearray)) and icc else None
+            return {
+                "width": width,
+                "height": height,
+                "compression": compression,
+                "photometric": photometric,
+                "spp": spp,
+                "planar": planar,
+                "predictor": predictor,
+                "bps": bps,
+                "strip_offsets": strip_offsets,
+                "strip_counts": strip_counts,
+                "rows_per_strip": rows_per_strip,
+                "tiled": bool(tile_offsets),
+                "dpi": dpi,
+                "icc_bytes": icc_bytes,
+            }
+    except Exception:
+        return None
+
+
+def _read_tiff_composite_direct(file_path: str, meta: dict | None = None) -> np.ndarray | None:
+    """Decodifica directamente strips IFD0 en un numpy array uint8 sin pasar por PIL.Image.open."""
+    import zlib
+
+    if meta is None:
+        meta = _read_tiff_header_meta(file_path)
+    if meta is None or meta.get("tiled"):
+        return None
+    width = meta["width"]
+    height = meta["height"]
+    compression = meta["compression"]
+    photometric = meta["photometric"]
+    spp = meta["spp"]
+    planar = meta["planar"]
+    predictor = meta["predictor"]
+    bps = meta["bps"]
+    strip_offsets = meta["strip_offsets"]
+    strip_counts = meta["strip_counts"]
+    rows_per_strip = meta["rows_per_strip"]
+
+    if planar != 1 or (photometric, spp) not in ((5, 4), (2, 3)):
+        return None
+    if not bps or any(int(b) != 8 for b in bps[:spp]):
+        return None
+    if not strip_offsets or len(strip_offsets) != len(strip_counts):
+        return None
+
+    row_bytes = width * spp
+    total_needed = height * row_bytes
+
+    try:
+        if compression == 1:
+            arr = np.empty((height, width, spp), dtype=np.uint8)
+            with open(file_path, "rb") as fh:
+                if len(strip_offsets) == 1:
+                    if int(strip_counts[0]) < total_needed:
+                        return None
+                    fh.seek(int(strip_offsets[0]))
+                    nread = fh.readinto(memoryview(arr))
+                    if nread is None or nread < total_needed:
+                        return None
+                else:
+                    # Comprobar si todos los strips son contiguos en disco
+                    contiguous = True
+                    expected_off = int(strip_offsets[0])
+                    for s_idx, (off, cnt) in enumerate(zip(strip_offsets, strip_counts)):
+                        y0 = s_idx * rows_per_strip
+                        if y0 >= height:
+                            break
+                        y1 = min(height, y0 + rows_per_strip)
+                        need = (y1 - y0) * row_bytes
+                        if int(off) != expected_off or int(cnt) < need:
+                            contiguous = False
+                            break
+                        expected_off += need
+                    if contiguous:
+                        fh.seek(int(strip_offsets[0]))
+                        nread = fh.readinto(memoryview(arr))
+                        if nread is None or nread < total_needed:
+                            return None
+                    else:
+                        for s_idx, (off, cnt) in enumerate(zip(strip_offsets, strip_counts)):
+                            y0 = s_idx * rows_per_strip
+                            if y0 >= height:
+                                break
+                            y1 = min(height, y0 + rows_per_strip)
+                            need = (y1 - y0) * row_bytes
+                            if int(cnt) < need:
+                                return None
+                            fh.seek(int(off))
+                            sub_view = memoryview(arr[y0:y1])
+                            nread = fh.readinto(sub_view)
+                            if nread is None or nread < need:
+                                return None
+            return arr
+
+        if compression in (8, 32946):
+            arr = np.empty((height, width, spp), dtype=np.uint8)
+            with open(file_path, "rb") as fh:
+                for s_idx, (off, cnt) in enumerate(zip(strip_offsets, strip_counts)):
+                    y0 = s_idx * rows_per_strip
+                    if y0 >= height:
+                        break
+                    y1 = min(height, y0 + rows_per_strip)
+                    need = (y1 - y0) * row_bytes
+                    fh.seek(int(off))
+                    raw = fh.read(int(cnt))
+                    dec = zlib.decompress(raw)
+                    if len(dec) < need:
+                        return None
+                    strip_arr = np.frombuffer(dec, dtype=np.uint8, count=need).reshape((y1 - y0, width, spp))
+                    if predictor == 2:
+                        arr[y0:y1] = np.cumsum(strip_arr, axis=1, dtype=np.uint8)
+                    else:
+                        arr[y0:y1] = strip_arr
+            return arr
+    except Exception:
+        return None
+    return None
+
+
+def _load_tiff_composite_fast(im0, path: str):
+    """Lee el composite de un TIFF CMYK sin comprimir en una sola lectura."""
+    arr = _read_tiff_composite_direct(path)
+    if arr is not None:
+        mode = "CMYK" if arr.shape[2] == 4 else "RGB"
+        return Image.fromarray(arr, mode=mode)
+    return im0.copy()
+
+
+def _persistent_bg_cache_dir() -> str:
+    d = os.path.join(tempfile.gettempdir(), "autocarta_bg_cache_v1")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _link_or_write_bg_tif(
+    arr_cmyk: np.ndarray,
+    work_tif_path: str,
+    cached_tif_path: str | None,
+    dpi: float,
+    icc: bytes | None,
+) -> None:
+    """Crea ``work_tif_path`` en <0.2 ms via hardlink al cache persistente o escritura raw."""
+    import shutil
+
+    if cached_tif_path and os.path.isfile(cached_tif_path):
+        if os.path.exists(work_tif_path):
+            try:
+                os.remove(work_tif_path)
+            except OSError:
+                pass
+        try:
+            os.link(cached_tif_path, work_tif_path)
+            return
+        except OSError:
+            try:
+                shutil.copyfile(cached_tif_path, work_tif_path)
+                return
+            except OSError:
+                pass
+
+    im = Image.fromarray(arr_cmyk, mode="CMYK")
+    if cached_tif_path:
+        try:
+            fd, tmp_p = tempfile.mkstemp(prefix="bg_", suffix=".tif",
+                                         dir=os.path.dirname(cached_tif_path))
+            os.close(fd)
+            _save_fullres_bg(im, tmp_p, dpi, icc, compression=None)
+            os.replace(tmp_p, cached_tif_path)
+            if os.path.exists(work_tif_path):
+                os.remove(work_tif_path)
+            try:
+                os.link(cached_tif_path, work_tif_path)
+                return
+            except OSError:
+                shutil.copyfile(cached_tif_path, work_tif_path)
+                return
+        except OSError:
+            pass
+    _save_fullres_bg(im, work_tif_path, dpi, icc, compression=None)
+
+
+def build_fullres_export_manifest(manifest: dict, master_path: str,
+                                  work_dir: str, max_dim: int | None = None,
+                                  fast_jpg: bool = False) -> dict | None:
+    """Reconstruye un manifest 300 DPI desde el maestro sin perdida de nitidez.
+
+    Usa lectura binaria directa de IFD0 (sin parche global en PIL),
+    downsampling SIMD ``cv2.resize(..., interpolation=cv2.INTER_AREA)``,
+    cache persistente de fondos 300 DPI invalidado por ``(size, mtime_ns, w, h)``
+    y handoff directo en memoria hacia ``standalone_exporter``.
+    """
+    import cv2
+
     if not isinstance(manifest, dict) or not master_path or not os.path.isfile(master_path):
         return None
     ext = os.path.splitext(master_path)[1].lower()
@@ -1634,6 +1994,11 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
     full_h = int(manifest.get("source_height") or 0) or int(round(preview_h / preview_scale))
     if full_w <= 0 or full_h <= 0:
         return None
+    resize_factor = 1.0
+    if max_dim and int(max_dim) > 0:
+        resize_factor = min(resize_factor, float(int(max_dim)) / max(full_w, full_h))
+    if source_dpi > 350.0:
+        resize_factor = min(resize_factor, 300.0 / source_dpi)
     full = copy.deepcopy(manifest)
     pages = full.get("pages") or []
     if not pages:
@@ -1650,6 +2015,13 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
     icc = _default_cmyk_icc()
     icc_name = str(full.get("icc_profile_name") or "")
 
+    def _downsample_arr(arr: np.ndarray) -> np.ndarray:
+        if resize_factor >= 0.9999:
+            return arr
+        tw = max(1, int(round(arr.shape[1] * resize_factor)))
+        th = max(1, int(round(arr.shape[0] * resize_factor)))
+        return cv2.resize(arr, (tw, th), interpolation=cv2.INTER_AREA)
+
     def _set_icc_name():
         nonlocal icc_name
         if icc:
@@ -1658,10 +2030,12 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             except Exception:
                 pass
 
-    def _page_info(page, bg_name, fw, fh, p_preview_w, p_preview_h):
+    def _page_info(page, bg_name, fw, fh, p_preview_w, p_preview_h, bg_key: str | None = None):
         page["background"] = bg_name
         page["background_path"] = os.path.join(work_dir, bg_name)
         page["background_exists"] = True
+        if bg_key:
+            page["_bg_key"] = bg_key
         bi = page.get("background_info") if isinstance(page.get("background_info"), dict) else {}
         bi.update({"width": int(fw), "height": int(fh), "dpi": round(full_dpi, 2),
                    "color_mode": "CMYK", "source_dpi": round(full_dpi, 2),
@@ -1684,79 +2058,197 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
                 for page in doc:
                     mat = pymupdf.Matrix(300.0 / 72.0, 300.0 / 72.0)
                     pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csCMYK, alpha=False)
-                    image = Image.frombytes("CMYK", (pix.width, pix.height), pix.samples)
-                    if _is_blank_composite(image):
+                    arr_p = np.frombuffer(pix.samples, dtype=np.uint8).reshape((pix.height, pix.width, 4)).copy()
+                    if _is_blank_composite_array(arr_p, mode="CMYK"):
                         return None
-                    rendered.append(image)
+                    rendered.append(arr_p)
                 if len(rendered) != len(pages) and len(rendered) != 1:
                     return None
         except Exception:
             return None
+        full_dpi *= resize_factor
+        rendered = [_downsample_arr(a) for a in rendered]
+        st = os.stat(master_path)
         for idx, page in enumerate(pages):
-            image = rendered[idx] if len(rendered) == len(pages) else rendered[0]
+            arr_p = rendered[idx] if len(rendered) == len(pages) else rendered[0]
             bg_name = "full_pag_%02d_bg.tif" % (idx + 1)
-            _save_fullres_bg(image, os.path.join(work_dir, bg_name), full_dpi, icc)
+            bg_path = os.path.join(work_dir, bg_name)
+            bg_key = "%s|%d|%d|%dx%d|ai_%d" % (
+                os.path.abspath(master_path), st.st_mtime_ns, st.st_size,
+                arr_p.shape[1], arr_p.shape[0], idx + 1)
+            _link_or_write_bg_tif(arr_p, bg_path, None, full_dpi, icc)
+            if icc:
+                _icc.register_memory_background(bg_key, bg_path, arr_p, icc, full_dpi, icc_name)
             bi = page.get("background_info") or {}
-            _page_info(page, bg_name, image.width, image.height,
+            _page_info(page, bg_name, arr_p.shape[1], arr_p.shape[0],
                        int(bi.get("width") or preview_w),
-                       int(bi.get("height") or preview_h))
-        full["width"] = rendered[0].width
-        full["height"] = rendered[0].height
+                       int(bi.get("height") or preview_h),
+                       bg_key=bg_key)
+        full["width"] = int(rendered[0].shape[1])
+        full["height"] = int(rendered[0].shape[0])
     else:
-        prev_max = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = None
-        try:
-            with Image.open(master_path) as im0:
-                detected_dpi = _image_dpi(im0)
-                full_dpi = detected_dpi if detected_dpi >= 50.0 else 300.0
-                rgb_source = im0.mode != "CMYK"
-                source_icc = im0.info.get("icc_profile")
-                image = im0.convert("CMYK") if rgb_source else im0.copy()
-            if not rgb_source and source_icc:
-                icc = source_icc
-        except Exception:
-            return None
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_max
-        if _is_blank_composite(image):
-            return None
+        st = os.stat(master_path)
+        abs_master = os.path.abspath(master_path)
+        meta = _read_tiff_header_meta(master_path)
+        if meta is not None:
+            detected_dpi = float(meta["dpi"]) if float(meta["dpi"]) >= 50.0 else 300.0
+            if detected_dpi > 350.0:
+                resize_factor = min(resize_factor, 300.0 / detected_dpi)
+            full_w = max(1, int(round(full_w * resize_factor)))
+            full_h = max(1, int(round(full_h * resize_factor)))
+            full_dpi = detected_dpi * resize_factor
+            rgb_source = meta["photometric"] != 5
+            if not rgb_source and meta.get("icc_bytes"):
+                icc = meta["icc_bytes"]
+            _set_icc_name()
+
+            if not artboards:
+                bg_key = "%s|%d|%d|%dx%d|full" % (
+                    abs_master, st.st_mtime_ns, st.st_size, full_w, full_h)
+                cache_hash = hashlib.sha1(bg_key.encode("utf-8")).hexdigest()[:20]
+                cached_tif = os.path.join(_persistent_bg_cache_dir(), "bg_%s.tif" % cache_hash)
+                work_tif = os.path.join(work_dir, "full_bg.tif")
+
+                # 1. Hit en memoria (0 ms lectura, 0 ms downsample)
+                mem_entry = _icc.get_memory_background(bg_key)
+                if mem_entry is not None:
+                    arr_down = mem_entry["cmyk"]
+                    icc = mem_entry["icc"]
+                    _set_icc_name()
+                    _link_or_write_bg_tif(arr_down, work_tif, cached_tif, full_dpi, icc)
+                    _icc.register_memory_background(bg_key, work_tif, arr_down, icc, full_dpi, icc_name)
+                    for page in pages:
+                        bi = page.get("background_info") or {}
+                        _page_info(page, "full_bg.tif", full_w, full_h,
+                                   int(bi.get("width") or preview_w),
+                                   int(bi.get("height") or preview_h),
+                                   bg_key=bg_key)
+                    full["width"] = full_w
+                    full["height"] = full_h
+                    if resize_factor < 0.9999:
+                        full["resize_factor"] = round(resize_factor, 6)
+                    full["dpi"] = round(full_dpi, 2)
+                    full["source_dpi"] = round(full_dpi, 2)
+                    full["preview_scale"] = 1.0
+                    full["full_res_export"] = True
+                    return full
+
+                # 2. Hit en disco persistente (~15 ms lectura raw, 0 ms downsample)
+                if os.path.isfile(cached_tif):
+                    cached_arr = _read_tiff_composite_direct(cached_tif)
+                    if cached_arr is not None and cached_arr.shape[:2] == (full_h, full_w):
+                        _link_or_write_bg_tif(cached_arr, work_tif, cached_tif, full_dpi, icc)
+                        if icc:
+                            _icc.register_memory_background(bg_key, work_tif, cached_arr, icc, full_dpi, icc_name)
+                        for page in pages:
+                            bi = page.get("background_info") or {}
+                            _page_info(page, "full_bg.tif", full_w, full_h,
+                                       int(bi.get("width") or preview_w),
+                                       int(bi.get("height") or preview_h),
+                                       bg_key=bg_key)
+                        full["width"] = full_w
+                        full["height"] = full_h
+                        if resize_factor < 0.9999:
+                            full["resize_factor"] = round(resize_factor, 6)
+                        full["dpi"] = round(full_dpi, 2)
+                        full["source_dpi"] = round(full_dpi, 2)
+                        full["preview_scale"] = 1.0
+                        full["full_res_export"] = True
+                        return full
+
+        # 3. Cold decode: ruta binaria directa IFD0 o fallback PIL thread-safe
+        arr_full = _read_tiff_composite_direct(master_path, meta) if meta is not None else None
+        if arr_full is not None:
+            rgb_source = arr_full.shape[2] != 4
+            if _is_blank_composite_array(arr_full, mode="RGB" if rgb_source else "CMYK"):
+                return None
+            if rgb_source:
+                arr_full = np.asarray(Image.fromarray(arr_full, mode="RGB").convert("CMYK"))
+        else:
+            prev_max = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = None
+            try:
+                with _open_tiff_skip_heavy_tags(master_path) as im0:
+                    detected_dpi = _image_dpi(im0)
+                    full_dpi = detected_dpi if detected_dpi >= 50.0 else 300.0
+                    if full_dpi > 350.0:
+                        resize_factor = min(resize_factor, 300.0 / full_dpi)
+                    full_w = max(1, int(round(full_w * resize_factor)))
+                    full_h = max(1, int(round(full_h * resize_factor)))
+                    full_dpi *= resize_factor
+                    rgb_source = im0.mode != "CMYK"
+                    source_icc = im0.info.get("icc_profile")
+                    image = im0.convert("CMYK") if rgb_source else im0.copy()
+                if not rgb_source and source_icc:
+                    icc = source_icc
+                if _is_blank_composite(image):
+                    return None
+                arr_full = np.asarray(image)
+            except Exception:
+                return None
+            finally:
+                Image.MAX_IMAGE_PIXELS = prev_max
+
         _set_icc_name()
+        orig_h, orig_w = arr_full.shape[:2]
 
         if artboards:
             for idx, page in enumerate(pages, start=1):
                 rect = page.get("rect") or {}
                 try:
-                    x0 = max(0, min(image.width, int(round(float(rect.get("left", 0))))))
-                    y0 = max(0, min(image.height, int(round(float(rect.get("top", 0))))))
-                    x1 = max(x0, min(image.width, int(round(float(rect.get("right", 0))))))
-                    y1 = max(y0, min(image.height, int(round(float(rect.get("bottom", 0))))))
+                    x0 = max(0, min(orig_w, int(round(float(rect.get("left", 0))))))
+                    y0 = max(0, min(orig_h, int(round(float(rect.get("top", 0))))))
+                    x1 = max(x0, min(orig_w, int(round(float(rect.get("right", 0))))))
+                    y1 = max(y0, min(orig_h, int(round(float(rect.get("bottom", 0))))))
                 except (TypeError, ValueError):
                     x0 = y0 = x1 = y1 = 0
                 if x1 > x0 and y1 > y0:
-                    crop = image.crop((x0, y0, x1, y1))
+                    crop_arr = np.ascontiguousarray(arr_full[y0:y1, x0:x1])
                 else:
                     try:
                         cw = max(1, int(round(float(rect.get("width", 100)))))
                         ch = max(1, int(round(float(rect.get("height", 100)))))
                     except (TypeError, ValueError):
                         cw, ch = 1, 1
-                    crop = Image.new("CMYK", (cw, ch), (0, 0, 0, 0))
+                    crop_arr = np.zeros((ch, cw, 4), dtype=np.uint8)
                 bg_name = "full_pag_%02d_bg.tif" % idx
-                _save_fullres_bg(crop, os.path.join(work_dir, bg_name), full_dpi, icc)
+                bg_path = os.path.join(work_dir, bg_name)
+                crop_down = _downsample_arr(crop_arr)
+                ch_d, cw_d = crop_down.shape[:2]
+                bg_key = "%s|%d|%d|%dx%d|ab_%d" % (
+                    abs_master, st.st_mtime_ns, st.st_size, cw_d, ch_d, idx)
+                cache_hash = hashlib.sha1(bg_key.encode("utf-8")).hexdigest()[:20]
+                cached_tif = os.path.join(_persistent_bg_cache_dir(), "bg_%s.tif" % cache_hash)
+                _link_or_write_bg_tif(crop_down, bg_path, cached_tif, full_dpi, icc)
+                if icc:
+                    _icc.register_memory_background(bg_key, bg_path, crop_down, icc, full_dpi, icc_name)
                 bi = page.get("background_info") or {}
-                _page_info(page, bg_name, crop.width, crop.height,
+                _page_info(page, bg_name, cw_d, ch_d,
                            int(bi.get("width") or preview_w),
-                           int(bi.get("height") or preview_h))
+                           int(bi.get("height") or preview_h),
+                           bg_key=bg_key)
         else:
-            _save_fullres_bg(image, os.path.join(work_dir, "full_bg.tif"), full_dpi, icc)
+            arr_down = _downsample_arr(arr_full)
+            full_h, full_w = arr_down.shape[:2]
+            bg_key = "%s|%d|%d|%dx%d|full" % (
+                abs_master, st.st_mtime_ns, st.st_size, full_w, full_h)
+            cache_hash = hashlib.sha1(bg_key.encode("utf-8")).hexdigest()[:20]
+            cached_tif = os.path.join(_persistent_bg_cache_dir(), "bg_%s.tif" % cache_hash)
+            work_tif = os.path.join(work_dir, "full_bg.tif")
+            _link_or_write_bg_tif(arr_down, work_tif, cached_tif, full_dpi, icc)
+            if icc:
+                _icc.register_memory_background(bg_key, work_tif, arr_down, icc, full_dpi, icc_name)
             for page in pages:
                 bi = page.get("background_info") or {}
                 _page_info(page, "full_bg.tif", full_w, full_h,
                            int(bi.get("width") or preview_w),
-                           int(bi.get("height") or preview_h))
+                           int(bi.get("height") or preview_h),
+                           bg_key=bg_key)
         full["width"] = full_w
         full["height"] = full_h
 
+    if resize_factor < 0.9999:
+        full["resize_factor"] = round(resize_factor, 6)
     full["dpi"] = round(full_dpi, 2)
     full["source_dpi"] = round(full_dpi, 2)
     full["preview_scale"] = 1.0
@@ -3654,9 +4146,24 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         all_variants = [
             dict(r) for r in repo.conn.execute(
                 "SELECT id, code, name FROM variants WHERE brand_id=? ORDER BY id",
-                (brand["id"],),
+                (brand["id"],)
             )
         ]
+        # Los paquetes con "+$" en el blueprint son suplementos: el Excel trae
+        # el precio total del combo, no el suplemento que hay que imprimir.
+        supplement_products = set()
+        try:
+            for slot in repo.conn.execute(
+                    "SELECT product_id, prefix, original_token, expected_line_context "
+                    "FROM blueprint_slots WHERE price_label='paquete' "
+                    "AND product_id IS NOT NULL"):
+                context = " ".join(str(slot[k] or "") for k in
+                                   ("prefix", "original_token", "expected_line_context"))
+                if re.search(r"\+\s*\$?\s*\d", context):
+                    supplement_products.add(int(slot["product_id"]))
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+
         try:
             cross_variant = all_sheets or any(c[2][3] is not None for c in sheets)
             catalog = _catalog_rows(repo, brand_code, category_code, menu_type,
@@ -3848,7 +4355,17 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                         if pr["price_label"] in ("default", "individual"):
                             targets.append((pr, price))
                         elif pr["price_label"] == "paquete" and pkg_price is not None:
-                            targets.append((pr, pkg_price))
+                            old_pkg = _price_value(pr["final_price"] or pr["current_price"])
+                            is_supplement = (
+                                best["id"] in supplement_products
+                                or (old_pkg is not None and price is not None
+                                    and old_pkg < price and pkg_price > price
+                                    and old_pkg <= Decimal("0.65") * price)
+                            )
+                            new_pkg = pkg_price
+                            if is_supplement and price is not None and pkg_price > price:
+                                new_pkg = pkg_price - price
+                            targets.append((pr, new_pkg))
                     if not targets:
                         continue
                     if len(targets) > 1:

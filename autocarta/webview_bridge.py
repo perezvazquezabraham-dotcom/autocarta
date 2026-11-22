@@ -54,6 +54,14 @@ def _slug(text) -> str:
     return "_".join(_norm(text).replace("-", " ").split()) or "carta"
 
 
+_WIN_BAD_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_filename(name: str, default: str = "carta") -> str:
+    text = _WIN_BAD_FILENAME.sub("_", str(name or "").strip()).strip(" .")
+    return text or default
+
+
 _MENU_FOLDER_LABELS = {
     "desayunos": "Desayunos", "comidas": "Comidas", "bebidas": "Bebidas",
     "cenas": "Cenas", "postres": "Postres", "vinos": "Vinos", "kids": "Kids",
@@ -231,7 +239,7 @@ class AutoCartaBridge:
 
     def __init__(self, workspace_dir: str | None = None, db_path: str | None = None,
                  compiled_root: str | None = None, exports_root: str | None = None,
-                 window=None):
+                 window=None, initial_archive: str | None = None):
         if workspace_dir:
             ws = os.path.abspath(str(workspace_dir))
         elif db_path:
@@ -250,6 +258,11 @@ class AutoCartaBridge:
         self.exports_root = os.path.abspath(str(exports_root)) if exports_root \
             else os.path.join(ws, "exports")
         self.window = window
+        candidate_archive = os.path.abspath(str(initial_archive)) if initial_archive else None
+        self.initial_archive = (candidate_archive
+                                if candidate_archive and os.path.isfile(candidate_archive)
+                                else None)
+        self._pending_archive = self.initial_archive
         self._allow_close = False
         self._session_dirty = False
         self._analysis_lock = threading.Lock()
@@ -754,7 +767,24 @@ class AutoCartaBridge:
     # Bootstrap / catalogo                                                #
     # ------------------------------------------------------------------ #
     @_guard
+    def consume_initial_archive(self) -> dict:
+        """Abre una sola vez el ``.autocarta`` recibido por doble clic / CLI."""
+        pending = self._pending_archive
+        self._pending_archive = None
+        if not pending:
+            return {"ok": True, "archive": None, "brand_code": None}
+        if not os.path.isfile(pending):
+            return {"ok": False, "archive": pending, "brand_code": None,
+                    "error": "No se encontró el proyecto: %s" % pending}
+        result = self.import_project_file(pending)
+        return {"ok": bool(result.get("ok")), "archive": pending,
+                "brand_code": result.get("brand_code"),
+                "brand_name": result.get("brand_name"),
+                "error": result.get("error")}
+
+    @_guard
     def get_bootstrap(self) -> dict:
+        archive_open = self.consume_initial_archive()
         repo = self._repo()
         try:
             brands = [dict(r) for r in repo.conn.execute("SELECT * FROM brands ORDER BY id")]
@@ -823,12 +853,21 @@ class AutoCartaBridge:
 
         settings = self._settings()
         recents = self._build_recent_projects(limit=5, compiled_by_tid=compiled)
+        ui_state = dict(settings.get("ui_state") or {})
+        opened_brand = archive_open.get("brand_code") if archive_open.get("ok") else None
+        if opened_brand:
+            ui_state["brand_code"] = opened_brand
         return {
             "ok": True,
             "photoshop_available": photoshop_available,
             "branding": branding.load_branding(self.workspace_dir),
             "brands": brands,
-            "active_brand": active_brand,
+            "active_brand": (next((b for b in brands
+                                   if _norm(b.get("code")) == _norm(opened_brand)), active_brand)
+                             if opened_brand else active_brand),
+            "initial_brand_code": opened_brand,
+            "open_editor": bool(opened_brand),
+            "archive_opened": archive_open if archive_open.get("archive") else None,
             "categories": categories.get(active_brand["id"], []) if active_brand else [],
             "categories_by_brand": {str(k): v for k, v in categories.items()},
             "menus": (menus_by_brand.get(str(active_brand["id"])) if active_brand else None)
@@ -2015,7 +2054,8 @@ class AutoCartaBridge:
     def export_formats(self, template_ids, category_code: str,
                        formats: dict | None = None,
                        icc_profile: str = "Coated FOGRA39",
-                       output_dir: str | None = None) -> dict:
+                       output_dir: str | None = None,
+                       output_file: str | None = None) -> dict:
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import post_validator as PV
         from autocarta.exporter import standalone_exporter as SE
@@ -2031,9 +2071,23 @@ class AutoCartaBridge:
         want_highlight = bool(formats.get("highlight_changes", False))
         want_pdf = bool(formats.get("pdf_cmyk", True))
         want_editable = bool(formats.get("tif_editable", False))
+        quick_jpg = want_jpg and not want_pdf and not want_editable
         want_changes_xlsx = bool(formats.get("include_changes_xlsx", False))
         want_open_folder = bool(formats.get("open_folder", False))
-        chosen_output_dir = output_dir if output_dir is not None else formats.get("output_dir")
+        output_file = output_file or formats.get("output_file")
+        custom_filename = formats.get("custom_filename")
+        if output_file and str(output_file).strip():
+            output_file = os.path.abspath(str(output_file).strip())
+            chosen_output_dir = os.path.dirname(output_file)
+            custom_filename = os.path.basename(output_file)
+        else:
+            output_file = None
+            chosen_output_dir = output_dir if output_dir is not None else formats.get("output_dir")
+        user_output = bool(chosen_output_dir is not None and str(chosen_output_dir).strip())
+        flat_output = formats.get("flat_output")
+        if flat_output is None:
+            flat_output = user_output
+        no_timestamp = bool(user_output and flat_output)
         if not (want_jpg or want_highlight or want_pdf or want_editable):
             return {"ok": False, "error": "Selecciona al menos un formato de salida"}
 
@@ -2108,12 +2162,21 @@ class AutoCartaBridge:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         base_name = "%s_%s_%s" % (stamp, _slug(brand["code"] if brand else "marca"),
                                   _slug(category_code))
-        out_dir = os.path.join(export_parent, base_name)
-        suffix = 1
-        while os.path.exists(out_dir) or os.path.exists(out_dir + ".tmp"):
-            suffix += 1
-            out_dir = os.path.join(export_parent, "%s_%d" % (base_name, suffix))
-        staging = out_dir + ".tmp"
+        if no_timestamp:
+            out_dir = export_parent
+            staging = os.path.join(export_parent, ".autocarta_export_%s.tmp" % stamp)
+            suffix = 1
+            while os.path.exists(staging):
+                suffix += 1
+                staging = os.path.join(export_parent,
+                                       ".autocarta_export_%s_%d.tmp" % (stamp, suffix))
+        else:
+            out_dir = os.path.join(export_parent, base_name)
+            suffix = 1
+            while os.path.exists(out_dir) or os.path.exists(out_dir + ".tmp"):
+                suffix += 1
+                out_dir = os.path.join(export_parent, "%s_%d" % (base_name, suffix))
+            staging = out_dir + ".tmp"
         os.makedirs(staging, exist_ok=True)
 
         def _norm_slug(value: str) -> str:
@@ -2133,7 +2196,7 @@ class AutoCartaBridge:
             return json.loads(json.dumps(value))
 
         def _run_export(data, out_path, item, temp_dirs, preserve=False):
-            opts = SE.ExportOptions(
+            opts_kwargs = dict(
                 export_review_jpg=want_jpg,
                 highlight_changes=want_highlight,
                 export_print_pdf=want_pdf,
@@ -2147,6 +2210,13 @@ class AutoCartaBridge:
                 temp_background_dirs=temp_dirs,
                 preserve_page_order=preserve or odd_even_mode == "interleave",
             )
+            if user_output:
+                try:
+                    if "write_report_json" in inspect.signature(SE.ExportOptions).parameters:
+                        opts_kwargs["write_report_json"] = False
+                except (TypeError, ValueError):
+                    pass
+            opts = SE.ExportOptions(**opts_kwargs)
             trow = item["trow"]
             try:
                 report = SE.export_from_manifest(data, self.db_path, out_path, opts)
@@ -2240,8 +2310,10 @@ class AutoCartaBridge:
                         from autocarta import onboarding as _onb
                         fullres_dir = os.path.join(staging, "_fullres_%d" % tid)
                         try:
+                            fullres_kwargs = {"max_dim": 2400, "fast_jpg": True} \
+                                if quick_jpg else {}
                             fullres_manifest = _onb.build_fullres_export_manifest(
-                                data, master["path"], fullres_dir)
+                                data, master["path"], fullres_dir, **fullres_kwargs)
                         except Exception as exc:
                             warnings.append("%s: exportación 300 DPI no disponible (%s)"
                                             % (trow["name"], exc))
@@ -2382,24 +2454,72 @@ class AutoCartaBridge:
             except Exception as exc:
                 warnings.append("Resumen_Cambios.xlsx no generado: %s" % exc)
 
-        os.replace(staging, out_dir)
-        staging_abs = os.path.abspath(staging)
-        file_list = []
-        for item in files:
-            path = os.path.abspath(str(item["path"]))
-            if path.startswith(staging_abs):
-                path = os.path.join(out_dir, path[len(staging_abs):].lstrip("\\/"))
-            file_list.append({**{k: v for k, v in item.items() if k != "path"},
-                              "path": path,
-                              "size": os.path.getsize(path) if os.path.isfile(path) else 0,
-                              "exists": os.path.isfile(path)})
-        if not file_list:
-            for base, dirs, names in os.walk(out_dir):
-                for name in sorted(names):
-                    full = os.path.join(base, name)
-                    if name.lower().endswith((".jpg", ".jpeg", ".pdf", ".tif", ".tiff")):
-                        file_list.append({"type": "file", "path": full,
-                                          "size": os.path.getsize(full), "exists": True})
+        moved_dirs = set()
+        if no_timestamp:
+            staging_abs = os.path.abspath(staging)
+            custom_raw = os.path.basename(str(custom_filename or "")).strip()
+            custom_stem = ""
+            if custom_raw:
+                custom_stem = _sanitize_filename(os.path.splitext(custom_raw)[0]
+                                                 or custom_raw, "carta")
+            for item in files:
+                src = os.path.abspath(str(item["path"]))
+                rel = os.path.relpath(src, staging_abs)
+                rel_dir = os.path.dirname(rel)
+                ext = os.path.splitext(rel)[1]
+                if custom_stem:
+                    if len(files) == 1:
+                        new_name = _sanitize_filename(custom_raw, "carta")
+                        stem, given_ext = os.path.splitext(new_name)
+                        if given_ext.lower() != ext.lower():
+                            new_name = (stem or custom_stem) + ext
+                    else:
+                        base = os.path.basename(rel)
+                        match = re.search(r"(_Pag_.*|_imprenta_.*|_export_report\.json)$",
+                                          base, re.I)
+                        new_name = custom_stem + (match.group(1) if match
+                                                  else "_" + base)
+                else:
+                    new_name = os.path.basename(rel)
+                target = os.path.join(export_parent, rel_dir, new_name)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.replace(src, target)
+                item["path"] = target
+                moved_dirs.add(os.path.dirname(target))
+            shutil.rmtree(staging, ignore_errors=True)
+            for folder in {export_parent} | moved_dirs:
+                try:
+                    for name in os.listdir(folder):
+                        if name.lower().endswith("_export_report.json"):
+                            os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+            file_list = []
+            for item in files:
+                path = os.path.abspath(str(item["path"]))
+                file_list.append({**{k: v for k, v in item.items() if k != "path"},
+                                  "path": path,
+                                  "size": os.path.getsize(path) if os.path.isfile(path) else 0,
+                                  "exists": os.path.isfile(path)})
+        else:
+            os.replace(staging, out_dir)
+            staging_abs = os.path.abspath(staging)
+            file_list = []
+            for item in files:
+                path = os.path.abspath(str(item["path"]))
+                if path.startswith(staging_abs):
+                    path = os.path.join(out_dir, path[len(staging_abs):].lstrip("\\/"))
+                file_list.append({**{k: v for k, v in item.items() if k != "path"},
+                                  "path": path,
+                                  "size": os.path.getsize(path) if os.path.isfile(path) else 0,
+                                  "exists": os.path.isfile(path)})
+            if not file_list:
+                for base, dirs, names in os.walk(out_dir):
+                    for name in sorted(names):
+                        full = os.path.join(base, name)
+                        if name.lower().endswith((".jpg", ".jpeg", ".pdf", ".tif", ".tiff")):
+                            file_list.append({"type": "file", "path": full,
+                                              "size": os.path.getsize(full), "exists": True})
         if not file_list or any(not f["exists"] or not f["size"] for f in file_list):
             qa_ok = False
             errors.append("archivos de salida faltantes o vacios")
@@ -3180,6 +3300,31 @@ class AutoCartaBridge:
                             file_types=("Proyecto AutoCarta (*.autocarta)",))
 
     @_guard
+    def pick_save_export_file(self, suggested_name: str = "export",
+                              file_type: str = "jpg") -> dict:
+        """Diálogo nativo Guardar como… para una exportación de un solo archivo."""
+        kind = str(file_type or "jpg").strip().lower()
+        if kind == "tiff":
+            kind = "tif"
+        if kind not in ("jpg", "pdf", "tif"):
+            kind = "jpg"
+        filters = {
+            "jpg": ("Imagen JPG (*.jpg;*.jpeg)",),
+            "pdf": ("PDF de imprenta (*.pdf)",),
+            "tif": ("TIFF editable (*.tif;*.tiff)",),
+        }[kind]
+        name = _sanitize_filename(suggested_name, "carta")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in (".jpg", ".jpeg", ".pdf", ".tif", ".tiff"):
+            name += "." + kind
+        res = self._dialog(
+            "save_file", save_filename=name, file_types=filters,
+            directory=(self._settings().get("ui_state") or {}).get("last_export_dir"))
+        if not res.get("ok"):
+            return {"ok": False, "error": "cancelado"}
+        return {"ok": True, "path": res.get("path")}
+
+    @_guard
     def export_project_file(self, brand_code: str, dest_path: str | None = None) -> dict:
         """Exporta una marca a un ``.autocarta`` portable (por defecto en exports/)."""
         if not str(dest_path or "").strip():
@@ -3241,15 +3386,53 @@ class AutoCartaBridge:
     # ------------------------------------------------------------------ #
     # Complementos enlazados / Ortografía / Onboarding universal / .ai    #
     # ------------------------------------------------------------------ #
+    def _linked_complement_keys(self, brand_code: str) -> set:
+        data = self._settings().get("linked_complements") or {}
+        if not isinstance(data, dict):
+            return set()
+        needle = _norm(brand_code)
+        for key, value in data.items():
+            if _norm(key) == needle and isinstance(value, list):
+                return {str(k) for k in value}
+        return set()
+
     @_guard
     def list_global_complements(self, brand_code: str, category_code: str,
                                 menu: str | None = None) -> dict:
         from autocarta import globals_link
         menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
-        return globals_link.detect_global_complements(
+        result = globals_link.detect_global_complements(
             self.db_path, brand_code, category_code,
             menu_type=menu_arg, compiled_root=self.compiled_root,
         )
+        linked = self._linked_complement_keys(brand_code)
+        for group in result.get("groups") or []:
+            group["linked"] = str(group.get("group_key")) in linked
+        return result
+
+    @_guard
+    def get_global_complements(self, brand_code: str, category_code: str,
+                               menu: str | None = None) -> dict:
+        return self.list_global_complements(brand_code, category_code, menu=menu)
+
+    @_guard
+    def set_global_complement_linked(self, brand_code: str, key: str,
+                                     linked: bool) -> dict:
+        data = self._settings().get("linked_complements") or {}
+        if not isinstance(data, dict):
+            data = {}
+        brand_key = next((k for k in data if _norm(k) == _norm(brand_code)),
+                         str(brand_code))
+        keys = [str(k) for k in (data.get(brand_key) or [])]
+        key = str(key)
+        if bool(linked):
+            if key not in keys:
+                keys.append(key)
+        else:
+            keys = [k for k in keys if k != key]
+        data[brand_key] = keys
+        self._save_settings({"linked_complements": data})
+        return {"ok": True, "linked": bool(linked), "key": key}
 
     @_guard
     def update_global_complement_price(self, group_key: str, brand_code: str,
@@ -3257,6 +3440,10 @@ class AutoCartaBridge:
                                        menu: str | None = None,
                                        rounding_rule: str = "none") -> dict:
         from autocarta import globals_link
+        if str(group_key) not in self._linked_complement_keys(brand_code):
+            return {"ok": False, "reason": "complemento no enlazado",
+                    "group_key": group_key, "updated_count": 0,
+                    "linked": False}
         menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
         return globals_link.update_global_complement_price(
             self.db_path, group_key, brand_code, category_code, new_price,
@@ -3269,7 +3456,18 @@ class AutoCartaBridge:
         from autocarta import spellcheck
         if not isinstance(rows, list):
             return {"ok": True, "total": 0, "flagged_count": 0, "by_product_id": {}}
-        report = spellcheck.check_dish_batch(rows, name_key="display_name")
+        catalog_names = []
+        try:
+            conn = sqlite3.connect("file:%s?mode=ro" % self.db_path, uri=True)
+            try:
+                catalog_names = [r[0] for r in conn.execute(
+                    "SELECT display_name FROM products WHERE display_name IS NOT NULL")]
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+        report = spellcheck.check_dish_batch(rows, name_key="display_name",
+                                             catalog_vocab=catalog_names)
         by_pid = {}
         for idx, res in (report.get("by_index") or {}).items():
             try:

@@ -8,6 +8,7 @@ and legitimate borrowed words are not spammed.
 
 from __future__ import annotations
 
+import difflib
 import re
 import unicodedata
 from functools import lru_cache
@@ -132,6 +133,28 @@ pequeño pequeña mediano grande
 torta tortas rojo roja rojos rojas molote molotes cholula fajita fajitas
 gringa gringas costra costras tlacoyo tlacoyos picadita picaditas cecina
 paq ind poblana poblanas cuetzalan xex
+frutos frutas rojos rojas chilaquiles enchiladas huauzontle huitlacoche molotes
+tetelas guajolote cecina arrachera machaca chicharron totopos tlalpeño zacatlán
+teziutlán pueblito horchata jamaica tamarindo mezcalinas cantarito michelado
+chelado capuchino frappé moka chai matcha hotcakes panadería granola rebanada
+porción paquete sencillo doble lechero espagueti peperoncino camarón frijoles
+guarnición quesadilla picaditas tripueblito divorciados rancheros motuleños
+petroleros tarascos barrocos aporreados entomatadas enfrijoladas veracruzana
+veracruzano albañil nopal nopales rajas pipián mole pozole consomé caldo
+caldillo epazote chipotle champiñones longaniza tlalitos requesón panela
+manchego oaxaca cotija aguacate guacamole cilantro cebolla jitomate calabaza
+ejote garbanzo elote tostadas tacos birria fajitas gringa hamburguesa club
+sándwich omelette waffles crepas molletes torta baguette ciabatta panini
+croissant muffin bisquet concha churros helado gelatina flan pastel brownie
+nieve licuado malteada limonada naranjada refresco agua jarra copa vaso
+botella cerveza cheve chela clamato margarita colada carajillo expreso
+espresso americano latte cacao chocolate té tisana infusión desayunos comidas
+bebidas cenas postres sopas pastas cortes ensaladas entradas especial especiales
+especialidades clásicos tradicionales regional mexicanos gourmet natural
+naturales extras salsas crema queso pollo huevos res cerdo jamón tocino
+chorizo salchicha atún salmón pescado mariscos carne filete pechuga costilla
+chamorro milanesa tampiqueña parrillada platillos individual chico mediano
+grande familiar media orden piezas pzas pza pz ml gr kg lt pax nuestro nuestra
 """
 
 
@@ -190,6 +213,21 @@ tequila mezcal pastel pasteles flan helado helados gelato brownie pay pie
 tarta strudel manzana dulce dulces casera casero natural fresco frescos
 ranchera mexicana española francesa griega cubano italiana
 molote molotes fajita fajitas tlacoyo tlacoyos picadita picaditas cecina
+frutos frutas rojos rojas petroleros petrolero chilaca chilacas nuestro nuestra
+ejote elote pax pan pay horchata jamaica tamarindo cantarito michelado chelado
+huauzontle huitlacoche molotes tetelas guajolote totopos tlalpeño zacatlán
+teziutlán pueblito panadería granola rebanada porción paquete sencillo doble
+lechero peperoncino camarón frijoles guarnición quesadilla picaditas
+tripueblito divorciados motuleños tarascos aporreados entomatadas veracruzana
+albañil nopal nopales rajas pipián pozole consomé caldo caldillo epazote
+champiñones longaniza tlalitos requesón panela manchego cotija aguacate
+guacamole jitomate calabaza garbanzo birria fajitas gringa hamburguesa sándwich
+omelette waffles crepas molletes baguette ciabatta panini croissant muffin
+bisquet concha churros gelatina brownie licuado malteada jarra botella cheve
+chela clamato margarita colada carajillo expreso espresso americano latte
+chocolate tisana infusión postres pastas cortes ensaladas entradas especiales
+especialidades especial clásicos tradicionales mexicanos gourmet naturales extras
+ensalada chamorro costilla salchicha mariscos pescado familiar mediano grande
 """
 
 
@@ -230,12 +268,13 @@ def _accepted_forms():
     return frozenset(forms)
 
 
-_ACCEPTED = _accepted_forms()
+_ACCEPTED = _accepted_forms() - {"chilacos"}
 
 
 # Frequent misspellings whose edit distance to the canonical form exceeds the
 # fuzzy threshold; kept as exact aliases so precision stays high.
 _ALIASES = {
+    "chilacos": "chilacas",
     "omellet": "omelette",
     "omlette": "omelette",
     "omlett": "omelette",
@@ -294,6 +333,13 @@ def _extra_key(extra_vocab: Optional[Iterable[str]]):
     return frozenset(_strip_accents(str(w).lower()) for w in extra_vocab)
 
 
+def _suggest_close(base: str, extra: frozenset, catalog: frozenset) -> list:
+    """difflib sobre el vocabulario completo (incluidos nombres del catalogo)."""
+    words = set(_DICT_STRIPPED) | set(_CORE) | set(extra) | set(catalog)
+    matches = difflib.get_close_matches(base, words, n=3, cutoff=0.84)
+    return [word for word in matches if word != base]
+
+
 def _suggest_candidates(base: str, max_dist: int):
     """Return (distance, display) core candidates sorted best-first."""
     found = []
@@ -323,7 +369,8 @@ def _suggest_candidates(base: str, max_dist: int):
 
 
 @lru_cache(maxsize=8192)
-def _check_cached(text: str, extra: frozenset) -> dict:
+def _check_cached(text: str, extra: frozenset,
+                  catalog: frozenset = frozenset()) -> dict:
     flags = []
     typo_count = 0
     accent_count = 0
@@ -362,17 +409,20 @@ def _check_cached(text: str, extra: frozenset) -> dict:
         max_dist = 1 if len(base) < 6 else 2
         candidates = _suggest_candidates(base, max_dist)
         if not candidates:
-            continue
-
-        best_distance = candidates[0][0]
-        if best_distance >= 2:
-            closest = [c for c in candidates if c[0] == best_distance]
-            if len(closest) != 1 or len(base) < 6:
+            if len(base) < 5:
                 continue
+            displays = _suggest_close(base, extra, catalog)
+        else:
+            best_distance = candidates[0][0]
+            if best_distance >= 2:
+                closest = [c for c in candidates if c[0] == best_distance]
+                if len(closest) != 1 or len(base) < 6:
+                    continue
+            displays = [display for _, display in candidates[:3]]
 
         suggestions = [
             _match_case(word, display)
-            for _, display in candidates[:3]
+            for display in displays
             if display.lower() != word.lower()
         ]
         if not suggestions:
@@ -395,21 +445,24 @@ def _check_cached(text: str, extra: frozenset) -> dict:
     }
 
 
-def check_dish_name(text: str, extra_vocab: Optional[Iterable[str]] = None) -> dict:
+def check_dish_name(text: str, extra_vocab: Optional[Iterable[str]] = None,
+                    catalog_vocab: Optional[Iterable[str]] = None) -> dict:
     """Check a single dish name for typos and missing Spanish accents."""
     value = text if isinstance(text, str) else ("" if text is None else str(text))
-    return _check_cached(value, _extra_key(extra_vocab))
+    return _check_cached(value, _extra_key(extra_vocab), _extra_key(catalog_vocab))
 
 
 def check_dish_batch(rows: list, name_key: str = "display_name",
-                     extra_vocab: Optional[Iterable[str]] = None) -> dict:
+                     extra_vocab: Optional[Iterable[str]] = None,
+                     catalog_vocab: Optional[Iterable[str]] = None) -> dict:
     """Check a batch of dish-name rows, keyed by ``name_key``."""
     extra = _extra_key(extra_vocab)
+    catalog = _extra_key(catalog_vocab)
     by_index = {}
     flagged_count = 0
     for index, row in enumerate(rows):
         name = row.get(name_key, "") if isinstance(row, dict) else ""
-        result = _check_cached(name if isinstance(name, str) else "", extra)
+        result = _check_cached(name if isinstance(name, str) else "", extra, catalog)
         by_index[index] = result
         if result["has_issues"]:
             flagged_count += 1

@@ -70,6 +70,30 @@ def _fatal(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+def register_autocarta_association(workspace_dir: str) -> bool:
+    """Asocia ``.autocarta`` al lanzador portable en HKCU (0 admin, 0 UAC)."""
+    try:
+        if sys.platform != "win32":
+            return False
+        launcher = os.path.join(os.path.abspath(str(workspace_dir)), "AutoCarta.cmd")
+        if not os.path.isfile(launcher):
+            return False
+        import winreg
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              r"Software\Classes\.autocarta") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "AutoCarta.Project")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                              r"Software\Classes\AutoCarta.Project") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "Proyecto AutoCarta")
+        with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Classes\AutoCarta.Project\shell\open\command") as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, '"%s" "%%1"' % launcher)
+        return True
+    except Exception:
+        return False
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="autocarta.desktop_main",
@@ -80,11 +104,19 @@ def main(argv=None) -> int:
     parser.add_argument("--db", default=None, help="Ruta a la BD SQLite del catalogo")
     parser.add_argument("--compiled", default=None, help="Carpeta de plantillas compiladas")
     parser.add_argument("--debug", action="store_true", help="Habilitar DevTools en WebView2")
+    parser.add_argument("archive", nargs="?", default=None,
+                        help="Proyecto .autocarta a abrir al iniciar (doble clic)")
     args = parser.parse_args(argv)
 
     ws, db_path = resolve_paths(args.workspace, args.db)
     compiled_root = resolve_compiled_root(ws, args.compiled)
+    initial_archive = None
+    if args.archive:
+        candidate = os.path.abspath(str(args.archive))
+        if candidate.lower().endswith(".autocarta") and os.path.isfile(candidate):
+            initial_archive = candidate
     try:
+        register_autocarta_association(ws)
         ensure_db(db_path)
         from autocarta.webview_app import launch_webview_app
         return launch_webview_app(
@@ -92,6 +124,7 @@ def main(argv=None) -> int:
             db_path=db_path,
             compiled_root=compiled_root,
             debug=args.debug,
+            initial_archive=initial_archive,
         )
     except Exception as exc:
         _fatal(f"No se pudo iniciar AutoCarta:\n{exc}")

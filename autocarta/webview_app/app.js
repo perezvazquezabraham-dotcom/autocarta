@@ -32,6 +32,8 @@
     panX: 0,
     panY: 0,
     roundingRule: "psychological_mvc",
+    isImporting: false,
+    isExporting: false,
 
     // Data loaded for current brand + menu
     previewRows: [],
@@ -115,6 +117,9 @@
   let preflightSeq = 0;
   let uiStateTimer = null;
   let analysisPollToken = 0;
+
+  // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
+  const quickPreviewInfoSeen = new Set();
 
   // ---------- Pop de páginas (un solo listener vivo) ----------
   let activeJumpPop = null;
@@ -223,8 +228,8 @@
       const fromTrailW = trail.getBoundingClientRect().width || prev.w;
       // Física spring real de PinUI Liquid Tabs (doble gota lead + trail dentro del filtro goo)
       activeLiquidAnims.pill.push(
-        M.animate(lead, { x: [fromLeadX, x], width: [`${fromLeadW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.48, bounce: 0.16 }),
-        M.animate(trail, { x: [fromTrailX, x], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.62, bounce: 0.06, delay: 0.05 })
+        M.animate(lead, { x: [fromLeadX, x], width: [`${fromLeadW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.24, bounce: 0.16 }),
+        M.animate(trail, { x: [fromTrailX, x], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.31, bounce: 0.06, delay: 0.025 })
       );
     }
     prev.x = x;
@@ -272,11 +277,11 @@
       const fromTrailW = trail.getBoundingClientRect().width || prev.w;
       const fromUx = currentTranslateX(underline, prev.ux);
       const fromUw = underline.getBoundingClientRect().width || prev.uw;
-      // Física spring exacta de PinUI Liquid Tabs (visualDuration: 0.55, bounce: 0.14)
+      // Física spring PinUI Liquid Tabs (mitad de duración para cambio ágil)
       activeLiquidAnims.menu.push(
-        M.animate(blob, { x: [fromBlobX, bx], width: [`${fromBlobW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.55, bounce: 0.14 }),
-        M.animate(trail, { x: [fromTrailX, bx], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.68, bounce: 0.05, delay: 0.045 }),
-        M.animate(underline, { x: [fromUx, ux], width: [`${fromUw}px`, `${uw}px`] }, { type: "spring", visualDuration: 0.55, bounce: 0.14 })
+        M.animate(blob, { x: [fromBlobX, bx], width: [`${fromBlobW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.275, bounce: 0.14 }),
+        M.animate(trail, { x: [fromTrailX, bx], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.34, bounce: 0.05, delay: 0.022 }),
+        M.animate(underline, { x: [fromUx, ux], width: [`${fromUw}px`, `${uw}px`] }, { type: "spring", visualDuration: 0.275, bounce: 0.14 })
       );
     }
     prev.x = bx;
@@ -1013,6 +1018,7 @@
     populateDesignDefaults();
 
     const uiState = res.ui_state && typeof res.ui_state === "object" ? res.ui_state : {};
+    if (res.initial_brand_code) uiState.brand_code = res.initial_brand_code;
     state.skipHomeOnStart = !!uiState.skip_home_on_start;
     if (uiState.preview_split_pct !== undefined && uiState.preview_split_pct !== null) {
       applyPreviewSplit(uiState.preview_split_pct, false);
@@ -1041,7 +1047,7 @@
     }
 
     // Al iniciar el programa (estilo Figma/Photoshop): muestra tus 5 proyectos recientes salvo preferencia explícita
-    if (isInitial && !opts.openEditor && !state.skipHomeOnStart) {
+    if (isInitial && !opts.openEditor && !state.skipHomeOnStart && !res.open_editor) {
       applyAppView("home");
       renderHomeProjects(true);
       renderManageList();
@@ -1486,7 +1492,7 @@
     $("expActiveMenuName").textContent = prettyMenu(state.activeMenu);
     const allLabel = $("expAllMenusLabel");
     if (allLabel) {
-      allLabel.textContent = `Toda la marca (${state.menus.map(prettyMenu).join(", ") || "todos los menús"})`;
+      allLabel.textContent = state.menus.map(prettyMenu).join(", ") || "todos los menús";
     }
   }
 
@@ -1537,16 +1543,30 @@
     if (!state.activeBrand || !state.activeCategory) return;
 
     // 1. Cargar filas de la categoría activa + complementos enlazados + ortografía en paralelo
-    const [rowsRes, globalsRes] = await Promise.all([
+    const [rowsRes, loadedGlobals] = await Promise.all([
       api("list_sheet_rows", state.activeBrand.code, state.activeCategory.code, state.activeMenu, null, null),
       api("list_global_complements", state.activeBrand.code, state.activeCategory.code, state.activeMenu),
     ]);
+    let globalsRes = loadedGlobals;
+    if (!globalsRes || (!globalsRes.ok && /Método no disponible/.test(String(globalsRes.error || "")))) {
+      const alt = await api("get_global_complements", state.activeBrand.code, state.activeCategory.code, state.activeMenu);
+      if (alt && alt.ok) globalsRes = alt;
+    }
 
     state.previewRows = rowsRes.ok ? (rowsRes.rows || []) : [];
 
     if (globalsRes.ok && Array.isArray(globalsRes.groups)) {
       state.globals = globalsRes.groups;
-      state.excludedGlobalIds = new Set(globalsRes.excluded_product_ids || []);
+      const hasLinkedFlag = state.globals.some((g) => Object.prototype.hasOwnProperty.call(g, "linked"));
+      if (hasLinkedFlag) {
+        const linkedIds = new Set();
+        for (const g of state.globals) {
+          if (g.linked === true) (g.product_ids || []).forEach((id) => linkedIds.add(id));
+        }
+        state.excludedGlobalIds = linkedIds;
+      } else {
+        state.excludedGlobalIds = new Set(globalsRes.excluded_product_ids || []);
+      }
     } else {
       state.globals = [];
       state.excludedGlobalIds = new Set();
@@ -1583,10 +1603,16 @@
   // ---------- Globals (Complementos enlazados) ----------
   function renderGlobalsToggle() {
     const btn = $("btnToggleGlobals");
-    const count = state.globals.length;
-    if (count > 0) {
+    const total = state.globals.length;
+    const linked = state.globals.filter((g) => g.linked === true).length;
+    if (total > 0) {
       btn.hidden = false;
-      $("globalsCount").textContent = String(count);
+      const badge = $("globalsCount");
+      if (badge) {
+        badge.hidden = linked === 0;
+        badge.textContent = linked > 0 ? String(linked) : "";
+      }
+      btn.classList.toggle("has-candidates", linked === 0);
       renderGlobalsDrawer();
     } else {
       btn.hidden = true;
@@ -1598,29 +1624,47 @@
     const list = $("globalsList");
     list.innerHTML = "";
     for (const g of state.globals) {
+      const linked = g.linked === true;
       const item = document.createElement("div");
-      item.className = "global-item";
+      item.className = "global-item" + (linked ? " is-linked" : "");
       const pagesTxt = (g.pages || []).join(", ") || `${g.page_count || 0} páginas`;
+      const priceVal = g.active_price === null || g.active_price === undefined ? "" : formatMoney(g.active_price);
       item.innerHTML = `
         <div class="global-item-info">
           <div class="global-item-name">${escapeHtml(g.display_name)}</div>
-          <div class="global-item-meta">Enlazado en: ${escapeHtml(pagesTxt)}</div>
+          <div class="global-item-meta">Aparece en: ${escapeHtml(pagesTxt)}</div>
           ${g.warning ? `<div class="global-item-warn">Aviso: ${escapeHtml(g.warning)}</div>` : ""}
         </div>
-        <div class="price-input-wrap">
-          <input type="text" class="price-input" value="${escapeHtml(formatMoney(g.active_price))}"
-            ${g.editable === false ? "disabled title='Archivo enlazado externo faltante en esta PC'" : ""} />
+        <div class="global-item-actions">
+          <button type="button" class="global-link-toggle${linked ? " is-on" : ""}" aria-pressed="${linked ? "true" : "false"}">${linked ? "Enlazado" : "Enlazar"}</button>
+          ${linked ? `<div class="price-input-wrap"><input type="text" class="price-input" placeholder="Sin precio" value="${escapeHtml(priceVal)}"
+            ${g.editable === false ? "disabled title='Archivo enlazado externo faltante en esta PC'" : ""} /></div>` : ""}
         </div>
       `;
+
+      const toggle = item.querySelector(".global-link-toggle");
+      toggle.addEventListener("click", async () => {
+        if (!state.activeBrand) return;
+        toggle.disabled = true;
+        const res = await api("set_global_complement_linked", state.activeBrand.code, g.group_key, !linked);
+        if (!res || !res.ok) {
+          toggle.disabled = false;
+          toast((res && res.error) || "No se pudo cambiar el estado del precio repetido", true);
+          return;
+        }
+        toast(linked ? "Precio separado por página" : "Precio enlazado en todas las páginas");
+        await refreshActiveContext();
+      });
+
       const input = item.querySelector("input");
-      if (g.editable !== false) {
+      if (input && g.editable !== false) {
         input.addEventListener("keydown", (e) => {
           if (e.key === "Enter") { input.blur(); }
         });
         input.addEventListener("blur", async () => {
           const val = parseNumeric(input.value);
           if (val === null || val === parseNumeric(g.active_price)) {
-            input.value = formatMoney(g.active_price);
+            input.value = priceVal;
             return;
           }
           const res = await api(
@@ -1637,7 +1681,7 @@
             await refreshActiveContext();
           } else {
             toast(res.error || "No se pudo actualizar el complemento enlazado", true);
-            input.value = formatMoney(g.active_price);
+            input.value = priceVal;
           }
         });
       }
@@ -1889,6 +1933,33 @@
     renderManageList();
   }
 
+  function isMultipageBgNote(text) {
+    return /comparten el fondo|fondo visible|multip[áa]gina|vista r[áa]pida/i.test(String(text || ""));
+  }
+
+  function quickPreviewSeenKey() {
+    if (state.activeBrand && state.activeBrand.code) return state.activeBrand.code;
+    return "sesion";
+  }
+
+  function openQuickPreviewInfo() {
+    const modal = $("quickPreviewInfoModal");
+    if (!modal) return;
+    quickPreviewInfoSeen.add(quickPreviewSeenKey());
+    openModal("quickPreviewInfoModal");
+  }
+
+  function maybeShowQuickPreviewInfo() {
+    if (quickPreviewInfoSeen.has(quickPreviewSeenKey())) return;
+    if (document.querySelector(".modal-backdrop:not([hidden])")) return;
+    openQuickPreviewInfo();
+  }
+
+  async function compileQuickPreviewBackgrounds() {
+    closeModal("quickPreviewInfoModal");
+    await compilePageViews();
+  }
+
   async function renderLiveProof() {
     const seq = ++proofSeq;
     const img = $("previewImage");
@@ -1932,12 +2003,18 @@
     if (res.ok && (res.image_data_uri || res.data_uri)) {
       img.src = res.image_data_uri || res.data_uri;
       img.hidden = false;
-      const fwarns = Array.isArray(res.font_warnings) ? res.font_warnings.filter(Boolean) : [];
+      const rawFwarns = Array.isArray(res.font_warnings) ? res.font_warnings.filter(Boolean) : [];
+      const previewNote = typeof res.preview_note === "string" ? res.preview_note : "";
+      const multiNote = previewNote || rawFwarns.find(isMultipageBgNote) || "";
+      // La nota de fondo compartido ya no se muestra encima de la vista previa:
+      // vive en su propio popup orientado a consecuencias.
+      const fwarns = rawFwarns.filter((w) => !isMultipageBgNote(w) && (!previewNote || w !== previewNote));
+      if (multiNote) maybeShowQuickPreviewInfo();
       if (fontWarnEl) {
         const canCompile = !!(
           state.bootstrap &&
           state.bootstrap.photoshop_available &&
-          fwarns.some((w) => /ocultas|maximizar compatibilidad|composite|fondo individual|comparten el fondo/i.test(w))
+          fwarns.some((w) => /ocultas|maximizar compatibilidad|composite|fondo individual/i.test(w))
         );
         if (fwarns.length) {
           fontWarnEl.classList.toggle("has-action", canCompile);
@@ -2581,6 +2658,7 @@
       }
 
       const tr = document.createElement("tr");
+      tr.dataset.pid = String(row.product_id);
       const rowKey = `${row.product_id}::${row.price_label || ""}`;
       const storedRowH = Number(state.sheetRowHeights[rowKey]);
       const globalRowH = Number(state.sheetRowHeights["*"]);
@@ -3461,6 +3539,107 @@
     return counts;
   }
 
+  function updateRowName(productId, newName) {
+    for (const list of [state.previewRows, state.sheetRows]) {
+      for (const r of (list || [])) {
+        if (r.product_id === productId) r.display_name = newName;
+      }
+    }
+    delete state.spellFlags[productId];
+  }
+
+  function beginDishNameEdit(container, productId) {
+    if (!container || container.querySelector(".dish-name-inline-input")) return;
+    const nameEl = container.querySelector(".dish-name");
+    if (!nameEl) return;
+    const existing = (state.previewRows || []).find((r) => r.product_id === productId)
+      || (state.sheetRows || []).find((r) => r.product_id === productId);
+    const original = String((existing && existing.display_name) || nameEl.textContent || "");
+    const parent = nameEl.parentNode;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "dish-name-inline-input";
+    input.value = original;
+    parent.replaceChild(input, nameEl);
+    input.focus();
+    input.select();
+
+    let finished = false;
+    const restore = () => {
+      if (input.parentNode === parent) parent.replaceChild(nameEl, input);
+    };
+    const finish = async (save) => {
+      if (finished) return;
+      finished = true;
+      const newName = input.value.trim();
+      if (!save || !newName || newName === original) {
+        restore();
+        return;
+      }
+      const res = await api("rename_product", productId, newName);
+      if (!res || !res.ok) {
+        toast((res && res.error) || "No se pudo guardar el cambio de nombre", true, "spell_fix");
+        restore();
+        return;
+      }
+      updateRowName(productId, newName);
+      toast(`Corregido: ${newName}`, false, "spell_fix");
+      if (state.view === "sheet") renderSheetGrid();
+      else { renderPreviewTable(); renderLiveProof(); }
+      loadOverflowFlags();
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener("blur", () => finish(true));
+  }
+
+  function focusDishNameEdit(productId, attempts = 10) {
+    const bodyId = state.view === "sheet" ? "sheetTableBody" : "previewTableBody";
+    let row = document.querySelector(`#${bodyId} tr[data-pid="${productId}"]`);
+    if (!row && state.view !== "preview") {
+      const previewTab = document.querySelector('[data-switch-view="preview"]');
+      if (previewTab) previewTab.click();
+    }
+    if (!row) {
+      if (attempts > 0) {
+        setTimeout(() => focusDishNameEdit(productId, attempts - 1), 120);
+      } else {
+        toast("No se encontró el platillo en esta vista", true);
+      }
+      return;
+    }
+    row.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    const container = row.querySelector(".dish-cell") || row.querySelector(".dish-flex-row") || row;
+    beginDishNameEdit(container, productId);
+  }
+
+  async function goFixFirstSpelling() {
+    const pendingId = Object.keys(state.spellFlags || {})
+      .map(Number)
+      .find((pid) => {
+        const r = state.spellFlags[pid];
+        return r && r.has_issues && !state.ignoredSpellIds.has(pid);
+      });
+    if (!pendingId) {
+      toast("No quedan palabras por corregir");
+      return;
+    }
+    const row = (state.previewRows || []).find((r) => r.product_id === pendingId)
+      || (state.sheetRows || []).find((r) => r.product_id === pendingId);
+    closeModal("exportModal");
+    if (row && row.page_name) {
+      const page = (state.pages || []).find((p) => p.name && p.name.toLowerCase() === String(row.page_name).toLowerCase());
+      if (page) {
+        state.activePage = page;
+        renderPagePaginator();
+        if (state.view === "preview") renderPreviewTable();
+      }
+    }
+    setTimeout(() => focusDishNameEdit(pendingId), 30);
+  }
+
   function showSpellPopover(anchorEl, spell, productId) {
     const pop = $("spellPopover");
     const rect = anchorEl.getBoundingClientRect();
@@ -3468,22 +3647,23 @@
     const catWords = catalogWordSet();
 
     pop.innerHTML = flags.map((f, fIdx) => {
-      // Filtrar/priorizar sugerencias que realmente existen en platillos de la carta
+      // Preferir sugerencias que ya existen en la carta; si no hay, mostrar las del corrector
       const allSugs = f.suggestions || [];
       const inMenuSugs = allSugs.filter((s) => {
         const n = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
         return (catWords.get(n) || 0) >= 1;
       });
-      const shownSugs = inMenuSugs;
+      const shownSugs = inMenuSugs.length ? inMenuSugs : allSugs.slice(0, 4);
       return `
         <div class="spell-popover-title">${f.severity === "accent" ? "Acento faltante" : "Falta de ortografía"}: "${escapeHtml(f.word)}"</div>
-        <div class="muted-note" style="margin-bottom:6px">${shownSugs.length ? "Coincidencia encontrada en esta carta (clic para corregir):" : "Revisa o ignora antes de exportar."}</div>
+        <div class="muted-note" style="margin-bottom:6px">${shownSugs.length ? "Corrige con un clic:" : "Revisa o ignora antes de exportar."}</div>
         <div class="spell-sug-list">
-          ${shownSugs.map((s) => `<button type="button" class="spell-sug-chip" data-apply-sug="${escapeHtml(s)}" data-flag-idx="${fIdx}">${escapeHtml(s)}</button>`).join("")}
+          ${shownSugs.map((s) => `<button type="button" class="spell-sug-chip" data-apply-sug="${escapeHtml(s)}" data-flag-idx="${fIdx}">Cambiar a "${escapeHtml(s)}"</button>`).join("")}
         </div>
       `;
     }).join("<hr class='modal-divider'/>") + `
-      <div style="margin-top:8px;display:flex;justify-content:flex-end">
+      <div class="spell-popover-actions">
+        <button type="button" class="ghost-btn" id="btnEditSpellName">Editar nombre</button>
         <button type="button" class="ghost-btn" id="btnIgnoreSpell">Ignorar aviso</button>
       </div>
     `;
@@ -3500,21 +3680,21 @@
         const newName = oldName.slice(0, flag.start) + replacement + oldName.slice(flag.end);
         const res = await api("rename_product", productId, newName);
         if (res.ok) {
-          origRow.display_name = newName;
-          const other = (state.previewRows || []).find((r) => r.product_id === productId);
-          if (other) other.display_name = newName;
-          const otherS = (state.sheetRows || []).find((r) => r.product_id === productId);
-          if (otherS) otherS.display_name = newName;
-          delete state.spellFlags[productId];
+          updateRowName(productId, newName);
           pop.hidden = true;
           toast(`Corregido: ${newName}`, false, "spell_fix");
           if (state.view === "sheet") renderSheetGrid();
-          else renderPreviewTable();
+          else { renderPreviewTable(); renderLiveProof(); }
           loadOverflowFlags();
         } else {
           toast(res.error || "No se pudo guardar el cambio de nombre", true, "spell_fix");
         }
       });
+    });
+
+    pop.querySelector("#btnEditSpellName").addEventListener("click", () => {
+      pop.hidden = true;
+      focusDishNameEdit(productId);
     });
 
     pop.querySelector("#btnIgnoreSpell").addEventListener("click", () => {
@@ -3551,7 +3731,7 @@
     if (pending > 0) {
       box.hidden = false;
       const text = $("exportSpellWarningText");
-      if (text) text.textContent = `Hay ${pending} palabra(s) con avisos de ortografía sin revisar.`;
+      if (text) text.textContent = `Hay ${pending} palabra(s) que podrían estar mal escritas.`;
       if (chk) chk.checked = false;
       btn.disabled = true;
     } else {
@@ -3645,6 +3825,93 @@
   // ---------- Modals ----------
   function openModal(id) { $(id).hidden = false; }
   function closeModal(id) { $(id).hidden = true; }
+
+  function setExportBusy(busy) {
+    state.isExporting = !!busy;
+    const modal = $("exportModal");
+    if (!modal) return;
+    modal.querySelectorAll("input, select, button, textarea").forEach((el) => { el.disabled = busy; });
+    const card = modal.querySelector(".modal-card");
+    if (card) card.classList.toggle("is-busy", busy);
+  }
+
+  function setImportBusy(busy) {
+    state.isImporting = !!busy;
+    ["btnWizBack", "btnWizSkipExcel", "btnWizNext2", "btnShowManage", "btnQuickAddDesign"].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    });
+    document.querySelectorAll('[data-wizard-panel="3"] input, [data-wizard-panel="3"] select, [data-wizard-panel="3"] textarea, [data-wizard-panel="3"] button').forEach((el) => {
+      el.disabled = busy;
+    });
+    document.querySelectorAll('[data-close-modal="importModal"]').forEach((el) => { el.disabled = busy; });
+    const card = $("importModal") ? $("importModal").querySelector(".modal-card") : null;
+    if (card) card.classList.toggle("is-busy", busy);
+  }
+
+  function sanitizeFileBase(value) {
+    return String(value || "")
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+      .replace(/\s+/g, "_")
+      .replace(/^[._\s]+|[._\s]+$/g, "") || "Carta";
+  }
+
+  function currentPreviewPageNum() {
+    if (state.view === "sheet") return 1;
+    if (!state.pages.length) return 1;
+    const idx = state.pages.findIndex((p) => state.activePage
+      && p.slug === state.activePage.slug
+      && p.template_id === state.activePage.template_id);
+    if (idx < 0) return 1;
+    const match = String(state.pages[idx].name || state.pages[idx].index || "").match(/\d+/);
+    return match ? Number(match[0]) : idx + 1;
+  }
+
+  function suggestExportBaseName() {
+    const brand = state.activeBrand ? (state.activeBrand.name || state.activeBrand.code) : "Carta";
+    return sanitizeFileBase(`${brand}_${prettyMenu(state.activeMenu)}_Pag_${currentPreviewPageNum()}`);
+  }
+
+  function resetExportOptions() {
+    const pdf = $("expFmtPdf");
+    if ($("expFmtJpg")) $("expFmtJpg").checked = true;
+    if (pdf) pdf.checked = !(state.lastPreflightMissingFonts || []).length;
+    if ($("expFmtTif")) $("expFmtTif").checked = false;
+    if ($("expIncludeChangesXlsx")) $("expIncludeChangesXlsx").checked = false;
+    if ($("chkAllowFontFallbackJpg")) $("chkAllowFontFallbackJpg").checked = false;
+    if ($("exportAdvanced")) $("exportAdvanced").open = false;
+    if ($("expOrganizeByMenu")) $("expOrganizeByMenu").checked = false;
+    if ($("expOddEvenMode")) $("expOddEvenMode").value = "default";
+    if ($("expConfirmSpelling")) $("expConfirmSpelling").checked = false;
+    if ($("exportProgressBox")) $("exportProgressBox").hidden = true;
+    const resultBox = $("exportResultBox");
+    if (resultBox) {
+      resultBox.hidden = true;
+      resultBox.innerHTML = "";
+    }
+    if ($("exportProgressFill")) $("exportProgressFill").style.width = "0%";
+    const pageNum = currentPreviewPageNum();
+    const total = Math.max(1, state.pages.length || 1);
+    const range = document.querySelector('input[name="exportScope"][value="page_range"]');
+    if (range) range.checked = true;
+    if ($("pageRangeRow")) $("pageRangeRow").hidden = false;
+    if ($("expPageFrom")) {
+      $("expPageFrom").value = String(pageNum);
+      $("expPageFrom").max = String(total);
+    }
+    if ($("expPageTo")) {
+      $("expPageTo").value = String(pageNum);
+      $("expPageTo").max = String(total);
+    }
+    if ($("expPageRangeLabel")) {
+      $("expPageRangeLabel").textContent = `Solo la página actual (Pág. ${pageNum}) o un rango`;
+    }
+    if ($("expPageRangeHint")) {
+      $("expPageRangeHint").textContent = `Total: ${state.pages.length || 1} página(s)`;
+    }
+    if ($("expBaseName")) $("expBaseName").value = suggestExportBaseName();
+    if ($("btnRunExport")) $("btnRunExport").disabled = false;
+  }
 
   function resolveExportTargets() {
     const scopeEl = document.querySelector('input[name="exportScope"]:checked');
@@ -3792,69 +4059,104 @@
       return;
     }
 
-    const { catCode, icc, templateIds, pageSlugs } = resolveExportTargets();
+    const { scope, catCode, icc, templateIds, pageSlugs } = resolveExportTargets();
+    const includeXlsx = Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked);
+    const organizeByMenu = Boolean($("expOrganizeByMenu") && $("expOrganizeByMenu").checked);
+    const oddEvenMode = ($("expOddEvenMode") && $("expOddEvenMode").value) || "default";
+    const formatCount = [wantJpg, wantPdf, wantTif].filter(Boolean).length;
+    const pagesInScope = pageSlugs
+      ? pageSlugs.length
+      : (scope === "all_menus" ? Infinity : (state.pages.length || 0));
+    const singleFile = pagesInScope === 1 && formatCount === 1
+      && !includeXlsx && !organizeByMenu && oddEvenMode === "default";
+    const baseName = sanitizeFileBase(
+      ($("expBaseName") && $("expBaseName").value) || suggestExportBaseName());
+    const singleExt = wantPdf ? "pdf" : (wantTif ? "tif" : "jpg");
 
-    // Preguntar al usuario en qué carpeta desea guardar la exportación
+    // Guardar como… para un archivo; carpeta + nombre base para varios.
     let chosenOutputDir = null;
-    const picked = await api("pick_folder");
-    if (picked && picked.ok && picked.path) {
-      chosenOutputDir = picked.path;
-    } else {
-      const errMsg = String((picked && picked.error) || "").toLowerCase();
-      // Si el usuario canceló explícitamente el diálogo nativo, abortar sin error
-      if (errMsg.includes("cancel")) {
-        toast("Exportación cancelada");
-        return;
+    let chosenOutputFile = null;
+    let customFilename = null;
+    let openFolder = true;
+    if (singleFile) {
+      const pickedFile = await api("pick_save_export_file", `${baseName}.${singleExt}`, singleExt);
+      if (pickedFile && pickedFile.ok && pickedFile.path) {
+        chosenOutputFile = pickedFile.path;
+        openFolder = false;
+      } else {
+        const errMsg = String((pickedFile && pickedFile.error) || "").toLowerCase();
+        if (errMsg.includes("cancel")) {
+          toast("Exportación cancelada");
+          return;
+        }
       }
-      // En modo sin ventana nativa (ej. navegador/auditoría headless), usar exports/ por defecto
+    } else {
+      const picked = await api("pick_folder");
+      if (picked && picked.ok && picked.path) {
+        chosenOutputDir = picked.path;
+        customFilename = baseName;
+      } else {
+        const errMsg = String((picked && picked.error) || "").toLowerCase();
+        if (errMsg.includes("cancel")) {
+          toast("Exportación cancelada");
+          return;
+        }
+      }
     }
 
-    $("btnRunExport").disabled = true;
-    $("exportProgressBox").hidden = false;
-    $("exportResultBox").hidden = true;
-    $("exportProgressFill").style.width = "45%";
-    $("exportProgressText").textContent = "Exportando archivos con paridad visual verificada…";
+    setExportBusy(true);
+    try {
+      $("exportProgressBox").hidden = false;
+      $("exportResultBox").hidden = true;
+      $("exportProgressFill").style.width = "45%";
+      $("exportProgressText").textContent = "Exportando archivos con paridad visual verificada…";
 
-    const res = await api(
-      "export_formats",
-      templateIds,
-      catCode,
-      {
-        jpg: wantJpg,
-        pdf_cmyk: wantPdf,
-        tif_editable: wantTif,
-        include_changes_xlsx: Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked),
-        allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
-        organize_by_menu: Boolean($("expOrganizeByMenu") && $("expOrganizeByMenu").checked),
-        odd_even_mode: ($("expOddEvenMode") && $("expOddEvenMode").value) || "default",
-        page_slugs: pageSlugs,
-        output_dir: chosenOutputDir,
-        open_folder: true,
-      },
-      icc
-    );
+      const res = await api(
+        "export_formats",
+        templateIds,
+        catCode,
+        {
+          jpg: wantJpg,
+          pdf_cmyk: wantPdf,
+          tif_editable: wantTif,
+          include_changes_xlsx: includeXlsx,
+          allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
+          organize_by_menu: organizeByMenu,
+          odd_even_mode: oddEvenMode,
+          page_slugs: pageSlugs,
+          output_dir: chosenOutputDir,
+          output_file: chosenOutputFile,
+          custom_filename: customFilename,
+          flat_output: true,
+          open_folder: openFolder,
+        },
+        icc
+      );
 
-    $("exportProgressFill").style.width = "100%";
-    refreshExportGateAfterRun();
+      $("exportProgressFill").style.width = "100%";
 
-    const box = $("exportResultBox");
-    box.hidden = false;
-    if (res.ok) {
-      $("exportProgressText").textContent = `Completado en ${res.elapsed_s || 0}s`;
-      box.innerHTML = `
-        <strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/>
-        <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
-        ${res.out_dir ? `<div class="export-result-actions"><button type="button" id="btnOpenExportedDir" class="secondary-btn">Abrir carpeta</button></div>` : ""}
-      `;
-      const openBtn = $("btnOpenExportedDir");
-      if (openBtn && res.out_dir) {
-        openBtn.addEventListener("click", () => api("open_folder", res.out_dir));
+      const box = $("exportResultBox");
+      box.hidden = false;
+      if (res && res.ok) {
+        $("exportProgressText").textContent = `Completado en ${res.elapsed_s || 0}s`;
+        box.innerHTML = `
+          <strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/>
+          <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
+          ${res.out_dir ? `<div class="export-result-actions"><button type="button" id="btnOpenExportedDir" class="secondary-btn">Abrir carpeta</button></div>` : ""}
+        `;
+        const openBtn = $("btnOpenExportedDir");
+        if (openBtn && res.out_dir) {
+          openBtn.addEventListener("click", () => api("open_folder", res.out_dir));
+        }
+        toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
+      } else {
+        $("exportProgressText").textContent = "Error al exportar";
+        box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml((res && res.error) || "Fallo desconocido")}`;
+        toast((res && res.error) || "Error al exportar", true);
       }
-      toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
-    } else {
-      $("exportProgressText").textContent = "Error al exportar";
-      box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml(res.error || "Fallo desconocido")}`;
-      toast(res.error || "Error al exportar", true);
+    } finally {
+      setExportBusy(false);
+      refreshExportGateAfterRun();
     }
     refreshExportPreflight();
   }
@@ -4405,7 +4707,66 @@
   function clearXlsxPickedDisplay() {
     if ($("pickedXlsxPath")) $("pickedXlsxPath").textContent = "Ningún archivo seleccionado";
     if ($("btnClearXlsx")) $("btnClearXlsx").hidden = true;
-    if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = "";
+    if ($("xlsxAutoHint")) $("xlsxAutoHint").innerHTML = "";
+  }
+
+  function renderAutoXlsxList() {
+    const hint = $("xlsxAutoHint");
+    if (!hint) return;
+    const list = state.autoDetectedXlsxList || [];
+    if (!list.length) {
+      hint.innerHTML = "";
+      return;
+    }
+    const title = list.length === 1
+      ? "Se detectó 1 archivo de precios automáticamente"
+      : `Se detectaron ${list.length} archivos de precios automáticamente`;
+    hint.innerHTML = `
+      <strong class="xlsx-auto-title">${title}</strong>
+      <div class="xlsx-auto-list">
+        ${list.map((path) => `
+          <div class="xlsx-auto-item">
+            <span class="xlsx-auto-name" title="${escapeHtml(path)}">${escapeHtml(startOfFile(path))}</span>
+            <button type="button" class="xlsx-auto-remove" data-xlsx-remove="${escapeHtml(path)}">Quitar</button>
+          </div>
+        `).join("")}
+      </div>
+    `;
+    hint.querySelectorAll("[data-xlsx-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => removeAutoXlsx(btn.dataset.xlsxRemove));
+    });
+  }
+
+  function removeAutoXlsx(path) {
+    state.autoDetectedXlsxList = (state.autoDetectedXlsxList || []).filter((p) => p !== path);
+    const list = state.autoDetectedXlsxList;
+    if (!list.length) {
+      state.pickedXlsxPath = null;
+      state.pendingXlsxImport = null;
+      if (state.pendingPriceSource === "xlsx") {
+        state.pendingPriceSource = hasMiniGridData() ? "paste" : null;
+      }
+      clearXlsxPickedDisplay();
+      updateQuickApplyState();
+      return;
+    }
+    const stillPicked = state.pendingXlsxImport && list.includes(state.pendingXlsxImport.path);
+    if (!stillPicked) {
+      state.pendingXlsxImport = null;
+      state.pickedXlsxPath = null;
+      setPickedXlsxFile(list[0]).then((ok) => {
+        if (!ok) {
+          state.pendingXlsxImport = null;
+          state.pickedXlsxPath = null;
+          clearXlsxPickedDisplay();
+        }
+        renderAutoXlsxList();
+        updateQuickApplyState();
+      });
+    } else {
+      renderAutoXlsxList();
+    }
+    updateQuickApplyState();
   }
 
   function pickExcelNamePriceColumns(columns) {
@@ -4441,7 +4802,9 @@
     state.pendingPriceSource = "xlsx";
     if ($("pickedXlsxPath")) $("pickedXlsxPath").textContent = state.pendingXlsxImport.fileName;
     if ($("btnClearXlsx")) $("btnClearXlsx").hidden = false;
-    if ($("xlsxAutoHint")) $("xlsxAutoHint").textContent = `Platillo: ${nameValue} · Precio: ${priceValue}`;
+    if ($("xlsxAutoHint") && !(state.autoDetectedXlsxList || []).length) {
+      $("xlsxAutoHint").innerHTML = `<span class="muted-note">Platillo: ${escapeHtml(nameValue)} · Precio: ${escapeHtml(priceValue)}</span>`;
+    }
     updateQuickApplyState();
     return true;
   }
@@ -4629,13 +4992,25 @@
       name.value = entry.name || "";
       name.addEventListener("input", () => { entry.name = name.value; });
 
+      const pctWrap = document.createElement("div");
+      pctWrap.className = "extra-cat-pct-wrap";
+      pctWrap.title = "Sube o baja automáticamente los precios de esta lista respecto a tu lista base. Ej.: 25% para Uber Eats, o 0% para copiar los mismos precios y editarlos a mano.";
+
       const pct = document.createElement("input");
       pct.type = "number";
       pct.className = "modal-input extra-cat-pct";
-      pct.title = "Ajuste porcentual";
+      pct.placeholder = "0";
+      pct.setAttribute("aria-label", "Porcentaje de ajuste");
+      pct.title = pctWrap.title;
       pct.step = "1";
-      pct.value = String(entry.pct || 0);
+      pct.value = String(entry.pct ?? 0);
       pct.addEventListener("input", () => { entry.pct = Number(pct.value || 0); });
+
+      const pctSuffix = document.createElement("span");
+      pctSuffix.className = "extra-cat-pct-suffix";
+      pctSuffix.textContent = "%";
+      pctSuffix.setAttribute("aria-hidden", "true");
+      pctWrap.append(pct, pctSuffix);
 
       name.addEventListener("blur", () => {
         const match = String(entry.name || "").match(/([+-]?\d+(?:[.,]\d+)?)\s*%/);
@@ -4658,7 +5033,7 @@
         renderExtraCats();
       });
 
-      row.append(name, pct, remove);
+      row.append(name, pctWrap, remove);
       list.appendChild(row);
     });
   }
@@ -5028,12 +5403,8 @@
     }
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if (state.autoDetectedXlsxList.length) {
-      const ok = await setPickedXlsxFile(state.autoDetectedXlsxList[0]);
-      if (ok && $("xlsxAutoHint")) {
-        $("xlsxAutoHint").textContent = state.autoDetectedXlsxList.length > 1
-          ? `${state.autoDetectedXlsxList.length} archivos de precios detectados automáticamente en la carpeta del proyecto (se aplicarán todos).`
-          : "Archivo de precios detectado automáticamente en la carpeta.";
-      }
+      await setPickedXlsxFile(state.autoDetectedXlsxList[0]);
+      renderAutoXlsxList();
     }
     renderDesignFileList();
     renderDesignMenuTable();
@@ -5190,47 +5561,53 @@
       files,
     };
 
+    if (state.isImporting) return;
     const btn = $("btnRunImportDesign");
+    setImportBusy(true);
     if (btn) {
       btn.disabled = true;
       btn.textContent = "Creando…";
     }
-    const res = await api("commit_design_import_batch", state.analysisJobId, config);
+    try {
+      const res = await api("commit_design_import_batch", state.analysisJobId, config);
 
-    if (!res || !res.ok) {
+      if (!res || !res.ok) {
+        const box = $("designImportResult");
+        if (box) {
+          box.hidden = false;
+          box.innerHTML = `<strong style="color:var(--danger)">No se pudo importar</strong><br/><span class="muted-note">${escapeHtml((res && res.error) || "Revisa los archivos e inténtalo de nuevo.")}</span>`;
+        }
+        toast((res && res.error) || "No se pudo importar el lote", true);
+        return;
+      }
+
+      // Los precios del Paso 2 se aplican antes de cerrar, usando la marca recién creada.
+      const priceRes = state.pendingPriceSource
+        ? await applyPriceSource(res.brand_code, res.primary_category || "General")
+        : null;
+      const dishCount = Number(res.total_dishes) || 0;
+      const successText = `Importación completada · ${dishCount} platillo${dishCount === 1 ? "" : "s"}`;
+
+      await closeImportModalAnimated();
+      showCenterSuccess(successText);
+      resetImportState();
+
+      await loadBootstrap({ openEditor: true });
+      if (res.brand_code) {
+        await selectBrand(res.brand_code, true);
+        const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(res.primary_category || "").toLowerCase())
+          || state.categories[0];
+        if (cat) await selectCategory(cat.code);
+      }
+      if (priceRes && !priceRes.ok) {
+        toast(priceRes.error || "No se pudieron aplicar los precios", true);
+      }
+    } finally {
+      setImportBusy(false);
       if (btn) {
         btn.textContent = "Crear proyecto";
-        btn.disabled = false;
+        btn.disabled = !state.pickedDesignFiles.length;
       }
-      const box = $("designImportResult");
-      if (box) {
-        box.hidden = false;
-        box.innerHTML = `<strong style="color:var(--danger)">No se pudo importar</strong><br/><span class="muted-note">${escapeHtml((res && res.error) || "Revisa los archivos e inténtalo de nuevo.")}</span>`;
-      }
-      toast((res && res.error) || "No se pudo importar el lote", true);
-      return;
-    }
-
-    // Los precios del Paso 2 se aplican antes de cerrar, usando la marca recién creada.
-    const priceRes = state.pendingPriceSource
-      ? await applyPriceSource(res.brand_code, res.primary_category || "General")
-      : null;
-    const dishCount = Number(res.total_dishes) || 0;
-    const successText = `Importación completada · ${dishCount} platillo${dishCount === 1 ? "" : "s"}`;
-
-    await closeImportModalAnimated();
-    showCenterSuccess(successText);
-    resetImportState();
-
-    await loadBootstrap({ openEditor: true });
-    if (res.brand_code) {
-      await selectBrand(res.brand_code, true);
-      const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(res.primary_category || "").toLowerCase())
-        || state.categories[0];
-      if (cat) await selectCategory(cat.code);
-    }
-    if (priceRes && !priceRes.ok) {
-      toast(priceRes.error || "No se pudieron aplicar los precios", true);
     }
   }
 
@@ -5251,6 +5628,12 @@
     }
     if ($("btnTopNewProject")) {
       $("btnTopNewProject").addEventListener("click", openNewProjectWizard);
+    }
+    if ($("btnTopSaveProject")) {
+      $("btnTopSaveProject").addEventListener("click", () => {
+        const brand = state.activeBrand;
+        exportProjectArchive(brand && brand.code, brand && (brand.name || brand.code));
+      });
     }
     if ($("btnDoctorHome")) {
       $("btnDoctorHome").addEventListener("click", openDoctorModal);
@@ -5523,8 +5906,14 @@
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
+    // Modales críticos: solo se cierran con × / Cancelar (nunca por clic fuera)
+    const noBackdropClose = new Set(["importModal", "exportModal", "closeConfirmModal"]);
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
-      bd.addEventListener("click", (e) => { if (e.target === bd) bd.hidden = true; });
+      bd.addEventListener("click", (e) => {
+        if (e.target !== bd) return;
+        if (noBackdropClose.has(bd.id)) return;
+        bd.hidden = true;
+      });
     });
 
     // Nueva tarifa / sucursal / canal
@@ -5574,6 +5963,7 @@
 
     // Export modal triggers (avisa si hay faltas de ortografía sin revisar)
     const openExportGuarded = () => {
+      resetExportOptions();
       openModal("exportModal");
       updateExportSpellingGate();
       refreshExportPreflight();
@@ -5599,6 +5989,13 @@
     $("expCategorySelect").addEventListener("change", refreshExportPreflight);
     $("expIccSelect").addEventListener("change", refreshExportPreflight);
     $("btnRunExport").addEventListener("click", runExport);
+    if ($("btnGoFixSpelling")) $("btnGoFixSpelling").addEventListener("click", goFixFirstSpelling);
+
+    // Vista rápida multipágina: popup de consecuencias reales
+    if ($("btnQuickPreviewInfo")) $("btnQuickPreviewInfo").addEventListener("click", openQuickPreviewInfo);
+    if ($("btnQuickInfoClose")) $("btnQuickInfoClose").addEventListener("click", () => closeModal("quickPreviewInfoModal"));
+    if ($("btnQuickInfoCloseTop")) $("btnQuickInfoCloseTop").addEventListener("click", () => closeModal("quickPreviewInfoModal"));
+    if ($("btnQuickInfoCompile")) $("btnQuickInfoCompile").addEventListener("click", compileQuickPreviewBackgrounds);
 
     ["expFmtJpg", "expFmtPdf", "expFmtTif"].forEach((id) => {
       const el = $(id);
@@ -5823,7 +6220,9 @@
         }
         const modal = document.querySelector(".modal-backdrop:not([hidden])");
         if (modal) {
-          modal.hidden = true;
+          const busy = (state.isImporting && modal.id === "importModal")
+            || (state.isExporting && modal.id === "exportModal");
+          if (!busy) modal.hidden = true;
           e.preventDefault();
           return;
         }

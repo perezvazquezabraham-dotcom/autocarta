@@ -392,7 +392,7 @@ def write_launchers(target_dir):
         "AutoCarta.cmd":
             '@echo off\r\n'
             'start "" "%~dp0runtime\\pythonw.exe" -m autocarta.desktop_main'
-            ' --workspace "%~dp0."\r\n',
+            ' --workspace "%~dp0." %*\r\n',
         "AutoCarta_Diagnostico.cmd":
             '@echo off\r\n'
             '"%~dp0runtime\\python.exe" -m autocarta.doctor --workspace "%~dp0."\r\n'

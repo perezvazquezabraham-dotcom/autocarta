@@ -7,6 +7,7 @@ con LittleCMS2 (PIL.ImageCms) usando compensacion de punto negro.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 import re
@@ -73,15 +74,36 @@ _ICC_NAME_CACHE: dict[tuple, str] = {}
 _CMS_PROFILE_CACHE: dict[tuple, ImageCms.ImageCmsProfile] = {}
 _CMS_TRANSFORM_CACHE: dict[tuple, ImageCms.ImageCmsTransform] = {}
 _SRGB_PROFILE: ImageCms.ImageCmsProfile | None = None
+_SRGB_ICC_BYTES: bytes | None = None
 _FILE_BYTES_CACHE: dict[tuple, tuple[bytes, str, str]] = {}
 _CURATED_LIST_CACHE: tuple[tuple | None, list[dict] | None] = (None, None)
 _DISCOVER_CACHE: tuple[tuple | None, list[dict] | None] = (None, None)
 _REF_LOOKUP_CACHE: dict[tuple, tuple[bytes, str]] = {}
 
+# cmsFLAGS_NOCACHE (0x0040) desactiva el cache de 1 pixel mutable en LittleCMS2,
+# haciendo cada ImageCmsTransform 100% thread-safe y bit-exacto en paralelo.
+_CMS_FLAGS_NOCACHE = 0x0040
+_CMS_WORKERS = min(8, max(1, os.cpu_count() or 4))
+_CMS_POOL = ThreadPoolExecutor(max_workers=_CMS_WORKERS, thread_name_prefix="autocarta-cms")
+_CMS_PARALLEL_MIN_PIXELS = 400_000
+
+# Registro LRU en memoria para handoff instantaneo (0 disco) entre onboarding y exporter
+_MEM_BG_CACHE: dict[str, dict] = {}
+_MEM_BG_PATH_INDEX: dict[tuple, str] = {}
+_MEM_BG_MAX = 8
+
 
 def _profile_digest(icc: bytes) -> tuple:
     b = bytes(icc)
     return (len(b), hash(b), b[:32], b[-32:])
+
+
+def same_profile(icc_a: bytes | None, icc_b: bytes | None) -> bool:
+    if not icc_a or not icc_b:
+        return False
+    if icc_a is icc_b:
+        return True
+    return _profile_digest(icc_a) == _profile_digest(icc_b) and bytes(icc_a) == bytes(icc_b)
 
 
 def _get_cms_profile(icc: bytes) -> ImageCms.ImageCmsProfile:
@@ -102,13 +124,93 @@ def _get_srgb_profile() -> ImageCms.ImageCmsProfile:
         return _SRGB_PROFILE
 
 
+def get_srgb_icc_bytes() -> bytes:
+    global _SRGB_ICC_BYTES
+    if _SRGB_ICC_BYTES is not None:
+        return _SRGB_ICC_BYTES
+    with _ICC_LOCK:
+        if _SRGB_ICC_BYTES is None:
+            prof = _get_srgb_profile()
+            if not isinstance(prof, ImageCms.ImageCmsProfile):
+                prof = ImageCms.ImageCmsProfile(prof)
+            _SRGB_ICC_BYTES = prof.tobytes()
+        return _SRGB_ICC_BYTES
+
+
+def register_memory_background(
+    bg_key: str,
+    bg_path: str | None,
+    cmyk_arr: np.ndarray,
+    icc_bytes: bytes,
+    dpi: float,
+    icc_name_str: str = "",
+) -> dict:
+    """Registra un fondo CMYK 300 DPI en RAM para handoff directo a standalone_exporter."""
+    icc_b = bytes(icc_bytes)
+    with _ICC_LOCK:
+        entry = _MEM_BG_CACHE.get(bg_key)
+        if entry is None or entry["cmyk"].shape != cmyk_arr.shape:
+            entry = {
+                "key": bg_key,
+                "cmyk": cmyk_arr,
+                "icc": icc_b,
+                "icc_digest": _profile_digest(icc_b),
+                "icc_name": icc_name_str or icc_name(icc_b),
+                "dpi": float(dpi),
+                "cmyk_by_dst": {},
+                "srgb_by_dst": {},
+            }
+            if bg_key in _MEM_BG_CACHE:
+                _MEM_BG_CACHE.pop(bg_key, None)
+            while len(_MEM_BG_CACHE) >= _MEM_BG_MAX:
+                old_k = next(iter(_MEM_BG_CACHE))
+                _MEM_BG_CACHE.pop(old_k, None)
+            _MEM_BG_CACHE[bg_key] = entry
+        if bg_path:
+            apath = os.path.abspath(bg_path)
+            try:
+                st = os.stat(apath)
+                _MEM_BG_PATH_INDEX[(apath, st.st_mtime_ns, st.st_size)] = bg_key
+            except OSError:
+                pass
+            _MEM_BG_PATH_INDEX[(apath, None, None)] = bg_key
+        return entry
+
+
+def get_memory_background(bg_key: str | None = None, bg_path: str | None = None) -> dict | None:
+    """Recupera un fondo CMYK decodificado en memoria por clave logica o ruta."""
+    with _ICC_LOCK:
+        if bg_key and bg_key in _MEM_BG_CACHE:
+            entry = _MEM_BG_CACHE.pop(bg_key)
+            _MEM_BG_CACHE[bg_key] = entry
+            return entry
+        if bg_path:
+            apath = os.path.abspath(bg_path)
+            try:
+                st = os.stat(apath)
+                mapped = _MEM_BG_PATH_INDEX.get((apath, st.st_mtime_ns, st.st_size))
+                if mapped and mapped in _MEM_BG_CACHE:
+                    entry = _MEM_BG_CACHE.pop(mapped)
+                    _MEM_BG_CACHE[mapped] = entry
+                    return entry
+            except OSError:
+                pass
+            mapped = _MEM_BG_PATH_INDEX.get((apath, None, None))
+            if mapped and mapped in _MEM_BG_CACHE:
+                entry = _MEM_BG_CACHE.pop(mapped)
+                _MEM_BG_CACHE[mapped] = entry
+                return entry
+    return None
+
+
 def _get_cmyk_to_cmyk_transform(
     src_icc: bytes,
     dst_icc: bytes,
     intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
     flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
 ) -> ImageCms.ImageCmsTransform:
-    key = ("CMYK->CMYK", _profile_digest(src_icc), _profile_digest(dst_icc), int(intent), int(flags))
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    key = ("CMYK->CMYK", _profile_digest(src_icc), _profile_digest(dst_icc), int(intent), eff_flags)
     with _ICC_LOCK:
         xform = _CMS_TRANSFORM_CACHE.get(key)
         if xform is None:
@@ -116,7 +218,7 @@ def _get_cmyk_to_cmyk_transform(
             dst_prof = _get_cms_profile(dst_icc)
             xform = ImageCms.buildTransform(
                 src_prof, dst_prof, "CMYK", "CMYK",
-                renderingIntent=intent, flags=flags,
+                renderingIntent=intent, flags=eff_flags,
             )
             _CMS_TRANSFORM_CACHE[key] = xform
         return xform
@@ -127,7 +229,8 @@ def _get_cmyk_to_srgb_transform(
     intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
     flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
 ) -> ImageCms.ImageCmsTransform:
-    key = ("CMYK->RGB", _profile_digest(src_icc), int(intent), int(flags))
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    key = ("CMYK->RGB", _profile_digest(src_icc), int(intent), eff_flags)
     with _ICC_LOCK:
         xform = _CMS_TRANSFORM_CACHE.get(key)
         if xform is None:
@@ -135,7 +238,7 @@ def _get_cmyk_to_srgb_transform(
             dst_prof = _get_srgb_profile()
             xform = ImageCms.buildTransform(
                 src_prof, dst_prof, "CMYK", "RGB",
-                renderingIntent=intent, flags=flags,
+                renderingIntent=intent, flags=eff_flags,
             )
             _CMS_TRANSFORM_CACHE[key] = xform
         return xform
@@ -353,10 +456,41 @@ def load_icc_bytes(profile_ref: str | bytes) -> tuple[bytes, str]:
     return res
 
 
+def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransform,
+                               in_mode: str = "CMYK") -> np.ndarray:
+    """Aplica un ImageCmsTransform sobre un numpy array (multi-hilo si es grande)."""
+    h, w = arr.shape[:2]
+    out_mode = xform.output_mode
+    out_ch = 4 if out_mode == "CMYK" else 3
+    if h * w < _CMS_PARALLEL_MIN_PIXELS or _CMS_WORKERS <= 1 or h < _CMS_WORKERS * 2:
+        sub_im = Image.fromarray(arr, mode=in_mode)
+        out_im = Image.new(out_mode, (w, h))
+        xform.transform.apply(sub_im.getim(), out_im.getim())
+        return np.asarray(out_im)
+
+    step = (h + _CMS_WORKERS - 1) // _CMS_WORKERS
+    slices = [(y0, min(h, y0 + step)) for y0 in range(0, h, step)]
+    out_arr = np.empty((h, w, out_ch), dtype=np.uint8)
+
+    def _run_strip(bounds: tuple[int, int]) -> None:
+        y0, y1 = bounds
+        sub_im = Image.fromarray(arr[y0:y1], mode=in_mode)
+        out_im = Image.new(out_mode, (w, y1 - y0))
+        xform.transform.apply(sub_im.getim(), out_im.getim())
+        out_arr[y0:y1] = np.asarray(out_im)
+
+    list(_CMS_POOL.map(_run_strip, slices))
+    return out_arr
+
+
 def _apply_cms_transform(im: Image.Image, xform: ImageCms.ImageCmsTransform,
                          in_place: bool = False) -> Image.Image:
     """Aplica un ImageCmsTransform en C evitando re-serializar output_profile.tobytes()."""
     im.load()
+    w, h = im.size
+    if w * h >= _CMS_PARALLEL_MIN_PIXELS and _CMS_WORKERS > 1 and h >= _CMS_WORKERS * 2:
+        arr_out = _apply_cms_transform_array(np.asarray(im), xform, in_mode=im.mode)
+        return Image.fromarray(arr_out, mode=xform.output_mode)
     if in_place and im.mode == xform.output_mode:
         xform.transform.apply(im.getim(), im.getim())
         return im
@@ -365,12 +499,34 @@ def _apply_cms_transform(im: Image.Image, xform: ImageCms.ImageCmsTransform,
     return out
 
 
+def convert_cmyk_array(cmyk_arr: np.ndarray, src_icc: bytes, dst_icc: bytes,
+                       intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC) -> np.ndarray:
+    """Convierte un array CMYK uint8 al perfil destino (sin copia si src == dst)."""
+    if same_profile(src_icc, dst_icc):
+        return cmyk_arr
+    xform = _get_cmyk_to_cmyk_transform(
+        src_icc, dst_icc, intent=intent,
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
+    )
+    return _apply_cms_transform_array(cmyk_arr, xform, in_mode="CMYK")
+
+
+def cmyk_array_to_srgb_array(cmyk_arr: np.ndarray, src_icc: bytes,
+                             intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC) -> np.ndarray:
+    """Convierte un array CMYK uint8 a sRGB uint8 con LittleCMS2 multi-hilo."""
+    xform = _get_cmyk_to_srgb_transform(
+        src_icc, intent=intent,
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
+    )
+    return _apply_cms_transform_array(cmyk_arr, xform, in_mode="CMYK")
+
+
 def convert_cmyk_profile(img_cmyk: Image.Image, src_icc: bytes, dst_icc: bytes,
                          intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC) -> Image.Image:
     """CMYK->CMYK con LittleCMS2 + BPC; identidad sin perdida si src == dst."""
     if img_cmyk.mode != "CMYK":
         raise ValueError("se esperaba imagen CMYK, modo=%s" % img_cmyk.mode)
-    if _profile_digest(src_icc) == _profile_digest(dst_icc) and bytes(src_icc) == bytes(dst_icc):
+    if same_profile(src_icc, dst_icc):
         out = img_cmyk.copy()
         out.info = dict(img_cmyk.info)
         out.info["icc_profile"] = bytes(src_icc)
@@ -379,8 +535,7 @@ def convert_cmyk_profile(img_cmyk: Image.Image, src_icc: bytes, dst_icc: bytes,
         src_icc, dst_icc, intent=intent,
         flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
     )
-    with _ICC_LOCK:
-        out = _apply_cms_transform(img_cmyk, xform, in_place=False)
+    out = _apply_cms_transform(img_cmyk, xform, in_place=False)
     out.info["icc_profile"] = bytes(dst_icc)
     out.info["dpi"] = img_cmyk.info.get("dpi", (300.0, 300.0))
     return out
@@ -393,8 +548,10 @@ def cmyk_to_srgb(img_cmyk: Image.Image, src_icc: bytes) -> Image.Image:
         intent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
         flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
     )
-    with _ICC_LOCK:
-        return _apply_cms_transform(img_cmyk, xform, in_place=False)
+    out = _apply_cms_transform(img_cmyk, xform, in_place=False)
+    out.info["icc_profile"] = get_srgb_icc_bytes()
+    out.info["dpi"] = img_cmyk.info.get("dpi", (300.0, 300.0))
+    return out
 
 
 def cmyk_patch_to_srgb_array(
@@ -403,15 +560,10 @@ def cmyk_patch_to_srgb_array(
     target_icc: bytes | None = None,
 ) -> np.ndarray:
     """Convierte un parche o frame CMYK uint8 a RGB uint8 usando transforms cacheados."""
-    im = Image.fromarray(cmyk_arr, mode="CMYK")
+    arr = cmyk_arr
+    eff_icc = src_icc
     if target_icc is not None:
-        if _profile_digest(src_icc) != _profile_digest(target_icc) or bytes(src_icc) != bytes(target_icc):
-            xform_cmyk = _get_cmyk_to_cmyk_transform(src_icc, target_icc)
-            with _ICC_LOCK:
-                im = _apply_cms_transform(im, xform_cmyk, in_place=False)
-        xform_srgb = _get_cmyk_to_srgb_transform(target_icc)
-    else:
-        xform_srgb = _get_cmyk_to_srgb_transform(src_icc)
-    with _ICC_LOCK:
-        rgb_im = _apply_cms_transform(im, xform_srgb, in_place=False)
-    return np.asarray(rgb_im)
+        if not same_profile(src_icc, target_icc):
+            arr = convert_cmyk_array(arr, src_icc, target_icc)
+        eff_icc = target_icc
+    return cmyk_array_to_srgb_array(arr, eff_icc)

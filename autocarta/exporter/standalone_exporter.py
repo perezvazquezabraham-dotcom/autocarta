@@ -20,6 +20,7 @@ a un archivo maestro o vive dentro del directorio de los originales.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import io
@@ -27,6 +28,8 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
+import threading
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -46,26 +49,123 @@ from . import icc_profiles
 
 Image.MAX_IMAGE_PIXELS = None
 
+_EXPORT_LOCK = threading.RLock()
+_EXPORT_WORKERS = min(8, max(1, os.cpu_count() or 4))
+_EXPORT_POOL = ThreadPoolExecutor(max_workers=_EXPORT_WORKERS, thread_name_prefix="autocarta-export")
+
 _FONT_CACHE: dict = {}
 _INSTALLED_FONTS: dict | None = None
+_INSTALLED_FONTS_ID: int | None = None
+_RESOLVED_FONT_CACHE: dict[str, str] = {}
+_MISSING_FONT_CACHE: set[str] = set()
+_FALLBACK_FONT_PATH: str | None = None
+
+_GLYPH_ADV_CACHE: dict[tuple, float] = {}
+_GLYPH_MASK_CACHE: dict[tuple, tuple] = {}
+_FILL_ARRAY_CACHE: dict[tuple, np.ndarray] = {}
+_LINE_MASKS_CACHE: dict[tuple, tuple] = {}
+_LINE_MASKS_MAX = 1024
+_SEG_BBOX_CACHE: dict[int, tuple[int, int, int, int] | None] = {}
+_RENDER_DIRTY_TLS = threading.local()
+
+_RENDERED_PAGE_CACHE: dict[tuple, dict] = {}
+_RENDERED_PAGE_MAX = 16
+
 _JUST_BY_CODE = {0: "left", 1: "right", 2: "center"}
+
+
+def _font_dirs_signature() -> list[tuple[str, int | None]]:
+    dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
+    sig = []
+    for d in dirs:
+        try:
+            sig.append((d, os.stat(d).st_mtime_ns))
+        except OSError:
+            sig.append((d, None))
+    return sig
 
 
 def _installed() -> dict:
     global _INSTALLED_FONTS
-    if _INSTALLED_FONTS is None:
-        _INSTALLED_FONTS = fonts_check.scan_installed_fonts()
-    return _INSTALLED_FONTS
+    if _INSTALLED_FONTS is not None:
+        return _INSTALLED_FONTS
+    with _EXPORT_LOCK:
+        if _INSTALLED_FONTS is not None:
+            return _INSTALLED_FONTS
+        cache_file = os.path.join(tempfile.gettempdir(), "autocarta_installed_fonts_v1.json")
+        sig = _font_dirs_signature()
+        try:
+            if os.path.isfile(cache_file):
+                with open(cache_file, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if [tuple(x) for x in data.get("sig", [])] == sig:
+                    _INSTALLED_FONTS = {
+                        "fonts": data["fonts"],
+                        "postscript_names": set(data["postscript_names"]),
+                        "families": set(data["families"]),
+                        "registry": data.get("registry") or {},
+                        "directories": data.get("directories") or [],
+                    }
+                    return _INSTALLED_FONTS
+        except Exception:
+            pass
+        scanned = fonts_check.scan_installed_fonts()
+        _INSTALLED_FONTS = scanned
+        try:
+            payload = {
+                "sig": sig,
+                "fonts": scanned.get("fonts") or [],
+                "postscript_names": sorted(scanned.get("postscript_names") or []),
+                "families": sorted(scanned.get("families") or []),
+                "registry": scanned.get("registry") or {},
+                "directories": scanned.get("directories") or [],
+            }
+            fd, tmp_p = tempfile.mkstemp(prefix="fonts_", suffix=".json",
+                                         dir=tempfile.gettempdir())
+            os.close(fd)
+            with open(tmp_p, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+            os.replace(tmp_p, cache_file)
+        except Exception:
+            pass
+        return _INSTALLED_FONTS
 
 
 def resolve_font_path(font_name: str) -> str:
-    return SR.resolve_font_path(font_name, _installed())
+    global _INSTALLED_FONTS_ID
+    inst = _installed()
+    with _EXPORT_LOCK:
+        if _INSTALLED_FONTS_ID != id(inst):
+            _INSTALLED_FONTS_ID = id(inst)
+            _RESOLVED_FONT_CACHE.clear()
+            _MISSING_FONT_CACHE.clear()
+        cached = _RESOLVED_FONT_CACHE.get(font_name)
+        if cached is not None:
+            return cached
+        if font_name in _MISSING_FONT_CACHE:
+            raise FileNotFoundError("fuente no instalada: %s" % font_name)
+    try:
+        resolved = SR.resolve_font_path(font_name, inst)
+    except FileNotFoundError:
+        with _EXPORT_LOCK:
+            _MISSING_FONT_CACHE.add(font_name)
+        raise
+    with _EXPORT_LOCK:
+        _RESOLVED_FONT_CACHE[font_name] = resolved
+    return resolved
 
 
 _FONT_FALLBACK_STATE: dict = {"allowed": False, "used": set()}
 
 
 def _fallback_font_path() -> str:
+    global _FALLBACK_FONT_PATH
+    if _FALLBACK_FONT_PATH and os.path.isfile(_FALLBACK_FONT_PATH):
+        return _FALLBACK_FONT_PATH
+
     def key(value) -> str:
         return "".join(ch for ch in str(value or "").lower() if ch.isalnum())
 
@@ -77,10 +177,12 @@ def _fallback_font_path() -> str:
             if any(needle and needle in key(name) for name in names):
                 path = entry.get("file")
                 if path and os.path.isfile(path):
+                    _FALLBACK_FONT_PATH = path
                     return path
     for entry in fonts:
         path = entry.get("file")
         if path and os.path.isfile(path) and os.path.splitext(path)[1].lower() in (".ttf", ".otf"):
+            _FALLBACK_FONT_PATH = path
             return path
     raise FileNotFoundError("ninguna fuente instalada para respaldo JPG")
 
@@ -147,26 +249,40 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
     chars = []
     x = 0.0
     max_size = 0.0
+    factor = size_ratio * scale
     for k, ch in enumerate(line):
-        run = _run_at(sr, ls + k)
-        size = float(run["font_size"]) * size_ratio * scale
+        gi = ls + k
+        run = _run_at(sr, gi)
+        size = float(run["font_size"]) * factor
         try:
             fpath = _resolve_font_for_render(run["font_name"])
         except FileNotFoundError:
-            # runs de solo whitespace (p. ej. MyriadPro en "\r \r") sin fuente
-            # instalada: el avance del espacio no dibuja glifos visibles.
-            if ch not in " \t":
+            fn_low = str(run.get("font_name") or "").lower()
+            if ch in " \t":
+                fpath = _any_installed_font_path(sr)
+            elif fn_low.startswith("myriadpro") and not ch.isalnum():
+                _any_installed_font_path(sr)
+                fpath = _fallback_font_path()
+            else:
                 raise
-            fpath = _any_installed_font_path(sr)
         font = _font(fpath, size)
         tracking = float(run.get("tracking") or 0) / 1000.0 * size
-        adv = font.getlength(ch) + tracking
-        fill = np.array([int(round(v * 255)) for v in run["fill_color"]["Values"][1:5]],
-                        dtype=np.float64)
+        gkey = (id(font), ch)
+        g_len = _GLYPH_ADV_CACHE.get(gkey)
+        if g_len is None:
+            g_len = font.getlength(ch)
+            _GLYPH_ADV_CACHE[gkey] = g_len
+        adv = g_len + tracking
+        vals = tuple(run["fill_color"]["Values"][1:5])
+        fill = _FILL_ARRAY_CACHE.get(vals)
+        if fill is None:
+            fill = np.array([int(round(v * 255)) for v in vals], dtype=np.float64)
+            _FILL_ARRAY_CACHE[vals] = fill
         chars.append({"ch": ch, "font": font, "adv": adv, "fill": fill,
-                      "run": run.get("index", 0), "gi": ls + k})
+                      "run": run.get("index", 0), "gi": gi})
         x += adv
-        max_size = max(max_size, size)
+        if size > max_size:
+            max_size = size
     just = "left"
     for p in pr:
         if p["from"] <= ls < p["to"]:
@@ -177,34 +293,81 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
 
 def _line_masks(chars: list, max_size: float):
     """Mascara union + mascaras por StyleRun (multi-color en la misma linea)."""
+    try:
+        mkey = (
+            tuple((c["ch"], id(c["font"]), round(float(c["adv"]), 4),
+                   tuple(float(v) for v in c["fill"]), c["run"]) for c in chars),
+            round(float(max_size), 4),
+        )
+    except Exception:
+        mkey = None
+    if mkey is not None:
+        with _EXPORT_LOCK:
+            cached = _LINE_MASKS_CACHE.get(mkey)
+        if cached is not None:
+            return cached
+
     pad_x = 30
     baseline_y = int(max_size * 1.3) + 5
     w = int(sum(c["adv"] for c in chars)) + 2 * pad_x
     h = int(max_size * 2.4) + 20
+    run_order = []
+    run_fills = {}
+    for c in chars:
+        r = c["run"]
+        if r not in run_fills:
+            run_order.append(r)
+            run_fills[r] = c["fill"]
+    single_run = len(run_order) == 1
     full = Image.new("L", (w, h), 0)
-    seg_ims: dict = {}
+    seg_ims: dict = {run_order[0]: full} if single_run else {r: Image.new("L", (w, h), 0) for r in run_order}
     boxes = []
     x = 0.0
     for c in chars:
-        core, off = c["font"].getmask2(c["ch"], mode="L", anchor="ls")
-        m = Image.frombytes("L", core.size, bytes(core))
+        gkey = (id(c["font"]), c["ch"])
+        gm = _GLYPH_MASK_CACHE.get(gkey)
+        if gm is None:
+            core, off = c["font"].getmask2(c["ch"], mode="L", anchor="ls")
+            m = Image.frombytes("L", core.size, bytes(core))
+            gm = (m, off, core.size)
+            _GLYPH_MASK_CACHE[gkey] = gm
+        else:
+            m, off, _cs = gm
         px = int(round(x)) + pad_x
         py = baseline_y + off[1]
         full.paste(m, (px, py))
-        seg = seg_ims.get(c["run"])
-        if seg is None:
-            seg = seg_ims[c["run"]] = Image.new("L", (w, h), 0)
-        seg.paste(m, (px, py))
-        boxes.append((x + off[0], py, x + off[0] + core.size[0], py + core.size[1]))
+        if not single_run:
+            seg_ims[c["run"]].paste(m, (px, py))
+        boxes.append((x + off[0], py, x + off[0] + gm[2][0], py + gm[2][1]))
         x += c["adv"]
-    segments = []
-    seen = []
-    for c in chars:
-        if c["run"] not in seen:
-            seen.append(c["run"])
-            segments.append((c["fill"], np.asarray(seg_ims[c["run"]]).astype(np.float64) / 255.0))
-    return (np.asarray(full).astype(np.float64) / 255.0, segments, x,
-            baseline_y, pad_x, boxes)
+    full_arr = np.asarray(full).astype(np.float64) / 255.0
+    if single_run:
+        segments = [(run_fills[run_order[0]], full_arr)]
+    else:
+        segments = [(run_fills[r], np.asarray(seg_ims[r]).astype(np.float64) / 255.0)
+                    for r in run_order]
+    with _EXPORT_LOCK:
+        for _fill, seg_arr in segments:
+            sid = id(seg_arr)
+            if sid not in _SEG_BBOX_CACHE:
+                nz_r = np.nonzero(seg_arr.any(axis=1))[0]
+                if nz_r.size == 0:
+                    _SEG_BBOX_CACHE[sid] = None
+                else:
+                    r0, r1 = int(nz_r[0]), int(nz_r[-1]) + 1
+                    nz_c = np.nonzero(seg_arr[r0:r1].any(axis=0))[0]
+                    c0, c1 = int(nz_c[0]), int(nz_c[-1]) + 1
+                    _SEG_BBOX_CACHE[sid] = (r0, r1, c0, c1)
+        res = (full_arr, segments, x, baseline_y, pad_x, boxes)
+        if mkey is not None:
+            if len(_LINE_MASKS_CACHE) >= _LINE_MASKS_MAX:
+                old_k = next(iter(_LINE_MASKS_CACHE))
+                old_val = _LINE_MASKS_CACHE.pop(old_k, None)
+                if old_val:
+                    for _f, s_arr in old_val[1]:
+                        _SEG_BBOX_CACHE.pop(id(s_arr), None)
+            _LINE_MASKS_CACHE[mkey] = res
+    return res
 
 
 def _first_line_ink(lines: list, offsets: list, idx: int, sr: list, pr: list,
@@ -277,8 +440,155 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
     }
 
 
+def _line_advance(piece: str, ls: int, sr: list, pr: list,
+                  scale: float, size_ratio: float) -> tuple[float, float]:
+    """Avance y tamano maximo de un fragmento, sin construir mascaras."""
+    _chars, adv, max_size, _just = _line_layout(piece, ls, sr, pr, scale, size_ratio)
+    return adv, max_size
+
+
+def _wrap_piece_offsets(line: str, ls: int, sr: list, pr: list,
+                        scale: float, size_ratio: float, box_w: float) -> list:
+    """Indices [start, end] de sub-lineas contiguas que caben en ``box_w``.
+
+    Cada fragmento es un substring del texto original: su ``gi`` global sigue
+    siendo ``ls + indice_local``, por lo que style_runs/paragraph_runs y los
+    recuadros de replacements no se desalinean.
+    """
+    spans = []
+    pos = 0
+    for m in re.finditer(r"\S+", line):
+        spans.append((pos, m.end()))
+        pos = m.end()
+    if pos < len(line):
+        spans.append((pos, len(line)))
+    if not spans:
+        return [(0, len(line))]
+    chars, _tot_adv, _max_s, _just = _line_layout(line, ls, sr, pr, scale, size_ratio)
+    advs = [c["adv"] for c in chars]
+    out = []
+    cur_start, cur_end = spans[0]
+    for start, end in spans[1:]:
+        adv = 0.0
+        for a in advs[cur_start:end]:
+            adv += a
+        if adv > box_w:
+            out.append((cur_start, cur_end))
+            cur_start, cur_end = start, end
+        else:
+            cur_end = end
+    out.append((cur_start, cur_end))
+    return out
+
+
+def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
+                  scale: float, size_ratio: float, box_w: float = 0.0,
+                  wrap: bool = True) -> list:
+    """Lineas visuales (con word-wrap) y sus avances/tamanos reales."""
+    out = []
+    for i, line in enumerate(lines):
+        if not line:
+            continue
+        ls = offsets[i]
+        adv, max_size = _line_advance(line, ls, sr, pr, scale, size_ratio)
+        pieces = [(0, len(line))]
+        if (wrap and box_w > 0 and adv > box_w * 1.03 and " " in line):
+            pieces = _wrap_piece_offsets(line, ls, sr, pr, scale, size_ratio, box_w)
+        for start, end in pieces:
+            piece = line[start:end]
+            p_adv, p_max = ((adv, max_size) if len(pieces) == 1 else
+                            _line_advance(piece, ls + start, sr, pr, scale, size_ratio))
+            out.append({"text": piece, "ls": ls + start, "line": i,
+                        "adv": p_adv, "max_size": p_max})
+    return out
+
+
+def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> float:
+    """Salto de baseline hacia ``next_line`` usando SU leading (no el anterior)."""
+    probe = next_line["ls"] + max(0, len(next_line["text"]) - 1)
+    run = _run_at(sr, probe)
+    lead = float(run.get("leading") or 0.0)
+    size = float(run["font_size"]) * size_ratio * scale
+    lead_px = lead * size_ratio * scale
+    if run.get("auto_leading") or lead <= 0:
+        return max(lead_px, 1.15 * size)
+    return max(lead_px, 1.05 * size)
+
+
+def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
+                      size_ratio: float, deltas=None) -> list:
+    baselines = []
+    acc = y0
+    use_deltas = bool(deltas) and len(deltas) == len(vlines) - 1
+    for idx, vline in enumerate(vlines):
+        baselines.append(acc)
+        if idx + 1 < len(vlines):
+            acc += (float(deltas[idx]) if use_deltas else
+                    _line_step(vlines[idx + 1], sr, scale, size_ratio))
+    return baselines
+
+
+def _inpaint_composite_bbox(arr: np.ndarray, bbox: dict, pad: int = 2) -> tuple[int, int, int, int] | None:
+    """Limpia el texto original pintado en un composite no compilado usando el color de borde."""
+    h, w = arr.shape[:2]
+    y0 = max(0, int(round(float(bbox.get("top") or 0))) - pad)
+    y1 = min(h, int(round(float(bbox.get("bottom") or 0))) + pad)
+    x0 = max(0, int(round(float(bbox.get("left") or 0))) - pad)
+    x1 = min(w, int(round(float(bbox.get("right") or 0))) + pad)
+    if y1 <= y0 or x1 <= x0:
+        return None
+    samples = []
+    by0, by1 = max(0, y0 - 4), min(h, y1 + 4)
+    bx0, bx1 = max(0, x0 - 4), min(w, x1 + 4)
+    if by0 < y0:
+        samples.append(arr[by0:y0, bx0:bx1].reshape(-1, arr.shape[2]))
+    if y1 < by1:
+        samples.append(arr[y1:by1, bx0:bx1].reshape(-1, arr.shape[2]))
+    if bx0 < x0:
+        samples.append(arr[y0:y1, bx0:x0].reshape(-1, arr.shape[2]))
+    if x1 < bx1:
+        samples.append(arr[y0:y1, x1:bx1].reshape(-1, arr.shape[2]))
+    if samples:
+        ring = np.concatenate(samples, axis=0)
+        fill = np.median(ring, axis=0).astype(arr.dtype)
+    else:
+        overall = np.median(arr.reshape(-1, arr.shape[2]), axis=0).astype(arr.dtype)
+        if not np.any(overall):
+            return None
+        fill = overall
+    arr[y0:y1, x0:x1] = fill
+    return (y0, y1, x0, x1)
+
+
+def _validate_layer_fonts(layer: dict) -> None:
+    """Verifica que las fuentes de la capa existan (o activa el fallback JPG si esta permitido)."""
+    sr = [{"from": r.get("start", r.get("from", 0)),
+           "to": r.get("end", r.get("to", 0)), **r}
+          for r in (layer.get("style_runs") or [])]
+    text = layer.get("new_text") or layer.get("match_text") or layer.get("original_text") or ""
+    for run in sr:
+        fn = run.get("font_name")
+        if not fn:
+            continue
+        try:
+            _resolve_font_for_render(fn)
+        except FileNotFoundError:
+            sub = run.get("substring")
+            if sub is None:
+                s, e = int(run.get("from") or 0), int(run.get("to") or 0)
+                sub = text[s:e]
+            sub_str = str(sub or "")
+            fn_low = str(fn).lower()
+            if sub_str and all(ch in " \t\r\n" for ch in sub_str):
+                _any_installed_font_path(sr)
+            elif fn_low.startswith("myriadpro") and sub_str and not any(ch.isalnum() for ch in sub_str):
+                _any_installed_font_path(sr)
+            else:
+                raise
+
+
 def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
-                 ascii_arrow: bool = False) -> list:
+                  ascii_arrow: bool = False) -> list:
     """Pinta una capa de precio (columna o inline) sobre arr CMYK uint8.
 
     Devuelve las regiones de cambio [{box, label, slot_key}] para el
@@ -306,45 +616,41 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     for ln in lines:
         offsets.append(ls)
         ls += len(ln) + 1
-    non_empty = [i for i, ln in enumerate(lines) if ln != ""]
-    if not non_empty:
-        return []
-    # lineas que el raster del maestro realmente compone (texto que desborda)
     rendered_lines = cal.get("rendered_lines")
+    deltas = cal.get("baseline_deltas")
+    box_w = float(bb["right"]) - float(bb["left"]) if bb.get("right") is not None \
+        and bb.get("left") is not None else 0.0
+    vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
+                           wrap=not deltas)
     if rendered_lines:
-        non_empty = non_empty[:int(rendered_lines)]
-        if not non_empty:
-            return []
-    first_run = _run_at(sr, offsets[non_empty[0]])
+        vlines = vlines[:int(rendered_lines)]
+    if not vlines:
+        return []
+    first = vlines[0]
+    first_run = _run_at(sr, first["ls"])
     first_size = float(first_run["font_size"]) * size_ratio * scale
     first_dy = cal.get("first_baseline_dy")
     if first_dy is None:
-        first_dy = _fallback_first_dy(lines, offsets, non_empty[0], sr, pr,
+        first_dy = _fallback_first_dy([lines[first["line"]]],
+                                      [offsets[first["line"]]], 0, sr, pr,
                                       scale, size_ratio, first_size, ty, bb)
     y0 = ty + float(first_dy)
+    baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
 
-    deltas = cal.get("baseline_deltas")
-    baselines = {}
-    if deltas and len(non_empty) == len(deltas) + 1:
-        acc = y0
-        for k, i in enumerate(non_empty):
-            baselines[i] = acc
-            if k < len(deltas):
-                acc += float(deltas[k])
-    else:
-        y = y0
-        for i, ln in enumerate(lines):
-            baselines[i] = y
-            probe = offsets[i] + max(0, len(ln) - 1)
-            run = _run_at(sr, probe)
-            lead = float(run.get("leading") or 0.0)
-            if run.get("auto_leading") or lead <= 0:
-                lead = 1.2 * float(run["font_size"])
-            y += lead * size_ratio * scale
+    # Texto sobrante bajo la caja que Photoshop recorta: no se dibuja.
+    if (not deltas and not rendered_lines and bb.get("bottom") is not None
+            and bb.get("top") is not None and float(bb["bottom"]) > float(bb["top"])
+            and len(vlines) >= 3):
+        keep = [k for k, v in enumerate(vlines)
+                if baselines[k] <= float(bb["bottom"]) + 0.35 * v["max_size"]]
+        if keep:
+            vlines = [vlines[k] for k in keep]
+            baselines = [baselines[k] for k in keep]
 
     rendered = []
-    for i in non_empty:
-        chars, adv, max_size, just = _line_layout(lines[i], offsets[i], sr, pr, scale, size_ratio)
+    for idx, vline in enumerate(vlines):
+        chars, adv, max_size, just = _line_layout(vline["text"], vline["ls"],
+                                                  sr, pr, scale, size_ratio)
         mask, segments, adv, baseline_y, pad_x, boxes = _line_masks(chars, max_size)
         anchor = cal.get("anchor") or just
         if anchor == "center":
@@ -355,9 +661,10 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             x_pen = tx + dx - adv
         else:
             x_pen = tx + float(cal.get("left_dx", 0.0))
-        rendered.append({"i": i, "ls": offsets[i], "mask": mask, "segments": segments,
-                         "x_pen": x_pen, "y": baselines[i], "baseline_y": baseline_y,
-                         "pad_x": pad_x, "boxes": boxes, "chars": chars})
+        rendered.append({"i": idx, "ls": vline["ls"], "mask": mask,
+                         "segments": segments, "x_pen": x_pen, "y": baselines[idx],
+                         "baseline_y": baseline_y, "pad_x": pad_x,
+                         "boxes": boxes, "chars": chars})
 
     regions = []
     for rep in reps:
@@ -384,6 +691,9 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             regions.append({"box": box,
                             "label": "%s%s%s%s%s" % (prefix, rep["old"], arrow, prefix, rep["new"]),
                             "slot_key": rep.get("slot_key")})
+
+    dirty_list = getattr(_RENDER_DIRTY_TLS, "rects", None) \
+        if getattr(_RENDER_DIRTY_TLS, "target_arr", None) is arr else None
 
     sc = _shadow_params(layer, cal)
     if sc is not None:
@@ -418,14 +728,45 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 x0 = int(round(r["x_pen"])) - r["pad_x"] - l0
                 y0 = int(round(r["y"])) - r["baseline_y"] - t0
                 for fill, seg in r["segments"]:
-                    SR._paste_alpha(region, seg, x0, y0, fill)
+                    tb = _SEG_BBOX_CACHE.get(id(seg), False)
+                    if tb is None:
+                        continue
+                    if tb is not False:
+                        r0, r1, c0, c1 = tb
+                        SR._paste_alpha(region, seg[r0:r1, c0:c1], x0 + c0, y0 + r0, fill)
+                    else:
+                        SR._paste_alpha(region, seg, x0, y0, fill)
+            if dirty_list is not None:
+                dirty_list.append((t0, t1, l0, l1))
             return regions
 
+    H_arr, W_arr = arr.shape[:2]
     for r in rendered:
         x0 = int(round(r["x_pen"])) - r["pad_x"]
         y0 = int(round(r["y"])) - r["baseline_y"]
         for fill, seg in r["segments"]:
-            SR._paste_alpha(arr, seg, x0, y0, fill)
+            tb = _SEG_BBOX_CACHE.get(id(seg), False)
+            if tb is None:
+                continue
+            if tb is not False:
+                r0, r1, c0, c1 = tb
+                px0, py0 = x0 + c0, y0 + r0
+                sub_seg = seg[r0:r1, c0:c1]
+                SR._paste_alpha(arr, sub_seg, px0, py0, fill)
+                if dirty_list is not None:
+                    sh, sw = sub_seg.shape
+                    sy0, sx0 = max(0, py0), max(0, px0)
+                    sy1, sx1 = min(H_arr, py0 + sh), min(W_arr, px0 + sw)
+                    if sy1 > sy0 and sx1 > sx0:
+                        dirty_list.append((sy0, sy1, sx0, sx1))
+            else:
+                SR._paste_alpha(arr, seg, x0, y0, fill)
+                if dirty_list is not None:
+                    sh, sw = seg.shape
+                    sy0, sx0 = max(0, y0), max(0, x0)
+                    sy1, sx1 = min(H_arr, y0 + sh), min(W_arr, x0 + sw)
+                    if sy1 > sy0 and sx1 > sx0:
+                        dirty_list.append((sy0, sy1, sx0, sx1))
     return regions
 
 
@@ -497,6 +838,43 @@ def draw_change_highlights(rgb: Image.Image, regions: list) -> tuple[Image.Image
     return out, drawn
 
 
+def _compress_pdf_page_stream(arr: np.ndarray) -> bytes:
+    return zlib.compress(np.ascontiguousarray(arr), 1)
+
+
+def _merge_dirty_boxes(rects: list[tuple[int, int, int, int]],
+                       h: int, w: int, pad: int = 16) -> list[tuple[int, int, int, int]]:
+    boxes = []
+    for y0, y1, x0, x1 in rects:
+        cy0, cy1 = max(0, int(y0)), min(h, int(y1))
+        cx0, cx1 = max(0, int(x0)), min(w, int(x1))
+        if cy1 > cy0 and cx1 > cx0:
+            boxes.append((cy0, cy1, cx0, cx1))
+    if len(boxes) <= 1:
+        return boxes
+    merged = True
+    while merged and len(boxes) > 1:
+        merged = False
+        out = []
+        used = [False] * len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            ay0, ay1, ax0, ax1 = boxes[i]
+            for j in range(i + 1, len(boxes)):
+                if used[j]:
+                    continue
+                by0, by1, bx0, bx1 = boxes[j]
+                if not (ay1 + pad < by0 or by1 + pad < ay0 or ax1 + pad < bx0 or bx1 + pad < ax0):
+                    ay0, ay1 = min(ay0, by0), max(ay1, by1)
+                    ax0, ax1 = min(ax0, bx0), max(ax1, bx1)
+                    used[j] = True
+                    merged = True
+            out.append((ay0, ay1, ax0, ax1))
+        boxes = out
+    return boxes
+
+
 def build_cmyk_pdf(path: str, pages: list, iccs: list,
                    streams: list | None = None) -> dict:
     """PDF multi-pagina CMYK /ICCBased /N 4 con ICC compartido (sin duplicar).
@@ -518,7 +896,30 @@ def build_cmyk_pdf(path: str, pages: list, iccs: list,
     objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
             ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, n)).encode("ascii")]
     infos = []
-    out_streams = []
+    if streams is not None and len(streams) == n and all(s is not None for s in streams):
+        out_streams = list(streams)
+    elif n > 1 and _EXPORT_WORKERS > 1:
+        need_idx = [i for i in range(n) if streams is None or i >= len(streams) or streams[i] is None]
+        if len(need_idx) > 1:
+            comp_map = dict(zip(need_idx, _EXPORT_POOL.map(
+                lambda idx: _compress_pdf_page_stream(pages[idx][0]), need_idx)))
+            out_streams = [
+                comp_map[i] if i in comp_map else streams[i]
+                for i in range(n)
+            ]
+        else:
+            out_streams = [
+                streams[i] if (streams is not None and i < len(streams) and streams[i] is not None)
+                else _compress_pdf_page_stream(pages[i][0])
+                for i in range(n)
+            ]
+    else:
+        out_streams = [
+            streams[i] if (streams is not None and i < len(streams) and streams[i] is not None)
+            else _compress_pdf_page_stream(pages[i][0])
+            for i in range(n)
+        ]
+
     for i, (arr, dpi) in enumerate(pages):
         h, w = arr.shape[:2]
         pw, ph = w * 72.0 / dpi, h * 72.0 / dpi
@@ -526,8 +927,7 @@ def build_cmyk_pdf(path: str, pages: list, iccs: list,
         objs.append(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.4f %.4f] "
                      "/Resources << /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>"
                      % (pw, ph, img_id, cont_id)).encode("ascii"))
-        stream = streams[i] if streams is not None else zlib.compress(arr.tobytes(), 4)
-        out_streams.append(stream)
+        stream = out_streams[i]
         objs.append(("<< /Type /XObject /Subtype /Image /Width %d /Height %d "
                      "/ColorSpace [/ICCBased %d 0 R] /BitsPerComponent 8 "
                      "/Filter /FlateDecode /Length %d >>\nstream\n"
@@ -554,9 +954,10 @@ def build_cmyk_pdf(path: str, pages: list, iccs: list,
         out.write(("%010d 00000 n \n" % off).encode("ascii"))
     out.write(("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
                % (len(objs) + 1, xref)).encode("ascii"))
+    buf = out.getvalue()
     with open(path, "wb") as f:
-        f.write(out.getvalue())
-    return {"pages": n, "icc_objects": len(icc_objs), "bytes": len(out.getvalue()),
+        f.write(buf)
+    return {"pages": n, "icc_objects": len(icc_objs), "bytes": len(buf),
             "page_info": infos, "streams": out_streams}
 
 
@@ -574,6 +975,7 @@ class ExportOptions:
     allow_font_fallback: bool = False
     temp_background_dirs: list = field(default_factory=list)
     preserve_page_order: bool = False
+    write_report_json: bool = True
 
 
 @dataclass
@@ -662,46 +1064,105 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     slug = manifest.get("slug") or _slugify(
         os.path.splitext(os.path.basename(manifest.get("source") or "carta"))[0])
 
-    dst_icc = dst_name = None
+    dst_icc = dst_name = dst_digest = None
     if opts.target_icc_profile is not None:
         dst_icc, dst_name = icc_profiles.load_icc_bytes(opts.target_icc_profile)
+        dst_digest = icc_profiles._profile_digest(dst_icc)
 
-    files, pdf_pages, pdf_iccs = [], [], []
+    files, pdf_pages, pdf_iccs, pdf_streams = [], [], [], []
+    pdf_page_entries = []
     regions_by_page: dict = {}
     prices_changed = 0
     icc_source_name = icc_final_name = ""
     page_size = []
-    cache: dict = {}
+    srgb_icc_bytes = icc_profiles.get_srgb_icc_bytes()
 
     for idx, page in enumerate(pages, start=1):
         num = _page_number(page, idx)
         tag = "%s_Pag_%02d" % (slug, num)
         bg_path = page["background"]
+        bg_key = page.get("_bg_key")
+        in_mem_arr = page.get("_bg_array")
+        in_mem_icc = page.get("_bg_icc")
         layers = [_norm_layer(L) for L in page.get("layers") or []]
         ratio = float(page.get("size_ratio") or manifest.get("size_ratio") or opts.size_ratio)
-        key = (os.path.abspath(bg_path), os.stat(bg_path).st_mtime_ns,
-               os.stat(bg_path).st_size,
-               json.dumps(layers, sort_keys=True, ensure_ascii=False), ratio,
-               dst_name)
-        if key in cache:
-            arr_final, icc_final, regions, changed, dpi, w, h = cache[key]
+
+        if in_mem_arr is not None and in_mem_icc is not None:
+            bg_id = ("mem", id(in_mem_arr), len(in_mem_icc))
+        elif bg_key:
+            bg_id = ("key", str(bg_key))
+        else:
+            st_bg = os.stat(bg_path)
+            bg_id = ("file", os.path.abspath(bg_path), st_bg.st_mtime_ns, st_bg.st_size)
+
+        page_cache_key = (
+            bg_id,
+            json.dumps(layers, sort_keys=True, ensure_ascii=False),
+            round(ratio, 6),
+            dst_digest,
+            bool(opts.ascii_arrow),
+            bool(_FONT_FALLBACK_STATE.get("allowed")),
+        )
+        with _EXPORT_LOCK:
+            p_entry = _RENDERED_PAGE_CACHE.get(page_cache_key)
+            if p_entry is not None:
+                _RENDERED_PAGE_CACHE.pop(page_cache_key, None)
+                _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
+
+        if p_entry is not None:
+            arr_final = p_entry["arr_final"]
+            icc_final = p_entry["icc_final"]
+            icc_source_name = p_entry["icc_source_name"]
+            regions = p_entry["regions"]
+            changed = p_entry["changed"]
+            dpi = p_entry["dpi"]
+            w, h = p_entry["w"], p_entry["h"]
+            bg_entry = p_entry["bg_entry"]
+            merged_dirty = p_entry["merged_dirty"]
+            if p_entry.get("used_fonts"):
+                _FONT_FALLBACK_STATE.setdefault("used", set()).update(p_entry["used_fonts"])
         else:
             t = time.perf_counter()
-            bg_im = Image.open(bg_path)
-            if bg_im.mode != "CMYK":
-                raise ValueError("fondo no CMYK: %s (%s)" % (bg_path, bg_im.mode))
-            arr = np.asarray(bg_im).copy()
-            src_icc = bg_im.info.get("icc_profile")
-            if not src_icc:
-                raise ValueError("fondo sin perfil ICC: %s" % bg_path)
-            dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
+            bg_entry = None
+            if in_mem_arr is not None and in_mem_icc is not None:
+                src_icc = bytes(in_mem_icc)
+                dpi = float(page.get("dpi") or 300.0)
+                icc_source_name = icc_profiles.icc_name(src_icc)
+                bg_entry = icc_profiles.register_memory_background(
+                    "inline_%d_%d" % (id(in_mem_arr), len(src_icc)),
+                    None, in_mem_arr, src_icc, dpi, icc_source_name,
+                )
+            else:
+                bg_entry = icc_profiles.get_memory_background(bg_key, bg_path)
+                if bg_entry is None:
+                    bg_im = Image.open(bg_path)
+                    if bg_im.mode != "CMYK":
+                        raise ValueError("fondo no CMYK: %s (%s)" % (bg_path, bg_im.mode))
+                    src_icc = bg_im.info.get("icc_profile")
+                    if not src_icc:
+                        raise ValueError("fondo sin perfil ICC: %s" % bg_path)
+                    dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
+                    icc_source_name = icc_profiles.icc_name(src_icc)
+                    raw_bg_arr = np.asarray(bg_im).copy()
+                    eff_key = str(bg_key or ("%s|%d|%d" % (
+                        os.path.abspath(bg_path), os.stat(bg_path).st_mtime_ns, os.stat(bg_path).st_size)))
+                    bg_entry = icc_profiles.register_memory_background(
+                        eff_key, bg_path, raw_bg_arr, src_icc, dpi, icc_source_name,
+                    )
+                else:
+                    src_icc = bg_entry["icc"]
+                    dpi = float(page.get("dpi") or bg_entry["dpi"] or 300.0)
+                    icc_source_name = bg_entry["icc_name"] or icc_profiles.icc_name(src_icc)
+
+            base_bg_arr = bg_entry["cmyk"]
+            arr = base_bg_arr.copy()
             h, w = arr.shape[:2]
-            icc_source_name = icc_profiles.icc_name(src_icc)
             tick("load_bg_s", t)
 
             t = time.perf_counter()
+            dirty_rects: list[tuple[int, int, int, int]] = []
             if any(L.get("dish_move") for L in layers):
-                bg_cmyk = arr.copy()
+                bg_cmyk = base_bg_arr
                 for L in layers:
                     dm = L.get("dish_move")
                     if dm:
@@ -710,39 +1171,86 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                             1.0, float(dm["price_left_px"])
                         )
                         if layout:
-                            _move_dish_with_price(
+                            moved_box = _move_dish_with_price(
                                 arr, bg_cmyk, layout, dm["shifts"], float(dm["dx"])
                             )
+                            if moved_box is not None:
+                                dirty_rects.append(moved_box)
             regions = []
             changed = 0
-            for L in layers:
-                lr = float(L.get("size_ratio") or ratio)
-                regions.extend(render_layer(arr, L, lr, ascii_arrow=opts.ascii_arrow))
-                changed += len(L.get("replacements") or [])
+            prev_target = getattr(_RENDER_DIRTY_TLS, "target_arr", None)
+            prev_rects = getattr(_RENDER_DIRTY_TLS, "rects", None)
+            _RENDER_DIRTY_TLS.target_arr = arr
+            _RENDER_DIRTY_TLS.rects = dirty_rects
+            try:
+                for L in layers:
+                    if L.get("composite_inpaint"):
+                        has_edits = any(
+                            str(r.get("old")) != str(r.get("new"))
+                            for r in (L.get("replacements") or [])
+                        )
+                        if not has_edits and not L.get("dish_move"):
+                            _validate_layer_fonts(L)
+                            continue
+                        if L.get("bbox"):
+                            inp_box = _inpaint_composite_bbox(arr, L["bbox"])
+                            if inp_box is not None:
+                                dirty_rects.append(inp_box)
+                    lr = float(L.get("size_ratio") or ratio)
+                    regions.extend(render_layer(arr, L, lr, ascii_arrow=opts.ascii_arrow))
+                    changed += len(L.get("replacements") or [])
+            finally:
+                _RENDER_DIRTY_TLS.target_arr = prev_target
+                _RENDER_DIRTY_TLS.rects = prev_rects
+            merged_dirty = _merge_dirty_boxes(dirty_rects, h, w)
             tick("render_s", t)
 
             t = time.perf_counter()
-            im = Image.fromarray(arr, mode="CMYK")
-            im.info["icc_profile"] = src_icc
-            im.info["dpi"] = (dpi, dpi)
-            if dst_icc is not None:
-                im = icc_profiles.convert_cmyk_profile(im, src_icc, dst_icc)
-                arr_final = np.asarray(im).copy()
+            if dst_icc is not None and not icc_profiles.same_profile(src_icc, dst_icc):
+                cmyk_map = bg_entry.setdefault("cmyk_by_dst", {})
+                bg_dst = cmyk_map.get(dst_digest)
+                if bg_dst is None:
+                    bg_dst = icc_profiles.convert_cmyk_array(base_bg_arr, src_icc, dst_icc)
+                    cmyk_map[dst_digest] = bg_dst
+                arr_final = bg_dst.copy()
+                for y0, y1, x0, x1 in merged_dirty:
+                    arr_final[y0:y1, x0:x1] = icc_profiles.convert_cmyk_array(
+                        arr[y0:y1, x0:x1], src_icc, dst_icc
+                    )
                 icc_final = dst_icc
             else:
-                arr_final, icc_final = arr, src_icc
+                arr_final, icc_final = arr, (dst_icc if dst_icc is not None else src_icc)
             tick("icc_convert_s", t)
-            cache[key] = (arr_final, icc_final, regions, changed, dpi, w, h)
+
+            p_entry = {
+                "arr_final": arr_final,
+                "icc_final": icc_final,
+                "icc_source_name": icc_source_name,
+                "regions": regions,
+                "changed": changed,
+                "dpi": dpi,
+                "w": w,
+                "h": h,
+                "bg_entry": bg_entry,
+                "merged_dirty": merged_dirty,
+                "rgb_arr": None,
+                "pdf_stream": None,
+                "used_fonts": tuple(sorted(_FONT_FALLBACK_STATE.get("used") or ())),
+            }
+            with _EXPORT_LOCK:
+                while len(_RENDERED_PAGE_CACHE) >= _RENDERED_PAGE_MAX:
+                    _RENDERED_PAGE_CACHE.pop(next(iter(_RENDERED_PAGE_CACHE)), None)
+                _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
 
         icc_final_name = icc_profiles.icc_name(icc_final)
         prices_changed += changed
         page_size.append([w, h])
-        final_im = Image.fromarray(arr_final, mode="CMYK")
-        final_im.info["icc_profile"] = icc_final
-        final_im.info["dpi"] = (dpi, dpi)
 
         if opts.export_flat_tiff:
             t = time.perf_counter()
+            final_im = Image.fromarray(arr_final, mode="CMYK")
+            final_im.info["icc_profile"] = icc_final
+            final_im.info["dpi"] = (dpi, dpi)
             p = os.path.join(out, tag + "_CMYK.tif")
             final_im.save(p, compression="tiff_lzw", dpi=(dpi, dpi), icc_profile=icc_final)
             files.append({"type": "flat_tiff", "path": p, "page": num,
@@ -752,11 +1260,35 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         rgb = None
         if opts.export_review_jpg or opts.highlight_changes:
             t = time.perf_counter()
-            rgb = icc_profiles.cmyk_to_srgb(final_im, icc_final)
+            rgb_arr = p_entry.get("rgb_arr")
+            if rgb_arr is None:
+                final_digest = icc_profiles._profile_digest(icc_final)
+                srgb_map = bg_entry.setdefault("srgb_by_dst", {})
+                bg_srgb = srgb_map.get(final_digest)
+                if bg_srgb is None:
+                    base_cmyk_for_srgb = (
+                        bg_entry["cmyk"]
+                        if icc_profiles.same_profile(bg_entry["icc"], icc_final)
+                        else bg_entry.get("cmyk_by_dst", {}).get(
+                            final_digest,
+                            icc_profiles.convert_cmyk_array(bg_entry["cmyk"], bg_entry["icc"], icc_final),
+                        )
+                    )
+                    bg_srgb = icc_profiles.cmyk_array_to_srgb_array(base_cmyk_for_srgb, icc_final)
+                    srgb_map[final_digest] = bg_srgb
+                rgb_arr = bg_srgb.copy()
+                for y0, y1, x0, x1 in merged_dirty:
+                    rgb_arr[y0:y1, x0:x1] = icc_profiles.cmyk_array_to_srgb_array(
+                        arr_final[y0:y1, x0:x1], icc_final
+                    )
+                p_entry["rgb_arr"] = rgb_arr
+            rgb = Image.fromarray(rgb_arr, mode="RGB")
+            rgb.info["icc_profile"] = srgb_icc_bytes
+            rgb.info["dpi"] = (dpi, dpi)
             if opts.export_review_jpg:
                 p = os.path.join(out, tag + ".jpg")
                 rgb.save(p, quality=opts.jpg_quality, subsampling=0,
-                         icc_profile=rgb.info.get("icc_profile"))
+                         icc_profile=srgb_icc_bytes)
                 files.append({"type": "review_jpg", "path": p, "page": num,
                               "width_px": w, "height_px": h})
             tick("export_jpg_s", t)
@@ -766,7 +1298,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             hl, drawn = draw_change_highlights(rgb, regions)
             p = os.path.join(out, tag + "_cambios.jpg")
             hl.save(p, quality=opts.jpg_quality, subsampling=0,
-                    icc_profile=rgb.info.get("icc_profile"))
+                    icc_profile=srgb_icc_bytes)
             files.append({"type": "changes_jpg", "path": p, "page": num,
                           "width_px": w, "height_px": h})
             regions_by_page[str(num)] = drawn
@@ -775,11 +1307,16 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         if opts.export_print_pdf:
             pdf_pages.append((arr_final, dpi))
             pdf_iccs.append(icc_final)
+            pdf_streams.append(p_entry.get("pdf_stream"))
+            pdf_page_entries.append(p_entry)
 
     if opts.export_print_pdf:
         t = time.perf_counter()
         p = os.path.join(out, slug + "_imprenta_CMYK.pdf")
-        info = build_cmyk_pdf(p, pdf_pages, pdf_iccs)
+        info = build_cmyk_pdf(p, pdf_pages, pdf_iccs, streams=pdf_streams)
+        for pe, st_bytes in zip(pdf_page_entries, info["streams"]):
+            if pe.get("pdf_stream") is None:
+                pe["pdf_stream"] = st_bytes
         files.append({"type": "print_pdf", "path": p, "pages": info["pages"],
                       "icc_objects": info["icc_objects"]})
         if opts.per_page_pdf:
@@ -810,8 +1347,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         icc_source=icc_source_name, icc_final=icc_final_name,
         timings=stages, total_s=total, highlight_regions=regions_by_page,
         page_size_px=page_size, warnings=report_warnings)
-    with open(os.path.join(out, slug + "_export_report.json"), "w", encoding="utf-8") as f:
-        json.dump(report.to_dict(), f, ensure_ascii=False, indent=1)
+    if opts.write_report_json:
+        with open(os.path.join(out, slug + "_export_report.json"), "w", encoding="utf-8") as f:
+            json.dump(report.to_dict(), f, ensure_ascii=False, indent=1)
     return report
 
 
@@ -867,45 +1405,33 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         for ln in lines:
             offsets.append(ls)
             ls += len(ln) + 1
-        non_empty = [i for i, ln in enumerate(lines) if ln != ""]
         rendered_lines = cal.get("rendered_lines")
-        if rendered_lines:
-            non_empty = non_empty[:int(rendered_lines)]
-        if not non_empty:
-            return None
+        deltas = cal.get("baseline_deltas")
+        box_w = float(bb["right"]) - float(bb["left"]) if bb.get("right") is not None \
+            and bb.get("left") is not None else 0.0
         sr = adjust_ranges(
             [{"from": r["start"], "to": r["end"], **r}
              for r in layer.get("style_runs") or []], [])
         pr = adjust_ranges(
             [{"from": r["start"], "to": r["end"], **r}
              for r in layer.get("paragraph_runs") or []], [])
-        first_run = _run_at(sr, offsets[non_empty[0]])
+        vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
+                               wrap=not deltas)
+        if rendered_lines:
+            vlines = vlines[:int(rendered_lines)]
+        if not vlines:
+            return None
+        first = vlines[0]
+        first_run = _run_at(sr, first["ls"])
         font_px = float(first_run["font_size"]) * size_ratio * scale
         first_dy = cal.get("first_baseline_dy")
         if first_dy is None:
-            first_dy = _fallback_first_dy(lines, offsets, non_empty[0], sr, pr,
+            first_dy = _fallback_first_dy([lines[first["line"]]],
+                                          [offsets[first["line"]]], 0, sr, pr,
                                           scale, size_ratio, font_px, ty, bb)
         y0 = ty + float(first_dy)
-        deltas = cal.get("baseline_deltas")
-        baselines = {}
-        if deltas and len(non_empty) == len(deltas) + 1:
-            acc = y0
-            for k, i in enumerate(non_empty):
-                baselines[i] = acc
-                if k < len(deltas):
-                    acc += float(deltas[k])
-        else:
-            y = y0
-            for i, ln in enumerate(lines):
-                baselines[i] = y
-                probe = offsets[i] + max(0, len(ln) - 1)
-                run = _run_at(sr, probe)
-                lead = float(run.get("leading") or 0.0)
-                if run.get("auto_leading") or lead <= 0:
-                    lead = 1.2 * float(run["font_size"])
-                y += lead * size_ratio * scale
-        baselines = {k: v for k, v in baselines.items() if k in non_empty}
-        return {"baselines": baselines, "font_px": font_px, "y0": y0}
+        ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
+        return {"baselines": dict(enumerate(ys)), "font_px": font_px, "y0": y0}
     except Exception:
         return None
 
@@ -1163,7 +1689,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     (letra blanca en ``Pag 2 SOPAS``, oscura en ``Pag 3 ENSALADAS``, etc.).
     """
     if isinstance(manifest_path, dict):
-        manifest = copy.deepcopy(manifest_path)
+        manifest = manifest_path
     else:
         with open(manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
@@ -1251,6 +1777,10 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                  "style_runs": copy.deepcopy(L.get("style_runs") or []),
                  "paragraph_runs": copy.deepcopy(L.get("paragraph_runs") or []),
                  "effects": copy.deepcopy(L.get("effects")),
+                 "composite_inpaint": bool(
+                     L.get("composite_inpaint")
+                     or manifest.get("generated_by") == "autocarta.onboarding"
+                 ),
                  "replacements": u.get("replacements") or [],
                  "new_text": u.get("new_text") or L.get("text") or ""}
             cal = L.get("calibration") or _MANIFEST_CALIBRATION.get(
@@ -1361,9 +1891,13 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                                 bb_new["right"] = int(round(float(bb_new["right"]) + max(0.0, dx)))
                             d["bbox"] = bb_new
             layers.append(d)
-        legacy_pages.append({"page": page.get("name"), "name": page.get("name"),
-                             "background": bg, "layers": layers,
-                             "dpi": (page.get("background_info") or {}).get("dpi")})
+        legacy_page = {"page": page.get("name"), "name": page.get("name"),
+                       "background": bg, "layers": layers,
+                       "dpi": (page.get("background_info") or {}).get("dpi")}
+        for mem_k in ("_bg_key", "_bg_array", "_bg_icc"):
+            if page.get(mem_k) is not None:
+                legacy_page[mem_k] = page[mem_k]
+        legacy_pages.append(legacy_page)
     slug = manifest.get("slug") or (
         os.path.basename(compiled_dir.rstrip("/\\")) if compiled_dir else "") or \
         _slugify(os.path.splitext(src_base or "carta")[0])
