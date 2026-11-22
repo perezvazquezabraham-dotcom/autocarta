@@ -159,7 +159,7 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
                 raise
             fpath = _any_installed_font_path(sr)
         font = _font(fpath, size)
-        tracking = float(run.get("tracking", 0)) / 1000.0 * size
+        tracking = float(run.get("tracking") or 0) / 1000.0 * size
         adv = font.getlength(ch) + tracking
         fill = np.array([int(round(v * 255)) for v in run["fill_color"]["Values"][1:5]],
                         dtype=np.float64)
@@ -292,9 +292,9 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     reps = layer.get("replacements") or []
     text = layer.get("new_text") or apply_replacements(layer["original_text"], reps)
     sr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
-                        for r in layer["style_runs"]], reps)
+                        for r in layer["style_runs"]], reps, clamp_crossings=True)
     pr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
-                        for r in layer["paragraph_runs"]], reps)
+                        for r in layer["paragraph_runs"]], reps, clamp_crossings=True)
     tr = layer["transform"]
     scale = float(np.hypot(tr[0], tr[1])) or 1.0
     tx, ty = float(tr[4]), float(tr[5])

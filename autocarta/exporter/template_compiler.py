@@ -50,8 +50,9 @@ def page_slug(name: str) -> str:
 
 def identify_pages(inspect_result: dict, page_folders=None) -> list:
     """Paginas vigentes = grupos raiz no legacy, o los ``page_folders`` explicitos."""
+    groups = inspect_result.get("groups") or []
     names, seen = [], set()
-    for g in inspect_result.get("groups") or []:
+    for g in groups:
         if " / " in g.get("path", ""):
             continue
         nm = g.get("name") or ""
@@ -60,9 +61,36 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
         if _PAG_RE.match(nm.strip()) or not is_legacy_name(nm):
             seen.add(nm)
             names.append(nm)
+    if not any(_PAG_RE.match(n.strip()) for n in names):
+        nested = []
+        for g in groups:
+            parts = g.get("path", "").split(" / ")
+            if len(parts) != 2 or is_legacy_name(parts[0]):
+                continue
+            nm = parts[1].strip()
+            if not _PAG_RE.match(nm) or nm in seen:
+                continue
+            seen.add(nm)
+            nested.append(nm)
+        if nested:
+            names = nested
     if isinstance(page_folders, (list, tuple)) and len(page_folders) > 0:
         return [n for n in page_folders if n in seen]
     return sorted(names, key=page_sort_key)
+
+
+def _slot_page(slot: dict) -> str:
+    """Pagina de un slot, tolerando rutas anidadas ``Parent / Pag N``."""
+    pn = (slot.get("page_name") or "").strip()
+    if pn:
+        parts = pn.split(" / ")
+        if len(parts) >= 2 and _PAG_RE.match(parts[1].strip()):
+            return parts[1].strip()
+        return pn
+    parts = (slot.get("layer_path") or "").split(" / ")
+    if len(parts) >= 2 and _PAG_RE.match(parts[1].strip()):
+        return parts[1].strip()
+    return parts[0] if parts else ""
 
 
 def _layer_by_path(inspect_result: dict, path: str):
@@ -84,7 +112,7 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
     groups = inspect_result.get("groups") or []
     specs, seen = [], set()
     for slot in blueprint.get("slots") or []:
-        page = slot.get("page_name") or (slot.get("layer_path") or "").split(" / ")[0]
+        page = _slot_page(slot)
         if page != page_name:
             continue
         li = slot.get("layer_index")

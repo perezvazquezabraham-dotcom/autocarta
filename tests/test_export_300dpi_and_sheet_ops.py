@@ -248,3 +248,29 @@ def test_native_drop_hook_forwards_file_paths(tmp_path, monkeypatch):
         "files": [{"name": "carta.tif", "pywebviewFullPath": "C:/masters/carta.tif"}]}})
     assert any("__acNativeDropPaths" in js and "C:/masters/carta.tif" in js
                for js in executed), executed
+
+
+def test_adjust_ranges_clamp_crossings_and_null_tracking(monkeypatch):
+    """Regresión Zacatlán MVP: tracking=None y reemplazo que cruza paragraph_run."""
+    from autocarta.engines.text_edit import adjust_ranges
+    from autocarta.exporter import standalone_exporter as SE
+
+    ranges = [{"from": 0, "to": 12, "tag": "a"}, {"from": 12, "to": 20, "tag": "b"}]
+    reps = [{"start": 11, "end": 13, "old": "$5", "new": "$125"}]
+    # Modo estricto por defecto sigue lanzando ValueError
+    with pytest.raises(ValueError):
+        adjust_ranges(ranges, reps)
+    # Modo tolerante (export/preview) absorbe el cruce sin abortar
+    out = adjust_ranges(ranges, reps, clamp_crossings=True)
+    assert out[0]["from"] == 0 and out[0]["to"] == 15
+    assert out[1]["from"] == 15 and out[1]["to"] == 22
+
+    # tracking=None no debe lanzar TypeError en _line_layout
+    monkeypatch.setattr(SE, "_resolve_font_for_render",
+                        lambda _fn: SE._fallback_font_path())
+    sr = [{"from": 0, "to": 5, "font_name": "MissingTestFontForFallback",
+           "font_size": 18.0, "tracking": None,
+           "fill_color": {"Values": [1.0, 0.0, 0.0, 0.0, 1.0]}}]
+    pr = [{"from": 0, "to": 5, "justification": "left"}]
+    chars, width, max_sz, just = SE._line_layout("$125", 0, sr, pr, 1.0, 1.0)
+    assert len(chars) == 4 and width > 0 and max_sz > 0 and just == "left"

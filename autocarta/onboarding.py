@@ -19,7 +19,7 @@ import sqlite3
 import struct
 import tempfile
 from collections import OrderedDict
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import numpy as np
 from openpyxl import Workbook, load_workbook
@@ -428,6 +428,42 @@ def _page_root_label(name: str) -> str:
     return nm
 
 
+def _nested_pag_groups(inspect_result) -> list[tuple[str, str]]:
+    """``[(etiqueta, ruta), ...]`` de grupos ``Parent / Pag N`` a profundidad 1.
+
+    Solo aplica cuando NO existe ningun root nominal de pagina en nivel 0;
+    devuelve las paginas ordenadas naturalmente por numero (Pag 11, Pag 12...).
+    """
+    if not isinstance(inspect_result, dict):
+        return []
+    groups = inspect_result.get("groups") or []
+    depth0 = [_clean(g.get("path")) for g in groups]
+    depth0 += [_first_segment(l) for l in (inspect_result.get("layers") or [])
+               if " / " in (l.get("path") or "")]
+    if any(_is_named_page_root(n) for n in depth0 if n and " / " not in n):
+        return []
+    out, seen = [], set()
+    for g in groups:
+        path = _clean(g.get("path"))
+        parts = path.split(" / ") if path else []
+        if len(parts) != 2:
+            continue
+        parent, child = parts
+        if _LEGACY_RE.search(parent) or not _is_named_page_root(child):
+            continue
+        full = "%s / %s" % (parent, child)
+        if full in seen:
+            continue
+        seen.add(full)
+        out.append((_page_root_label(child), full))
+
+    def _sort_key(item):
+        m = re.search(r"\d+", item[0])
+        return (int(m.group(0)) if m else 10 ** 9, item[0])
+
+    return sorted(out, key=_sort_key)
+
+
 def _detect_structure(inspect_result: dict | None) -> str:
     if not isinstance(inspect_result, dict):
         return "single_page"
@@ -446,7 +482,7 @@ def _detect_structure(inspect_result: dict | None) -> str:
         first = _first_segment(l)
         if first and " / " in (l.get("path") or "") and first not in roots:
             roots.append(first)
-    if any(_is_named_page_root(n) for n in roots):
+    if any(_is_named_page_root(n) for n in roots) or _nested_pag_groups(inspect_result):
         return "pag_folders"
     return "single_page"
 
@@ -587,6 +623,16 @@ def _group_pages(inspect_result: dict, page_mode=None, page_folders=None) -> lis
                  [l for l in layers if _first_segment(l) == root], root)
                 for root in named_roots + extra]
 
+    if page_mode != "single_page":
+        nested = _nested_pag_groups(inspect_result)
+        if nested:
+            return [(label,
+                     [l for l in layers
+                      if _clean(l.get("path")) == full
+                      or _clean(l.get("path")).startswith(full + " / ")],
+                     full)
+                    for label, full in nested]
+
     if artboard_roots:
         pages = [(n, [l for l in layers if _first_segment(l) == n], n)
                  for n in artboard_roots]
@@ -602,9 +648,13 @@ def _layer_active(layer: dict, groups: list, page_root) -> bool:
     """Visibilidad efectiva; un root de pagina explicito se exime aunque este oculto."""
     eff_groups = groups
     if page_root is not None:
+        exempt = {page_root}
+        parent = (page_root or "").split(" / ")[0].strip()
+        if parent and parent != page_root:
+            exempt.add(parent)
         eff_groups = [
             {**g, "visible": True}
-            if _clean(g.get("path")) == page_root and not g.get("visible", True)
+            if _clean(g.get("path")) in exempt and not g.get("visible", True)
             else g
             for g in (groups or [])
         ]
@@ -1707,8 +1757,9 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
                              prepared_slots: list | None = None,
                              grouped_pages: list | None = None) -> str | None:
     """Vincula (o crea) el paquete compilado del diseno recien importado."""
-    if not compiled_root or not os.path.isdir(str(compiled_root)):
+    if not compiled_root:
         return None
+    os.makedirs(str(compiled_root), exist_ok=True)
     target = os.path.basename(str(template.get("file_name") or file_path)).casefold()
     for path, data in _iter_manifests(compiled_root):
         tpl = data.get("template") or {}
@@ -3376,12 +3427,16 @@ def _catalog_rows(repo: CatalogRepository, brand_code, category_code, menu_type,
 
 
 _PORTION_TAIL_RE = re.compile(r"\(.*$")
+_MEASURE_TAIL_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*(?:ml|g|gr|kg|l|lt|oz|pz|pza|pzas|pcs)\b.*$", re.I
+)
 
 
 def _excel_core(name) -> str:
     """Nombre sin porciones ni articulos, para comparar raices truncadas."""
     text = _matcher.strip_accents(_clean(name)).lower()
     text = _PORTION_TAIL_RE.sub(" ", text)
+    text = _MEASURE_TAIL_RE.sub(" ", text)
     text = re.sub(r"[^a-z0-9 ]+", " ", text)
     return " ".join(t for t in text.split() if t not in ("el", "la", "los", "las"))
 
@@ -3390,8 +3445,10 @@ def _excel_match_score(excel_name, prod, family_text="", row_menu="") -> float:
     score = _matcher.name_similarity(
         _matcher.normalize_name(excel_name), prod["norm"])
     e_core = _excel_core(excel_name)
-    p_core = _excel_core(prod.get("canonical_name") or prod.get("display_name"))
-    if e_core == p_core:
+    p_core = _excel_core(prod.get("display_name") or prod.get("canonical_name"))
+    if e_core and p_core:
+        score = max(score, _matcher.name_similarity(e_core, p_core))
+    if e_core and e_core == p_core:
         score = max(score, 0.95)
     if len(e_core) >= 10 and len(p_core) >= 10:
         if e_core.startswith(p_core) or p_core.startswith(e_core):
@@ -3505,6 +3562,10 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         for r in catalog:
             products.setdefault(r["id"], r)
             price_rows.setdefault(r["id"], []).append(r)
+        existing_prices = [_price_value(r["current_price"]) for r in catalog
+                           if r.get("current_price") is not None]
+        whole_peso_catalog = bool(existing_prices) and all(
+            d is not None and d == int(d) for d in existing_prices)
 
         changes = []
         wb = load_workbook(xlsx_path, data_only=True, read_only=True)
@@ -3548,6 +3609,11 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                     if len(targets) > 1:
                         report["dual_prices"] += 1
                     for pr, new_price in targets:
+                        raw_excel = new_price
+                        if whole_peso_catalog and raw_excel is not None \
+                                and raw_excel != int(raw_excel):
+                            new_price = raw_excel.quantize(
+                                Decimal("1"), rounding=ROUND_HALF_UP)
                         old = _price_value(pr["final_price"] or pr["current_price"])
                         entry = {
                             "excel_row": excel_row, "excel_name": name,
@@ -3555,6 +3621,7 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                             "product_id": best["id"], "price_id": pr["price_id"],
                             "price_label": pr["price_label"],
                             "old_price": _price_str(old), "new_price": _price_str(new_price),
+                            "raw_excel_price": str(raw_excel),
                             "similarity": round(best_sim, 4), "sheet": sh,
                             "menu_type": row_menu,
                         }
@@ -3583,6 +3650,7 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                                           (c["price_id"],)).fetchone()
                     before = dict(before) if before else None
                     repo.update_price(c["price_id"], current_price=c["new_price"],
+                                      raw_excel_price=c["raw_excel_price"],
                                       final_price=c["new_price"])
                     after = dict(conn.execute(
                         "SELECT * FROM product_prices WHERE id=?",

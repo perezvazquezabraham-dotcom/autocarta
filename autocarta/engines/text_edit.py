@@ -29,16 +29,20 @@ def apply_replacements(text: str, reps: list) -> str:
     return out
 
 
-def adjust_ranges(ranges: list, reps: list) -> list:
+def adjust_ranges(ranges: list, reps: list, *, clamp_crossings: bool = False) -> list:
     """Ajusta from/to de cada rango. ranges: [{from, to, ...}].
 
     Solo se modifican from/to; el resto de claves (textStyle/paragraphStyle)
     se conservan identicas. Los reps se procesan de atras hacia adelante.
+    Con ``clamp_crossings=True``, si un reemplazo cruza un limite de rango
+    (tipico en capas Photoshop donde un digito o ``\\r`` quedo en otro run),
+    absorbe el reemplazo en el rango que contiene ``start`` sin abortar.
     """
     ordered = sorted(reps, key=lambda r: r["start"], reverse=True)
     out = [dict(r) for r in ranges]
     for rep in ordered:
         s, e = rep["start"], rep["end"]
+        new_end = s + len(rep["new"])
         delta = len(rep["new"]) - (e - s)
         for r in out:
             f, t = r["from"], r["to"]
@@ -47,12 +51,21 @@ def adjust_ranges(ranges: list, reps: list) -> list:
             if f >= e:
                 r["from"] = f + delta
                 r["to"] = t + delta
-            else:
-                if not (f <= s and t >= e):
-                    raise ValueError(
-                        "reemplazo [%d,%d) cruza el limite del rango [%d,%d)"
-                        % (s, e, f, t))
+            elif f <= s and t >= e:
                 r["to"] = t + delta
+            elif clamp_crossings:
+                if f <= s < t < e:
+                    r["to"] = new_end
+                elif s < f < e <= t:
+                    r["from"] = new_end
+                    r["to"] = t + delta
+                else:
+                    r["from"] = new_end
+                    r["to"] = new_end
+            else:
+                raise ValueError(
+                    "reemplazo [%d,%d) cruza el limite del rango [%d,%d)"
+                    % (s, e, f, t))
     return out
 
 

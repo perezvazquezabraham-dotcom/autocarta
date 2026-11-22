@@ -164,7 +164,7 @@ class CatalogRepository:
     def create_batch(self, source_type: str, description: str = "", metadata: dict | None = None) -> int:
         cur = self.conn.execute(
             "INSERT INTO change_batches(source_type,description,metadata_json,created_at) VALUES(?,?,?,?)",
-            (source_type, description, json.dumps(metadata or {}, ensure_ascii=False), _now()))
+            (source_type, description, json.dumps(metadata or {}, ensure_ascii=False, default=str), _now()))
         return cur.lastrowid
 
     def record_history(self, batch_id: int, price_id: int, before, after,
@@ -179,8 +179,8 @@ class CatalogRepository:
              before["raw_excel_price"] if before else None,
              after["raw_excel_price"] if after else None,
              change_type,
-             json.dumps(dict(before), ensure_ascii=False) if before else None,
-             json.dumps(dict(after), ensure_ascii=False) if after else None,
+             json.dumps(dict(before), ensure_ascii=False, default=str) if before else None,
+             json.dumps(dict(after), ensure_ascii=False, default=str) if after else None,
              int(product_created), _now()))
 
     def get_batch(self, batch_id: int):
