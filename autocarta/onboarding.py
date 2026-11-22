@@ -1332,8 +1332,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
             "pages": manifest_pages,
             "preview_note": (
-                "Las %d páginas comparten el fondo del composite visible; "
-                "cada página muestra únicamente sus propios precios." % len(manifest_pages)
+                "Vista rápida: %d páginas comparten el fondo visible."
+                % len(manifest_pages)
             ),
         }
         _apply_blank_background_status(manifest, bg_status)

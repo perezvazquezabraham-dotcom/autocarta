@@ -1215,7 +1215,10 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
 
         regions = []
         font_warnings: list[str] = []
-        preview_warning = page.get("preview_warning") or manifest.get("preview_warning")
+        preview_warning = (page.get("preview_warning")
+                           or manifest.get("preview_warning")
+                           or page.get("preview_note")
+                           or manifest.get("preview_note"))
         if preview_warning and preview_warning not in font_warnings:
             font_warnings.append(preview_warning)
         if not page_layers:

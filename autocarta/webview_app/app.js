@@ -1904,7 +1904,7 @@
         const canCompile = !!(
           state.bootstrap &&
           state.bootstrap.photoshop_available &&
-          fwarns.some((w) => /ocultas|maximizar compatibilidad|composite/i.test(w))
+          fwarns.some((w) => /ocultas|maximizar compatibilidad|composite|fondo individual|comparten el fondo/i.test(w))
         );
         if (fwarns.length) {
           fontWarnEl.classList.toggle("has-action", canCompile);
@@ -2566,7 +2566,7 @@
             ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
             ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
             ${flaggedEntry ? overflowBadgeHtml(flaggedEntry.product_price_id) : ""}
-            ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : ""}
+            ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : `<span class="pill-badge badge-unlinked" title="Este producto aún no está enlazado a una capa del diseño">Sin vínculo</span>`}
           </div>
         </td>
         <td class="cell-locked" title="Escaneado del original · Solo lectura">${escapeHtml(formatMoney(row.base_price))}</td>
@@ -2580,7 +2580,6 @@
         const val = entry ? entry.active_price : null;
         const base = entry ? entry.base_price : row.base_price;
         const isEdited = val !== null && base !== null && parseNumeric(val) !== parseNumeric(base);
-        const unlinked = entry && !entry.page_name;
         if (c.code === primaryCat && val !== null && base !== null) {
           const b = parseNumeric(base);
           const v = parseNumeric(val);
@@ -2589,7 +2588,7 @@
         html += `<td class="cell-editable ${isEdited ? "cell-edited" : ""}"
           data-r="${rIdx}" data-c="${cIdx}" data-cat="${escapeHtml(c.code)}"
           data-ppid="${entry ? entry.product_price_id : ""}">
-          ${unlinked ? `<span class="pill-badge badge-unlinked">Sin vínculo</span>` : escapeHtml(formatMoney(val))}
+          ${escapeHtml(formatMoney(val))}
         </td>`;
       });
 
