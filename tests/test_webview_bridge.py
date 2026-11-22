@@ -19,6 +19,8 @@ import sys
 import tempfile
 import unittest
 
+import pytest
+
 from PIL import Image
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -169,6 +171,7 @@ class TestAutoCartaBridge(unittest.TestCase):
         self.assertTrue(os.path.isfile(applied["backup_path"]))
         self.assertTrue(self.bridge.undo_last_batch()["ok"])
 
+    @pytest.mark.slow
     def test_export_formats_jpg_pdf_without_photoshop(self):
         result = self.bridge.export_formats(
             [7], "Puebla",

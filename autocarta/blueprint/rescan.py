@@ -133,7 +133,8 @@ def rescan_template(
              if (g.get("name") or "").lower().startswith("pag")})
         meta["last_rescanned_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if os.path.abspath(source_path) != os.path.abspath(template["file_path"]):
-            meta["last_rescan_source"] = os.path.abspath(source_path)
+            # H2: solo el nombre de archivo; nunca filtrar rutas locales en SQLite.
+            meta["last_rescan_source"] = os.path.basename(source_path)
         template["metadata_json"] = meta
         store.save_blueprint(template, fresh)
     finally:

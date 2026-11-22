@@ -84,6 +84,7 @@ def zacatlan_db(tmp_path_factory):
     return str(db)
 
 
+@pytest.mark.slow
 def test_excel_import_cross_menu_and_dual_price(zacatlan_db):
     des_rep = onboarding.import_universal_excel(
         os.path.join(ROOT, EXCELS[0][0]), zacatlan_db, BRAND_NAME,

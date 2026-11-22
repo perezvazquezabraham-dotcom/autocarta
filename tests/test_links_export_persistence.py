@@ -29,6 +29,7 @@ import tempfile
 import unittest
 
 import numpy as np
+import pytest
 from PIL import Image
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -179,6 +180,7 @@ class TestLinksExportPersistence(unittest.TestCase):
             rgb_arr = np.asarray(im.convert("RGB")).copy()
         return report, rgb_arr, jpgs[0], pdfs[0]
 
+    @pytest.mark.slow
     def test_baseline_and_moved_link_group_persist_in_300dpi_print_exports(self):
         # 1. Exportar baseline sin Ligas guardadas -> JPG y PDF CMYK validos.
         _rep_base, base_rgb, _base_jpg, _base_pdf = self._export_to("baseline")

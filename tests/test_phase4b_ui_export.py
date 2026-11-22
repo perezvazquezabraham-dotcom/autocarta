@@ -26,6 +26,7 @@ import urllib.request
 from unittest import mock
 
 import numpy as np
+import pytest
 from PIL import Image
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -37,10 +38,34 @@ from autocarta.ui.api import STATIC_DIR, create_server
 Image.MAX_IMAGE_PIXELS = None
 
 ORIG_DB_PATH = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
+CATALOG_DB_PATH = os.path.join(ROOT, "out", "phase1", "mvc_catalog.sqlite")
 REAL_COMPILED_ROOT = os.path.join(ROOT, "out", "phase3", "compiled")
 REAL_COMIDAS_MANIFEST = os.path.join(REAL_COMPILED_ROOT, "comidas_1_5", "manifest.json")
 BG_PAG3 = os.path.join(ROOT, "out", "poc", "compiled", "pag3_bg_cmyk.tif")
 JAPAN_ICC = os.path.join(ROOT, "autocarta", "assets", "icc", "Japan_Web_Coated_Ad.icc")
+
+
+def _sync_catalog_prices(db_path: str) -> None:
+    """Restaura precios/historial de la copia temporal desde el catálogo limpio."""
+    if not os.path.isfile(CATALOG_DB_PATH):
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("ATTACH DATABASE ? AS catalog", (CATALOG_DB_PATH,))
+        conn.execute(
+            "UPDATE product_prices SET "
+            "final_price=(SELECT c.final_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "current_price=(SELECT c.current_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "raw_excel_price=(SELECT c.raw_excel_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "active_in_variant=(SELECT c.active_in_variant FROM catalog.product_prices c WHERE c.id=product_prices.id) "
+            "WHERE id IN (SELECT id FROM catalog.product_prices)")
+        conn.execute("DELETE FROM price_history")
+        conn.execute("DELETE FROM change_batches")
+        conn.execute("INSERT INTO change_batches SELECT * FROM catalog.change_batches")
+        conn.execute("INSERT INTO price_history SELECT * FROM catalog.price_history")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 class TestPhase4BUIExport(unittest.TestCase):
@@ -54,6 +79,7 @@ class TestPhase4BUIExport(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory(prefix="autocarta_test_p4b_", dir=ROOT)
         self.db_path = os.path.join(self.tmp_dir.name, "mvc_bound_copy.sqlite")
         shutil.copy2(ORIG_DB_PATH, self.db_path)
+        _sync_catalog_prices(self.db_path)
         self.exports_root = os.path.join(self.tmp_dir.name, "exports")
 
         # compiled_root real si existe el paquete de comidas_1_5; si no, uno sintético
@@ -263,6 +289,7 @@ class TestPhase4BUIExport(unittest.TestCase):
     # ------------------------------------------------------------------ #
     # 3. Exportación rápida REAL + visor + seguridad path traversal       #
     # ------------------------------------------------------------------ #
+    @pytest.mark.slow
     def test_03_fast_export_real_validation_and_secure_file_serving(self) -> None:
         tid, mpath, bg = self._build_fast_fixture()
         bg_stat = os.stat(bg)

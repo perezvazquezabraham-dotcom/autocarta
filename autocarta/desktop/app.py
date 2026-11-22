@@ -27,6 +27,8 @@ from ..db.repository import CatalogRepository
 from ..pricing import DEFAULT_RULE, RULES
 from . import settings as SETTINGS
 
+_PS_JOB_LOCK = threading.Lock()
+
 MENU_LABELS = {"Todas": None, "Desayunos": "desayunos",
                "Comidas": "comidas", "Bebidas": "bebidas"}
 RULE_LABELS = {"psychological_mvc": "Psicologico MVC", "none": "Sin redondeo",
@@ -692,17 +694,20 @@ class DesktopController:
                     kwargs["script_path"] = alt
             return orig_run(job, job_out_dir, **kwargs)
 
-        PB.run_photoshop_job = _run_with_portable_exe
-        try:
-            report = PE.export_updated_tiff(
-                master, self.db_path, tid, out_dir, compiled_dir=compiled_dir,
-                variant_id=vid, actions=actions)
-        except RuntimeError as exc:
-            if "Photoshop.exe en ejecucion" in str(exc):
-                raise RuntimeError(PS_OPEN_MSG) from exc
-            raise
-        finally:
-            PB.run_photoshop_job = orig_run
+        # shortcut: el exporter de Fase 3 aún no expone `exe=`; se inyecta de
+        # forma acotada (restaurado en finally) hasta que lo acepte por parámetro.
+        with _PS_JOB_LOCK:
+            PB.run_photoshop_job = _run_with_portable_exe
+            try:
+                report = PE.export_updated_tiff(
+                    master, self.db_path, tid, out_dir, compiled_dir=compiled_dir,
+                    variant_id=vid, actions=actions)
+            except RuntimeError as exc:
+                if "Photoshop.exe en ejecucion" in str(exc):
+                    raise RuntimeError(PS_OPEN_MSG) from exc
+                raise
+            finally:
+                PB.run_photoshop_job = orig_run
         manifest_path = report.get("manifest_path")
         if manifest_path and os.path.isfile(manifest_path):
             meta["compiled_manifest"] = os.path.abspath(manifest_path)

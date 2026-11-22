@@ -6,13 +6,15 @@ Ejecutar:  python -m unittest discover -s tests -v
 
 import os
 import struct
+import subprocess
+import sys
 import time
 import unittest
 
-import pytest
-
 from autocarta.inspector import tiff_psd_inspector as M
-from autocarta.inspector.fonts_check import _strip_subset, _norm
+from autocarta.inspector.fonts_check import (
+    _strip_subset, _norm, classify_font_style, list_installed_font_families,
+)
 
 DATA_ROOT = r"F:\Descargas\Documentos\03-Auto-Carta"
 
@@ -275,10 +277,50 @@ class TestIntegrationRealTif(unittest.TestCase):
     def test_runtime_fast(self):
         self.assertLess(self.elapsed, 20.0)
 
-    @pytest.mark.slow
     def test_memory_bounded(self):
-        self.assertGreater(self.r["stats"]["peak_memory_mb"], 0)
-        self.assertLess(self.r["stats"]["peak_memory_mb"], 512.0)
+        """Pico de memoria medido en un subproceso limpio (determinista)."""
+        code = (
+            "import json, sys;"
+            "from autocarta.inspector import tiff_psd_inspector as M;"
+            "r = M.inspect_file(sys.argv[1]);"
+            "print(json.dumps(r['stats']['peak_memory_mb']))"
+        )
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proc = subprocess.run(
+            [sys.executable, "-c", code, self.path],
+            cwd=repo_root, capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        peak_mb = float(proc.stdout.strip().splitlines()[-1])
+        self.assertGreater(peak_mb, 0)
+        self.assertLess(peak_mb, 512.0)
+
+
+class TestFontStyleClassification(unittest.TestCase):
+    def test_futura_bold(self):
+        info = classify_font_style("Futura-75Bold")
+        self.assertEqual(info["family_base"], "Futura")
+        self.assertEqual(info["weight"], "Bold")
+        self.assertFalse(info["italic"])
+        self.assertEqual(info["style_key"], "Bold")
+
+    def test_montserrat_medium_italic(self):
+        info = classify_font_style("Montserrat-MediumItalic")
+        self.assertEqual(info["family_base"], "Montserrat")
+        self.assertEqual(info["weight"], "Medium")
+        self.assertTrue(info["italic"])
+        self.assertEqual(info["style_key"], "Medium Italic")
+
+    def test_list_installed_font_families(self):
+        installed = {"fonts": [
+            {"postscript": "Futura-75Bold", "family": "Futura", "full": "Futura Bold",
+             "file": "a.ttf", "subfamily": "Bold"},
+            {"postscript": "Futura-Book", "family": "Futura", "full": "Futura Book",
+             "file": "b.ttf", "subfamily": "Book"},
+        ]}
+        families = list_installed_font_families(installed)
+        self.assertEqual(set(families["Futura"]), {"Bold", "Regular"})
+        self.assertEqual(families["Futura"]["Bold"]["postscript"], "Futura-75Bold")
 
 
 if __name__ == "__main__":

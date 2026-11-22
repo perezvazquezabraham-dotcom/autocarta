@@ -188,15 +188,18 @@ class CatalogRepository:
 
     def rollback_batch(self, batch_id: int) -> int:
         """Revierte atómicamente un batch; devuelve el id del batch de rollback."""
-        batch = self.get_batch(batch_id)
-        if batch is None:
-            raise ValueError(f"batch inexistente: {batch_id}")
-        if batch["rolled_back_at"]:
-            raise ValueError(f"el batch {batch_id} ya fue revertido")
-        entries = self.conn.execute(
-            "SELECT * FROM price_history WHERE batch_id=? ORDER BY id DESC", (batch_id,)).fetchall()
+        # M1: todo (lectura incluida) dentro de BEGIN IMMEDIATE para cerrar la
+        # ventana TOCTOU entre comprobar rolled_back_at y escribir el rollback.
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            batch = self.get_batch(batch_id)
+            if batch is None:
+                raise ValueError(f"batch inexistente: {batch_id}")
+            if batch["rolled_back_at"]:
+                raise ValueError(f"el batch {batch_id} ya fue revertido")
+            entries = self.conn.execute(
+                "SELECT * FROM price_history WHERE batch_id=? ORDER BY id DESC",
+                (batch_id,)).fetchall()
             rb_id = self.create_batch("rollback", f"Rollback del batch {batch_id}",
                                       {"rolled_back_batch_id": batch_id})
             for h in entries:

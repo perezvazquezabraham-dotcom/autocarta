@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -28,6 +29,30 @@ WORKSPACE_ROOT = os.path.dirname(PROJECT_ROOT)
 # en TemporaryDirectory durante setUp.
 ORIG_DB_PATH = os.path.join(PROJECT_ROOT, "out", "phase2", "mvc_bound.sqlite")
 ORIG_EXCEL_PATH = os.path.join(WORKSPACE_ROOT, "Precios Carta 2027-MVC (12 %).xlsx")
+CATALOG_DB_PATH = os.path.join(PROJECT_ROOT, "out", "phase1", "mvc_catalog.sqlite")
+
+
+def _sync_catalog_prices(db_path: str) -> None:
+    """Restaura precios/historial de la copia temporal desde el catálogo limpio."""
+    if not os.path.isfile(CATALOG_DB_PATH):
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("ATTACH DATABASE ? AS catalog", (CATALOG_DB_PATH,))
+        conn.execute(
+            "UPDATE product_prices SET "
+            "final_price=(SELECT c.final_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "current_price=(SELECT c.current_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "raw_excel_price=(SELECT c.raw_excel_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "active_in_variant=(SELECT c.active_in_variant FROM catalog.product_prices c WHERE c.id=product_prices.id) "
+            "WHERE id IN (SELECT id FROM catalog.product_prices)")
+        conn.execute("DELETE FROM price_history")
+        conn.execute("DELETE FROM change_batches")
+        conn.execute("INSERT INTO change_batches SELECT * FROM catalog.change_batches")
+        conn.execute("INSERT INTO price_history SELECT * FROM catalog.price_history")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 class TestPhase4UIAPI(unittest.TestCase):
@@ -42,6 +67,7 @@ class TestPhase4UIAPI(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory(prefix="autocarta_test_p4_")
         self.db_path = os.path.join(self.tmp_dir.name, "mvc_bound_copy.sqlite")
         shutil.copy2(ORIG_DB_PATH, self.db_path)
+        _sync_catalog_prices(self.db_path)
 
         # Levantar servidor HTTP real en puerto efímero (port=0) sobre 127.0.0.1
         self.server = create_server(self.db_path, host="127.0.0.1", port=0)
@@ -95,6 +121,7 @@ class TestPhase4UIAPI(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("AutoCarta", html)
         self.assertIn("Hoja de Precios", html)
+        self.assertIn('name="autocarta-token"', html)
 
         status_css, css = self._request_text("/styles.css")
         self.assertEqual(status_css, 200)
@@ -397,6 +424,19 @@ class TestPhase4UIAPI(unittest.TestCase):
             ["--db", self.db_path, "--port", "0", "--no-browser", "--check-only"]
         )
         self.assertEqual(exit_code, 0)
+
+    # ------------------------------------------------------------------ #
+    # 8. H3: rutas de archivo fuera del workspace se rechazan             #
+    # ------------------------------------------------------------------ #
+    def test_08_excel_path_outside_workspace_rejected(self) -> None:
+        outside = os.path.join(os.path.dirname(WORKSPACE_ROOT), "fuera.xlsx")
+        st, rep = self._request_json(
+            "POST",
+            "/api/excel/preview",
+            {"xlsx_path": outside, "brand": "MVC"},
+        )
+        self.assertEqual(st, 403)
+        self.assertFalse(rep["ok"])
 
 
 if __name__ == "__main__":

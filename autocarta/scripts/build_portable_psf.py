@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import urllib.request
@@ -456,9 +457,30 @@ def build_canario(embed_zip) -> str:
     return CANARIO_ZIP
 
 
+def build_clean_db(dst_db) -> dict:
+    """Crea una BD vacía con el esquema actual (build Day 0 sin out/)."""
+    from autocarta.db.schema import init_db
+
+    dst_db = os.path.abspath(str(dst_db))
+    os.makedirs(os.path.dirname(dst_db), exist_ok=True)
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(dst_db + suffix):
+            os.remove(dst_db + suffix)
+    conn = sqlite3.connect(dst_db)
+    try:
+        init_db(conn)
+    finally:
+        conn.close()
+    return {"dst_db": dst_db, "schema_version": 2, "templates_cleared": 0,
+            "values_scrubbed": 0, "clean_day0": True}
+
+
 def main() -> int:
     print("=== AutoCarta Portable PSF build (Python %s embeddable, 0 PyInstaller) ==="
           % PY_VERSION, flush=True)
+    clean_day0 = "--clean-day0" in sys.argv or not os.path.isfile(SRC_DB)
+    print("Modo: %s" % ("clean-day0 (BD vacía)" if clean_day0 else "datos de out/"),
+          flush=True)
     embed_zip = download_embed()
     if os.path.exists(TARGET_DIR):
         shutil.rmtree(TARGET_DIR)
@@ -470,11 +492,19 @@ def main() -> int:
     download_wheels()
     install_wheels(runtime, PACKAGES)
     copy_app(TARGET_DIR)
-    db_report = workspace.sanitize_db_for_distribution(
-        SRC_DB, os.path.join(TARGET_DIR, "data", "autocarta.sqlite"))
+    db_dst = os.path.join(TARGET_DIR, "data", "autocarta.sqlite")
+    if clean_day0:
+        db_report = build_clean_db(db_dst)
+    else:
+        db_report = workspace.sanitize_db_for_distribution(SRC_DB, db_dst)
     print("BD sanitizada: %s" % db_report, flush=True)
-    comp_report = workspace.sanitize_compiled_dir_for_distribution(
-        SRC_COMPILED, os.path.join(TARGET_DIR, "compiled"))
+    if os.path.isdir(SRC_COMPILED):
+        comp_report = workspace.sanitize_compiled_dir_for_distribution(
+            SRC_COMPILED, os.path.join(TARGET_DIR, "compiled"))
+    else:
+        os.makedirs(os.path.join(TARGET_DIR, "compiled"), exist_ok=True)
+        comp_report = {"dst_compiled_dir": os.path.join(TARGET_DIR, "compiled"),
+                       "packages": [], "manifests_rewritten": 0}
     print("Compilados sanitizados: %s" % comp_report, flush=True)
     os.makedirs(os.path.join(TARGET_DIR, "assets", "icc"), exist_ok=True)
     for fn in os.listdir(SRC_ICC):

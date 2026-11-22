@@ -1,72 +1,71 @@
-# AutoCarta — Fase 0 (Hito 0.1)
+# AutoCarta
 
-Inspector de **solo lectura**, determinista y rápido para cartas Layered TIFF
-(`.tif`/`.tiff`), PSD (v1) y PSB (v2). Nunca modifica los archivos originales.
+Aplicación de escritorio offline para inspeccionar, editar precios y exportar
+cartas de menú **300 DPI CMYK** con perfiles ICC, sin depender de Photoshop
+para la exportación rápida.
 
-## Diseño de memoria / rendimiento
+## Arquitectura
 
-- **No se cargan los canales de píxeles en RAM.** Se hace `seek` sobre los datos
-  de imagen de cada capa usando `channel_data_length`, y sobre los datos
-  embebidos de Smart Objects (`lnk2`) usando la longitud de cada entrada.
-- Solo se leen encabezados TIFF/IFD, `ImageSourceData` (tag 37724), registros de
-  capa, metadatos (`luni`/`lsct`), texto (`TySh`/`EngineData`), efectos
-  (`lfx2`/`lmfx`/`lrFX`) y enlaces (`SoLd`/`SoLE`/`PlLd`/`lnk2`/`lnkE`).
-- Los 8 TIFF reales de MVC (~4.84 GB) se analizan en ~1 s con un pico de memoria
-  de ~98 MB.
-
-## Quirk de byte-order (verificado empíricamente)
-
-Los TIFF de MVC (Photoshop CC 2019) guardan `ImageSourceData` con:
-
-- framing **little-endian** y FourCC **invertidos** (`8BIM`→`MIB8`, `Layr`→`ryaL`,
-  `norm`→`mron`), longitudes LE de 4 bytes;
-- registros de capa LE; `luni` = contador LE + UTF-16LE; `lsct` = tipo LE;
-- descriptores `lfx2`/`SoLd`/`lnk2`/`lnkE` en LE con FourCC invertidos y UTF-16LE;
-- **excepción**: el descriptor de texto `TySh` (`Txt `/`EngineData`) va en
-  **big-endian** con FourCC normales y UTF-16BE.
-
-El inspector detecta el modo (`isd_reversed_fourcc`) y parsea cada región en su
-endian correcto. En `.psd`/`.psb` normales todo es big-endian.
+- **Escritorio `pywebview` + Edge WebView2**: la UI se carga con
+  `NavigateToString`/archivos locales; el runtime **no abre puertos TCP** ni
+  escucha en localhost.
+- **Inspector de solo lectura** para TIFF por capas, PSD y PSB (endianness y
+  grupos `Pag X` incluidos). Nunca modifica los maestros.
+- **Catálogo SQLite** (marcas, variantes, productos, precios, blueprints y
+  historial de cambios con rollback).
+- **Exportación rápida 0% Photoshop**: JPG de revisión, JPG de cambios y PDF de
+  imprenta CMYK 300 DPI con perfil ICC (Coated FOGRA39 por defecto); TIFF plano
+  opcional. La vía Photoshop solo se usa para compilar fondos y el TIFF editable.
+- **Empaquetado portable PSF**: Python Embeddable oficial firmado por la PSF +
+  wheels de PyPI. Sin PyInstaller, sin admin y sin puertos.
 
 ## Uso
 
-```bash
-cd F:\Descargas\Documentos\03-Auto-Carta\autocarta
-python -m autocarta.cli_inspect "F:\Descargas\Documentos\03-Auto-Carta" --out-dir out
+Requisitos: Python 3.10+ en Windows (probado con 3.14) y, para el escritorio,
+`pip install -e ".[desktop]"`.
+
+```powershell
+python -m autocarta.desktop_main --workspace .
 ```
 
-Genera en `--out-dir`:
-
-- `phase0_inventory.json` — detalle estructurado completo por archivo.
-- `phase0_summary.md` — resumen en español (métricas, páginas visibles/ocultas,
-  fuentes instaladas/faltantes, efectos, Smart Objects/enlazados, ejemplos de
-  texto con precios y múltiples StyleRuns, anomalías).
+También existe la UI HTTP local opcional (`python -m autocarta.cli_ui --db ...`).
+Solo escucha en `127.0.0.1`, exige Host/Origin loopback, `Content-Type:
+application/json` y acepta el token de sesión `X-AutoCarta-Token` inyectado en
+`index.html`.
 
 ## Pruebas
 
-```bash
-python -m unittest discover -s tests -v
+```powershell
+# Suite rápida (excluye pruebas marcadas slow)
+python -m pytest -q -p no:cacheprovider
+
+# Suite completa (incluye maestros reales de 2.7 GB y exportaciones pesadas)
+python -m pytest -q -o "addopts=" -p no:cacheprovider
 ```
 
-24 pruebas: parser `EngineData`, reconstrucción de grupos `lsct`, tokens de
-precio, lector de descriptores, helpers de fuentes e integración sobre un `.tif`
-real (DPI=300, CMYK, ICC Coated FOGRA39, texto visible/oculto, tiempo, memoria).
+Las pruebas que copian `out/phase2/mvc_bound.sqlite` sincronizan precios e
+historial desde `out/phase1/mvc_catalog.sqlite` en una copia temporal, de modo
+que editar precios en la app no contamina la suite.
+
+## Empaquetado portable
+
+```powershell
+python autocarta/scripts/build_portable_psf.py            # usa out/ si existe
+python autocarta/scripts/build_portable_psf.py --clean-day0  # build limpio
+```
+
+`--clean-day0` (o la ausencia de `out/phase2/mvc_bound.sqlite`) genera una BD
+vacía con el esquema actual y no depende de artefactos gitignored de `out/`.
+El build verifica firmas Authenticode PSF, ejecuta el gate de determinismo y el
+smoke test del runtime embebido.
 
 ## Estructura
 
 ```
 autocarta/
-  __init__.py
-  cli_inspect.py
-  inspector/
-    __init__.py
-    tiff_psd_inspector.py
-    fonts_check.py
-tests/
-  test_inspector.py
-out/
-  phase0_inventory.json
-  phase0_summary.md
+  autocarta/            paquete (inspector, db, excel, exporter, engines, ui)
+  tests/                suite pytest
+  autocarta/scripts/    build_portable_psf.py y utilidades
+  out/                  artefactos locales (gitignored)
+  workspace/            datos de trabajo (gitignored)
 ```
-
-Sin dependencias externas: Python 3.14 estándar (stdlib + `ctypes`/`winreg`).

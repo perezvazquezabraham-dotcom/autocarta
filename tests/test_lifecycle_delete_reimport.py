@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 
+import pytest
 from PIL import Image
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -66,6 +67,7 @@ class TestLifecycleDeleteReimport(unittest.TestCase):
         self._tmp.cleanup()
 
     # ------------------------------------------------------------------ #
+    @pytest.mark.slow
     def test_delete_template_backup_then_reimport_gets_preview(self):
         if not os.path.isfile(MASTER):
             self.skipTest("maestro TIFF no disponible en disco")

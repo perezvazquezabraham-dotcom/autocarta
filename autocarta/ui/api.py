@@ -7,10 +7,12 @@ Usa exclusivamente la biblioteca estándar de Python (``http.server.ThreadingHTT
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -91,6 +93,26 @@ class AutoCartaAPI:
         self.db_path = os.path.abspath(str(db_path))
         self.exports_root = os.path.abspath(str(exports_root)) if exports_root else DEFAULT_EXPORTS_ROOT
         self.compiled_root = os.path.abspath(str(compiled_root)) if compiled_root else DEFAULT_COMPILED_ROOT
+
+    def _allowed_roots(self) -> list:
+        """Raíces permitidas para rutas suministradas por el cliente (H3)."""
+        return [
+            PROJECT_ROOT,
+            os.path.dirname(PROJECT_ROOT),
+            self.exports_root,
+            self.compiled_root,
+        ]
+
+    def _validate_path(self, path, label: str = "ruta") -> str:
+        """Exige que ``path`` viva dentro de una raíz permitida (anti path traversal)."""
+        target = os.path.abspath(str(path))
+        for root in self._allowed_roots():
+            try:
+                if os.path.commonpath([os.path.abspath(root), target]) == os.path.abspath(root):
+                    return target
+            except ValueError:
+                continue
+        raise APIError(f"{label} fuera de los directorios permitidos: {path}", 403)
 
     def _open_repo(self) -> CatalogRepository:
         return CatalogRepository(self.db_path)
@@ -479,7 +501,7 @@ class AutoCartaAPI:
                 with open(target_path, "wb") as fh:
                     fh.write(file_bytes)
             elif xlsx_path:
-                target_path = os.path.abspath(str(xlsx_path))
+                target_path = self._validate_path(xlsx_path, "Archivo Excel")
                 if not os.path.exists(target_path):
                     raise APIError(f"No se encontró el archivo Excel: {xlsx_path}", 404)
             else:
@@ -1099,9 +1121,12 @@ class AutoCartaAPI:
                 "El re-escaneo aún no está disponible en esta instalación "
                 "(módulo autocarta.blueprint.rescan en desarrollo).", 503)
         try:
+            source_path = payload.get("source_path") or None
+            if source_path:
+                source_path = self._validate_path(source_path, "Archivo fuente de re-escaneo")
             summary = rescan_template(
                 self.db_path, int(template_id),
-                source_path=payload.get("source_path") or None,
+                source_path=source_path,
                 ignore_legacy=_parse_bool(payload.get("ignore_legacy"), default=True),
             )
         except ValueError as exc:
@@ -1137,7 +1162,7 @@ class AutoCartaAPI:
                     "Esta carta aún no tiene un paquete compilado. Pulsa "
                     "'Compilar / Generar .tif Editable (Photoshop)' una vez para "
                     "habilitar la exportación rápida (0% Photoshop).", 409)
-            mpath = os.path.abspath(str(mpath))
+            mpath = self._validate_path(mpath, "Manifest compilado")
             try:
                 with open(mpath, encoding="utf-8") as fh:
                     manifest = json.load(fh)
@@ -1186,8 +1211,9 @@ class AutoCartaAPI:
             export_pages, backgrounds = [], []
             hidden_with_updates = 0
             for p in pages_src:
-                bg = os.path.abspath(str(
-                    p.get("background_path") or os.path.join(base_dir, p.get("background") or "")))
+                bg = self._validate_path(
+                    str(p.get("background_path") or os.path.join(base_dir, p.get("background") or "")),
+                    "Fondo compilado")
                 if not os.path.isfile(bg):
                     raise APIError(
                         f"Fondo compilado faltante: {bg}. Vuelve a compilar la carta en Photoshop.", 409)
@@ -1434,6 +1460,29 @@ class AutoCartaHTTPRequestHandler(BaseHTTPRequestHandler):
         if os.environ.get("AUTOCARTA_HTTP_LOG") == "1":
             super().log_message(format, *args)
 
+    @staticmethod
+    def _is_loopback_hostname(hostname) -> bool:
+        return str(hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+    def _check_mutation_request(self) -> None:
+        """C1: Host loopback + Origin loopback + JSON + token de sesión opcional."""
+        hostname = urlparse("//" + (self.headers.get("Host") or "")).hostname
+        if not self._is_loopback_hostname(hostname):
+            raise APIError("Host no permitido (solo 127.0.0.1/localhost)", 403)
+        origin = self.headers.get("Origin")
+        if origin and not self._is_loopback_hostname(urlparse(origin).hostname):
+            raise APIError("Origen no permitido (posible CSRF cross-site)", 403)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                raise APIError("Se requiere Content-Type: application/json", 415)
+        token = self.headers.get("X-AutoCarta-Token")
+        expected = getattr(self.server, "auth_token", None)
+        if token is not None and expected:
+            if not hmac.compare_digest(str(token), str(expected)):
+                raise APIError("Token de sesión inválido", 403)
+
     def _send_json(self, status: int, data: dict) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1448,7 +1497,12 @@ class AutoCartaHTTPRequestHandler(BaseHTTPRequestHandler):
             rel_path = "index.html"
         rel_path = rel_path.lstrip("/")
         full_path = os.path.abspath(os.path.join(STATIC_DIR, rel_path))
-        if not full_path.startswith(os.path.abspath(STATIC_DIR)) or not os.path.isfile(full_path):
+        static_root = os.path.abspath(STATIC_DIR)
+        try:
+            inside = os.path.commonpath([static_root, full_path]) == static_root
+        except ValueError:
+            inside = False
+        if not inside or not os.path.isfile(full_path):
             self._send_json(404, {"ok": False, "error": f"Recurso no encontrado: {rel_path}"})
             return
         ctype, _ = mimetypes.guess_type(full_path)
@@ -1464,6 +1518,12 @@ class AutoCartaHTTPRequestHandler(BaseHTTPRequestHandler):
             ctype = ctype or "application/octet-stream"
         with open(full_path, "rb") as fh:
             content = fh.read()
+        if rel_path == "index.html":
+            token = getattr(self.server, "auth_token", None)
+            if token:
+                marker = ('<meta name="autocarta-token" content="%s" />'
+                          % token).encode("utf-8")
+                content = content.replace(b"</head>", marker + b"</head>", 1)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(content)))
@@ -1490,6 +1550,8 @@ class AutoCartaHTTPRequestHandler(BaseHTTPRequestHandler):
         qs = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
 
         try:
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                self._check_mutation_request()
             if not path.startswith("/api/"):
                 if method != "GET":
                     raise APIError("Método no permitido para archivos estáticos", 405)
@@ -1655,6 +1717,7 @@ def create_server(db_path: str, host: str = "127.0.0.1", port: int = 8765,
         api = api_instance
 
     server = ThreadingHTTPServer(("127.0.0.1", int(port)), BoundHandler)
+    server.auth_token = secrets.token_urlsafe(24)
     return server
 
 

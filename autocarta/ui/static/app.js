@@ -56,11 +56,18 @@
     }, 3200);
   }
 
+  function authToken() {
+    const el = document.querySelector('meta[name="autocarta-token"]');
+    return el ? el.getAttribute("content") || "" : "";
+  }
+
   async function apiFetch(path, options = {}) {
     const opts = {
       method: options.method || "GET",
       headers: { "Content-Type": "application/json" },
     };
+    const token = authToken();
+    if (token) opts.headers["X-AutoCarta-Token"] = token;
     if (options.body !== undefined) {
       opts.body = JSON.stringify(options.body);
     }
@@ -1007,7 +1014,7 @@
         (p, i) =>
           `<button type="button" class="pill-btn ${
             i === state.exportPageIndex ? "active" : ""
-          }" data-page-idx="${i}">Pag ${p.page}</button>`
+          }" data-page-idx="${i}">Pag ${escapeHtml(p.page)}</button>`
       )
       .join("");
     pills.querySelectorAll(".pill-btn").forEach((b) =>

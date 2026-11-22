@@ -125,7 +125,7 @@ def plan_updates(blueprint: dict, db_prices: dict, inspect_result: dict) -> dict
         if layer is not None and not is_layer_active_in_page(layer, groups):
             hidden_skipped.append({
                 "slot_id": sid, "slot_key": slot["slot_key"],
-                "layer_index": slot.get("layer_index"),
+                "layer_index": layer.get("index"),
                 "layer_path": slot.get("layer_path"),
                 "product_id": slot.get("product_id"),
                 "reason": "hidden_layer"})
@@ -162,18 +162,21 @@ def plan_updates(blueprint: dict, db_prices: dict, inspect_result: dict) -> dict
                "product_id": slot["product_id"],
                "price_label": slot.get("price_label", "default"),
                "prefix": slot["prefix"], "suffix": slot["suffix"]}
-        by_layer.setdefault(slot["layer_index"], []).append((slot, rep))
+        # H1: agrupar por la capa RESUELTA por _find_layer, nunca por el
+        # layer_index guardado en el slot (puede estar desfasado tras reordenar).
+        resolved_index = layer["index"]
+        by_layer.setdefault(resolved_index, []).append((slot, rep, layer))
     for li in sorted(by_layer):
         pairs = sorted(by_layer[li], key=lambda p: p[1]["start"])
-        slot0 = pairs[0][0]
+        slot0, layer0 = pairs[0][0], pairs[0][2]
         reps = [p[1] for p in pairs]
-        layer = next(l for l in inspect_result["layers"] if l["index"] == li)
-        text = layer["text"]["text"]
+        text = (layer0.get("text") or {}).get("text") or ""
         new_text = text
         for r in sorted(reps, key=lambda r: -r["start"]):
             new_text = new_text[:r["start"]] + r["new"] + new_text[r["end"]:]
-        ready.append({"layer_index": li, "layer_path": slot0["layer_path"],
-                      "layer_name": slot0["layer_name"],
+        ready.append({"layer_index": li,
+                      "layer_path": layer0.get("path") or slot0["layer_path"],
+                      "layer_name": layer0.get("name") or slot0["layer_name"],
                       "match_text": text, "new_text": new_text,
                       "replacements": reps})
     return {"ready_updates": ready, "unchanged": unchanged,

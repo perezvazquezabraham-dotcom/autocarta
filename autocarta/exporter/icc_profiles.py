@@ -244,7 +244,26 @@ def _get_cmyk_to_srgb_transform(
         return xform
 
 
+def _has_traversal(ref: str) -> bool:
+    return ".." in ref.replace("\\", "/").split("/")
+
+
+def _within_icc_dirs(path: str) -> bool:
+    """H3: contencion estricta contra los directorios ICC permitidos."""
+    apath = os.path.abspath(path)
+    for directory in _icc_search_dirs() + [SYSTEM_ICC_DIR]:
+        base = os.path.abspath(directory)
+        try:
+            if os.path.commonpath([base, apath]) == base:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _resolve_file(filename: str) -> str | None:
+    if _has_traversal(filename) or os.path.basename(filename) != filename:
+        return None
     for directory in _icc_search_dirs():
         path = os.path.join(directory, filename)
         if os.path.isfile(path):
@@ -317,6 +336,8 @@ def extract_and_cache_icc(tif_path: str, dest_dir: str | None = None,
     os.makedirs(dest_dir, exist_ok=True)
     if name is None:
         name = _safe_name(icc_name(icc) or os.path.splitext(os.path.basename(tif_path))[0])
+    if _has_traversal(name) or os.path.basename(name) != name:
+        raise ValueError("nombre de perfil ICC invalido: %r" % name)
     if not name.lower().endswith((".icc", ".icm")):
         name += ".icc"
     path = os.path.join(dest_dir, name)
@@ -414,7 +435,11 @@ def load_icc_bytes(profile_ref: str | bytes) -> tuple[bytes, str]:
         data = bytes(profile_ref)
         return data, icc_name(data)
     ref = os.path.expanduser(str(profile_ref))
+    if _has_traversal(ref):
+        raise ValueError("perfil ICC con traversal no permitido: %r" % profile_ref)
     if os.path.isfile(ref):
+        if not _within_icc_dirs(ref):
+            raise ValueError("perfil ICC fuera de los directorios permitidos: %r" % profile_ref)
         data, _space, desc = _read_cached_file(ref)
         return data, desc
     needle = ref.strip().casefold()

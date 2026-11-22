@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autocarta"
+version = "0.1.0"
+description = "AutoCarta: inspect, price and export 300 DPI CMYK menu cards without Photoshop"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow==12.2.0",
+    "numpy==2.4.6",
+    "opencv-python==4.13.0.92",
+    "openpyxl==3.1.5",
+    "pypdf==6.13.0",
+    "PyMuPDF==1.27.2.3",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "pywebview>=5.0",
+    "pythonnet>=3.0",
+    "clr-loader>=0.2",
+    "bottle>=0.12",
+    "proxy-tools>=0.1",
+]
+dev = ["pytest==9.2.0"]
+
+[tool.setuptools.packages.find]
+include = ["autocarta*"]
+
+[tool.setuptools.package-data]
+autocarta = ["assets/**/*", "engines/jsx/*.jsx", "webview_app/**/*", "ui/static/*"]

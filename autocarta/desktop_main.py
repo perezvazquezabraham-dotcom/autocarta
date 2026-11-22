@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 
 
@@ -21,6 +22,7 @@ def base_dir() -> str:
 
 
 def resolve_paths(workspace=None, db=None) -> tuple[str, str]:
+    """Resuelve carpeta de trabajo y BD. Nunca abre out/phase2/mvc_bound.sqlite directo."""
     base = base_dir()
     frozen = getattr(sys, "frozen", False)
     ws = os.path.abspath(workspace or (base if frozen else os.path.join(base, "workspace")))
@@ -31,21 +33,33 @@ def resolve_paths(workspace=None, db=None) -> tuple[str, str]:
             os.path.join(ws, "data", "autocarta.sqlite"),
             os.path.join(ws, "data", "mvc_bound.sqlite"),
         ]
-        if not frozen:
-            candidates.append(os.path.join(base, "out", "phase2", "mvc_bound.sqlite"))
         db_path = next((c for c in candidates if os.path.isfile(c)), candidates[0])
     return ws, db_path
 
 
 def resolve_compiled_root(ws: str, compiled=None) -> str:
+    """Resuelve carpeta de plantillas compiladas dentro del workspace (nunca out/ directo)."""
     if compiled:
         return os.path.abspath(compiled)
+    return os.path.join(os.path.abspath(str(ws)), "compiled")
+
+
+def seed_dev_workspace(ws: str, db_path: str, compiled_root: str) -> None:
+    """Siembra el workspace dev COPIANDO desde out/ sin abrir jamas el fixture original."""
+    if getattr(sys, "frozen", False):
+        return
     base = base_dir()
-    frozen = getattr(sys, "frozen", False)
-    comp_candidates = [os.path.join(ws, "compiled")]
-    if not frozen:
-        comp_candidates.append(os.path.join(base, "out", "phase5", "compiled_all"))
-    return next((c for c in comp_candidates if os.path.isdir(c)), comp_candidates[0])
+    default_db = os.path.join(os.path.abspath(str(ws)), "data", "autocarta.sqlite")
+    if os.path.abspath(db_path) == default_db and not os.path.isfile(db_path):
+        seed_db = os.path.join(base, "out", "phase2", "mvc_bound.sqlite")
+        if os.path.isfile(seed_db):
+            os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            shutil.copy2(seed_db, db_path)
+    default_compiled = os.path.join(os.path.abspath(str(ws)), "compiled")
+    if os.path.abspath(compiled_root) == default_compiled and not os.path.isdir(compiled_root):
+        seed_comp = os.path.join(base, "out", "phase5", "compiled_all")
+        if os.path.isdir(seed_comp):
+            shutil.copytree(seed_comp, compiled_root)
 
 
 def ensure_db(db_path: str) -> str:
@@ -117,6 +131,7 @@ def main(argv=None) -> int:
             initial_archive = candidate
     try:
         register_autocarta_association(ws)
+        seed_dev_workspace(ws, db_path, compiled_root)
         ensure_db(db_path)
         from autocarta.webview_app import launch_webview_app
         return launch_webview_app(

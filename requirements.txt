@@ -1,0 +1,18 @@
+# Runtime verificado en esta máquina (Python 3.14, Windows x64).
+Pillow==12.2.0
+numpy==2.4.6
+opencv-python==4.13.0.92
+openpyxl==3.1.5
+pypdf==6.13.0
+PyMuPDF==1.27.2.3
+
+# Pruebas
+pytest==9.2.0
+
+# Escritorio WebView2 (solo empaquetado/pywebview; no requerido por pytest).
+# Se fijan por rango porque el entorno de CI no las instala.
+pywebview>=5.0
+pythonnet>=3.0
+clr-loader>=0.2
+bottle>=0.12
+proxy-tools>=0.1

@@ -9,6 +9,7 @@ archivos TTF/OTF/TTC para obtener el nombre PostScript (nameID 6) y la familia
 from __future__ import annotations
 
 import os
+import re
 import struct
 
 _FONT_EXTS = {".ttf", ".otf", ".ttc", ".otc"}
@@ -48,7 +49,8 @@ def _parse_name_table(data: bytes, off: int) -> dict:
 
 
 def _parse_sfnt(data: bytes, off: int) -> dict:
-    info = {"postscript": None, "family": None, "typo_family": None, "full": None}
+    info = {"postscript": None, "family": None, "typo_family": None,
+            "subfamily": None, "typo_subfamily": None, "full": None}
     try:
         num = struct.unpack_from(">H", data, off + 4)[0]
         name_off = None
@@ -64,6 +66,8 @@ def _parse_sfnt(data: bytes, off: int) -> dict:
         info["postscript"] = names.get(6)
         info["family"] = names.get(1)
         info["typo_family"] = names.get(16)
+        info["subfamily"] = names.get(2)
+        info["typo_subfamily"] = names.get(17)
         info["full"] = names.get(4)
     except Exception:
         pass
@@ -148,7 +152,9 @@ def scan_installed_fonts() -> dict:
                 if tfam:
                     families.add(tfam)
                 fonts.append({"file": path, "postscript": ps, "family": fam,
-                              "typo_family": tfam, "full": info.get("full")})
+                              "typo_family": tfam, "full": info.get("full"),
+                              "subfamily": info.get("subfamily"),
+                              "typo_subfamily": info.get("typo_subfamily")})
     reg = _registry_fonts()
     return {"fonts": fonts, "postscript_names": postscript, "families": families,
             "registry": reg, "directories": dirs}
@@ -193,7 +199,7 @@ def check_fonts(used_names, installed: dict | None = None) -> dict:
             matched, by = fam_norm[n], "family-normalized"
         else:
             # nombre de familia estilo 'Futura' -> cualquier PS que empiece por el
-            cands = [p for p in ps_set if _norm(_strip_subset(p)).startswith(n)]
+            cands = [p for p in ps_set if n and _norm(_strip_subset(p)).startswith(n)]
             if cands:
                 matched, by = sorted(cands)[0], "family-prefix"
         if matched is None:
@@ -221,3 +227,81 @@ def check_fonts(used_names, installed: dict | None = None) -> dict:
             missing_list.append(name)
     return {"installed": installed_list, "missing": missing_list, "details": details,
             "installed_font_count": len(installed["fonts"])}
+
+
+_WEIGHT_PATTERNS = [
+    ("ExtraLight", ("extralight", "ultralight", "extlt", "ultlt")),
+    ("ExtraBold", ("extrabold", "ultrabold", "extbd", "ultbd")),
+    ("SemiBold", ("semibold", "demibold", "sembd", "demibd")),
+    ("Black", ("black", "heavy", "ultra")),
+    ("Thin", ("thin", "hairline")),
+    ("Light", ("light",)),
+    ("Medium", ("medium",)),
+    ("Bold", ("bold",)),
+    ("Regular", ("regular", "book", "roman", "normal")),
+]
+_TENS_WEIGHT = {25: "Thin", 35: "Thin", 45: "Light", 55: "Regular",
+                65: "Medium", 75: "Bold", 85: "ExtraBold", 95: "Black"}
+
+
+def _style_probe(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+
+
+def classify_font_style(postscript, subfamily=None, full=None) -> dict:
+    """Clasifica un nombre PostScript en familia/peso/cursiva (estilo Photoshop)."""
+    ps = _strip_subset(str(postscript or "").strip())
+    sub = str(subfamily or "").strip()
+    fname = str(full or "").strip()
+    if "-" in ps:
+        family_base, stem = ps.split("-", 1)
+        family_base, stem = family_base.strip(), stem.strip()
+    else:
+        family_base, stem = ps, ""
+    if not family_base and fname:
+        family_base = fname
+        if sub and family_base.lower().endswith(sub.lower()):
+            family_base = family_base[:-len(sub)].strip()
+    probe = _style_probe(" ".join(x for x in (stem, sub, fname) if x))
+    italic = any(tok in probe for tok in ("italic", "oblique")) or probe.endswith("it")
+
+    weight = None
+    m = re.search(r"(?:^|[^0-9])([2-9][0-9])(?:[^0-9]|$)", stem)
+    if m:
+        weight = _TENS_WEIGHT.get(int(m.group(1)))
+    if weight is None:
+        for label, needles in _WEIGHT_PATTERNS:
+            if any(n in probe for n in needles):
+                weight = label
+                break
+    weight = weight or "Regular"
+    style_key = weight if not italic else (
+        "Italic" if weight == "Regular" else f"{weight} Italic")
+    return {"family_base": family_base, "weight": weight,
+            "italic": italic, "style_key": style_key}
+
+
+def list_installed_font_families(installed: dict | None = None) -> dict:
+    """Agrupa las fuentes instaladas por familia -> {style_key: datos}."""
+    if installed is None:
+        installed = scan_installed_fonts()
+    families = {}
+    for font in installed.get("fonts") or []:
+        ps = font.get("postscript")
+        info = classify_font_style(
+            ps, font.get("subfamily") or font.get("typo_subfamily"), font.get("full"))
+        family = info["family_base"] or font.get("family") or font.get("typo_family")
+        if not family:
+            continue
+        bucket = families.setdefault(family, {})
+        key = info["style_key"]
+        if key in bucket and bucket[key]["postscript"] != ps:
+            key = f"{key} [{ps or 'sin PostScript'}]"
+        bucket[key] = {
+            "postscript": ps,
+            "file": font.get("file"),
+            "weight": info["weight"],
+            "italic": info["italic"],
+            "subfamily": font.get("subfamily") or font.get("typo_subfamily"),
+        }
+    return families

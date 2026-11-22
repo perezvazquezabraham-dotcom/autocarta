@@ -555,8 +555,12 @@ class TestDesktopHeadless(unittest.TestCase):
                     "verification": {"ok": True, "prices": {"changed": 3}},
                     "error": None}
 
-        with mock.patch("autocarta.exporter.photoshop_exporter.export_updated_tiff",
-                        side_effect=fake_export) as m:
+        fake_ps = os.path.join(self.ws, "FakePhotoshop.exe")
+        with open(fake_ps, "wb") as fh:
+            fh.write(b"fake-ps")
+        with mock.patch.object(self.controller, "_resolve_photoshop_exe", return_value=fake_ps), \
+                mock.patch("autocarta.exporter.photoshop_exporter.export_updated_tiff",
+                           side_effect=fake_export) as m:
             result = self.controller.export_photoshop(tid, {})
         m.assert_called_once()
         self.assertTrue(result["ok"])

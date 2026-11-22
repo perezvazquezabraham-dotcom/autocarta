@@ -294,6 +294,7 @@ class TestManifest(unittest.TestCase):
 
 @unittest.skipUnless(os.path.exists(REPORT),
                      "falta la corrida E2E (python -m autocarta.exporter.photoshop_exporter)")
+@pytest.mark.slow
 class TestPhase3IntegrationArtifacts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

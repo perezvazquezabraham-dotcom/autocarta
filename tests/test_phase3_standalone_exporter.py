@@ -17,6 +17,7 @@ import sys
 import unittest
 
 import numpy as np
+import pytest
 from PIL import Image, ImageCms
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -290,6 +291,7 @@ class TestPostValidator(unittest.TestCase):
 
 @unittest.skipUnless(os.path.isfile(BG_PAG3) and os.path.isfile(DB_PHASE2)
                      and os.path.isfile(INVENTORY), "faltan artefactos de fases previas")
+@pytest.mark.slow
 class TestIntegrationReal(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

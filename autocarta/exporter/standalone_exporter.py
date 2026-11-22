@@ -31,6 +31,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from urllib.parse import quote
 import zlib
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -158,7 +159,16 @@ def resolve_font_path(font_name: str) -> str:
     return resolved
 
 
-_FONT_FALLBACK_STATE: dict = {"allowed": False, "used": set()}
+_FONT_FALLBACK_STATE = threading.local()
+
+
+def _font_fallback_state() -> dict:
+    """Estado por hilo: exportaciones concurrentes no se contaminan (M7)."""
+    state = getattr(_FONT_FALLBACK_STATE, "state", None)
+    if state is None:
+        state = {"allowed": False, "used": set()}
+        _FONT_FALLBACK_STATE.state = state
+    return state
 
 
 def _fallback_font_path() -> str:
@@ -191,7 +201,7 @@ def _resolve_font_for_render(font_name: str) -> str:
     try:
         return resolve_font_path(font_name)
     except FileNotFoundError:
-        state = _FONT_FALLBACK_STATE
+        state = _font_fallback_state()
         if not state.get("allowed"):
             raise
         state.setdefault("used", set()).add(str(font_name))
@@ -875,6 +885,32 @@ def _merge_dirty_boxes(rects: list[tuple[int, int, int, int]],
     return boxes
 
 
+def _atomic_write_bytes(path: str, data: bytes) -> str:
+    """Escribe a temporal en la misma carpeta y hace os.replace (AGENTS.md 5)."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".autocarta_", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _atomic_save_image(im: Image.Image, path: str, **save_kwargs) -> str:
+    fmt = save_kwargs.pop("format", None) or Image.registered_extensions().get(
+        os.path.splitext(path)[1].lower())
+    buf = io.BytesIO()
+    im.save(buf, format=fmt, **save_kwargs)
+    return _atomic_write_bytes(path, buf.getvalue())
+
+
 def build_cmyk_pdf(path: str, pages: list, iccs: list,
                    streams: list | None = None) -> dict:
     """PDF multi-pagina CMYK /ICCBased /N 4 con ICC compartido (sin duplicar).
@@ -955,8 +991,7 @@ def build_cmyk_pdf(path: str, pages: list, iccs: list,
     out.write(("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
                % (len(objs) + 1, xref)).encode("ascii"))
     buf = out.getvalue()
-    with open(path, "wb") as f:
-        f.write(buf)
+    _atomic_write_bytes(path, buf)
     return {"pages": n, "icc_objects": len(icc_objs), "bytes": len(buf),
             "page_info": infos, "streams": out_streams}
 
@@ -1021,10 +1056,9 @@ def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) ->
 
 def export_manifest(manifest: dict | str, out_dir: str,
                     options: ExportOptions | None = None) -> ExportReport:
-    global _FONT_FALLBACK_STATE
-    previous = _FONT_FALLBACK_STATE
+    previous = getattr(_FONT_FALLBACK_STATE, "state", None)
     opts = options or ExportOptions()
-    _FONT_FALLBACK_STATE = {
+    _FONT_FALLBACK_STATE.state = {
         "allowed": bool(opts.allow_font_fallback and not opts.export_print_pdf
                         and not opts.export_flat_tiff),
         "used": set(),
@@ -1032,7 +1066,7 @@ def export_manifest(manifest: dict | str, out_dir: str,
     try:
         return _export_manifest_impl(manifest, out_dir, options)
     finally:
-        _FONT_FALLBACK_STATE = previous
+        _FONT_FALLBACK_STATE.state = previous
 
 
 def _export_manifest_impl(manifest: dict | str, out_dir: str,
@@ -1101,7 +1135,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             round(ratio, 6),
             dst_digest,
             bool(opts.ascii_arrow),
-            bool(_FONT_FALLBACK_STATE.get("allowed")),
+            bool(_font_fallback_state().get("allowed")),
         )
         with _EXPORT_LOCK:
             p_entry = _RENDERED_PAGE_CACHE.get(page_cache_key)
@@ -1120,7 +1154,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             bg_entry = p_entry["bg_entry"]
             merged_dirty = p_entry["merged_dirty"]
             if p_entry.get("used_fonts"):
-                _FONT_FALLBACK_STATE.setdefault("used", set()).update(p_entry["used_fonts"])
+                _font_fallback_state().setdefault("used", set()).update(p_entry["used_fonts"])
         else:
             t = time.perf_counter()
             bg_entry = None
@@ -1235,7 +1269,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                 "merged_dirty": merged_dirty,
                 "rgb_arr": None,
                 "pdf_stream": None,
-                "used_fonts": tuple(sorted(_FONT_FALLBACK_STATE.get("used") or ())),
+                "used_fonts": tuple(sorted(_font_fallback_state().get("used") or ())),
             }
             with _EXPORT_LOCK:
                 while len(_RENDERED_PAGE_CACHE) >= _RENDERED_PAGE_MAX:
@@ -1252,7 +1286,8 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             final_im.info["icc_profile"] = icc_final
             final_im.info["dpi"] = (dpi, dpi)
             p = os.path.join(out, tag + "_CMYK.tif")
-            final_im.save(p, compression="tiff_lzw", dpi=(dpi, dpi), icc_profile=icc_final)
+            _atomic_save_image(final_im, p, compression="tiff_lzw", dpi=(dpi, dpi),
+                               icc_profile=icc_final)
             files.append({"type": "flat_tiff", "path": p, "page": num,
                           "width_px": w, "height_px": h})
             tick("export_tiff_s", t)
@@ -1287,8 +1322,8 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             rgb.info["dpi"] = (dpi, dpi)
             if opts.export_review_jpg:
                 p = os.path.join(out, tag + ".jpg")
-                rgb.save(p, quality=opts.jpg_quality, subsampling=0,
-                         icc_profile=srgb_icc_bytes)
+                _atomic_save_image(rgb, p, quality=opts.jpg_quality, subsampling=0,
+                                   icc_profile=srgb_icc_bytes)
                 files.append({"type": "review_jpg", "path": p, "page": num,
                               "width_px": w, "height_px": h})
             tick("export_jpg_s", t)
@@ -1297,8 +1332,8 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             t = time.perf_counter()
             hl, drawn = draw_change_highlights(rgb, regions)
             p = os.path.join(out, tag + "_cambios.jpg")
-            hl.save(p, quality=opts.jpg_quality, subsampling=0,
-                    icc_profile=srgb_icc_bytes)
+            _atomic_save_image(hl, p, quality=opts.jpg_quality, subsampling=0,
+                               icc_profile=srgb_icc_bytes)
             files.append({"type": "changes_jpg", "path": p, "page": num,
                           "width_px": w, "height_px": h})
             regions_by_page[str(num)] = drawn
@@ -1336,7 +1371,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                   else int(summary.get(k) or 0)
                   for k in ("unchanged", "blocked", "unconfirmed"))
     total = round(time.perf_counter() - t_total, 3)
-    used_fonts = sorted(_FONT_FALLBACK_STATE.get("used") or set())
+    used_fonts = sorted(_font_fallback_state().get("used") or set())
     report_warnings = (
         ["JPG de revisión generado con fuente de respaldo para: %s"
          % ", ".join(used_fonts)] if used_fonts else []
@@ -1348,8 +1383,8 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         timings=stages, total_s=total, highlight_regions=regions_by_page,
         page_size_px=page_size, warnings=report_warnings)
     if opts.write_report_json:
-        with open(os.path.join(out, slug + "_export_report.json"), "w", encoding="utf-8") as f:
-            json.dump(report.to_dict(), f, ensure_ascii=False, indent=1)
+        payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=1).encode("utf-8")
+        _atomic_write_bytes(os.path.join(out, slug + "_export_report.json"), payload)
     return report
 
 
@@ -1650,7 +1685,8 @@ def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict
 
 def _load_db_prices(db_path: str, variant_id: int) -> dict:
     """{(product_id, price_label): Decimal} activos de la variante (solo lectura)."""
-    conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+    uri = "file:%s?mode=ro" % quote(os.path.abspath(db_path).replace("\\", "/"), safe="/:")
+    conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(

@@ -15,6 +15,7 @@ Seguridad: el original JAMAS se guarda (el JSX cierra con DONOTSAVECHANGES).
 
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -36,9 +37,51 @@ _STYLE_KEYWORDS = {
     "condensed", "semicondensed", "extended", "semiextended",
 }
 
-PS_EXE = os.environ.get(
-    "AUTOCARTA_PHOTOSHOP_EXE",
-    r"F:\Descargas\Shit\OneDrive_2024-05-07\Adobe Photoshop 2024\Photoshop.exe")
+def _discover_photoshop_exe() -> str:
+    """Localiza Photoshop sin rutas hardcodeadas (env > registro > Program Files)."""
+    env_exe = os.environ.get("AUTOCARTA_PHOTOSHOP_EXE")
+    if env_exe and os.path.isfile(env_exe):
+        return env_exe
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"SOFTWARE\Adobe\Photoshop") as root:
+                i = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root, i)
+                    except OSError:
+                        break
+                    i += 1
+                    try:
+                        with winreg.OpenKey(root, sub) as key:
+                            for name in ("ApplicationPath", "PhotoshopPath", "Path"):
+                                try:
+                                    value, _ = winreg.QueryValueEx(key, name)
+                                except OSError:
+                                    continue
+                                if value:
+                                    candidate = os.path.join(
+                                        str(value).rstrip("\\/"), "Photoshop.exe")
+                                    if os.path.isfile(candidate):
+                                        return candidate
+                    except OSError:
+                        continue
+        except Exception:  # noqa: BLE001 - registro ausente o sin permisos
+            pass
+        for base in (os.environ.get("ProgramFiles"),
+                     os.environ.get("ProgramFiles(x86)")):
+            if not base:
+                continue
+            pattern = os.path.join(base, "Adobe", "Adobe Photoshop *", "Photoshop.exe")
+            matches = sorted(glob.glob(pattern))
+            if matches:
+                return matches[-1]
+    return ""
+
+
+PS_EXE = _discover_photoshop_exe()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 JSX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsx")
@@ -254,17 +297,17 @@ def build_ps_job(job_path: str, out_dir: str, installed_fonts: dict | None = Non
 
 
 def write_job_data(job: dict, path: str) -> None:
-    """``var JOB = <json>;`` (ensure_ascii => seguro frente a codificaciones)."""
+    """``var JOB = <json>;`` (UTF-8 + ``\\uXXXX`` seguro para ExtendScript)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="ascii") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write("var JOB = %s;\n" % json.dumps(job, ensure_ascii=True))
 
 
 def write_launcher(ps_dir: str, job_data: str, script: str = SURGICAL_JSX) -> str:
     launcher = os.path.join(ps_dir, "launcher.jsx")
-    with open(launcher, "w", encoding="ascii") as f:
-        f.write('$.evalFile(new File("%s"));\n' % fwd(job_data))
-        f.write('$.evalFile(new File("%s"));\n' % fwd(script))
+    with open(launcher, "w", encoding="utf-8") as f:
+        f.write("$.evalFile(new File(%s));\n" % json.dumps(fwd(job_data), ensure_ascii=True))
+        f.write("$.evalFile(new File(%s));\n" % json.dumps(fwd(script), ensure_ascii=True))
     return launcher
 
 
@@ -285,14 +328,21 @@ def _read_json_when_ready(path: str):
 def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                       exit_grace_s: float = 90.0, exe: str = PS_EXE,
                       script_path: str | None = None,
-                      sentinel_path: str | None = None) -> dict:
+                      sentinel_path: str | None = None,
+                      ps_exe: str | None = None) -> dict:
     """Ejecuta el JSX en Photoshop y devuelve el centinela JSON (+ metricas).
 
     ``script_path``/``sentinel_path`` (Fase 3, aditivos): permiten lanzar otro
     script (p. ej. ``batch_update.jsx`` con ``ps_batch_result.json``). Sin ellos
     el comportamiento de Fase 0 (surgical_replace.jsx + ps/ps_result.json) es
-    identico.
+    identico. ``ps_exe`` permite pasar el ejecutable explictamente sin
+    monkeypatches globales.
+
+    Seguridad (H4): solo se cierran los PIDs creados por esta llamada; un
+    Photoshop del usuario que ya estuviera abierto NUNCA se toca.
     """
+    if ps_exe:
+        exe = ps_exe
     ps_dir = os.path.join(out_dir, "ps")
     os.makedirs(ps_dir, exist_ok=True)
     os.makedirs(os.path.join(out_dir, "compiled"), exist_ok=True)
@@ -303,12 +353,19 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
     write_job_data(job, job_data)
     launcher = write_launcher(ps_dir, job_data, script=script_path or SURGICAL_JSX)
 
-    pre_existing = ps_pids()
+    pre_existing = set(ps_pids())
     if pre_existing:
-        raise RuntimeError("Ya hay un Photoshop.exe en ejecucion (pids %s)" % pre_existing)
+        logger.warning("Photoshop ya abierto (pids %s): no se tocara; solo se cerrara "
+                       "el proceso lanzado por AutoCarta", sorted(pre_existing))
 
     stop = threading.Event()
     dismissed: list = []
+    status = "error"
+    result = None
+    t_result = 0.0
+    clean_exit = False
+    proc = None
+    th = None
 
     def watchdog():
         while not stop.is_set():
@@ -318,15 +375,14 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                 pass
             stop.wait(0.5)
 
-    t0 = time.perf_counter()
-    proc = subprocess.Popen([exe, launcher],
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    th = threading.Thread(target=watchdog, daemon=True)
-    th.start()
-
-    status = "ok"
-    result = None
     try:
+        t0 = time.perf_counter()
+        proc = subprocess.Popen([exe, launcher],
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        th = threading.Thread(target=watchdog, daemon=True)
+        th.start()
+
+        status = "ok"
         while True:
             elapsed = time.perf_counter() - t0
             result = _read_json_when_ready(sentinel) if os.path.exists(sentinel) else None
@@ -340,7 +396,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                 break
             time.sleep(0.25)
         t_result = time.perf_counter() - t0
-        # salida limpia (el JSX ejecuta quit); si no, forzar
+        # salida limpia (el JSX ejecuta quit); si no, forzar solo el PID propio
         exit_deadline = time.perf_counter() + exit_grace_s
         while proc.poll() is None and time.perf_counter() < exit_deadline:
             time.sleep(0.25)
@@ -349,12 +405,19 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
             _kill_tree(proc.pid)
     finally:
         stop.set()
-        th.join(timeout=2)
-        if proc.poll() is None:
-            _kill_tree(proc.pid)
-        # cualquier Photoshop huerfano lanzado por nosotros
-        for pid in ps_pids():
-            _kill_tree(pid)
+        if th is not None:
+            th.join(timeout=2)
+        if proc is not None:
+            own_pids = {proc.pid} | (set(ps_pids()) - pre_existing)
+            for pid in own_pids:
+                if pid == proc.pid and proc.poll() is not None:
+                    continue
+                _kill_tree(pid)
+        # el centinela siempre existe, incluso si el JSX fallo o hubo excepcion
+        if not os.path.exists(sentinel):
+            with open(sentinel, "w", encoding="utf-8") as f:
+                json.dump({"ok": False, "status": status,
+                           "error": "job sin centinela (%s)" % status}, f, ensure_ascii=True)
 
     out = dict(result or {})
     out["runner"] = {

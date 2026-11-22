@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -48,11 +49,35 @@ Image.MAX_IMAGE_PIXELS = None
 
 MANIFEST = os.path.join(ROOT, "out", "phase3", "compiled", "comidas_1_5", "manifest.json")
 DB_PHASE2 = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
+CATALOG_DB = os.path.join(ROOT, "out", "phase1", "mvc_catalog.sqlite")
 MASTER_COMIDAS = r"F:\Descargas\Documentos\03-Auto-Carta\Comidas\Cartas Comidas 2027-MVC (1-5).tif"
 MASTER_DESAYUNOS = r"F:\Descargas\Documentos\03-Auto-Carta\Desayunos\Carta Desayunos 2027 (5-7)-MVC.tif"
 SNAPSHOT = os.path.join(ROOT, "_baseline_snapshot.json")
 OUT4B = os.path.join(ROOT, "out", "phase4b")
 HAVE_REAL = all(os.path.isfile(p) for p in (MANIFEST, DB_PHASE2, MASTER_COMIDAS, SNAPSHOT))
+
+
+def _sync_catalog_prices(db_path: str) -> None:
+    """Restaura precios/historial de la copia temporal desde el catálogo limpio."""
+    if not os.path.isfile(CATALOG_DB):
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("ATTACH DATABASE ? AS catalog", (CATALOG_DB,))
+        conn.execute(
+            "UPDATE product_prices SET "
+            "final_price=(SELECT c.final_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "current_price=(SELECT c.current_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "raw_excel_price=(SELECT c.raw_excel_price FROM catalog.product_prices c WHERE c.id=product_prices.id), "
+            "active_in_variant=(SELECT c.active_in_variant FROM catalog.product_prices c WHERE c.id=product_prices.id) "
+            "WHERE id IN (SELECT id FROM catalog.product_prices)")
+        conn.execute("DELETE FROM price_history")
+        conn.execute("DELETE FROM change_batches")
+        conn.execute("INSERT INTO change_batches SELECT * FROM catalog.change_batches")
+        conn.execute("INSERT INTO price_history SELECT * FROM catalog.price_history")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _now() -> str:
@@ -375,14 +400,17 @@ class TestIntegrationReal4B(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.db_copy = os.path.join(cls.tmp.name, "mvc_copy.sqlite")
         shutil.copyfile(DB_PHASE2, cls.db_copy)
+        _sync_catalog_prices(cls.db_copy)
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    @pytest.mark.slow
     def test_rescan_real_master_preserves_and_fast_inspect(self):
         db_copy = os.path.join(self.tmp.name, "rescan_copy.sqlite")
         shutil.copyfile(DB_PHASE2, db_copy)
+        _sync_catalog_prices(db_copy)
         store = BlueprintStore(db_copy)
         bp = store.load_blueprint(2)
         sopa = next(s for s in bp["slots"]
