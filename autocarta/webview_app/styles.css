@@ -4671,3 +4671,52 @@ body[data-reduced-motion="true"] *::after {
 }
 
 
+
+/* ---------- Activación de licencia offline ---------- */
+.license-gate-backdrop {
+  z-index: 120;
+  background: rgba(24, 29, 25, 0.78);
+  backdrop-filter: blur(6px);
+}
+.license-gate-card {
+  max-width: 480px;
+}
+.license-key-input {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.license-error-box {
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #D99B8C;
+  background: #FDF2EF;
+  color: #8F2D1D;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.license-active-info {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+.license-active-info strong {
+  color: var(--ink-primary);
+}
+.license-gate-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.license-footer-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--brand-primary-ink);
+}

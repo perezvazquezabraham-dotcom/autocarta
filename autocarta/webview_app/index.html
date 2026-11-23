@@ -167,6 +167,7 @@
             <span>Abrir directamente mi último proyecto al iniciar</span>
           </label>
           <div class="home-footer-right">
+            <button type="button" id="btnLicenseHome" class="ghost-btn license-footer-pill" hidden>Licencia</button>
             <button type="button" id="btnHomeShowAll" class="ghost-btn" hidden>Ver todos</button>
           </div>
         </footer>
@@ -224,6 +225,9 @@
           <div id="lastEditSummary" class="last-edit-summary">Selecciona un precio para editar en vivo.</div>
           <div class="footer-right-tools">
             <span class="currency-note">MXN · Sin decimales</span>
+            <button type="button" id="btnLicenseBadge" class="footer-doctor-btn license-footer-pill" title="Estado de licencia de AutoCarta" hidden>
+              <span class="license-pill-label" id="licenseBadgeLabel">Licencia</span>
+            </button>
             <button type="button" id="btnDoctorStatus" class="footer-doctor-btn" title="Diagnóstico y respaldos">
               <span class="doctor-dot" id="doctorDot"></span>
               <span id="doctorLabel">Diagnóstico</span>
@@ -922,6 +926,42 @@
         <span class="font-replace-foot-spacer"></span>
         <button type="button" class="secondary-btn" data-close-modal="fontReplaceModal">Cancelar</button>
         <button type="button" id="btnApplyFontOverrides" class="primary-btn">Aplicar cambios</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: ACTIVACIÓN DE LICENCIA OFFLINE (por clave firmada)
+       ================================================================ -->
+  <div id="licenseGateModal" class="modal-backdrop license-gate-backdrop" hidden>
+    <div class="modal-card modal-compact license-gate-card" role="dialog" aria-modal="true" aria-labelledby="licenseGateTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="licenseGateTitle" class="modal-title">Activar AutoCarta</h2>
+          <p id="licenseGateSub" class="modal-sub">Ingresa la clave de acceso que te compartieron para desbloquear el estudio. Funciona 100% sin internet.</p>
+        </div>
+        <button type="button" class="icon-close" id="btnLicenseCloseTop" aria-label="Cerrar" hidden>×</button>
+      </div>
+      <div class="modal-body">
+        <div id="licenseActiveInfo" class="license-active-info" hidden></div>
+        <div class="form-block">
+          <label class="form-label" for="licenseKeyInput">Clave de acceso</label>
+          <input
+            type="text"
+            id="licenseKeyInput"
+            class="modal-input license-key-input"
+            placeholder="AC-EVAL-20261207-A1B2-9F3E7C10D4B2"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div id="licenseErrorBox" class="license-error-box" hidden></div>
+        </div>
+      </div>
+      <div class="modal-foot license-gate-foot">
+        <button type="button" id="btnLicenseDeactivate" class="secondary-btn is-danger-outline" hidden>Cambiar clave</button>
+        <span class="font-replace-foot-spacer"></span>
+        <button type="button" id="btnLicenseClose" class="secondary-btn" hidden>Cerrar</button>
+        <button type="button" id="btnLicenseActivate" class="primary-btn">Activar licencia</button>
       </div>
     </div>
   </div>

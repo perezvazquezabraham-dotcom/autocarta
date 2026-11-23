@@ -1022,6 +1022,7 @@
     state.totalBrands = res.total_brands ?? state.brands.length;
 
     renderDoctorBadge(res.doctor);
+    applyLicenseState(res.license);
     renderIccDropdowns();
     renderBrandSelect();
     populateDesignDefaults();
@@ -6929,7 +6930,7 @@
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
     // Modales críticos: solo se cierran con × / Cancelar (nunca por clic fuera)
-    const noBackdropClose = new Set(["importModal", "exportModal", "closeConfirmModal", "fontReplaceModal"]);
+    const noBackdropClose = new Set(["importModal", "exportModal", "closeConfirmModal", "fontReplaceModal", "licenseGateModal"]);
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
       bd.addEventListener("click", (e) => {
         if (e.target !== bd) return;
@@ -7288,7 +7289,10 @@
         }
         const modal = document.querySelector(".modal-backdrop:not([hidden])");
         if (modal) {
-          const busy = (state.isImporting && modal.id === "importModal")
+          const licLocked = modal.id === "licenseGateModal"
+            && state.license && state.license.required && !state.license.active;
+          const busy = licLocked
+            || (state.isImporting && modal.id === "importModal")
             || (state.isExporting && modal.id === "exportModal")
             || (state.fontModalBusy && modal.id === "fontReplaceModal");
           if (!busy) modal.hidden = true;
@@ -7479,6 +7483,144 @@
       if (res.ok) toast(`Reporte de soporte guardado: ${res.zip}`);
       else toast(res.error || "No se pudo exportar el reporte", true);
     });
+
+    // ---------- Licenciamiento offline por clave ----------
+    if ($("btnLicenseBadge")) $("btnLicenseBadge").addEventListener("click", () => openLicenseModal(true));
+    if ($("btnLicenseHome")) $("btnLicenseHome").addEventListener("click", () => openLicenseModal(true));
+    if ($("btnLicenseClose")) $("btnLicenseClose").addEventListener("click", closeLicenseModalIfAllowed);
+    if ($("btnLicenseCloseTop")) $("btnLicenseCloseTop").addEventListener("click", closeLicenseModalIfAllowed);
+    if ($("btnLicenseActivate")) $("btnLicenseActivate").addEventListener("click", submitLicenseKey);
+    if ($("btnLicenseDeactivate")) $("btnLicenseDeactivate").addEventListener("click", deactivateLicenseKey);
+    if ($("licenseKeyInput")) {
+      $("licenseKeyInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitLicenseKey();
+        }
+      });
+    }
+  }
+
+  function formatLicenseBadge(lic) {
+    if (!lic || !lic.licensed) return "Sin activar";
+    if (lic.permanent) return "Licencia permanente";
+    const tier = lic.tier_label || "Licencia";
+    if (typeof lic.days_left === "number") {
+      return `${tier} · ${lic.days_left} ${lic.days_left === 1 ? "día" : "días"}`;
+    }
+    return tier;
+  }
+
+  function applyLicenseState(lic) {
+    if (!lic || typeof lic !== "object") return;
+    state.license = lic;
+    const showBadge = !!(lic.required || lic.licensed);
+    const label = formatLicenseBadge(lic);
+    if ($("btnLicenseBadge")) {
+      $("btnLicenseBadge").hidden = !showBadge;
+      if ($("licenseBadgeLabel")) $("licenseBadgeLabel").textContent = label;
+    }
+    if ($("btnLicenseHome")) {
+      $("btnLicenseHome").hidden = !showBadge;
+      $("btnLicenseHome").textContent = label;
+    }
+    if (lic.required && !lic.active) {
+      openLicenseModal(false);
+    }
+  }
+
+  function closeLicenseModalIfAllowed() {
+    if (state.license && state.license.required && !state.license.active) return;
+    closeModal("licenseGateModal");
+  }
+
+  function openLicenseModal(voluntary = false) {
+    const lic = state.license || {};
+    const locked = !!(lic.required && !lic.active);
+    const titleEl = $("licenseGateTitle");
+    const subEl = $("licenseGateSub");
+    const infoEl = $("licenseActiveInfo");
+    const errEl = $("licenseErrorBox");
+    const input = $("licenseKeyInput");
+
+    if (titleEl) {
+      titleEl.textContent = locked
+        ? (lic.status === "expired" ? "Tu clave de acceso venció" : "Activar AutoCarta")
+        : "Licencia de AutoCarta";
+    }
+    if (subEl) {
+      subEl.textContent = locked
+        ? "Ingresa la clave de acceso que te compartieron para desbloquear el estudio. Funciona 100% sin internet."
+        : "Tu copia está activada. Aquí puedes revisar su vigencia o ingresar una clave nueva.";
+    }
+    if (infoEl) {
+      if (lic.licensed) {
+        const expText = lic.permanent
+          ? "Sin fecha de vencimiento (permanente)"
+          : `Vence el ${escapeHtml(lic.expires_at || "—")} (${lic.days_left ?? 0} días restantes)`;
+        infoEl.innerHTML =
+          `<div><strong>Estado:</strong> ${escapeHtml(lic.tier_label || "Activa")}</div>`
+          + `<div><strong>Clave:</strong> <code>${escapeHtml(lic.masked_key || "")}</code></div>`
+          + `<div><strong>Vigencia:</strong> ${expText}</div>`;
+        infoEl.hidden = false;
+      } else {
+        infoEl.hidden = true;
+      }
+    }
+    if (errEl) {
+      if (locked && lic.error && lic.status !== "missing") {
+        errEl.textContent = lic.error;
+        errEl.hidden = false;
+      } else {
+        errEl.hidden = true;
+        errEl.textContent = "";
+      }
+    }
+    if ($("btnLicenseClose")) $("btnLicenseClose").hidden = locked;
+    if ($("btnLicenseCloseTop")) $("btnLicenseCloseTop").hidden = locked;
+    if ($("btnLicenseDeactivate")) $("btnLicenseDeactivate").hidden = !lic.licensed;
+    if (input) {
+      input.value = "";
+      if (!voluntary || locked) setTimeout(() => input.focus(), 40);
+    }
+    openModal("licenseGateModal");
+  }
+
+  async function submitLicenseKey() {
+    const input = $("licenseKeyInput");
+    const btn = $("btnLicenseActivate");
+    const errEl = $("licenseErrorBox");
+    const key = String((input && input.value) || "").trim();
+    if (!key) {
+      if (errEl) {
+        errEl.textContent = "Pega tu clave de acceso antes de continuar.";
+        errEl.hidden = false;
+      }
+      if (input) input.focus();
+      return;
+    }
+    if (btn) btn.disabled = true;
+    if (errEl) errEl.hidden = true;
+    const res = await api("activate_license", key);
+    if (btn) btn.disabled = false;
+    if (!res || !res.ok || !res.active) {
+      if (errEl) {
+        errEl.textContent = (res && res.error) || "Clave de acceso inválida.";
+        errEl.hidden = false;
+      }
+      return;
+    }
+    applyLicenseState(res);
+    closeModal("licenseGateModal");
+    toast(`AutoCarta activado (${formatLicenseBadge(res)})`, false, "license_ok");
+  }
+
+  async function deactivateLicenseKey() {
+    const res = await api("deactivate_license");
+    if (res && res.ok) {
+      applyLicenseState(res);
+      openLicenseModal(false);
+    }
   }
 
   // ---------- Init ----------

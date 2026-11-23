@@ -879,12 +879,43 @@ class AutoCartaBridge:
             "recent_projects": recents.get("projects") or [],
             "total_brands": recents.get("total_brands", len(brands)),
             "doctor": doctor_summary,
+            "license": self.get_license_status(),
             "settings": settings,
             "ui_state": settings.get("ui_state") or {},
             "workspace": self.workspace_dir,
             "db_path": self.db_path,
             "icc_profiles": IP.list_available_profiles(),
         }
+
+    # ------------------------------------------------------------------ #
+    # Licenciamiento offline por clave firmada (0 internet, 0 admin)     #
+    # ------------------------------------------------------------------ #
+    def _check_license_gate(self) -> dict | None:
+        from autocarta import licensing
+        st = licensing.get_license_status(self.workspace_dir)
+        if st.get("required") and not st.get("active"):
+            return {
+                "ok": False,
+                "license_required": True,
+                "license_status": st.get("status"),
+                "error": st.get("error") or "Activa tu licencia de AutoCarta para continuar.",
+            }
+        return None
+
+    @_guard
+    def get_license_status(self) -> dict:
+        from autocarta import licensing
+        return licensing.get_license_status(self.workspace_dir)
+
+    @_guard
+    def activate_license(self, key_str: str) -> dict:
+        from autocarta import licensing
+        return licensing.activate_license(self.workspace_dir, key_str)
+
+    @_guard
+    def deactivate_license(self) -> dict:
+        from autocarta import licensing
+        return licensing.deactivate_license(self.workspace_dir)
 
     @_guard
     def list_icc_profiles(self) -> dict:
@@ -2231,6 +2262,9 @@ class AutoCartaBridge:
                        icc_profile: str = "Coated FOGRA39",
                        output_dir: str | None = None,
                        output_file: str | None = None) -> dict:
+        gate = self._check_license_gate()
+        if gate is not None:
+            return gate
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import post_validator as PV
         from autocarta.exporter import standalone_exporter as SE
@@ -3696,6 +3730,9 @@ class AutoCartaBridge:
     def import_new_design_file(self, file_path: str, brand_name: str | None = None,
                                category_name: str | None = None,
                                menu_type: str | None = None) -> dict:
+        gate = self._check_license_gate()
+        if gate is not None:
+            return gate
         from autocarta import onboarding
         return onboarding.import_new_design_file(
             file_path, self.db_path,

@@ -376,16 +376,37 @@ def install_wheels(runtime_dir, packages):
           "--upgrade", *packages])
 
 
-def copy_app(target_dir):
+def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=True):
     dst = os.path.join(target_dir, "app", "autocarta")
     if os.path.exists(dst):
         shutil.rmtree(dst)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copytree(os.path.join(REPO, "autocarta"), dst,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "ui"))
+    shutil.copytree(
+        os.path.join(REPO, "autocarta"), dst,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "ui", "keygen_private.py"),
+    )
     with open(os.path.join(target_dir, "app", "webview_boot.py"), "w",
               encoding="utf-8") as fh:
         fh.write(WEBVIEW_BOOT_PY)
+    sentinel = os.path.join(target_dir, "app", ".license_required")
+    if require_license:
+        with open(sentinel, "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+    elif os.path.exists(sentinel):
+        os.remove(sentinel)
+    if bytecode_only and runtime_dir:
+        py_exe = os.path.join(runtime_dir, "python.exe")
+        _run([py_exe, "-m", "compileall", "-b", "-q", dst], cwd=target_dir)
+        removed = 0
+        for base, _dirs, files in os.walk(dst):
+            for fn in files:
+                if fn.endswith(".py"):
+                    pyc = os.path.join(base, fn + "c")
+                    if os.path.isfile(pyc):
+                        os.remove(os.path.join(base, fn))
+                        removed += 1
+        print("Bytecode-only aplicado: %d archivos .py compilados a .pyc y retirados" % removed,
+              flush=True)
 
 
 def write_launchers(target_dir):
@@ -491,7 +512,7 @@ def main() -> int:
     write_pth(runtime, with_app=True)
     download_wheels()
     install_wheels(runtime, PACKAGES)
-    copy_app(TARGET_DIR)
+    copy_app(TARGET_DIR, runtime_dir=runtime, require_license=True, bytecode_only=True)
     db_dst = os.path.join(TARGET_DIR, "data", "autocarta.sqlite")
     if clean_day0:
         db_report = build_clean_db(db_dst)
