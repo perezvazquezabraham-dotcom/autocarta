@@ -1493,61 +1493,158 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         or meta.get("page_mode") == "root_folders"
     )
     if use_multi_pages:
-        bg_status: dict = {}
-        info = _extract_preview_background(file_path, out_dir,
-                                           inspected=inspected, status=bg_status)
-        manifest_pages = []
-        used_slugs = set()
-        for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
-            p_slots = [s for s in all_slots if s.get("page_name") == page_name]
-            p_layers = _build_price_layers_for_page(
-                p_slots, layers_by_index, float(info.get("scale") or 1.0)
-            )
-            slug = _page_slug(page_name, idx)
-            base_slug, dup = slug, 2
-            while slug in used_slugs:
-                slug = "%s_%d" % (base_slug, dup)
-                dup += 1
-            used_slugs.add(slug)
-            manifest_pages.append({
-                "name": page_name,
-                "slug": slug,
-                "background": os.path.basename(info["path"]),
-                "background_exists": True,
-                "background_info": {
-                    "width": info["width"], "height": info["height"],
-                    "dpi": info["dpi"], "color_mode": "CMYK",
-                    "icc_profile_name": info["icc_name"],
-                    "source_dpi": float(info.get("source_dpi") or 300.0),
+        # Motor nativo 0% Photoshop: si el archivo tiene capas binarias reales,
+        # compila automaticamente un fondo limpio por cada pagina (sin popup de fondo compartido).
+        native_ok = False
+        try:
+            ext_low = os.path.splitext(file_path)[1].lower()
+            if ext_low in (".tif", ".tiff", ".psd", ".psb"):
+                from autocarta.exporter import native_compositor as NC
+                from autocarta.exporter import template_compiler as TC
+                doc = NC.open_layered_document(file_path)
+                if doc.records and doc.width > 0 and doc.height > 0:
+                    all_page_roots = {str(pr or pn) for pn, _, pr in grouped_pages}
+                    manifest_pages = []
+                    used_slugs = set()
+                    icc_name = (inspected or {}).get("icc_profile_name") or "Coated FOGRA39"
+                    dpi_val = float(doc.dpi or (inspected or {}).get("dpi") or 300.0)
+                    for idx, (page_name, _page_layers, page_root) in enumerate(grouped_pages, start=1):
+                        p_slots = [s for s in all_slots if s.get("page_name") == page_name]
+                        p_layers = _build_price_layers_for_page(p_slots, layers_by_index, 1.0)
+                        slug = _page_slug(page_name, idx)
+                        base_slug, dup = slug, 2
+                        while slug in used_slugs:
+                            slug = "%s_%d" % (base_slug, dup)
+                            dup += 1
+                        used_slugs.add(slug)
+                        hide_idx = {int(pl["layer_index"]) for pl in p_layers
+                                    if pl.get("layer_index") is not None}
+                        bg_arr, orig_arr = NC.render_page_bg_and_orig_native(
+                            doc,
+                            page_name=str(page_root or page_name),
+                            all_page_names=all_page_roots,
+                            hide_layer_indices=hide_idx,
+                            also_render_orig=bool(hide_idx),
+                        )
+                        bg_name = "%s_bg_cmyk.tif" % slug
+                        bg_path = os.path.join(out_dir, bg_name)
+                        NC.save_cmyk_tiff(
+                            bg_arr, bg_path, color_mode=doc.color_mode,
+                            dpi=dpi_val, icc_profile=doc.icc_profile,
+                        )
+                        if orig_arr is not None:
+                            orig_path = os.path.join(out_dir, "%s_orig_cmyk.tif" % slug)
+                            try:
+                                NC.save_cmyk_tiff(
+                                    orig_arr, orig_path, color_mode=doc.color_mode,
+                                    dpi=dpi_val, icc_profile=doc.icc_profile,
+                                )
+                                cal_map = TC.calibrate_layer_baselines(orig_path, bg_path, p_layers)
+                                for pl in p_layers:
+                                    cal = cal_map.get(pl.get("layer_index"))
+                                    if cal:
+                                        pl["calibration"] = cal
+                            finally:
+                                try:
+                                    if os.path.exists(orig_path):
+                                        os.remove(orig_path)
+                                except OSError:
+                                    pass
+                        manifest_pages.append({
+                            "name": page_name,
+                            "slug": slug,
+                            "background": bg_name,
+                            "background_exists": True,
+                            "background_info": {
+                                "width": int(doc.width), "height": int(doc.height),
+                                "dpi": dpi_val, "color_mode": "CMYK",
+                                "icc_profile_name": icc_name,
+                                "source_dpi": dpi_val,
+                            },
+                            "price_layers": p_layers,
+                        })
+                    manifest = {
+                        "manifest_version": 1,
+                        "generated_by": "autocarta.exporter.native_compositor",
+                        "template": {
+                            "id": int(template_id),
+                            "name": os.path.basename(file_path),
+                            "brand_id": template.get("brand_id"),
+                            "variant_id": template.get("variant_id"),
+                            "menu_type": template.get("menu_type"),
+                            "source_name": os.path.basename(file_path),
+                        },
+                        "width": int(doc.width), "height": int(doc.height),
+                        "dpi": dpi_val, "color_mode": "CMYK",
+                        "icc_profile_name": icc_name,
+                        "preview_scale": 1.0,
+                        "pages": manifest_pages,
+                    }
+                    manifest_path = os.path.join(out_dir, "manifest.json")
+                    _write_manifest_atomic(manifest_path, manifest)
+                    meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
+                    meta["compiled_pages"] = len(manifest_pages)
+                    native_ok = True
+                    return manifest_path
+        except Exception:
+            native_ok = False
+
+        if not native_ok:
+            bg_status: dict = {}
+            info = _extract_preview_background(file_path, out_dir,
+                                               inspected=inspected, status=bg_status)
+            manifest_pages = []
+            used_slugs = set()
+            for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
+                p_slots = [s for s in all_slots if s.get("page_name") == page_name]
+                p_layers = _build_price_layers_for_page(
+                    p_slots, layers_by_index, float(info.get("scale") or 1.0)
+                )
+                slug = _page_slug(page_name, idx)
+                base_slug, dup = slug, 2
+                while slug in used_slugs:
+                    slug = "%s_%d" % (base_slug, dup)
+                    dup += 1
+                used_slugs.add(slug)
+                manifest_pages.append({
+                    "name": page_name,
+                    "slug": slug,
+                    "background": os.path.basename(info["path"]),
+                    "background_exists": True,
+                    "background_info": {
+                        "width": info["width"], "height": info["height"],
+                        "dpi": info["dpi"], "color_mode": "CMYK",
+                        "icc_profile_name": info["icc_name"],
+                        "source_dpi": float(info.get("source_dpi") or 300.0),
+                    },
+                    "price_layers": p_layers,
+                })
+            manifest = {
+                "manifest_version": 1,
+                "generated_by": "autocarta.onboarding",
+                "template": {
+                    "id": int(template_id),
+                    "name": os.path.basename(file_path),
+                    "brand_id": template.get("brand_id"),
+                    "variant_id": template.get("variant_id"),
+                    "menu_type": template.get("menu_type"),
+                    "source_name": os.path.basename(file_path),
                 },
-                "price_layers": p_layers,
-            })
-        manifest = {
-            "manifest_version": 1,
-            "generated_by": "autocarta.onboarding",
-            "template": {
-                "id": int(template_id),
-                "name": os.path.basename(file_path),
-                "brand_id": template.get("brand_id"),
-                "variant_id": template.get("variant_id"),
-                "menu_type": template.get("menu_type"),
-                "source_name": os.path.basename(file_path),
-            },
-            "width": info["width"], "height": info["height"], "dpi": info["dpi"],
-            "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
-            **_preview_scale_meta(info),
-            "pages": manifest_pages,
-            "preview_note": (
-                "Vista rápida: %d páginas comparten el fondo visible."
-                % len(manifest_pages)
-            ),
-        }
-        _apply_blank_background_status(manifest, bg_status)
-        manifest_path = os.path.join(out_dir, "manifest.json")
-        _write_manifest_atomic(manifest_path, manifest)
-        meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
-        meta["compiled_pages"] = len(manifest_pages)
-        return manifest_path
+                "width": info["width"], "height": info["height"], "dpi": info["dpi"],
+                "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+                **_preview_scale_meta(info),
+                "pages": manifest_pages,
+                "preview_note": (
+                    "Vista rápida: %d páginas comparten el fondo visible."
+                    % len(manifest_pages)
+                ),
+            }
+            _apply_blank_background_status(manifest, bg_status)
+            manifest_path = os.path.join(out_dir, "manifest.json")
+            _write_manifest_atomic(manifest_path, manifest)
+            meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
+            meta["compiled_pages"] = len(manifest_pages)
+            return manifest_path
 
     bg_status: dict = {}
     info = _extract_preview_background(file_path, out_dir, inspected=inspected,

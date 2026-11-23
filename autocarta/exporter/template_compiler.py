@@ -638,8 +638,12 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
         price_paths.update(s["layer_path"] for s in specs)
         hide_indices = {int(s["layer_index"]) for s in specs if s.get("layer_index") is not None}
 
-        bg_arr = NC.render_page_native(
-            doc, page_name=name, all_page_names=all_page_set, hide_layer_indices=hide_indices
+        bg_arr, orig_arr = NC.render_page_bg_and_orig_native(
+            doc,
+            page_name=name,
+            all_page_names=all_page_set,
+            hide_layer_indices=hide_indices,
+            also_render_orig=bool(calibrate_baselines and hide_indices),
         )
         bg_path = os.path.join(out_compiled_dir, slug + "_bg_cmyk.tif")
         NC.save_cmyk_tiff(
@@ -647,10 +651,7 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
         )
         compiled_pages.append({"name": name, "slug": slug, "background": bg_path})
 
-        if calibrate_baselines and hide_indices:
-            orig_arr = NC.render_page_native(
-                doc, page_name=name, all_page_names=all_page_set, hide_layer_indices=set()
-            )
+        if orig_arr is not None:
             orig_path = os.path.join(out_compiled_dir, slug + "_orig_cmyk.tif")
             NC.save_cmyk_tiff(
                 orig_arr, orig_path, color_mode=doc.color_mode, dpi=doc.dpi, icc_profile=doc.icc_profile

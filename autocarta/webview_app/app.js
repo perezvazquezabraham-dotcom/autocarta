@@ -2020,6 +2020,7 @@
       // La nota de fondo compartido ya no se muestra encima de la vista previa:
       // vive en su propio popup orientado a consecuencias.
       const fwarns = rawFwarns.filter((w) => !isMultipageBgNote(w) && (!previewNote || w !== previewNote));
+      if ($("btnQuickPreviewInfo")) $("btnQuickPreviewInfo").hidden = !multiNote;
       if (multiNote) maybeShowQuickPreviewInfo();
       if (fontWarnEl) {
         const canCompile = !!(

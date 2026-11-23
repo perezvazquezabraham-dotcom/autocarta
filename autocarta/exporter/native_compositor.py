@@ -1907,11 +1907,32 @@ def render_page_native(
     Devuelve ``(H, W, 4) uint8`` CMYK (0=blanco, 255=100% tinta) si el documento es
     CMYK, o ``(H, W, 3) uint8`` RGB si el documento es RGB.
     """
+    bg_u8, _ = render_page_bg_and_orig_native(
+        doc,
+        page_name=page_name,
+        all_page_names=all_page_names,
+        hide_layer_indices=hide_layer_indices,
+        also_render_orig=False,
+    )
+    return bg_u8
+
+
+def render_page_bg_and_orig_native(
+    doc: LayeredDocument,
+    page_name: str | None = None,
+    all_page_names: set[str] | None = None,
+    hide_layer_indices: set[int] | None = None,
+    also_render_orig: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Renderiza el fondo limpio (ocultando precios) y opcionalmente ``orig`` en una pasada.
+
+    Para ``orig``, solo compone las capas de precio encima de una copia del fondo
+    ya renderizado (~50 ms extra en lugar de duplicar el tiempo total).
+    """
     h, w, n_ch = doc.height, doc.width, doc.n_color_channels
     if h <= 0 or w <= 0:
         raise ValueError(f"Dimensiones invalidas en {doc.path}: {w}x{h}")
 
-    # Fondo blanco (1.0 en polaridad aditiva-blanco para CMYK y RGB)
     canvas_c = np.ones((h, w, n_ch), dtype=np.float32)
     canvas_a = np.ones((h, w), dtype=np.float32)
 
@@ -1925,16 +1946,40 @@ def render_page_native(
     else:
         nodes = doc.tree["children"]
 
+    def _to_out(c_arr: np.ndarray) -> np.ndarray:
+        u8 = np.clip(np.rint(c_arr * 255.0), 0, 255).astype(np.uint8)
+        if doc.color_mode == "CMYK":
+            return (255 - u8).astype(np.uint8)
+        if n_ch == 1:
+            return np.repeat(u8, 3, axis=2)
+        return u8
+
     with open(doc.path, "rb") as f:
         _render_children(f, doc, nodes, canvas_c, canvas_a, skip, rec_by_index)
-
-    composed_u8 = np.clip(np.rint(canvas_c * 255.0), 0, 255).astype(np.uint8)
-    if doc.color_mode == "CMYK":
-        # Invierte polaridad aditiva de Photoshop -> tinta CMYK estandar TIFF/Pillow
-        return (255 - composed_u8).astype(np.uint8)
-    if n_ch == 1:
-        return np.repeat(composed_u8, 3, axis=2)
-    return composed_u8
+        bg_out = _to_out(canvas_c)
+        orig_out = None
+        if also_render_orig and skip:
+            # Compone unicamente las capas de precio omitidas sobre el fondo ya listo
+            orig_c = canvas_c.copy()
+            orig_a = canvas_a.copy()
+            for idx_p in sorted(skip):
+                rec = rec_by_index.get(idx_p)
+                if not rec or not rec.get("visible", True):
+                    continue
+                op = float(rec.get("opacity", 255)) / 255.0
+                if op <= 1e-5:
+                    continue
+                built = _build_layer_pixels(f, doc, rec)
+                if built is None:
+                    continue
+                col, alpha, top, left = built
+                composite_layer_with_effects(
+                    orig_c, orig_a, col, alpha, top, left,
+                    rec["blend_mode"], op, float(rec.get("fill_opacity", 255)) / 255.0,
+                    rec.get("effects"),
+                )
+            orig_out = _to_out(orig_c)
+    return bg_out, orig_out
 
 
 def _rgb_to_cmyk_u8(rgb_u8: np.ndarray, icc_bytes: bytes | None = None) -> tuple[np.ndarray, bytes | None]:
