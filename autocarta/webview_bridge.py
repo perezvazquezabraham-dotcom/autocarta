@@ -262,7 +262,11 @@ class AutoCartaBridge:
             else os.path.join(ws, "compiled")
         self.exports_root = os.path.abspath(str(exports_root)) if exports_root \
             else os.path.join(ws, "exports")
-        self.window = window
+        # Mantener la ventana en atributo privado para evitar que pywebview
+        # recorra window.native (WinForms/CoreWebView2) al generar el puente JS.
+        self._window = None
+        if window is not None:
+            self._attach_window(window)
         candidate_archive = os.path.abspath(str(initial_archive)) if initial_archive else None
         self.initial_archive = (candidate_archive
                                 if candidate_archive and os.path.isfile(candidate_archive)
@@ -287,6 +291,18 @@ class AutoCartaBridge:
     # ------------------------------------------------------------------ #
     # Helpers                                                             #
     # ------------------------------------------------------------------ #
+    def _attach_window(self, window) -> None:
+        """Asocia la ventana pywebview sin exponerla al introspector de js_api."""
+        if window is not None:
+            try:
+                window._serializable = False
+            except Exception:
+                pass
+        self._window = window
+
+    def _get_window(self):
+        return self._window if self._window is not None else self.__dict__.get("window")
+
     def _snapshot_session_start(self) -> None:
         """Respaldo rápido y silencioso del estado inicial de la sesión."""
         path = os.path.join(self.workspace_dir, "backups", "_session_start.sqlite")
@@ -915,6 +931,11 @@ class AutoCartaBridge:
         opened_brand = archive_open.get("brand_code") if archive_open.get("ok") else None
         if opened_brand:
             ui_state["brand_code"] = opened_brand
+        render_engine_info = self._resolve_render_engine(check_running=False)
+        logger.info(
+            "get_bootstrap listo: marcas=%d plantillas=%d motor=%s",
+            len(brands), len(templates), render_engine_info.get("effective_engine", "auto"),
+        )
         return {
             "ok": True,
             "photoshop_available": photoshop_available,
@@ -941,7 +962,7 @@ class AutoCartaBridge:
             "workspace": self.workspace_dir,
             "db_path": self.db_path,
             "icc_profiles": IP.list_available_profiles(),
-            "render_engine": self._resolve_render_engine(check_running=False),
+            "render_engine": render_engine_info,
         }
 
     # ------------------------------------------------------------------ #
@@ -3529,9 +3550,10 @@ class AutoCartaBridge:
             except OSError:
                 pass
         self._allow_close = True
-        if self.window is not None:
+        win = self._get_window()
+        if win is not None:
             try:
-                threading.Timer(0.05, self.window.destroy).start()
+                threading.Timer(0.05, win.destroy).start()
             except Exception:
                 pass
         return {"ok": True, "discarded": bool(discard_changes)}
@@ -3862,7 +3884,8 @@ class AutoCartaBridge:
 
     def _dialog(self, kind: str, file_types=None, allow_multiple: bool = False,
                 directory: str | None = None, save_filename: str | None = None):
-        if self.window is None:
+        win = self._get_window()
+        if win is None:
             return {"ok": False, "error": "Sin ventana WebView2 (modo headless)"}
         try:
             import webview
@@ -3876,7 +3899,7 @@ class AutoCartaBridge:
             if dialog is None:
                 return {"ok": False, "error": "pywebview sin selector de carpetas"}
             kwargs = {"directory": dir_arg} if dir_arg else {}
-            result = self.window.create_file_dialog(dialog, **kwargs)
+            result = win.create_file_dialog(dialog, **kwargs)
         else:
             is_save = kind == "save_file"
             dialog = getattr(webview, "SAVE_DIALOG" if is_save else "OPEN_DIALOG", None)
@@ -3898,7 +3921,7 @@ class AutoCartaBridge:
                 }
             if dir_arg:
                 kwargs["directory"] = dir_arg
-            result = self.window.create_file_dialog(dialog, **kwargs)
+            result = win.create_file_dialog(dialog, **kwargs)
         if not result:
             return {"ok": False, "error": "Seleccion cancelada"}
         if isinstance(result, (list, tuple)):

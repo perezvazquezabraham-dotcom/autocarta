@@ -6,9 +6,12 @@ Carga ``index.html`` directamente desde disco en Edge WebView2 mediante
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from pathlib import Path
+
+logger = logging.getLogger("autocarta.webview_app")
 
 WEBVIEW_APP_DIR = os.path.dirname(os.path.abspath(__file__))
 INDEX_HTML_PATH = os.path.join(WEBVIEW_APP_DIR, "index.html")
@@ -53,7 +56,14 @@ def launch_webview_app(
         background_color="#FBFAF7",
         text_select=True,
     )
-    bridge.window = window
+    try:
+        window._serializable = False
+    except Exception:
+        pass
+    if hasattr(bridge, "_attach_window"):
+        bridge._attach_window(window)
+    else:
+        bridge._window = window
 
     _close_prompt_lock = threading.Lock()
     _close_prompt_pending = False
@@ -124,6 +134,10 @@ def launch_webview_app(
         except Exception:
             pass
 
-    window.events.loaded += _install_native_drop_hook
+    def _on_loaded():
+        logger.info("Ventana WebView2 cargada y puente listo")
+        _install_native_drop_hook()
+
+    window.events.loaded += _on_loaded
     webview.start(gui="edgechromium", debug=bool(debug))
     return 0

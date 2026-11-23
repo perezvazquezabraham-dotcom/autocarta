@@ -180,7 +180,7 @@ def test_session_dirty_and_confirm_app_close(bridge_env):
         def destroy(self):
             destroyed.set()
 
-    bridge.window = FakeWindow()
+    bridge._attach_window(FakeWindow())
     result = bridge.confirm_app_close()
     assert result == {"ok": True, "discarded": False}
     assert bridge._allow_close is True

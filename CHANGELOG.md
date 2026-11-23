@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.3.4 — 2026-11-23 · Corrección crítica de arranque en blanco / "(No responde)" por introspección recursiva de pywebview sobre `bridge.window`
+
+- **Arranque rápido y sin cuelgues (`webview_bridge.py`, `webview_app/__init__.py`):** la referencia a la ventana `pywebview` dejó de ser un atributo público (`self.window` → `self._window` mediante `_attach_window`, además de `window._serializable = False`). Así `pywebview.util.get_functions()` ya no recorre recursivamente el árbol WinForms/CoreWebView2 COM (`window.native`) desde el hilo secundario, eliminando los errores de recursión infinita, las excepciones entre hilos de `CoreWebView2` y la pantalla en blanco `(No responde)`.
+- **Trazabilidad de arranque y prueba anti-cuelgue (`test_startup_no_hang.py`):** se registran en `logs/autocarta.log` la carga lista de WebView2 y el cierre de `get_bootstrap`, con prueba automatizada que verifica cero atributos públicos complejos en el puente y arranque real sin errores `[pywebview] Error` en `stderr`.
+
+---
+
 ## 1.3.3 — 2026-11-23 · Exportación atómica todo-o-nada, diagnóstico concreto de timeout, páginas uniformes (`pag01`–`pag14`), preflight de fuentes requeridas y canario fuera de raíz
 
 - **Exportación atómica (`webview_bridge.py`):** si una carta falla o no pasa QA, `export_formats` descarta `staging` y devuelve `ok: false`, `files: []` y `out_dir: null` (nunca deja entregas parciales en disco ni `error: null`).

@@ -122,7 +122,7 @@ class TestBlockABBridge(unittest.TestCase):
             (last_dir,),
             ("a.psb", "b.psd", "c.tif"),
         ]
-        self.bridge.window = fake_win
+        self.bridge._attach_window(fake_win)
         fake_webview = SimpleNamespace(FOLDER_DIALOG=20, OPEN_DIALOG=10)
         with mock.patch.dict("sys.modules", {"webview": fake_webview}):
             res_dir = self.bridge.pick_folder()
