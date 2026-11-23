@@ -215,3 +215,17 @@ def test_check_dotnet_and_webview2_read_exact_registry_keys(monkeypatch):
     pv = desktop_main.check_webview2_runtime()
     assert pv == "130.0.1.0"
     assert any(desktop_main.WEBVIEW2_KEY in k for _, k in seen_keys)
+
+
+def test_build_portable_psf_pins_all_deps_and_blocks_bloat(tmp_path):
+    assert all("==" in spec for spec in bpsf.PACKAGES), bpsf.PACKAGES
+    assert any(spec == "pymupdf==1.27.2.3" for spec in bpsf.PACKAGES), bpsf.PACKAGES
+
+    rt = tmp_path / "runtime"
+    sp = rt / "Lib" / "site-packages"
+    sp.mkdir(parents=True)
+    bpsf.verify_no_bloat_packages(str(rt))
+
+    (sp / "onnxruntime").mkdir()
+    with pytest.raises(RuntimeError, match="onnxruntime"):
+        bpsf.verify_no_bloat_packages(str(rt))

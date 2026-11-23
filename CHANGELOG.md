@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.2.1 — 2026-11-22 · Dependencias fijadas en el build portable (sin onnxruntime ni extras LLM)
+
+- **Dependencias fijadas con versión exacta** en `build_portable_psf.py` (incluyendo `pymupdf==1.27.2.3`, sin extras). Se eliminan del paquete portable `onnxruntime`, `pymupdf4llm`, `pymupdf_layout`, `protobuf`, `flatbuffers`, `networkx`, `tabulate`, `yaml`, `psutil` y `google-*`.
+- **Guardia anti-inflado en build**: `build_portable_psf.py` aborta automáticamente si cualquiera de esos paquetes vuelve a entrar en `runtime/Lib/site-packages/`.
+
+---
+
 ## 1.2.0 — 2026-11-22 · Arranque protegido (.NET/WebView2 y desbloqueo de zip), bloqueo por fuentes faltantes y blindaje de maestros
 
 - **Arranque sin error críptico (`Python.Runtime.Loader.Initialize`)**:

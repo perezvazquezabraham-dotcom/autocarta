@@ -57,9 +57,37 @@ SRC_DB = os.path.join(REPO, "out", "phase2", "mvc_bound.sqlite")
 SRC_COMPILED = os.path.join(REPO, "out", "phase5", "compiled_all")
 SRC_ICC = os.path.join(REPO, "autocarta", "assets", "icc")
 
-PACKAGES = ["Pillow", "numpy", "opencv-python-headless", "openpyxl", "pypdf",
-            "pymupdf", "pywebview>=5.0", "pythonnet", "clr_loader", "bottle"]
-CANARIO_PACKAGES = ["pywebview>=5.0", "pythonnet", "clr_loader", "bottle"]
+PACKAGES = [
+    "Pillow==13.0.0",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95",
+    "openpyxl==3.1.5",
+    "pypdf==7.1.1",
+    "pymupdf==1.27.2.3",
+    "pywebview==6.2.1",
+    "pythonnet==3.2.1",
+    "clr_loader==0.3.1",
+    "bottle==0.13.4",
+]
+CANARIO_PACKAGES = [
+    "pywebview==6.2.1",
+    "pythonnet==3.2.1",
+    "clr_loader==0.3.1",
+    "bottle==0.13.4",
+]
+FORBIDDEN_SITE_PACKAGES = (
+    "onnxruntime",
+    "pymupdf4llm",
+    "pymupdf_layout",
+    "protobuf",
+    "flatbuffers",
+    "networkx",
+    "tabulate",
+    "yaml",
+    "pyyaml",
+    "psutil",
+    "google",
+)
 PIP_CROSS = ["--python-version", "3.12", "--implementation", "cp",
              "--abi", "cp312", "--platform", "win_amd64", "--only-binary=:all:"]
 
@@ -423,6 +451,26 @@ def install_wheels(runtime_dir, packages):
           "--upgrade", *packages])
 
 
+def verify_no_bloat_packages(runtime_dir) -> None:
+    """Falla el build si se coló algún paquete ajeno (p. ej. onnxruntime / pymupdf4llm)."""
+    site_dir = os.path.join(runtime_dir, "Lib", "site-packages")
+    if not os.path.isdir(site_dir):
+        return
+    entries = os.listdir(site_dir)
+    found = []
+    for entry in sorted(entries):
+        low = entry.lower()
+        for bad in FORBIDDEN_SITE_PACKAGES:
+            if low == bad or low.startswith(bad + "-") or low.startswith(bad + "."):
+                found.append(entry)
+                break
+    if found:
+        raise RuntimeError(
+            "Dependencias no autorizadas detectadas en site-packages: %s"
+            % ", ".join(found)
+        )
+
+
 def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=True):
     dst = os.path.join(target_dir, "app", "autocarta")
     if os.path.exists(dst):
@@ -561,6 +609,7 @@ def main() -> int:
     write_pth(runtime, with_app=True)
     download_wheels()
     install_wheels(runtime, PACKAGES)
+    verify_no_bloat_packages(runtime)
     copy_app(TARGET_DIR, runtime_dir=runtime, require_license=True, bytecode_only=True)
     db_dst = os.path.join(TARGET_DIR, "data", "autocarta.sqlite")
     if clean_day0:
