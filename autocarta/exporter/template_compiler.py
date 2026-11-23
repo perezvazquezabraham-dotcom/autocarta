@@ -598,3 +598,84 @@ def compile_template_with_photoshop(source_tif: str, blueprint: dict, out_compil
         inspect_result, blueprint, out_compiled_dir, font_map=job.get("font_map"))
     manifest_path = write_manifest(manifest, out_compiled_dir)
     return {"job": job, "ps_result": res, "manifest": manifest, "manifest_path": manifest_path}
+
+
+def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir: str,
+                            inspect_result: dict | None = None,
+                            calibrate_baselines: bool = True,
+                            keep_originals: bool = False) -> dict:
+    """Compila los fondos congelados CMYK de TODAS las paginas 100% SIN Photoshop.
+
+    Usa ``native_compositor`` (NumPy + OpenCV C++ + Pillow) para renderizar cada
+    grupo de pagina ocultando unicamente las capas de precio activas, opcionalmente
+    genera ``<slug>_orig_cmyk.tif`` temporal para auto-calibrar baselines exactas
+    y escribe el mismo ``manifest.json`` portable que el compilador de Photoshop.
+    """
+    from autocarta.exporter import native_compositor as NC
+
+    source_file = os.path.abspath(source_file)
+    if inspect_result is None:
+        inspect_result = inspect_file(source_file)
+    out_compiled_dir = os.path.abspath(out_compiled_dir)
+    os.makedirs(out_compiled_dir, exist_ok=True)
+
+    tpl = blueprint.get("template") or {}
+    meta = tpl.get("metadata_json")
+    if not isinstance(meta, dict):
+        meta = blueprint.get("metadata") or {}
+    page_folders = meta.get("page_folders")
+    page_names = identify_pages(inspect_result, page_folders=page_folders)
+    all_page_set = set(page_names)
+
+    doc = NC.open_layered_document(source_file)
+    compiled_pages = []
+    price_paths: set[str] = set()
+    temp_orig_paths: list[str] = []
+
+    for name in page_names:
+        slug = page_slug(name)
+        specs = price_layer_specs(inspect_result, blueprint, name)
+        price_paths.update(s["layer_path"] for s in specs)
+        hide_indices = {int(s["layer_index"]) for s in specs if s.get("layer_index") is not None}
+
+        bg_arr = NC.render_page_native(
+            doc, page_name=name, all_page_names=all_page_set, hide_layer_indices=hide_indices
+        )
+        bg_path = os.path.join(out_compiled_dir, slug + "_bg_cmyk.tif")
+        NC.save_cmyk_tiff(
+            bg_arr, bg_path, color_mode=doc.color_mode, dpi=doc.dpi, icc_profile=doc.icc_profile
+        )
+        compiled_pages.append({"name": name, "slug": slug, "background": bg_path})
+
+        if calibrate_baselines and hide_indices:
+            orig_arr = NC.render_page_native(
+                doc, page_name=name, all_page_names=all_page_set, hide_layer_indices=set()
+            )
+            orig_path = os.path.join(out_compiled_dir, slug + "_orig_cmyk.tif")
+            NC.save_cmyk_tiff(
+                orig_arr, orig_path, color_mode=doc.color_mode, dpi=doc.dpi, icc_profile=doc.icc_profile
+            )
+            if not keep_originals:
+                temp_orig_paths.append(orig_path)
+
+    font_map = PB.build_font_map(_collect_font_names(inspect_result, price_paths))
+    try:
+        manifest = build_manifest_from_existing_backgrounds(
+            inspect_result, blueprint, out_compiled_dir, font_map=font_map
+        )
+        manifest["generated_by"] = "autocarta.exporter.native_compositor"
+    finally:
+        for opath in temp_orig_paths:
+            try:
+                if os.path.exists(opath):
+                    os.remove(opath)
+            except OSError:
+                pass
+
+    manifest_path = write_manifest(manifest, out_compiled_dir)
+    return {
+        "engine": "native",
+        "compiled_pages": compiled_pages,
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+    }

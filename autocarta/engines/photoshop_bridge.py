@@ -37,11 +37,22 @@ _STYLE_KEYWORDS = {
     "condensed", "semicondensed", "extended", "semiextended",
 }
 
-def _discover_photoshop_exe() -> str:
-    """Localiza Photoshop sin rutas hardcodeadas (env > registro > Program Files)."""
+def _discover_photoshop_exe(workspace_dir: str | None = None) -> str:
+    """Localiza Photoshop sin rutas hardcodeadas (env > config.json > registro > Program Files)."""
     env_exe = os.environ.get("AUTOCARTA_PHOTOSHOP_EXE")
     if env_exe and os.path.isfile(env_exe):
         return env_exe
+    if workspace_dir:
+        cfg_path = os.path.join(os.path.abspath(str(workspace_dir)), "config.json")
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+                cand = str((cfg or {}).get("photoshop_exe") or "").strip().strip('"')
+                if cand and os.path.isfile(cand):
+                    return cand
+            except Exception:
+                pass
     if os.name == "nt":
         try:
             import winreg
@@ -82,6 +93,17 @@ def _discover_photoshop_exe() -> str:
 
 
 PS_EXE = _discover_photoshop_exe()
+
+
+def set_configured_photoshop_exe(exe_path: str | None) -> str:
+    """Actualiza ``PS_EXE`` en caliente cuando el usuario elige Photoshop.exe."""
+    global PS_EXE
+    cand = str(exe_path or "").strip().strip('"')
+    if cand and os.path.isfile(cand):
+        PS_EXE = os.path.abspath(cand)
+    else:
+        PS_EXE = _discover_photoshop_exe()
+    return PS_EXE
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 JSX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsx")

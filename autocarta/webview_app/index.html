@@ -182,7 +182,7 @@
       <section class="editor-pane">
         <div class="editor-header">
           <div class="editor-title-block">
-            <h1 id="activePageHeading" class="page-heading">Cargando carta…</h1>
+            <h1 id="activePageHeading" class="page-heading">Iniciando AutoCarta…</h1>
             <div class="editor-stats" id="editorStats"></div>
           </div>
           <div class="editor-header-actions">
@@ -827,6 +827,7 @@
         </div>
         <div class="doctor-actions">
           <button type="button" id="btnRebindMasters" class="secondary-btn">Ubicar carpeta de diseños...</button>
+          <button type="button" id="btnPickPhotoshopExe" class="secondary-btn">Ubicar Photoshop.exe...</button>
           <button type="button" id="btnBackupZip" class="secondary-btn">Guardar copia de seguridad</button>
           <button type="button" id="btnExportProjectArchive" class="secondary-btn">Guardar proyecto (.autocarta)</button>
           <button type="button" id="btnDiagZip" class="secondary-btn">Exportar reporte de soporte</button>
@@ -850,11 +851,11 @@
         <button type="button" class="icon-close" id="btnQuickInfoCloseTop" aria-label="Cerrar">×</button>
       </div>
       <div class="modal-body">
-        <p class="quick-info-text">Tus archivos de Photoshop solo guardan la imagen de una página. Ya puedes editar todos tus precios, pero al cambiar de página verás siempre el mismo fondo y los precios nuevos encimados sobre los anteriores. Si preparas los fondos con Photoshop (solo se hace una vez), cada página mostrará su propio diseño limpio y se exportará sin textos encimados.</p>
+        <p class="quick-info-text">Tus archivos multipágina guardan una sola vista previa combinada. Puedes editar todos tus precios de inmediato, o preparar los fondos limpios por página (0% Photoshop, solo se hace una vez) para que cada página muestre su propio diseño exacto.</p>
       </div>
       <div class="modal-foot">
         <button type="button" id="btnQuickInfoClose" class="secondary-btn">Entendido, seguir editando</button>
-        <button type="button" id="btnQuickInfoCompile" class="primary-btn">Preparar fondos con Photoshop</button>
+        <button type="button" id="btnQuickInfoCompile" class="primary-btn">Preparar fondos por página</button>
       </div>
     </div>
   </div>
@@ -938,7 +939,7 @@
       <div class="modal-head">
         <div>
           <h2 id="licenseGateTitle" class="modal-title">Activar AutoCarta</h2>
-          <p id="licenseGateSub" class="modal-sub">Ingresa la clave de acceso que te compartieron para desbloquear el estudio. Funciona 100% sin internet.</p>
+          <p id="licenseGateSub" class="modal-sub">Ingresa la clave de acceso que te compartieron para desbloquear el estudio.</p>
         </div>
         <button type="button" class="icon-close" id="btnLicenseCloseTop" aria-label="Cerrar" hidden>×</button>
       </div>

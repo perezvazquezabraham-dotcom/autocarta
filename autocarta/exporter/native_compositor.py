@@ -1,0 +1,1978 @@
+"""Compositor nativo 0% Photoshop para PSD, PSB y Layered TIFF (CMYK / RGB).
+
+Renderiza paginas individuales (grupos ``Pag N`` / raiz) directamente desde los
+canales binarios, mascaras, formas vectoriales, modos de fusion, efectos de
+capa (``lfx2``/``lmfx``) y capas de ajuste del archivo original, usando
+exclusivamente NumPy + OpenCV (C++) + Pillow — sin instalar Photoshop ni
+cargar el archivo completo en RAM (funciona en TIFF/PSB de 2.7+ GB).
+
+Convencion interna de color:
+  * En Photoshop, los canales de capa CMYK se almacenan en polaridad aditiva
+    (255 = blanco / 0% tinta, 0 = 100% tinta), igual que RGB. Todas las
+    formulas de mezcla (Multiply, Screen, Overlay, Luminosity, Divide, etc.)
+    operan en ``[0.0 .. 1.0]`` en esta polaridad, y al guardar el TIFF CMYK
+    de salida (Photometric=5) se invierte ``ink = 255 - composed``.
+"""
+from __future__ import annotations
+
+import io
+import math
+import os
+import struct
+import zlib
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageCms
+
+from autocarta.inspector import tiff_psd_inspector as INSP
+
+Image.MAX_IMAGE_PIXELS = None
+
+__all__ = [
+    "LayeredDocument",
+    "open_layered_document",
+    "render_page_native",
+    "save_cmyk_tiff",
+]
+
+# Claves extra necesarias para composicion (ademas de las del inspector)
+_COMP_EXTRA_KEYS = {
+    "luni", "lsct", "lsdk", "iOpa", "clbl", "infx", "knko",
+    "lfx2", "lmfx", "lrFX",
+    "SoCo", "GdFl", "vscg", "vstk", "vsms", "vmsk", "vogk",
+    "brit", "CgEd", "levl", "curv", "hue2", "hue ", "nvrt", "selc", "vibr",
+    "blnc", "blwh", "thrs", "post", "expA",
+    "TySh", "artb", "artd",
+}
+_ADJUSTMENT_KEYS = {
+    "brit", "CgEd", "levl", "curv", "hue2", "hue ", "nvrt", "selc",
+    "vibr", "blnc", "blwh", "thrs", "post", "expA",
+}
+
+
+def _read_desc_spec(f: io.BytesIO, e: str, rev: bool) -> dict:
+    """Lee un ActionDescriptor Adobe siguiendo la especificacion exacta (classID = n bytes ASCII)."""
+    INSP._unicode_str(f, e)  # descriptor name (UTF-16)
+    INSP._oskey(f, e, rev)   # classID (4cc if n==0 else n ASCII bytes)
+    count = INSP._unpack(f, "I", e)[0]
+    out: dict[str, Any] = {}
+    for _ in range(count):
+        key = INSP._oskey(f, e, rev)
+        typ = INSP._fourcc(f, rev)
+        out[key] = _read_desc_val(f, e, rev, typ)
+    return out
+
+
+def _read_desc_val(f: io.BytesIO, e: str, rev: bool, typ: str) -> Any:
+    if typ == "TEXT":
+        return INSP._unicode_str(f, e)
+    if typ == "long":
+        return INSP._unpack(f, "i", e)[0]
+    if typ == "comp":
+        return INSP._unpack(f, "q", e)[0]
+    if typ == "doub":
+        return INSP._unpack(f, "d", e)[0]
+    if typ == "bool":
+        return bool(INSP._unpack(f, "B", e)[0])
+    if typ == "enum":
+        return {"type": INSP._oskey(f, e, rev), "value": INSP._oskey(f, e, rev)}
+    if typ in ("Objc", "GlbO"):
+        return _read_desc_spec(f, e, rev)
+    if typ == "VlLs":
+        m = INSP._unpack(f, "I", e)[0]
+        return [_read_desc_val(f, e, rev, INSP._fourcc(f, rev)) for _ in range(m)]
+    if typ == "UntF":
+        return {"unit": INSP._fourcc(f, rev), "value": INSP._unpack(f, "d", e)[0]}
+    if typ in ("tdta", "alis", "Pth "):
+        n = INSP._unpack(f, "I", e)[0]
+        return f.read(n)
+    if typ == "obj ":
+        return INSP._read_reference(f, e, rev)
+    if typ in ("GlbC", "type"):
+        return {"name": INSP._unicode_str(f, e), "classid": INSP._oskey(f, e, rev)}
+    raise ValueError(f"descriptor type {typ!r}")
+
+
+def _parse_desc_block(block: bytes, e: str, rev: bool, offsets=(4, 0, 8, 12)) -> dict | None:
+    """Prueba offsets tipicos (tras version=16) con el lector de descriptor exacto."""
+    for off in offsets:
+        if off + 8 > len(block):
+            continue
+        try:
+            bio = io.BytesIO(block)
+            bio.seek(off)
+            d = _read_desc_spec(bio, e, rev)
+            if isinstance(d, dict) and d:
+                return d
+        except Exception:
+            continue
+    # Fallback con endianness opuesto (p.ej. bloques BE dentro de ISD LE)
+    alt_e = ">" if e == "<" else "<"
+    for off in offsets:
+        if off + 8 > len(block):
+            continue
+        try:
+            bio = io.BytesIO(block)
+            bio.seek(off)
+            d = _read_desc_spec(bio, alt_e, not rev)
+            if isinstance(d, dict) and d:
+                return d
+        except Exception:
+            continue
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Helpers binarios y decodificacion de canales (Raw / PackBits C / ZIP / ZIP+P)
+# ---------------------------------------------------------------------------
+
+def _decode_packbits_per_row(body: bytes, h: int, w: int, wide: bool, fe: str,
+                             bps: int = 8) -> np.ndarray:
+    """Fallback fila por fila de PackBits RLE (tolerante a padding por fila)."""
+    bytes_per_row = w * (2 if bps == 16 else 1)
+    rc_fmt = (fe + ("I" if wide else "H") * h)
+    hdr_sz = h * (4 if wide else 2)
+    row_counts = struct.unpack_from(rc_fmt, body, 0)
+    pos = hdr_sz
+    out = bytearray(h * bytes_per_row)
+    dst = 0
+    blen = len(body)
+    for rc in row_counts:
+        end = min(blen, pos + rc)
+        row_end = dst + bytes_per_row
+        p = pos
+        while p < end and dst < row_end:
+            n = body[p]
+            p += 1
+            if n < 128:
+                cnt = min(n + 1, end - p, row_end - dst)
+                out[dst:dst + cnt] = body[p:p + cnt]
+                p += n + 1
+                dst += cnt
+            elif n > 128:
+                if p >= end:
+                    break
+                cnt = min(257 - n, row_end - dst)
+                out[dst:dst + cnt] = bytes((body[p],)) * cnt
+                p += 1
+                dst += cnt
+        dst = row_end
+        pos = end
+    if bps == 16:
+        arr16 = np.frombuffer(out, dtype=">u2").reshape(h, w)
+        return (arr16 >> 8).astype(np.uint8)
+    return np.frombuffer(out, dtype=np.uint8).reshape(h, w)
+
+
+def decode_channel_bytes(raw_bytes: bytes, h: int, w: int, wide: bool,
+                         fe: str, bps: int = 8) -> np.ndarray:
+    """Decodifica un canal binario PSD/PSB/TIFF a ``uint8 (h, w)``."""
+    if h <= 0 or w <= 0 or len(raw_bytes) < 2:
+        return np.zeros((max(0, h), max(0, w)), dtype=np.uint8)
+    comp = struct.unpack_from(fe + "H", raw_bytes, 0)[0]
+    body = raw_bytes[2:]
+    bpx = 2 if bps == 16 else 1
+
+    if comp == 0:  # Raw
+        expected = h * w * bpx
+        if len(body) < expected:
+            buf = body + b"\x00" * (expected - len(body))
+        else:
+            buf = body[:expected]
+        if bps == 16:
+            return (np.frombuffer(buf, dtype=">u2").reshape(h, w) >> 8).astype(np.uint8)
+        return np.frombuffer(buf, dtype=np.uint8).reshape(h, w).copy()
+
+    if comp == 1:  # PackBits RLE
+        hdr_sz = h * (4 if wide else 2)
+        if bps == 8 and len(body) > hdr_sz:
+            try:
+                # Decodificador PackBits en C dentro de Pillow (~100x mas rapido)
+                im = Image.frombytes("L", (w, h), body[hdr_sz:], "packbits", "L")
+                arr = np.asarray(im)
+                if arr.shape == (h, w):
+                    return arr.copy()
+            except Exception:
+                pass
+        return _decode_packbits_per_row(body, h, w, wide, fe, bps=bps)
+
+    if comp in (2, 3):  # ZIP / ZIP + horizontal prediction
+        raw = zlib.decompress(body)
+        if bps == 16:
+            arr = np.frombuffer(raw[:h * w * 2], dtype=">u2").reshape(h, w).copy()
+            if comp == 3:
+                arr = np.cumsum(arr.astype(np.uint32), axis=1, dtype=np.uint32).astype(np.uint16)
+            return (arr >> 8).astype(np.uint8)
+        arr = np.frombuffer(raw[:h * w], dtype=np.uint8).reshape(h, w).copy()
+        if comp == 3:
+            arr = (np.cumsum(arr.astype(np.uint16), axis=1) & 0xFF).astype(np.uint8)
+        return arr
+
+    # Compresion desconocida -> fallback seguro
+    return np.zeros((h, w), dtype=np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# Color helpers (conversion de descriptores Adobe a [0..1] aditivo-blanco)
+# ---------------------------------------------------------------------------
+
+def _descriptor_color_to_doc(clr: dict | None, n_ch: int) -> np.ndarray:
+    """Convierte un color Adobe (CMYK/RGB/Gray/Lab) a vector ``float32 (n_ch,)``
+    en el espacio interno del documento (CMYK: 1-ink; RGB: rgb/255)."""
+    if not isinstance(clr, dict):
+        return np.zeros(n_ch, dtype=np.float32) if n_ch == 3 else np.zeros(4, dtype=np.float32)
+
+    space = clr.get("space")
+    if not space:
+        if "Cyn " in clr or "Cyn" in clr:
+            space = "CMYK"
+            clr = {
+                "space": "CMYK",
+                "C": clr.get("Cyn ", clr.get("Cyn", 0.0)),
+                "M": clr.get("Mgnt", 0.0),
+                "Y": clr.get("Ylw ", clr.get("Ylw", 0.0)),
+                "K": clr.get("Blck", 0.0),
+            }
+        elif "Rd  " in clr or "R" in clr:
+            space = "RGB"
+            clr = {
+                "space": "RGB",
+                "R": clr.get("Rd  ", clr.get("R", 0.0)),
+                "G": clr.get("Grn ", clr.get("G", 0.0)),
+                "B": clr.get("Bl  ", clr.get("B", 0.0)),
+            }
+        elif "Gry " in clr or "K" in clr:
+            space = "Gray"
+            clr = {"space": "Gray", "K": clr.get("Gry ", clr.get("K", 0.0))}
+
+    def _f(v, default=0.0):
+        if isinstance(v, dict) and "value" in v:
+            v = v["value"]
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float(default)
+
+    if space == "CMYK":
+        c = np.clip(_f(clr.get("C")) / 100.0, 0.0, 1.0)
+        m = np.clip(_f(clr.get("M")) / 100.0, 0.0, 1.0)
+        y = np.clip(_f(clr.get("Y")) / 100.0, 0.0, 1.0)
+        k = np.clip(_f(clr.get("K")) / 100.0, 0.0, 1.0)
+        if n_ch == 4:
+            return np.array([1.0 - c, 1.0 - m, 1.0 - y, 1.0 - k], dtype=np.float32)
+        # CMYK -> RGB aproximado
+        r = (1.0 - c) * (1.0 - k)
+        g = (1.0 - m) * (1.0 - k)
+        b = (1.0 - y) * (1.0 - k)
+        if n_ch == 1:
+            return np.array([0.299 * r + 0.587 * g + 0.114 * b], dtype=np.float32)
+        return np.array([r, g, b], dtype=np.float32)
+
+    if space == "RGB":
+        r = np.clip(_f(clr.get("R")) / 255.0, 0.0, 1.0)
+        g = np.clip(_f(clr.get("G")) / 255.0, 0.0, 1.0)
+        b = np.clip(_f(clr.get("B")) / 255.0, 0.0, 1.0)
+        if n_ch == 3:
+            return np.array([r, g, b], dtype=np.float32)
+        if n_ch == 1:
+            return np.array([0.299 * r + 0.587 * g + 0.114 * b], dtype=np.float32)
+        # RGB -> CMYK aditivo-blanco (UCR basico consistente con Photoshop)
+        k = 1.0 - max(r, g, b)
+        if k >= 0.9999:
+            return np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float32)
+        c = (1.0 - r - k) / (1.0 - k)
+        m = (1.0 - g - k) / (1.0 - k)
+        y = (1.0 - b - k) / (1.0 - k)
+        return np.array([1.0 - c, 1.0 - m, 1.0 - y, 1.0 - k], dtype=np.float32)
+
+    if space == "Gray":
+        # En Adobe Gray descriptor, Gry es porcentaje de negro (0=blanco, 100=negro)
+        k = np.clip(_f(clr.get("K")) / 100.0, 0.0, 1.0)
+        if n_ch == 4:
+            return np.array([1.0, 1.0, 1.0, 1.0 - k], dtype=np.float32)
+        v = 1.0 - k
+        return np.full(n_ch, v, dtype=np.float32)
+
+    if space == "Lab":
+        L = _f(clr.get("L"), 50.0)
+        a = _f(clr.get("a"), 0.0)
+        b_v = _f(clr.get("b"), 0.0)
+        lab_px = np.array([[[
+            np.clip(L * 255.0 / 100.0, 0, 255),
+            np.clip(a + 128.0, 0, 255),
+            np.clip(b_v + 128.0, 0, 255),
+        ]]], dtype=np.uint8)
+        rgb = cv2.cvtColor(lab_px, cv2.COLOR_Lab2RGB)[0, 0]
+        return _descriptor_color_to_doc(
+            {"space": "RGB", "R": float(rgb[0]), "G": float(rgb[1]), "B": float(rgb[2])},
+            n_ch,
+        )
+
+    return np.zeros(n_ch, dtype=np.float32)
+
+
+def _extract_unit_float(v: Any, default: float = 0.0) -> float:
+    if isinstance(v, dict) and "value" in v:
+        v = v["value"]
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _extract_fill_color(block: bytes) -> dict | None:
+    for off in (0, 4, 8, 12, 16):
+        parsed = INSP._desc_from_block(block, off)
+        if parsed and isinstance(parsed[0], dict):
+            desc = parsed[0]
+            clr = INSP._color_from_desc(desc)
+            if clr:
+                return clr
+    return None
+
+
+def _extract_gradient(block: bytes) -> dict | None:
+    for off in (0, 4, 8, 12, 16):
+        parsed = INSP._desc_from_block(block, off)
+        if parsed and isinstance(parsed[0], dict):
+            desc = parsed[0]
+            if "Grad" in desc or "Angl" in desc or "Type" in desc:
+                return desc
+    return None
+
+
+def _extract_lfx2_full(block: bytes, fe: str = ">", rev: bool = False) -> dict | None:
+    """Extrae TODOS los parametros de ``lfx2``/``lmfx`` (incl. FrFX, GrFl, ebbl)."""
+    desc = _parse_desc_block(block, fe, rev, offsets=(8, 4, 0))
+    if not desc:
+        parsed = INSP._desc_from_block(block, 4) or INSP._desc_from_block(block, 0)
+        desc = parsed[0] if parsed else None
+    if not desc:
+        return None
+    master = desc.get("masterFXSwitch")
+    scale = _extract_unit_float(desc.get("Scl "), 100.0)
+    global_angle = _extract_unit_float(desc.get("gblA"), 120.0)
+    effects = []
+
+    def _collect(key: str, val: dict):
+        en = val.get("enab", val.get("enabled"))
+        if en is False:
+            return
+        if en is None and not val:
+            return
+        p = {}
+        for k in ("Sz  ", "Opct", "Dstn", "blur", "Ckmt", "Angl", "Sftn", "Nose",
+                  "Inpr", "Lghn", "lagl", "uglg", "Lald", "sdOp", "hglO",
+                  "layerConceals", "Rvrs", "Algn", "Scl ", "Overprint"):
+            if k in val:
+                raw_v = val[k]
+                if isinstance(raw_v, bool):
+                    p[k.strip()] = raw_v
+                else:
+                    p[k.strip()] = _extract_unit_float(raw_v)
+        for ek in ("Md  ", "Styl", "PntT", "GlwT", "glwS", "bvlS", "bvlT",
+                   "bvlD", "hglM", "sdwM", "Type"):
+            ev = val.get(ek)
+            if isinstance(ev, dict) and ev.get("value"):
+                p[ek.strip()] = str(ev["value"]).strip()
+        for ck, outk in (("Clr ", "color"), ("hglC", "highlight_color"),
+                         ("sdwC", "shadow_color")):
+            c = INSP._color_from_desc(val.get(ck, {}))
+            if c:
+                p[outk] = c
+        if isinstance(val.get("Grad"), dict):
+            p["Grad"] = val["Grad"]
+        effects.append({"key": key, "enabled": True, "params": p})
+
+    fx_keys = ("DrSh", "IrSh", "OrGl", "IrGl", "SoFi", "GrFl", "FrFX", "ebbl")
+    for k in fx_keys:
+        v = desc.get(k)
+        if isinstance(v, dict):
+            _collect(k, v)
+        multi = desc.get(k + "Multi")
+        if isinstance(multi, list):
+            for item in multi:
+                if isinstance(item, dict):
+                    _collect(k, item)
+    return {
+        "masterFXSwitch": True if master is None else bool(master),
+        "scale": scale,
+        "global_angle": global_angle,
+        "effects": effects,
+    }
+
+
+def _extract_adjustment(key: str, block: bytes, fe: str, rev: bool = False) -> dict | None:
+    """Parsea capas de ajuste comunes (brit, CgEd, levl, curv, hue2, nvrt, selc, vibr, blnc, blwh)."""
+    if key == "nvrt":
+        return {"type": "nvrt"}
+    if key == "CgEd":
+        d = _parse_desc_block(block, fe, rev, offsets=(4, 0, 8))
+        if d:
+            return {
+                "type": "brit",
+                "brightness": _extract_unit_float(d.get("Brgh"), 0.0),
+                "contrast": _extract_unit_float(d.get("Cntr"), 0.0),
+                "legacy": bool(d.get("useLegacy", False)),
+            }
+        return None
+    if key == "brit" and len(block) >= 8:
+        b_be, c_be = struct.unpack_from(">hh", block, 0)
+        b_le, c_le = struct.unpack_from("<hh", block, 0)
+        if abs(b_be) <= 150 and abs(c_be) <= 150:
+            br, ct = b_be, c_be
+        else:
+            br, ct = b_le, c_le
+        return {"type": "brit", "brightness": float(br), "contrast": float(ct), "legacy": True}
+    if key == "levl" and len(block) >= 22:
+        # 2 bytes version + 29 records of 5 uint16 (in_floor, in_ceil, out_floor, out_ceil, gamma*100)
+        recs = []
+        off = 2
+        for ch_idx in range(min(5, (len(block) - 2) // 10)):
+            in_lo, in_hi, out_lo, out_hi, gam = struct.unpack_from(">HHHHH", block, off)
+            off += 10
+            recs.append((in_lo, in_hi, out_lo, out_hi, max(10, gam) / 100.0))
+        return {"type": "levl", "records": recs}
+    if key == "curv" and len(block) >= 8:
+        try:
+            ver, = struct.unpack_from(">H", block, 0)
+            # version 1 or 4: count/bitmap
+            off = 2
+            if ver == 4:
+                count, = struct.unpack_from(">I", block, off)
+                off += 4
+                curves = {}
+                for _ in range(min(count, 8)):
+                    ch_id, pt_cnt = struct.unpack_from(">HH", block, off)
+                    off += 4
+                    pts = []
+                    for _p in range(pt_cnt):
+                        y_v, x_v = struct.unpack_from(">HH", block, off)
+                        off += 4
+                        pts.append((x_v, y_v))
+                    curves[ch_id] = pts
+                return {"type": "curv", "curves": curves}
+            else:
+                bitmap, = struct.unpack_from(">I", block, off)
+                off += 4
+                curves = {}
+                for bit in range(16):
+                    if bitmap & (1 << bit):
+                        if off + 2 > len(block):
+                            break
+                        pt_cnt, = struct.unpack_from(">H", block, off)
+                        off += 2
+                        pts = []
+                        for _p in range(pt_cnt):
+                            if off + 4 > len(block):
+                                break
+                            y_v, x_v = struct.unpack_from(">HH", block, off)
+                            off += 4
+                            pts.append((x_v, y_v))
+                        curves[bit] = pts
+                return {"type": "curv", "curves": curves}
+        except Exception:
+            return None
+    if key == "hue2" and len(block) >= 10:
+        try:
+            ver, colorize = struct.unpack_from(">HB", block, 0)
+            # 1 byte pad + 3 int16 colorization (H, S, L) + 3 int16 master (H, S, L)
+            c_h, c_s, c_l = struct.unpack_from(">hhh", block, 4)
+            m_h, m_s, m_l = struct.unpack_from(">hhh", block, 10)
+            return {
+                "type": "hue2",
+                "colorize": bool(colorize),
+                "colorize_hsl": (c_h, c_s, c_l),
+                "master_hsl": (m_h, m_s, m_l),
+            }
+        except Exception:
+            return None
+    if key == "vibr":
+        parsed = INSP._desc_from_block(block, 4) or INSP._desc_from_block(block, 0)
+        if parsed:
+            d = parsed[0]
+            return {
+                "type": "vibr",
+                "vibrance": _extract_unit_float(d.get("vibrance"), 0.0),
+                "saturation": _extract_unit_float(d.get("Strt"), 0.0),
+            }
+    if key == "thrs" and len(block) >= 2:
+        lvl, = struct.unpack_from(">H", block, 0)
+        return {"type": "thrs", "level": int(lvl)}
+    if key == "post" and len(block) >= 2:
+        lvls, = struct.unpack_from(">H", block, 0)
+        return {"type": "post", "levels": max(2, int(lvls))}
+    if key == "expA" and len(block) >= 14:
+        _ver, exp, offset, gamma = struct.unpack_from(">Hfff", block, 0)
+        return {"type": "expA", "exposure": exp, "offset": offset, "gamma": gamma}
+    return {"type": key}
+
+
+# ---------------------------------------------------------------------------
+# Vector Mask (vsms / vmsk) & Vector Stroke (vstk)
+# ---------------------------------------------------------------------------
+
+def _fixed_8_24(val: int) -> float:
+    return float(val) / 16777216.0
+
+
+def parse_vector_mask(raw: bytes, rev: bool = False) -> dict | None:
+    """Parsea un bloque ``vsms`` / ``vmsk`` en subpaths Bezier normalizados."""
+    if not raw or len(raw) < 8:
+        return None
+    # En ISD invertido los campos de header de vsms van en LE, pero los path records
+    # (26 bytes cada uno) en Photoshop pueden ir en BE o LE; detectamos por selector!
+    ver_be, flags_be = struct.unpack_from(">II", raw, 0)
+    ver_le, flags_le = struct.unpack_from("<II", raw, 0)
+    if ver_be == 3:
+        e_hdr = ">"
+        flags = flags_be
+    elif ver_le == 3:
+        e_hdr = "<"
+        flags = flags_le
+    else:
+        e_hdr = "<" if rev else ">"
+        flags = flags_le if rev else flags_be
+
+    data = raw[8:]
+    n_rec = len(data) // 26
+    if n_rec == 0:
+        return None
+
+    # Detecta endianness de los registros de path de 26 bytes
+    sel_be = struct.unpack_from(">H", data, 0)[0]
+    sel_le = struct.unpack_from("<H", data, 0)[0]
+    if sel_be in (0, 3, 6, 7, 8) and sel_le not in (0, 3, 6, 7, 8):
+        pe = ">"
+    elif sel_le in (0, 3, 6, 7, 8) and sel_be not in (0, 3, 6, 7, 8):
+        pe = "<"
+    else:
+        pe = e_hdr
+
+    subpaths = []
+    initial_fill_all = False
+    i = 0
+    while i < n_rec:
+        off = i * 26
+        sel = struct.unpack_from(pe + "H", data, off)[0]
+        if sel == 8:
+            val = struct.unpack_from(pe + "H", data, off + 2)[0]
+            initial_fill_all = bool(val)
+            i += 1
+        elif sel in (0, 3):
+            closed = (sel == 0)
+            count = struct.unpack_from(pe + "H", data, off + 2)[0]
+            op = struct.unpack_from(pe + "H", data, off + 4)[0]
+            knots = []
+            i += 1
+            for _ in range(count):
+                if i >= n_rec:
+                    break
+                koff = i * 26
+                ksel = struct.unpack_from(pe + "H", data, koff)[0]
+                if ksel not in (1, 2, 4, 5):
+                    break
+                y0, x0, y1, x1, y2, x2 = struct.unpack_from(pe + "iiiiii", data, koff + 2)
+                knots.append((
+                    (_fixed_8_24(x0), _fixed_8_24(y0)),  # in control
+                    (_fixed_8_24(x1), _fixed_8_24(y1)),  # anchor
+                    (_fixed_8_24(x2), _fixed_8_24(y2)),  # out control
+                ))
+                i += 1
+            if knots:
+                subpaths.append({"closed": closed, "op": op, "knots": knots})
+        else:
+            i += 1
+
+    return {
+        "invert": bool(flags & 1),
+        "not_link": bool(flags & 2),
+        "disable": bool(flags & 4),
+        "initial_fill_all": initial_fill_all,
+        "subpaths": subpaths,
+    }
+
+
+def _sample_bezier_subpath(knots: list, closed: bool, doc_w: int, doc_h: int) -> np.ndarray:
+    """Muestrea un subpath Bezier cubico a un poligono de puntos ``float32 (M, 2)``."""
+    pts = []
+    n = len(knots)
+    seg_count = n if closed else max(0, n - 1)
+    for idx in range(seg_count):
+        _, a0, out0 = knots[idx]
+        in1, a1, _ = knots[(idx + 1) % n]
+        p0 = (a0[0] * doc_w, a0[1] * doc_h)
+        c1 = (out0[0] * doc_w, out0[1] * doc_h)
+        c2 = (in1[0] * doc_w, in1[1] * doc_h)
+        p3 = (a1[0] * doc_w, a1[1] * doc_h)
+        # Linea recta si controles coinciden con anclas
+        if (abs(c1[0] - p0[0]) < 0.05 and abs(c1[1] - p0[1]) < 0.05
+                and abs(c2[0] - p3[0]) < 0.05 and abs(c2[1] - p3[1]) < 0.05):
+            pts.append(p0)
+        else:
+            chord = math.hypot(p3[0] - p0[0], p3[1] - p0[1])
+            steps = int(max(6, min(48, chord / 4.0)))
+            for s in range(steps):
+                t = s / float(steps)
+                u = 1.0 - t
+                x = u * u * u * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p3[0]
+                y = u * u * u * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p3[1]
+                pts.append((x, y))
+    if not closed and n > 0:
+        a_last = knots[-1][1]
+        pts.append((a_last[0] * doc_w, a_last[1] * doc_h))
+    if not pts:
+        return np.zeros((0, 2), dtype=np.float32)
+    return np.asarray(pts, dtype=np.float32)
+
+
+def rasterize_vector_mask(vmask: dict, doc_w: int, doc_h: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Rasteriza ``vmask`` devolviendo ``(alpha_float32_roi, (top, left, bottom, right))``."""
+    if not vmask or vmask.get("disable"):
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+    subpaths = vmask.get("subpaths") or []
+    if not subpaths:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+
+    polys = []
+    min_x, min_y = doc_w, doc_h
+    max_x, max_y = 0, 0
+    for sp in subpaths:
+        poly = _sample_bezier_subpath(sp["knots"], sp["closed"], doc_w, doc_h)
+        if poly.shape[0] < 3:
+            continue
+        polys.append((sp, poly))
+        min_x = min(min_x, int(math.floor(poly[:, 0].min())) - 2)
+        min_y = min(min_y, int(math.floor(poly[:, 1].min())) - 2)
+        max_x = max(max_x, int(math.ceil(poly[:, 0].max())) + 2)
+        max_y = max(max_y, int(math.ceil(poly[:, 1].max())) + 2)
+
+    if not polys:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+
+    invert = bool(vmask.get("invert")) or bool(vmask.get("initial_fill_all"))
+    if invert:
+        top, left, bottom, right = 0, 0, doc_h, doc_w
+    else:
+        left = max(0, min_x)
+        top = max(0, min_y)
+        right = min(doc_w, max_x)
+        bottom = min(doc_h, max_y)
+    if bottom <= top or right <= left:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+
+    rh, rw = bottom - top, right - left
+    mask = np.full((rh, rw), 255 if vmask.get("initial_fill_all") else 0, dtype=np.uint8)
+    shift = np.array([[left, top]], dtype=np.float32)
+
+    for idx, (sp, poly) in enumerate(polys):
+        op = sp.get("op", 1)
+        # Primer subpath con initial_fill_all=False siempre combina (op 1 o 0)
+        pts_i = np.round((poly - shift) * 16.0).astype(np.int32)
+        sub_m = np.zeros((rh, rw), dtype=np.uint8)
+        cv2.fillPoly(sub_m, [pts_i], 255, lineType=cv2.LINE_AA, shift=4)
+        if idx == 0 and not vmask.get("initial_fill_all"):
+            mask = sub_m
+        elif op == 0:  # exclude / xor
+            mask = cv2.bitwise_xor(mask, sub_m)
+        elif op == 2:  # subtract
+            mask = np.minimum(mask, 255 - sub_m)
+        elif op == 3:  # intersect
+            mask = np.minimum(mask, sub_m)
+        else:  # 1 = combine / union
+            mask = np.maximum(mask, sub_m)
+
+    if vmask.get("invert"):
+        mask = 255 - mask
+    return mask.astype(np.float32) / 255.0, (top, left, bottom, right)
+
+
+# ---------------------------------------------------------------------------
+# Modos de fusion Photoshop (vectorizados en NumPy [0..1])
+# ---------------------------------------------------------------------------
+
+def _lum_rgb(c: np.ndarray) -> np.ndarray:
+    return 0.30 * c[..., 0] + 0.59 * c[..., 1] + 0.11 * c[..., 2]
+
+
+def _clip_color_rgb(c: np.ndarray) -> np.ndarray:
+    l = _lum_rgb(c)[..., None]
+    n = c.min(axis=-1, keepdims=True)
+    x = c.max(axis=-1, keepdims=True)
+    out = c.copy()
+    lo = n < 0.0
+    if np.any(lo):
+        denom = np.where(l - n > 1e-6, l - n, 1.0)
+        out = np.where(lo, l + ((out - l) * l) / denom, out)
+    hi = x > 1.0
+    if np.any(hi):
+        denom = np.where(x - l > 1e-6, x - l, 1.0)
+        out = np.where(hi, l + ((out - l) * (1.0 - l)) / denom, out)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _set_lum_rgb(c: np.ndarray, l: np.ndarray) -> np.ndarray:
+    d = l[..., None] - _lum_rgb(c)[..., None]
+    return _clip_color_rgb(c + d)
+
+
+def _sat_rgb(c: np.ndarray) -> np.ndarray:
+    return c.max(axis=-1) - c.min(axis=-1)
+
+
+def _set_sat_rgb(c: np.ndarray, s: np.ndarray) -> np.ndarray:
+    cmin = c.min(axis=-1, keepdims=True)
+    cmax = c.max(axis=-1, keepdims=True)
+    cur_s = cmax - cmin
+    scale = np.where(cur_s > 1e-6, s[..., None] / np.where(cur_s > 1e-6, cur_s, 1.0), 0.0)
+    return np.where(cur_s > 1e-6, (c - cmin) * scale, 0.0)
+
+
+def _blend_hsl(dst: np.ndarray, src: np.ndarray, mode: str) -> np.ndarray:
+    """Modos HSL no separables (hue/sat/colr/lum) tanto en RGB como en CMYK."""
+    n_ch = dst.shape[-1]
+    if n_ch == 4:
+        # En CMYK aditivo-blanco: (C_inv, M_inv, Y_inv) * K_inv ~ RGB lineal
+        dk = np.clip(dst[..., 3:4], 1e-5, 1.0)
+        sk = np.clip(src[..., 3:4], 1e-5, 1.0)
+        d_rgb = dst[..., :3] * dk
+        s_rgb = src[..., :3] * sk
+        res_rgb = _blend_hsl(d_rgb, s_rgb, mode)
+        # Reproyecta conservando el canal K del destino o origen segun el modo
+        out_k = sk if mode == "lum" else dk
+        out_cmy = np.clip(res_rgb / np.maximum(out_k, 1e-4), 0.0, 1.0)
+        return np.concatenate([out_cmy, out_k], axis=-1)
+    if n_ch != 3:
+        return src
+    if mode == "lum":
+        return _set_lum_rgb(dst, _lum_rgb(src))
+    if mode == "colr":
+        return _set_lum_rgb(src, _lum_rgb(dst))
+    if mode == "sat":
+        return _set_lum_rgb(_set_sat_rgb(dst, _sat_rgb(src)), _lum_rgb(dst))
+    if mode == "hue":
+        return _set_lum_rgb(_set_sat_rgb(src, _sat_rgb(dst)), _lum_rgb(dst))
+    return src
+
+
+def blend_colors(dst: np.ndarray, src: np.ndarray, mode: str) -> np.ndarray:
+    """Aplica el modo de fusion Photoshop ``mode`` sobre ``dst, src in [0..1]``."""
+    m = (mode or "norm").strip()
+    if m in ("norm", "pass", "diss"):
+        return src
+    if m == "mul":
+        return dst * src
+    if m == "scrn":
+        return 1.0 - (1.0 - dst) * (1.0 - src)
+    if m == "over":
+        return np.where(dst <= 0.5, 2.0 * dst * src, 1.0 - 2.0 * (1.0 - dst) * (1.0 - src))
+    if m == "hLit":
+        return np.where(src <= 0.5, 2.0 * dst * src, 1.0 - 2.0 * (1.0 - dst) * (1.0 - src))
+    if m == "sLit":
+        d_f = np.where(dst <= 0.25, ((16.0 * dst - 12.0) * dst + 4.0) * dst, np.sqrt(np.maximum(dst, 0.0)))
+        return np.where(
+            src <= 0.5,
+            dst - (1.0 - 2.0 * src) * dst * (1.0 - dst),
+            dst + (2.0 * src - 1.0) * (d_f - dst),
+        )
+    if m == "dark":
+        return np.minimum(dst, src)
+    if m == "lite":
+        return np.maximum(dst, src)
+    if m == "lbrn":
+        return np.clip(dst + src - 1.0, 0.0, 1.0)
+    if m == "lddg":
+        return np.clip(dst + src, 0.0, 1.0)
+    if m == "div":  # Color Dodge
+        return np.where(src >= 1.0 - 1e-6, 1.0, np.clip(dst / np.maximum(1.0 - src, 1e-6), 0.0, 1.0))
+    if m == "idiv":  # Color Burn
+        return np.where(src <= 1e-6, 0.0, np.clip(1.0 - (1.0 - dst) / np.maximum(src, 1e-6), 0.0, 1.0))
+    if m == "fdiv":  # Divide
+        return np.where(src <= 1e-6, 1.0, np.clip(dst / np.maximum(src, 1e-6), 0.0, 1.0))
+    if m == "fsub":  # Subtract
+        return np.clip(dst - src, 0.0, 1.0)
+    if m == "diff":
+        return np.abs(dst - src)
+    if m == "smud":  # Exclusion
+        return dst + src - 2.0 * dst * src
+    if m == "vLit":
+        lo = np.where(src <= 1e-6, 0.0, np.clip(1.0 - (1.0 - dst) / np.maximum(2.0 * src, 1e-6), 0.0, 1.0))
+        hi = np.where(src >= 1.0 - 1e-6, 1.0, np.clip(dst / np.maximum(2.0 * (1.0 - src), 1e-6), 0.0, 1.0))
+        return np.where(src <= 0.5, lo, hi)
+    if m == "lLit":
+        return np.clip(dst + 2.0 * src - 1.0, 0.0, 1.0)
+    if m == "pLit":
+        return np.where(src <= 0.5, np.minimum(dst, 2.0 * src), np.maximum(dst, 2.0 * src - 1.0))
+    if m == "hMix":
+        return np.where(dst + src >= 1.0, 1.0, 0.0)
+    if m in ("dkCl", "lgCl"):
+        if dst.shape[-1] == 4:
+            dl = _lum_rgb(dst[..., :3] * dst[..., 3:4])
+            sl = _lum_rgb(src[..., :3] * src[..., 3:4])
+        elif dst.shape[-1] == 3:
+            dl = _lum_rgb(dst)
+            sl = _lum_rgb(src)
+        else:
+            dl, sl = dst[..., 0], src[..., 0]
+        cond = (sl < dl)[..., None] if m == "dkCl" else (sl > dl)[..., None]
+        return np.where(cond, src, dst)
+    if m in ("hue", "sat", "colr", "lum"):
+        return _blend_hsl(dst, src, m)
+    return src
+
+
+def composite_over(canvas_c: np.ndarray, canvas_a: np.ndarray,
+                   src_c: np.ndarray, src_a: np.ndarray,
+                   top: int, left: int, mode: str = "norm") -> None:
+    """Mezcla ``(src_c, src_a)`` sobre ``(canvas_c, canvas_a)`` en ``(top, left)``."""
+    if src_c.size == 0 or src_a.size == 0:
+        return
+    ch, cw = canvas_c.shape[:2]
+    sh, sw = src_c.shape[:2]
+
+    y0 = max(0, top)
+    x0 = max(0, left)
+    y1 = min(ch, top + sh)
+    x1 = min(cw, left + sw)
+    if y1 <= y0 or x1 <= x0:
+        return
+
+    sy0, sx0 = y0 - top, x0 - left
+    sy1, sx1 = sy0 + (y1 - y0), sx0 + (x1 - x0)
+
+    sa = np.clip(src_a[sy0:sy1, sx0:sx1], 0.0, 1.0)
+    if float(sa.max()) <= 1e-6:
+        return
+    sc = src_c[sy0:sy1, sx0:sx1]
+    dc = canvas_c[y0:y1, x0:x1]
+    da = canvas_a[y0:y1, x0:x1]
+
+    sa3 = sa[..., None]
+    da3 = da[..., None]
+    blended = blend_colors(dc, sc, mode)
+    out_a = sa + da * (1.0 - sa)
+    # Formula W3C Porter-Duff con modo de fusion
+    num = sa3 * ((1.0 - da3) * sc + da3 * blended) + (1.0 - sa3) * da3 * dc
+    safe_a = np.where(out_a > 1e-6, out_a, 1.0)[..., None]
+    canvas_c[y0:y1, x0:x1] = np.where(out_a[..., None] > 1e-6, np.clip(num / safe_a, 0.0, 1.0), dc)
+    canvas_a[y0:y1, x0:x1] = out_a
+
+
+# ---------------------------------------------------------------------------
+# Efectos de capa Photoshop (lfx2/lmfx) en OpenCV C++ + NumPy
+# ---------------------------------------------------------------------------
+
+def _blur_alpha(alpha: np.ndarray, size_px: float, spread_pct: float = 0.0) -> np.ndarray:
+    """Blur + spread/choke estilo Photoshop (OpenCV C++ GaussianBlur + dilate)."""
+    out = alpha.astype(np.float32, copy=True)
+    if size_px <= 0.25:
+        return out
+    spread = np.clip(spread_pct / 100.0, 0.0, 1.0)
+    if spread > 0.01:
+        r_dil = max(1, int(round(size_px * spread * 0.5)))
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_dil + 1, 2 * r_dil + 1))
+        out = cv2.dilate(out, k)
+    eff_blur = size_px * (1.0 - 0.85 * spread)
+    sigma = max(0.3, eff_blur * 0.42)
+    if eff_blur > 0.25:
+        ksize = int(math.ceil(sigma * 3.0)) * 2 + 1
+        out = cv2.GaussianBlur(out, (ksize, ksize), sigmaX=sigma, sigmaY=sigma,
+                               borderType=cv2.BORDER_CONSTANT)
+    return np.clip(out, 0.0, 1.0)
+
+
+def _fx_blend_name(ps_enum: str | None, default: str = "norm") -> str:
+    mapping = {
+        "Nrml": "norm", "Mltp": "mul", "Scrn": "scrn", "Ovrl": "over",
+        "SftL": "sLit", "HrdL": "hLit", "Drkn": "dark", "Lghn": "lite",
+        "CDdg": "div", "CBrn": "idiv", "linearBurn": "lbrn", "linearDodge": "lddg",
+        "Dfrn": "diff", "Xclu": "smud", "H   ": "hue", "Strt": "sat",
+        "Clr ": "colr", "Lmns": "lum", "divide": "fdiv", "blendDivide": "fdiv",
+        "subtract": "fsub", "darkerColor": "dkCl", "lighterColor": "lgCl",
+    }
+    return mapping.get((ps_enum or "").strip(), mapping.get(ps_enum or "", default))
+
+
+def _render_gradient_array(grad_desc: dict, h: int, w: int, angle_deg: float,
+                           n_ch: int, reverse: bool = False) -> np.ndarray:
+    """Genera un gradiente lineal simple en el espacio del documento."""
+    stops_raw = (grad_desc or {}).get("Clrs") or []
+    stops = []
+    for st in stops_raw:
+        if not isinstance(st, dict):
+            continue
+        loc = _extract_unit_float(st.get("Lctn"), 0.0) / 4096.0
+        clr = _descriptor_color_to_doc(INSP._color_from_desc(st.get("Clr ", {})), n_ch)
+        stops.append((float(np.clip(loc, 0.0, 1.0)), clr))
+    if not stops:
+        stops = [(0.0, np.zeros(n_ch, dtype=np.float32)), (1.0, np.ones(n_ch, dtype=np.float32))]
+    stops.sort(key=lambda x: x[0])
+    if reverse:
+        stops = [(1.0 - loc, clr) for loc, clr in reversed(stops)]
+
+    rad = math.radians(angle_deg)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xn = (xx / max(1.0, w - 1.0)) - 0.5
+    yn = (yy / max(1.0, h - 1.0)) - 0.5
+    proj = xn * math.cos(rad) - yn * math.sin(rad) + 0.5
+    t = np.clip(proj, 0.0, 1.0)
+
+    locs = np.array([s[0] for s in stops], dtype=np.float32)
+    out = np.empty((h, w, n_ch), dtype=np.float32)
+    for c in range(n_ch):
+        vals = np.array([s[1][c] for s in stops], dtype=np.float32)
+        out[..., c] = np.interp(t, locs, vals)
+    return out
+
+
+def composite_layer_with_effects(
+    canvas_c: np.ndarray,
+    canvas_a: np.ndarray,
+    src_c: np.ndarray,
+    src_a: np.ndarray,
+    top: int,
+    left: int,
+    blend_mode: str,
+    opacity: float,
+    fill_opacity: float,
+    effects: dict | None,
+) -> None:
+    """Compone una capa junto con todos sus efectos ``lfx2`` activos."""
+    n_ch = canvas_c.shape[-1]
+    eff_list = []
+    global_angle = 120.0
+    if isinstance(effects, dict) and effects.get("masterFXSwitch", True):
+        eff_list = [fx for fx in (effects.get("effects") or []) if fx.get("enabled", True)]
+        global_angle = float(effects.get("global_angle", 120.0))
+
+    if not eff_list:
+        composite_over(canvas_c, canvas_a, src_c, src_a * (opacity * fill_opacity), top, left, blend_mode)
+        return
+
+    sh, sw = src_a.shape
+    base_a = np.clip(src_a, 0.0, 1.0)
+
+    # 1) Efectos DETRAS de la capa: Drop Shadow (DrSh) y Outer Glow (OrGl)
+    for fx in eff_list:
+        k = fx["key"]
+        p = fx.get("params") or {}
+        if k == "DrSh":
+            dist = float(p.get("Dstn", 0.0))
+            blur_sz = float(p.get("blur", 0.0))
+            spread = float(p.get("Ckmt", 0.0))
+            ang = global_angle if p.get("uglg", True) else float(p.get("lagl", global_angle))
+            op = float(p.get("Opct", 75.0)) / 100.0 * opacity
+            md = _fx_blend_name(p.get("Md"), "mul")
+            clr = _descriptor_color_to_doc(p.get("color"), n_ch)
+            rad = math.radians(ang)
+            dx = int(round(-math.cos(rad) * dist))
+            dy = int(round(math.sin(rad) * dist))
+            pad = int(math.ceil(blur_sz * 1.5)) + 4
+            padded = cv2.copyMakeBorder(base_a, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+            sh_a = _blur_alpha(padded, blur_sz, spread)
+            if p.get("layerConceals", True):
+                # Recorta el interior si layerConceals esta activo y fill_opacity < 1
+                if fill_opacity < 0.999:
+                    orig_pad = cv2.copyMakeBorder(base_a, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+                    # Desplaza en direccion contraria para coincidir con el canvas
+                    sh_h, sh_w = sh_a.shape
+                    M = np.float32([[1, 0, -dx], [0, 1, -dy]])
+                    aligned = cv2.warpAffine(orig_pad, M, (sh_w, sh_h), borderValue=0.0)
+                    sh_a = sh_a * (1.0 - aligned)
+            sh_c = np.broadcast_to(clr[None, None, :], (sh_a.shape[0], sh_a.shape[1], n_ch))
+            composite_over(canvas_c, canvas_a, sh_c, sh_a * op, top - pad + dy, left - pad + dx, md)
+
+        elif k == "OrGl":
+            blur_sz = float(p.get("blur", 5.0))
+            spread = float(p.get("Ckmt", 0.0))
+            op = float(p.get("Opct", 75.0)) / 100.0 * opacity
+            md = _fx_blend_name(p.get("Md"), "scrn")
+            clr = _descriptor_color_to_doc(p.get("color"), n_ch)
+            pad = int(math.ceil(blur_sz * 1.5)) + 4
+            padded = cv2.copyMakeBorder(base_a, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+            gl_a = _blur_alpha(padded, blur_sz, spread)
+            gl_c = np.broadcast_to(clr[None, None, :], (gl_a.shape[0], gl_a.shape[1], n_ch))
+            composite_over(canvas_c, canvas_a, gl_c, gl_a * op, top - pad, left - pad, md)
+
+    # 2) Modificaciones SOBRE el relleno de la capa (SoFi, GrFl, IrSh, IrGl, ebbl)
+    layer_c = src_c.copy()
+    layer_a = base_a * (opacity * fill_opacity)
+    has_overlay = any(fx["key"] in ("SoFi", "GrFl") for fx in eff_list)
+    if has_overlay and fill_opacity < 0.01:
+        # En Photoshop, SoFi/GrFl siguen visibles aunque fill_opacity=0
+        layer_a = base_a * opacity
+
+    for fx in eff_list:
+        k = fx["key"]
+        p = fx.get("params") or {}
+        if k == "SoFi":
+            op = float(p.get("Opct", 100.0)) / 100.0
+            md = _fx_blend_name(p.get("Md"), "norm")
+            clr = _descriptor_color_to_doc(p.get("color"), n_ch)
+            ov = np.broadcast_to(clr[None, None, :], (sh, sw, n_ch))
+            blended = blend_colors(layer_c, ov, md)
+            layer_c = layer_c * (1.0 - op) + blended * op
+
+        elif k == "GrFl":
+            op = float(p.get("Opct", 100.0)) / 100.0
+            md = _fx_blend_name(p.get("Md"), "norm")
+            ang = float(p.get("Angl", 90.0))
+            rev_g = bool(p.get("Rvrs", False))
+            grad = _render_gradient_array(p.get("Grad"), sh, sw, ang, n_ch, reverse=rev_g)
+            blended = blend_colors(layer_c, grad, md)
+            layer_c = layer_c * (1.0 - op) + blended * op
+
+        elif k == "IrSh":
+            dist = float(p.get("Dstn", 5.0))
+            blur_sz = float(p.get("blur", 5.0))
+            choke = float(p.get("Ckmt", 0.0))
+            ang = global_angle if p.get("uglg", True) else float(p.get("lagl", global_angle))
+            op = float(p.get("Opct", 75.0)) / 100.0
+            md = _fx_blend_name(p.get("Md"), "mul")
+            clr = _descriptor_color_to_doc(p.get("color"), n_ch)
+            rad = math.radians(ang)
+            dx = int(round(-math.cos(rad) * dist))
+            dy = int(round(math.sin(rad) * dist))
+            inv_a = 1.0 - base_a
+            M = np.float32([[1, 0, dx], [0, 1, dy]])
+            shifted = cv2.warpAffine(inv_a, M, (sw, sh), borderValue=1.0)
+            in_a = _blur_alpha(shifted, blur_sz, choke) * base_a * op
+            ov = np.broadcast_to(clr[None, None, :], (sh, sw, n_ch))
+            blended = blend_colors(layer_c, ov, md)
+            layer_c = layer_c * (1.0 - in_a[..., None]) + blended * in_a[..., None]
+
+        elif k == "IrGl":
+            blur_sz = float(p.get("blur", 5.0))
+            choke = float(p.get("Ckmt", 0.0))
+            op = float(p.get("Opct", 75.0)) / 100.0
+            md = _fx_blend_name(p.get("Md"), "scrn")
+            clr = _descriptor_color_to_doc(p.get("color"), n_ch)
+            in_a = _blur_alpha(1.0 - base_a, blur_sz, choke) * base_a * op
+            ov = np.broadcast_to(clr[None, None, :], (sh, sw, n_ch))
+            blended = blend_colors(layer_c, ov, md)
+            layer_c = layer_c * (1.0 - in_a[..., None]) + blended * in_a[..., None]
+
+        elif k == "ebbl":
+            sz = max(1.0, float(p.get("blur", 5.0)))
+            ang = global_angle if p.get("uglg", True) else float(p.get("lagl", global_angle))
+            alt = float(p.get("Lald", 30.0))
+            h_op = float(p.get("hglO", 75.0)) / 100.0
+            s_op = float(p.get("sdOp", 75.0)) / 100.0
+            h_clr = _descriptor_color_to_doc(p.get("highlight_color") or {"space": "RGB", "R": 255, "G": 255, "B": 255}, n_ch)
+            s_clr = _descriptor_color_to_doc(p.get("shadow_color") or {"space": "RGB", "R": 0, "G": 0, "B": 0}, n_ch)
+            height_map = _blur_alpha(base_a, sz, 0.0)
+            gx = cv2.Sobel(height_map, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(height_map, cv2.CV_32F, 0, 1, ksize=3)
+            lx = math.cos(math.radians(ang)) * math.cos(math.radians(alt))
+            ly = -math.sin(math.radians(ang)) * math.cos(math.radians(alt))
+            dot = gx * lx + gy * ly
+            hi_m = np.clip(dot * 2.5, 0.0, 1.0) * base_a * h_op
+            sh_m = np.clip(-dot * 2.5, 0.0, 1.0) * base_a * s_op
+            if float(hi_m.max()) > 1e-4:
+                hc = np.broadcast_to(h_clr[None, None, :], (sh, sw, n_ch))
+                layer_c = layer_c * (1.0 - hi_m[..., None]) + blend_colors(layer_c, hc, "scrn") * hi_m[..., None]
+            if float(sh_m.max()) > 1e-4:
+                sc = np.broadcast_to(s_clr[None, None, :], (sh, sw, n_ch))
+                layer_c = layer_c * (1.0 - sh_m[..., None]) + blend_colors(layer_c, sc, "mul") * sh_m[..., None]
+
+    # Compone la capa principal (ya con SoFi/GrFl/IrSh/IrGl/ebbl)
+    composite_over(canvas_c, canvas_a, layer_c, layer_a, top, left, blend_mode)
+
+    # 3) Stroke (FrFX) — distancia euclidiana exacta con OpenCV C++
+    for fx in eff_list:
+        if fx["key"] != "FrFX":
+            continue
+        p = fx.get("params") or {}
+        sz = float(p.get("Sz", 1.0))
+        if sz <= 0.1:
+            continue
+        op = float(p.get("Opct", 100.0)) / 100.0 * opacity
+        md = _fx_blend_name(p.get("Md"), "norm")
+        styl = p.get("Styl", "OutF")  # OutF=outside, InsF=inside, CtrF=center
+        clr = _descriptor_color_to_doc(p.get("color"), n_ch)
+        pad = int(math.ceil(sz)) + 3
+        padded = cv2.copyMakeBorder(base_a, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+        bin_fg = (padded >= 0.5).astype(np.uint8)
+        bin_bg = (1 - bin_fg).astype(np.uint8)
+        dist_out = cv2.distanceTransform(bin_bg, cv2.DIST_L2, 5)
+        dist_in = cv2.distanceTransform(bin_fg, cv2.DIST_L2, 5)
+
+        if styl == "InsF":
+            st_a = np.clip(sz + 0.5 - dist_in, 0.0, 1.0) * padded
+        elif styl == "CtrF":
+            half = sz * 0.5
+            out_part = np.clip(half + 0.5 - dist_out, 0.0, 1.0) * (1.0 - padded)
+            in_part = np.clip(half + 0.5 - dist_in, 0.0, 1.0) * padded
+            st_a = np.clip(out_part + in_part, 0.0, 1.0)
+        else:  # OutF
+            st_a = np.clip(sz + 0.5 - dist_out, 0.0, 1.0) * (1.0 - padded)
+
+        st_c = np.broadcast_to(clr[None, None, :], (st_a.shape[0], st_a.shape[1], n_ch))
+        composite_over(canvas_c, canvas_a, st_c, st_a * op, top - pad, left - pad, md)
+
+
+# ---------------------------------------------------------------------------
+# Capas de ajuste (brit, levl, curv, hue2, nvrt, vibr, thrs, post, expA)
+# ---------------------------------------------------------------------------
+
+def apply_adjustment_to_canvas(
+    canvas_c: np.ndarray,
+    canvas_a: np.ndarray,
+    adj: dict,
+    mask_full: np.ndarray | None,
+    opacity: float,
+    blend_mode: str,
+) -> None:
+    """Aplica una capa de ajuste Photoshop directamente al canvas acumulado."""
+    atype = adj.get("type")
+    if not atype:
+        return
+    src = canvas_c.copy()
+    n_ch = src.shape[-1]
+
+    if atype == "nvrt":
+        src = 1.0 - src
+
+    elif atype == "brit":
+        br = float(adj.get("brightness", 0.0))
+        ct = float(adj.get("contrast", 0.0))
+        if adj.get("legacy"):
+            # Formula clasica Photoshop
+            b_shift = br / 255.0
+            c_val = ct / 100.0
+            slope = (1.0 + c_val) / max(1e-4, 1.0 - c_val) if c_val >= 0 else (1.0 + c_val)
+            src = np.clip((src + b_shift - 0.5) * slope + 0.5, 0.0, 1.0)
+        else:
+            # Formula moderna Photoshop (CS3+): curva suave en medios tonos
+            if abs(br) > 1e-3:
+                b_f = br / 150.0
+                if b_f > 0:
+                    src = src + b_f * (1.0 - src) * (0.4 + 0.6 * src)
+                else:
+                    src = src + b_f * src * (0.4 + 0.6 * (1.0 - src))
+            if abs(ct) > 1e-3:
+                c_f = (ct / 100.0) * 0.45
+                src = src + c_f * (src - 0.5) * (1.0 - 2.0 * np.abs(src - 0.5))
+            src = np.clip(src, 0.0, 1.0)
+
+    elif atype == "levl":
+        recs = adj.get("records") or []
+        if recs:
+            # Record 0 = composite master
+            in_lo, in_hi, out_lo, out_hi, gamma = recs[0]
+            il, ih = in_lo / 255.0, max(in_lo + 1, in_hi) / 255.0
+            ol, oh = out_lo / 255.0, out_hi / 255.0
+            t = np.clip((src - il) / max(1e-5, ih - il), 0.0, 1.0)
+            src = np.clip(ol + np.power(t, 1.0 / max(0.05, gamma)) * (oh - ol), 0.0, 1.0)
+
+    elif atype == "curv":
+        curves = adj.get("curves") or {}
+        if 0 in curves and len(curves[0]) >= 2:
+            pts = sorted(curves[0], key=lambda p: p[0])
+            xs = np.array([p[0] / 255.0 for p in pts], dtype=np.float32)
+            ys = np.array([p[1] / 255.0 for p in pts], dtype=np.float32)
+            src = np.interp(src, xs, ys).astype(np.float32)
+
+    elif atype == "hue2":
+        mh, ms, ml = adj.get("master_hsl", (0, 0, 0))
+        if n_ch >= 3 and (mh or ms or ml):
+            rgb = (src[..., :3] * 255.0).astype(np.uint8)
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+            hsv[..., 0] = (hsv[..., 0] + mh * 0.5) % 180.0
+            hsv[..., 1] = np.clip(hsv[..., 1] * (1.0 + ms / 100.0), 0.0, 255.0)
+            hsv[..., 2] = np.clip(hsv[..., 2] + ml * 2.55, 0.0, 255.0)
+            out_rgb = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB).astype(np.float32) / 255.0
+            src[..., :3] = out_rgb
+
+    elif atype == "vibr":
+        vib = float(adj.get("vibrance", 0.0)) / 100.0
+        sat = float(adj.get("saturation", 0.0)) / 100.0
+        if n_ch >= 3 and (abs(vib) > 1e-3 or abs(sat) > 1e-3):
+            c_sub = src[..., :3]
+            mx = c_sub.max(axis=-1, keepdims=True)
+            mn = c_sub.min(axis=-1, keepdims=True)
+            cur_s = mx - mn
+            avg = c_sub.mean(axis=-1, keepdims=True)
+            amt = sat + vib * (1.0 - cur_s)
+            src[..., :3] = np.clip(avg + (c_sub - avg) * (1.0 + amt), 0.0, 1.0)
+
+    elif atype == "thrs":
+        lvl = float(adj.get("level", 128)) / 255.0
+        lum = _lum_rgb(src[..., :3]) if n_ch >= 3 else src[..., 0]
+        bw = (lum >= lvl).astype(np.float32)[..., None]
+        src = np.broadcast_to(bw, src.shape).copy()
+
+    elif atype == "post":
+        lvls = max(2, int(adj.get("levels", 4)))
+        src = np.round(src * (lvls - 1)) / float(lvls - 1)
+
+    elif atype == "expA":
+        exp = float(adj.get("exposure", 0.0))
+        off = float(adj.get("offset", 0.0))
+        gam = max(0.05, float(adj.get("gamma", 1.0)))
+        src = np.clip(np.power(np.clip(src * (2.0 ** exp) + off, 0.0, 1.0), 1.0 / gam), 0.0, 1.0)
+
+    else:
+        return
+
+    eff_a = np.full(canvas_a.shape, opacity, dtype=np.float32)
+    if mask_full is not None:
+        eff_a *= mask_full
+    eff_a *= canvas_a
+    blended = blend_colors(canvas_c, src, blend_mode)
+    a3 = eff_a[..., None]
+    canvas_c[:] = np.clip(canvas_c * (1.0 - a3) + blended * a3, 0.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Lector streaming de documento por capas (TIFF / BigTIFF / PSD / PSB)
+# ---------------------------------------------------------------------------
+
+class LayeredDocument:
+    """Indice streaming de capas y canales de un archivo PSD/PSB/Layered-TIFF."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self.width = 0
+        self.height = 0
+        self.color_mode = "CMYK"
+        self.n_color_channels = 4
+        self.bps = 8
+        self.dpi = 300.0
+        self.icc_profile: bytes | None = None
+        self.rev = False
+        self.fe = ">"
+        self.wide = False
+        self.records: list[dict] = []
+        self.tree: dict = {"name": None, "kind": "root", "visible": True, "children": []}
+        self.groups: list[dict] = []
+        self._parse_structure()
+
+    def _parse_structure(self) -> None:
+        ext = os.path.splitext(self.path)[1].lower()
+        with open(self.path, "rb") as f:
+            if ext in (".tif", ".tiff"):
+                tags, e_tif, bigtiff = INSP.read_tiff_ifd0(f)
+                self.width = int(INSP._tag_scalar(tags, 256) or 0)
+                self.height = int(INSP._tag_scalar(tags, 257) or 0)
+                bps_data = INSP._read_tag_data(f, tags, 258, e_tif, bigtiff)
+                if bps_data and len(bps_data) >= 2:
+                    self.bps = int(struct.unpack_from(e_tif + "H", bps_data, 0)[0])
+                else:
+                    self.bps = int(INSP._tag_scalar(tags, 258) or 8)
+                photo = INSP._tag_scalar(tags, 262)
+                self.color_mode = INSP._PHOTOMETRIC.get(photo, "CMYK")
+                self.n_color_channels = 4 if self.color_mode == "CMYK" else (1 if "Gray" in self.color_mode or "Zero" in self.color_mode else 3)
+                xres = INSP._read_rational_tag(f, tags, 282, e_tif, bigtiff)
+                resunit = INSP._tag_scalar(tags, 296)
+                if xres:
+                    self.dpi = round(xres * 2.54, 2) if resunit == 3 else round(xres, 2)
+                self.icc_profile = INSP._read_tag_data(f, tags, 34675, e_tif, bigtiff)
+                if 37724 not in tags:
+                    return
+                _typ, cnt, isd_off = tags[37724]
+                rev, start, wide = INSP.detect_isd_reversal(f, isd_off, cnt)
+                self.rev = bool(rev)
+                self.fe = "<" if self.rev else ">"
+                self.wide = bool(wide)
+                blocks = INSP.walk_8bim_blocks(f, start, isd_off + cnt, self.rev, self.fe)
+                layer_block = next((k for k in ("Layr", "Lr16", "Lr32") if k in blocks), None)
+                if not layer_block:
+                    return
+                off, _ln = blocks[layer_block]
+                psb = layer_block in ("Lr16", "Lr32") or self.wide
+                self.wide = psb
+                self.records = self._read_layer_records_with_offsets(f, off, psb, self.fe, self.rev)
+
+            elif ext in (".psd", ".psb"):
+                psb = ext == ".psb"
+                hdr = f.read(26)
+                if hdr[:4] not in (b"8BPS", b"8BIM"):
+                    raise ValueError("Firma PSD/PSB invalida")
+                self.height = struct.unpack(">I", hdr[14:18])[0]
+                self.width = struct.unpack(">I", hdr[18:22])[0]
+                self.bps = struct.unpack(">H", hdr[22:24])[0]
+                mode = struct.unpack(">H", hdr[24:26])[0]
+                self.color_mode = {1: "Grayscale", 3: "RGB", 4: "CMYK"}.get(mode, "RGB")
+                self.n_color_channels = 4 if mode == 4 else (1 if mode == 1 else 3)
+                self.rev = False
+                self.fe = ">"
+                self.wide = psb
+
+                cm_len = struct.unpack(">I", f.read(4))[0]
+                f.seek(cm_len, 1)
+                ir_len = struct.unpack(">I", f.read(4))[0]
+                ir_start = f.tell()
+                self._extract_psd_resources(f, ir_start, ir_start + ir_len)
+                f.seek(ir_start + ir_len)
+
+                lm_len = struct.unpack(">Q" if psb else ">I", f.read(8 if psb else 4))[0]
+                li_len = struct.unpack(">Q" if psb else ">I", f.read(8 if psb else 4))[0]
+                li_start = f.tell()
+                if li_len > 0:
+                    self.records = self._read_layer_records_with_offsets(f, li_start, psb, ">", False)
+            else:
+                raise ValueError(f"Formato no soportado para composicion nativa: {ext}")
+
+        self.tree, _ = INSP.build_group_tree(self.records)
+        out_groups, out_layers = [], []
+        INSP._walk_tree(self.tree, "", out_groups, out_layers, True)
+        rec_by_idx = {r["index"]: r for r in self.records}
+        for g in out_groups:
+            fi = g.get("folder_index")
+            fr = rec_by_idx.get(fi) if fi is not None else None
+            if fr:
+                g["blend_mode"] = fr.get("blend_mode", "pass")
+                g["opacity"] = fr.get("opacity", 255)
+                g["effects"] = fr.get("effects")
+                g["mask"] = fr.get("mask")
+                g["vector_mask"] = fr.get("vector_mask")
+        self.groups = out_groups
+
+    def _extract_psd_resources(self, f, start: int, end: int) -> None:
+        """Lee DPI (resource 1005) y perfil ICC (resource 1039) de PSD/PSB."""
+        f.seek(start)
+        while f.tell() + 12 <= end:
+            sig = f.read(4)
+            if sig != b"8BIM":
+                break
+            rid = struct.unpack(">H", f.read(2))[0]
+            nlen = f.read(1)[0]
+            f.seek(nlen + (1 if (nlen + 1) % 2 else 0), 1)
+            sz = struct.unpack(">I", f.read(4))[0]
+            pos = f.tell()
+            if rid == 1005 and sz >= 8:
+                hres = struct.unpack(">I", f.read(4))[0] / 65536.0
+                hunit = struct.unpack(">H", f.read(2))[0]
+                if hres > 0:
+                    self.dpi = round(hres * 2.54, 2) if hunit == 2 else round(hres, 2)
+            elif rid == 1039 and 0 < sz < 16 * 1024 * 1024:
+                self.icc_profile = f.read(sz)
+            f.seek(pos + sz + (sz % 2))
+
+    def _read_layer_records_with_offsets(self, f, offset: int, psb: bool,
+                                         e: str, rev: bool) -> list[dict]:
+        """Parsea registros de capa + mascaras + offsets exactos de cada canal."""
+        f.seek(offset)
+        layer_count = struct.unpack(e + "h", f.read(2))[0]
+        n = abs(layer_count)
+        rec_start = offset + 2
+        if n == 0:
+            try:
+                f.seek(offset + 4)
+                cand = struct.unpack(e + "h", f.read(2))[0]
+                if cand:
+                    box = struct.unpack(e + "iiii", f.read(16))
+                    if box[2] >= box[0] and box[3] >= box[1] and all(abs(v) < 10_000_000 for v in box):
+                        n = abs(cand)
+                        rec_start = offset + 6
+            except Exception:
+                pass
+        f.seek(rec_start)
+        records = []
+        enc = "utf-16-le" if e == "<" else "utf-16-be"
+
+        for i in range(n):
+            top, left, bottom, right = struct.unpack(e + "iiii", f.read(16))
+            nch = struct.unpack(e + "H", f.read(2))[0]
+            channels = []
+            for _ in range(nch):
+                cid = struct.unpack(e + "h", f.read(2))[0]
+                clen = struct.unpack(e + ("Q" if psb else "I"), f.read(8 if psb else 4))[0]
+                channels.append({"id": cid, "length": clen})
+            _blend_sig = INSP._fourcc(f, rev)
+            blend_key = INSP._fourcc(f, rev)
+            opacity, clipping, flags, _filler = struct.unpack(e + "BBBB", f.read(4))
+            extra_len = struct.unpack(e + "I", f.read(4))[0]
+            extra_end = f.tell() + extra_len
+
+            # Layer mask data (0, 20, or >=36 bytes)
+            mask_len = struct.unpack(e + "I", f.read(4))[0]
+            mask_info = None
+            if mask_len >= 20:
+                mraw = f.read(mask_len)
+                mt, ml, mb, mr = struct.unpack_from(e + "iiii", mraw, 0)
+                mdef, mflags = struct.unpack_from(e + "BB", mraw, 16)
+                mask_info = {
+                    "top": mt, "left": ml, "bottom": mb, "right": mr,
+                    "default_color": mdef, "flags": mflags,
+                    "disabled": bool(mflags & 2), "invert": bool(mflags & 4),
+                    "real": None,
+                }
+                if mask_len >= 36:
+                    # En PSD >=36 bytes: real_flags(1), real_bg(1), real_rect(16) en offset 18..36
+                    rflags, rdef = struct.unpack_from(e + "BB", mraw, 18)
+                    rt, rl, rb, rr = struct.unpack_from(e + "iiii", mraw, 20)
+                    mask_info["real"] = {
+                        "top": rt, "left": rl, "bottom": rb, "right": rr,
+                        "default_color": rdef, "flags": rflags,
+                        "disabled": bool(rflags & 2), "invert": bool(rflags & 4),
+                    }
+            else:
+                f.seek(mask_len, 1)
+
+            blend_len = struct.unpack(e + "I", f.read(4))[0]
+            f.seek(blend_len, 1)
+            pascal_name = INSP._read_pascal(f, e, pad=4)
+
+            rec = {
+                "index": i,
+                "name": pascal_name,
+                "bbox": {"top": top, "left": left, "bottom": bottom, "right": right},
+                "channels": channels,
+                "channel_offsets": {},
+                "blend_mode": blend_key.strip(),
+                "opacity": opacity,
+                "fill_opacity": 255,
+                "clipping": bool(clipping),
+                "flags": flags,
+                "visible": not bool(flags & 2),
+                "mask": mask_info,
+                "lsct_type": None,
+                "lsct_subtype": None,
+                "effects": None,
+                "solid_color": None,
+                "gradient_fill": None,
+                "vector_mask": None,
+                "vector_stroke": None,
+                "adjustment": None,
+                "is_text": False,
+                "addinfo_keys": [],
+            }
+
+            while f.tell() < extra_end:
+                sig = INSP._fourcc(f, rev)
+                if sig not in ("8BIM", "8B64"):
+                    break
+                key = INSP._fourcc(f, rev)
+                if psb and key.encode("latin1") in INSP.PSD_LONG_KEYS:
+                    ln = struct.unpack(e + "Q", f.read(8))[0]
+                else:
+                    ln = struct.unpack(e + "I", f.read(4))[0]
+                co = f.tell()
+                rec["addinfo_keys"].append(key)
+                if key in _COMP_EXTRA_KEYS and ln <= 8 * 1024 * 1024:
+                    content = f.read(ln)
+                    if key == "luni" and len(content) >= 4:
+                        cnt = struct.unpack(e + "I", content[:4])[0]
+                        if cnt * 2 + 4 <= len(content):
+                            rec["name"] = content[4:4 + cnt * 2].decode(enc, "replace").rstrip("\x00")
+                    elif key in ("lsct", "lsdk") and len(content) >= 4:
+                        rec["lsct_type"] = struct.unpack(e + "I", content[:4])[0]
+                        if len(content) >= 16:
+                            rec["lsct_subtype"] = struct.unpack(e + "I", content[12:16])[0]
+                    elif key == "iOpa" and len(content) >= 1:
+                        rec["fill_opacity"] = int(content[0])
+                    elif key in ("lfx2", "lmfx"):
+                        rec["effects"] = _extract_lfx2_full(content, fe=e, rev=rev)
+                    elif key == "SoCo":
+                        clr = _extract_fill_color(content)
+                        if clr:
+                            rec["solid_color"] = clr
+                    elif key == "vscg":
+                        clr = _extract_fill_color(content)
+                        if clr:
+                            rec["solid_color"] = clr
+                        else:
+                            g = _extract_gradient(content)
+                            if g:
+                                rec["gradient_fill"] = g
+                    elif key == "GdFl":
+                        g = _extract_gradient(content)
+                        if g:
+                            rec["gradient_fill"] = g
+                    elif key in ("vsms", "vmsk"):
+                        rec["vector_mask"] = parse_vector_mask(content, rev=rev)
+                    elif key == "vstk":
+                        d_stk = _parse_desc_block(content, e, rev, offsets=(4, 0, 8))
+                        if d_stk:
+                            rec["vector_stroke"] = d_stk
+                    elif key == "TySh":
+                        rec["is_text"] = True
+                    elif key in _ADJUSTMENT_KEYS:
+                        adj = _extract_adjustment(key, content, e, rev=rev)
+                        if adj:
+                            # CgEd (moderno) siempre sobreescribe brit (ceros legacy)
+                            if key == "CgEd" or rec.get("adjustment") is None:
+                                rec["adjustment"] = adj
+                else:
+                    f.seek(co + ln)
+
+                nxt = co + ln
+                if nxt < extra_end:
+                    pad = None
+                    for pp in (0, 2, 4):
+                        if nxt + pp > extra_end:
+                            continue
+                        f.seek(nxt + pp)
+                        s = f.read(4)
+                        s = (s[::-1] if rev else s).decode("latin1")
+                        if s in ("8BIM", "8B64") or nxt + pp == extra_end:
+                            pad = pp
+                            break
+                    f.seek(nxt + (pad if pad is not None else (2 - ln % 2) % 2))
+                else:
+                    f.seek(nxt)
+            f.seek(extra_end)
+            records.append(rec)
+
+        # Inmediatamente despues de los registros vienen los datos de canal de cada capa
+        ch_pos = f.tell()
+        for rec in records:
+            for ch in rec["channels"]:
+                rec["channel_offsets"][ch["id"]] = (ch_pos, ch["length"])
+                ch_pos += ch["length"]
+        return records
+
+    def read_channel(self, f, rec: dict, cid: int, h: int, w: int) -> np.ndarray | None:
+        info = rec["channel_offsets"].get(cid)
+        if not info or h <= 0 or w <= 0:
+            return None
+        off, length = info
+        if length <= 2:
+            return None
+        f.seek(off)
+        raw = f.read(length)
+        return decode_channel_bytes(raw, h, w, self.wide, self.fe, bps=self.bps)
+
+
+def open_layered_document(path: str) -> LayeredDocument:
+    return LayeredDocument(path)
+
+
+# ---------------------------------------------------------------------------
+# Renderizado por pagina (recorrido recursivo del arbol de grupos)
+# ---------------------------------------------------------------------------
+
+def _apply_raster_mask_to_alpha(f, doc: LayeredDocument, rec: dict,
+                                alpha: np.ndarray, top: int, left: int) -> np.ndarray:
+    """Multiplica ``alpha`` (en ROI ``(top, left, h, w)``) por la mascara raster ``-2`` / ``-3``."""
+    minfo = rec.get("mask")
+    if not minfo:
+        return alpha
+    # Preferimos -3 (mascara combinada usuario+vector precalculada por Photoshop) si existe
+    use_real = (-3 in rec["channel_offsets"] and minfo.get("real") is not None)
+    if use_real:
+        m = minfo["real"]
+        cid = -3
+    else:
+        m = minfo
+        cid = -2
+    if m.get("disabled"):
+        return alpha
+
+    mh = m["bottom"] - m["top"]
+    mw = m["right"] - m["left"]
+    default_val = (1.0 - m["default_color"] / 255.0) if m.get("invert") else (m["default_color"] / 255.0)
+    sh, sw = alpha.shape
+    m_roi = np.full((sh, sw), default_val, dtype=np.float32)
+
+    if mh > 0 and mw > 0 and cid in rec["channel_offsets"]:
+        m_u8 = doc.read_channel(f, rec, cid, mh, mw)
+        if m_u8 is not None:
+            mf = (1.0 - m_u8.astype(np.float32) / 255.0) if m.get("invert") else (m_u8.astype(np.float32) / 255.0)
+            y0 = max(top, m["top"])
+            x0 = max(left, m["left"])
+            y1 = min(top + sh, m["bottom"])
+            x1 = min(left + sw, m["right"])
+            if y1 > y0 and x1 > x0:
+                m_roi[y0 - top:y1 - top, x0 - left:x1 - left] = mf[
+                    y0 - m["top"]:y1 - m["top"], x0 - m["left"]:x1 - m["left"]
+                ]
+    return alpha * m_roi
+
+
+def _build_layer_pixels(f, doc: LayeredDocument, rec: dict) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+    """Construye ``(color_float32, alpha_float32, top, left)`` para una capa."""
+    n_ch = doc.n_color_channels
+    b = rec["bbox"]
+    top, left, bottom, right = b["top"], b["left"], b["bottom"], b["right"]
+    h, w = bottom - top, right - left
+
+    # Caso 1: Capa de relleno solido / forma vectorial (SoCo / vscg)
+    if rec.get("solid_color") is not None or rec.get("gradient_fill") is not None:
+        vm = rec.get("vector_mask")
+        has_real_m = (-3 in rec["channel_offsets"] and (rec.get("mask") or {}).get("real"))
+        has_user_m = (-2 in rec["channel_offsets"] and rec.get("mask") is not None)
+        vstk = rec.get("vector_stroke") or {}
+        fill_enabled = vstk.get("fillEnabled", True)
+
+        if vm and not vm.get("disable") and not has_real_m:
+            va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
+            if va.size > 0:
+                vh, vw = vb - vt, vr - vl
+                if rec.get("solid_color") is not None:
+                    clr = _descriptor_color_to_doc(rec["solid_color"], n_ch)
+                    col = np.broadcast_to(clr[None, None, :], (vh, vw, n_ch)).copy()
+                else:
+                    ang = _extract_unit_float((rec["gradient_fill"] or {}).get("Angl"), 90.0)
+                    col = _render_gradient_array(
+                        (rec["gradient_fill"] or {}).get("Grad"), vh, vw, ang, n_ch,
+                        reverse=bool((rec["gradient_fill"] or {}).get("Rvrs", False)),
+                    )
+                if has_user_m:
+                    va = _apply_raster_mask_to_alpha(f, doc, rec, va, vt, vl)
+                if fill_enabled is False:
+                    va = np.zeros_like(va)
+                # Vector stroke (vstk) si esta habilitado
+                if vstk.get("strokeEnabled"):
+                    sw_px = _extract_unit_float(vstk.get("strokeStyleLineWidth"), 1.0)
+                    s_op = _extract_unit_float(vstk.get("strokeStyleOpacity"), 100.0) / 100.0
+                    s_clr_desc = INSP._color_from_desc(vstk.get("strokeStyleContent") or {})
+                    if sw_px > 0.1 and s_clr_desc:
+                        pad = int(math.ceil(sw_px)) + 2
+                        p_a = cv2.copyMakeBorder(va, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+                        # Si fillEnabled=False, reconstruye silueta de la mascara vectorial para el trazo
+                        if fill_enabled is False:
+                            va_sil, _ = rasterize_vector_mask(vm, doc.width, doc.height)
+                            p_sil = cv2.copyMakeBorder(va_sil, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
+                        else:
+                            p_sil = p_a
+                        fg = (p_sil >= 0.5).astype(np.uint8)
+                        bg = (1 - fg).astype(np.uint8)
+                        d_out = cv2.distanceTransform(bg, cv2.DIST_L2, 5)
+                        d_in = cv2.distanceTransform(fg, cv2.DIST_L2, 5)
+                        half = sw_px * 0.5
+                        st_a = np.clip(
+                            np.clip(half + 0.5 - d_out, 0.0, 1.0) * (1.0 - p_sil)
+                            + np.clip(half + 0.5 - d_in, 0.0, 1.0) * p_sil,
+                            0.0, 1.0,
+                        ) * s_op
+                        s_clr = _descriptor_color_to_doc(s_clr_desc, n_ch)
+                        out_c = np.zeros((p_a.shape[0], p_a.shape[1], n_ch), dtype=np.float32)
+                        out_c[pad:pad + vh, pad:pad + vw] = col
+                        out_a = p_a.copy()
+                        st_c = np.broadcast_to(s_clr[None, None, :], out_c.shape)
+                        composite_over(out_c, out_a, st_c, st_a, 0, 0, "norm")
+                        return out_c, out_a, vt - pad, vl - pad
+                return col, va, vt, vl
+
+        # Solid/Gradient con mascara raster (-2/-3) o canvas completo
+        if has_real_m or has_user_m:
+            m = (rec["mask"]["real"] if has_real_m else rec["mask"])
+            mt, ml, mb, mr = m["top"], m["left"], m["bottom"], m["right"]
+            default_on = (m["default_color"] > 0) ^ bool(m.get("invert"))
+            if default_on:
+                rt, rl, rb, rr = 0, 0, doc.height, doc.width
+            else:
+                rt, rl, rb, rr = max(0, mt), max(0, ml), min(doc.height, mb), min(doc.width, mr)
+            rh, rw = rb - rt, rr - rl
+            if rh <= 0 or rw <= 0:
+                return None
+            va = _apply_raster_mask_to_alpha(f, doc, rec, np.ones((rh, rw), dtype=np.float32), rt, rl)
+            if rec.get("solid_color") is not None:
+                clr = _descriptor_color_to_doc(rec["solid_color"], n_ch)
+                col = np.broadcast_to(clr[None, None, :], (rh, rw, n_ch)).copy()
+            else:
+                ang = _extract_unit_float((rec["gradient_fill"] or {}).get("Angl"), 90.0)
+                col = _render_gradient_array(
+                    (rec["gradient_fill"] or {}).get("Grad"), rh, rw, ang, n_ch,
+                    reverse=bool((rec["gradient_fill"] or {}).get("Rvrs", False)),
+                )
+            return col, va, rt, rl
+
+        # Relleno solido/gradiente a pantalla completa sin mascara
+        if rec.get("solid_color") is not None:
+            clr = _descriptor_color_to_doc(rec["solid_color"], n_ch)
+            col = np.broadcast_to(clr[None, None, :], (doc.height, doc.width, n_ch)).copy()
+            return col, np.ones((doc.height, doc.width), dtype=np.float32), 0, 0
+        if rec.get("gradient_fill") is not None:
+            ang = _extract_unit_float((rec["gradient_fill"] or {}).get("Angl"), 90.0)
+            col = _render_gradient_array(
+                (rec["gradient_fill"] or {}).get("Grad"), doc.height, doc.width, ang, n_ch,
+                reverse=bool((rec["gradient_fill"] or {}).get("Rvrs", False)),
+            )
+            return col, np.ones((doc.height, doc.width), dtype=np.float32), 0, 0
+
+    # Caso 2: Capa raster / texto cacheado / Smart Object cacheado
+    if h <= 0 or w <= 0:
+        return None
+
+    # Recorta mentalmente? No: decodificamos la capa completa porque PackBits/ZIP
+    # va por el bbox de la capa, luego solo componemos la interseccion con el canvas.
+    col = np.ones((h, w, n_ch), dtype=np.float32)
+    any_color = False
+    for cid in range(n_ch):
+        ch_u8 = doc.read_channel(f, rec, cid, h, w)
+        if ch_u8 is not None:
+            col[..., cid] = ch_u8.astype(np.float32) / 255.0
+            any_color = True
+    if not any_color:
+        return None
+
+    alpha_u8 = doc.read_channel(f, rec, -1, h, w)
+    if alpha_u8 is not None:
+        alpha = alpha_u8.astype(np.float32) / 255.0
+    else:
+        alpha = np.ones((h, w), dtype=np.float32)
+
+    # Mascara raster (-2 / -3)
+    if rec.get("mask") is not None:
+        alpha = _apply_raster_mask_to_alpha(f, doc, rec, alpha, top, left)
+
+    # Mascara vectorial sin mascara -3 precalculada
+    vm = rec.get("vector_mask")
+    if vm and not vm.get("disable") and not (-3 in rec["channel_offsets"] and (rec.get("mask") or {}).get("real")):
+        va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
+        vm_roi = np.zeros((h, w), dtype=np.float32)
+        if va.size > 0:
+            y0, x0 = max(top, vt), max(left, vl)
+            y1, x1 = min(bottom, vb), min(right, vr)
+            if y1 > y0 and x1 > x0:
+                vm_roi[y0 - top:y1 - top, x0 - left:x1 - left] = va[y0 - vt:y1 - vt, x0 - vl:x1 - vl]
+        alpha *= vm_roi
+
+    return col, alpha, top, left
+
+
+def _build_full_mask_for_node(f, doc: LayeredDocument, rec: dict) -> np.ndarray | None:
+    """Construye una mascara a tamano completo del documento para un grupo o capa de ajuste."""
+    if not rec:
+        return None
+    has_rm = rec.get("mask") is not None
+    vm = rec.get("vector_mask")
+    has_vm = bool(vm and not vm.get("disable"))
+    if not has_rm and not has_vm:
+        return None
+    m = np.ones((doc.height, doc.width), dtype=np.float32)
+    if has_rm:
+        m = _apply_raster_mask_to_alpha(f, doc, rec, m, 0, 0)
+    if has_vm and not (-3 in rec["channel_offsets"] and (rec.get("mask") or {}).get("real")):
+        va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
+        full_vm = np.zeros((doc.height, doc.width), dtype=np.float32)
+        if va.size > 0:
+            full_vm[vt:vb, vl:vr] = va
+        m *= full_vm
+    return m
+
+
+def _render_children(
+    f,
+    doc: LayeredDocument,
+    children: list[dict],
+    canvas_c: np.ndarray,
+    canvas_a: np.ndarray,
+    skip_layer_indices: set[int],
+    rec_by_index: dict[int, dict],
+) -> None:
+    """Compone una lista de nodos (bottom-to-top) respetando clipping masks y grupos."""
+    idx = 0
+    n = len(children)
+    while idx < n:
+        node = children[idx]
+
+        # Grupo / carpeta
+        if node.get("kind") == "group":
+            idx += 1
+            if not node.get("visible", True):
+                continue
+            frec = rec_by_index.get(node.get("folder_index"))
+            g_mode = (frec.get("blend_mode") if frec else "pass") or "pass"
+            g_op = (float(frec.get("opacity", 255)) / 255.0) if frec else 1.0
+            g_fx = frec.get("effects") if frec else None
+            g_mask = _build_full_mask_for_node(f, doc, frec) if frec else None
+            has_fx = bool(isinstance(g_fx, dict) and g_fx.get("masterFXSwitch", True) and g_fx.get("effects"))
+
+            if g_mode == "pass" and g_op >= 0.999 and g_mask is None and not has_fx:
+                _render_children(f, doc, node["children"], canvas_c, canvas_a, skip_layer_indices, rec_by_index)
+            else:
+                # Grupo aislado (o Pass Through con opacidad/mascara/efectos)
+                sub_c = np.ones_like(canvas_c) if g_mode != "pass" else canvas_c.copy()
+                sub_a = np.zeros_like(canvas_a)
+                _render_children(f, doc, node["children"], sub_c, sub_a, skip_layer_indices, rec_by_index)
+                if g_mask is not None:
+                    sub_a *= g_mask
+                eff_mode = "norm" if g_mode == "pass" else g_mode
+                composite_layer_with_effects(
+                    canvas_c, canvas_a, sub_c, sub_a, 0, 0,
+                    eff_mode, g_op, 1.0, g_fx,
+                )
+            continue
+
+        # Capa normal / ajuste / base de clipping mask
+        rec = node
+        idx += 1
+
+        # Recolecta posibles capas encadenadas con clipping=True encima de esta base
+        clipped_children = []
+        while idx < n and children[idx].get("kind") != "group" and children[idx].get("clipping"):
+            clipped_children.append(children[idx])
+            idx += 1
+
+        if rec["index"] in skip_layer_indices or not rec.get("visible", True):
+            continue
+
+        op = float(rec.get("opacity", 255)) / 255.0
+        fill_op = float(rec.get("fill_opacity", 255)) / 255.0
+        if op <= 1e-5:
+            continue
+
+        # Capa de ajuste independiente (no clipped)
+        if rec.get("adjustment") is not None and not clipped_children:
+            adj_mask = _build_full_mask_for_node(f, doc, rec)
+            apply_adjustment_to_canvas(canvas_c, canvas_a, rec["adjustment"], adj_mask, op, rec["blend_mode"])
+            continue
+
+        built = _build_layer_pixels(f, doc, rec)
+        if built is None:
+            continue
+        col, alpha, top, left = built
+
+        # Si hay capas recortadas encima (clipping mask), componemos sobre el bbox de la base
+        if clipped_children:
+            bh, bw = alpha.shape
+            clip_c = col.copy()
+            clip_a = np.ones((bh, bw), dtype=np.float32)
+            for crec in clipped_children:
+                if crec["index"] in skip_layer_indices or not crec.get("visible", True):
+                    continue
+                c_op = float(crec.get("opacity", 255)) / 255.0
+                if c_op <= 1e-5:
+                    continue
+                if crec.get("adjustment") is not None:
+                    # Ajuste recortado a la capa base
+                    apply_adjustment_to_canvas(clip_c, clip_a, crec["adjustment"], None, c_op, crec["blend_mode"])
+                    continue
+                cbuilt = _build_layer_pixels(f, doc, crec)
+                if cbuilt is None:
+                    continue
+                ccol, calpha, ctop, cleft = cbuilt
+                composite_over(clip_c, clip_a, ccol, calpha * c_op, ctop - top, cleft - left, crec["blend_mode"])
+            col = clip_c
+
+        composite_layer_with_effects(
+            canvas_c, canvas_a, col, alpha, top, left,
+            rec["blend_mode"], op, fill_op, rec.get("effects"),
+        )
+
+
+def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tuple[list[dict], bool]:
+    """Selecciona que nodos raiz/subgrupo deben renderizarse para ``page_name``.
+
+    Emula exactamente el comportamiento de ``batch_update.jsx``:
+      * Capas raiz fuera de grupos de pagina (p.ej. ``Fondo``) se conservan si son visibles.
+      * El grupo ``page_name`` se fuerza visible aunque en el archivo este oculto.
+      * Los demas grupos de pagina (``all_page_names - {page_name}``) y los grupos
+        legacy (``viejo``/``antiguos``) se ocultan.
+    """
+    legacy_words = ("viejo", "antiguo", "old", "baja")
+
+    def _is_legacy(nm: str) -> bool:
+        low = (nm or "").strip().lower()
+        return any(w in low for w in legacy_words)
+
+    def _clone_for_page(children: list[dict], matched_flag: list[bool]) -> list[dict]:
+        out = []
+        for ch in children:
+            if ch.get("kind") == "group":
+                nm = (ch.get("name") or "").strip()
+                if nm == page_name:
+                    matched_flag[0] = True
+                    cp = dict(ch)
+                    cp["visible"] = True
+                    out.append(cp)
+                elif nm in all_page_names or _is_legacy(nm):
+                    continue
+                else:
+                    # Puede ser un grupo contenedor (p.ej. "Menu / Pag 1")
+                    sub_match = [False]
+                    sub_children = _clone_for_page(ch["children"], sub_match)
+                    if sub_match[0]:
+                        matched_flag[0] = True
+                        cp = dict(ch)
+                        cp["visible"] = True
+                        cp["children"] = sub_children
+                        out.append(cp)
+                    elif ch.get("visible", True):
+                        out.append(ch)
+            else:
+                out.append(ch)
+        return out
+
+    matched = [False]
+    selected = _clone_for_page(tree["children"], matched)
+    return selected, matched[0]
+
+
+def render_page_native(
+    doc: LayeredDocument,
+    page_name: str | None = None,
+    all_page_names: set[str] | None = None,
+    hide_layer_indices: set[int] | None = None,
+) -> np.ndarray:
+    """Renderiza una pagina a matriz ``uint8`` en espacio CMYK (tinta directa) o RGB.
+
+    Devuelve ``(H, W, 4) uint8`` CMYK (0=blanco, 255=100% tinta) si el documento es
+    CMYK, o ``(H, W, 3) uint8`` RGB si el documento es RGB.
+    """
+    h, w, n_ch = doc.height, doc.width, doc.n_color_channels
+    if h <= 0 or w <= 0:
+        raise ValueError(f"Dimensiones invalidas en {doc.path}: {w}x{h}")
+
+    # Fondo blanco (1.0 en polaridad aditiva-blanco para CMYK y RGB)
+    canvas_c = np.ones((h, w, n_ch), dtype=np.float32)
+    canvas_a = np.ones((h, w), dtype=np.float32)
+
+    rec_by_index = {r["index"]: r for r in doc.records}
+    skip = set(hide_layer_indices or ())
+
+    if page_name:
+        nodes, matched = _find_page_nodes(doc.tree, page_name, set(all_page_names or {page_name}))
+        if not matched:
+            nodes = doc.tree["children"]
+    else:
+        nodes = doc.tree["children"]
+
+    with open(doc.path, "rb") as f:
+        _render_children(f, doc, nodes, canvas_c, canvas_a, skip, rec_by_index)
+
+    composed_u8 = np.clip(np.rint(canvas_c * 255.0), 0, 255).astype(np.uint8)
+    if doc.color_mode == "CMYK":
+        # Invierte polaridad aditiva de Photoshop -> tinta CMYK estandar TIFF/Pillow
+        return (255 - composed_u8).astype(np.uint8)
+    if n_ch == 1:
+        return np.repeat(composed_u8, 3, axis=2)
+    return composed_u8
+
+
+def _rgb_to_cmyk_u8(rgb_u8: np.ndarray, icc_bytes: bytes | None = None) -> tuple[np.ndarray, bytes | None]:
+    """Convierte RGB uint8 a CMYK uint8 usando FOGRA39 si esta disponible."""
+    im_rgb = Image.fromarray(rgb_u8, mode="RGB")
+    try:
+        from autocarta.exporter import icc_profiles
+        cmyk_icc = icc_profiles.load_profile_bytes("Coated FOGRA39")
+        if cmyk_icc:
+            src_prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes)) if icc_bytes else ImageCms.createProfile("sRGB")
+            dst_prof = ImageCms.ImageCmsProfile(io.BytesIO(cmyk_icc))
+            im_cmyk = ImageCms.profileToProfile(im_rgb, src_prof, dst_prof, outputMode="CMYK")
+            return np.asarray(im_cmyk), cmyk_icc
+    except Exception:
+        pass
+    return np.asarray(im_rgb.convert("CMYK")), None
+
+
+def save_cmyk_tiff(arr: np.ndarray, out_path: str, color_mode: str = "CMYK",
+                   dpi: float = 300.0, icc_profile: bytes | None = None) -> str:
+    """Guarda un fondo CMYK 8-bit LZW con DPI y perfil ICC preservado (escritura atomica)."""
+    out_path = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    if color_mode != "CMYK" or arr.shape[-1] != 4:
+        cmyk_arr, conv_icc = _rgb_to_cmyk_u8(arr, icc_bytes=icc_profile)
+        icc_to_save = conv_icc or icc_profile
+    else:
+        cmyk_arr = arr
+        icc_to_save = icc_profile
+
+    im = Image.fromarray(cmyk_arr, mode="CMYK")
+    save_kw: dict[str, Any] = {
+        "compression": "tiff_lzw",
+        "dpi": (float(dpi or 300.0), float(dpi or 300.0)),
+    }
+    if icc_to_save:
+        save_kw["icc_profile"] = icc_to_save
+    tmp = out_path + ".tmp"
+    im.save(tmp, format="TIFF", **save_kw)
+    os.replace(tmp, out_path)
+    return out_path

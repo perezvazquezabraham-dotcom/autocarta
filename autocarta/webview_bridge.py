@@ -272,6 +272,13 @@ class AutoCartaBridge:
         self._thumb_cache = {}
         self._session_checkpoint_path = None
         self._snapshot_session_start()
+        try:
+            cfg_ps = str((self._settings() or {}).get("photoshop_exe") or "").strip()
+            if cfg_ps and os.path.isfile(cfg_ps):
+                from autocarta.engines import photoshop_bridge as _pb
+                _pb.set_configured_photoshop_exe(cfg_ps)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ #
     # Helpers                                                             #
@@ -840,7 +847,7 @@ class AutoCartaBridge:
             categories.setdefault(variant["brand_id"], []).append(variant)
         active_brand = brands[0] if brands else None
         try:
-            doc = doctor.run_doctor(self.workspace_dir, db_path=self.db_path)
+            doc = doctor.run_doctor(self.workspace_dir, db_path=self.db_path, fast=True)
             doctor_summary = {"ok": doc["ok"], "errors": doc["errors"],
                               "warnings": doc["warnings"], "counts": doc["counts"]}
         except Exception as exc:
@@ -849,7 +856,7 @@ class AutoCartaBridge:
         try:
             photoshop_available = any(
                 bool(item.get("exists"))
-                for item in safety.detect_photoshop_installations())
+                for item in safety.detect_photoshop_installations(self.workspace_dir))
         except Exception:
             photoshop_available = False
 
@@ -2194,29 +2201,13 @@ class AutoCartaBridge:
     # Export (solo formato; el motor interno es invisible al usuario)     #
     # ------------------------------------------------------------------ #
     @_guard
-    def compile_template_backgrounds(self, template_id: int) -> dict:
-        """Compila los fondos reales de cada página con Photoshop (opcional)."""
+    def compile_template_backgrounds(self, template_id: int, engine: str = "auto") -> dict:
+        """Compila los fondos reales de cada página (motor nativo 0% Photoshop por defecto)."""
         from autocarta.engines import ps_dialogs
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import template_compiler as TC
 
-        try:
-            installed = any(bool(item.get("exists"))
-                            for item in safety.detect_photoshop_installations())
-        except Exception:
-            installed = False
-        if not installed:
-            return {"ok": False, "error": "Photoshop no está instalado en este equipo."}
-
-        try:
-            pids = ps_dialogs.ps_pids()
-        except Exception:
-            pids = []
-        if pids:
-            return {"ok": False,
-                    "error": ("Cierra Photoshop antes de compilar los fondos por página "
-                              "para no interrumpir tu trabajo.")}
-
+        eng = str(engine or "auto").strip().lower()
         tid = int(template_id)
         repo = self._repo()
         try:
@@ -2233,7 +2224,29 @@ class AutoCartaBridge:
 
         blueprint = PE.load_blueprint_readonly(self.db_path, tid)
         out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
-        result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
+
+        if eng == "photoshop":
+            try:
+                installed = any(bool(item.get("exists"))
+                                for item in safety.detect_photoshop_installations(self.workspace_dir))
+            except Exception:
+                installed = False
+            if not installed:
+                return {"ok": False, "error": "Photoshop no está instalado en este equipo."}
+            try:
+                pids = ps_dialogs.ps_pids()
+            except Exception:
+                pids = []
+            if pids:
+                return {"ok": False,
+                        "error": ("Cierra Photoshop antes de compilar los fondos por página "
+                                  "para no interrumpir tu trabajo.")}
+            result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
+            used_engine = "photoshop"
+        else:
+            result = TC.compile_template_native(master_path, blueprint, out_dir)
+            used_engine = "native"
+
         rel = os.path.relpath(result["manifest_path"], self.compiled_root).replace(os.sep, "/")
 
         repo = self._repo()
@@ -2254,7 +2267,7 @@ class AutoCartaBridge:
             repo.close()
         pages = (result.get("manifest") or {}).get("pages") or []
         self._session_dirty = True
-        return {"ok": True, "template_id": tid, "pages_compiled": len(pages)}
+        return {"ok": True, "template_id": tid, "pages_compiled": len(pages), "engine": used_engine}
 
     @_guard
     def export_formats(self, template_ids, category_code: str,
@@ -2339,9 +2352,11 @@ class AutoCartaBridge:
         if want_editable and ps_pids():
             return {"ok": False, "error": "Cierra Photoshop antes de exportar el TIFF editable"}
         if want_editable:
-            from autocarta.engines.photoshop_bridge import PS_EXE
-            if not os.path.isfile(PS_EXE):
-                return {"ok": False, "error": "Photoshop no está instalado en esta PC"}
+            installs = [i for i in safety.detect_photoshop_installations(self.workspace_dir) if i.get("exists")]
+            if not installs:
+                return {"ok": False, "error": "Photoshop no está instalado en esta PC (ubícalo en Diagnóstico o exporta JPG/PDF sin Photoshop)"}
+            from autocarta.engines import photoshop_bridge as _pb
+            _pb.set_configured_photoshop_exe(installs[0]["exe_path"])
 
         export_parent = self.exports_root
         if chosen_output_dir is not None and str(chosen_output_dir).strip():
@@ -3358,6 +3373,24 @@ class AutoCartaBridge:
     def rebind_masters_folder(self, folder_path: str) -> dict:
         return {"ok": True, **workspace.rebind_masters_folder(
             self.db_path, folder_path, self.workspace_dir)}
+
+    @_guard
+    def pick_photoshop_exe(self) -> dict:
+        return self._dialog(
+            "file",
+            file_types=("Adobe Photoshop (Photoshop.exe)", "Ejecutable (*.exe)"),
+            allow_multiple=False,
+        )
+
+    @_guard
+    def set_photoshop_exe(self, exe_path: str) -> dict:
+        cand = os.path.abspath(str(exe_path or "").strip().strip('"'))
+        if not cand or not os.path.isfile(cand) or not cand.lower().endswith(".exe"):
+            return {"ok": False, "error": "Selecciona un archivo Photoshop.exe válido."}
+        self._save_settings({"photoshop_exe": cand})
+        from autocarta.engines import photoshop_bridge as _pb
+        _pb.set_configured_photoshop_exe(cand)
+        return {"ok": True, "photoshop_exe": cand}
 
     @_guard
     def export_diagnostic_zip(self) -> dict:

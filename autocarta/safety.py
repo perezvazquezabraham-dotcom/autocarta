@@ -160,19 +160,34 @@ def _year_from_name(name: str):
     return int(m.group(1)) if m else None
 
 
-def detect_photoshop_installations() -> list[dict]:
+def _configured_photoshop_exe(workspace_dir=None) -> str:
+    """Lee ``photoshop_exe`` guardado por el usuario en ``<workspace>/config.json``."""
+    if not workspace_dir:
+        return ""
+    cfg_path = os.path.join(os.path.abspath(str(workspace_dir)), "config.json")
+    if not os.path.isfile(cfg_path):
+        return ""
+    try:
+        import json
+        with open(cfg_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        val = str((data or {}).get("photoshop_exe") or "").strip().strip('"')
+        return val
+    except Exception:
+        return ""
+
+
+def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
     """Busca instalaciones de Adobe Photoshop en SOLO LECTURA.
 
     Orden de preferencia:
       1. Variable ``AUTOCARTA_PHOTOSHOP_EXE`` (eleccion explicita del usuario).
-      2. ``Adobe Photoshop CC 2019`` en ``C:\\Program Files\\Adobe\\``.
-      3. Anos 2020..2026 en orden ascendente.
-      4. La ruta portable actual (``photoshop_bridge.PS_EXE``) si existe.
+      2. ``photoshop_exe`` guardado en ``<workspace>/config.json`` (boton Ubicar).
+      3. ``Adobe Photoshop CC 2019`` en ``C:\\Program Files\\Adobe\\``.
+      4. Anos 2020..2026 en orden ascendente.
+      5. Registro de Windows / ruta detectada por ``photoshop_bridge``.
 
     Nunca lanza ni mata procesos: solo ``os.listdir`` / ``os.path.isfile``.
-    Si el usuario ya tiene Photoshop abierto, la app avisa (ver
-    ``engines.ps_dialogs.ps_pids``); el puente solo cierra el PID que el
-    mismo lanzo.
     """
     results: list[dict] = []
     seen: set[str] = set()
@@ -195,8 +210,16 @@ def detect_photoshop_installations() -> list[dict]:
         add(os.path.basename(os.path.dirname(env_exe)) or "Photoshop (env)",
             env_exe, "env")
 
-    adobe_dir = r"C:\Program Files\Adobe"
-    if os.path.isdir(adobe_dir):
+    cfg_exe = _configured_photoshop_exe(workspace_dir)
+    if cfg_exe:
+        add(os.path.basename(os.path.dirname(cfg_exe)) or "Photoshop (configurado)",
+            cfg_exe, "config")
+
+    for base in (os.environ.get("ProgramFiles") or r"C:\Program Files",
+                 os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"):
+        adobe_dir = os.path.join(base, "Adobe")
+        if not os.path.isdir(adobe_dir):
+            continue
         try:
             entries = sorted(os.listdir(adobe_dir))
         except OSError:
@@ -209,20 +232,23 @@ def detect_photoshop_installations() -> list[dict]:
                 add(entry, exe, "program_files")
 
     try:
-        from autocarta.engines.photoshop_bridge import PS_EXE
-        if PS_EXE and os.path.isfile(PS_EXE):
-            add(os.path.basename(os.path.dirname(PS_EXE)) or "Photoshop portable",
-                PS_EXE, "portable")
+        from autocarta.engines.photoshop_bridge import _discover_photoshop_exe, PS_EXE
+        for cand in (PS_EXE, _discover_photoshop_exe(workspace_dir)):
+            if cand and os.path.isfile(cand):
+                add(os.path.basename(os.path.dirname(cand)) or "Photoshop",
+                    cand, "registry")
     except Exception:
         pass
 
     def rank(item):
         if item["source"] == "env":
             return (0, 0, item["name"])
-        if item["source"] == "portable":
+        if item["source"] == "config":
+            return (1, 0, item["name"])
+        if item["source"] == "registry":
             return (3, item["year"] or 9999, item["name"])
         if item["year"] == 2019:
-            return (1, 0, item["name"])
+            return (2, 0, item["name"])
         return (2, item["year"] or 9999, item["name"])
 
     results.sort(key=rank)

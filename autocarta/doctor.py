@@ -195,10 +195,10 @@ def _check_fonts(workspace_dir):
                   installed_font_count=result["installed_font_count"])
 
 
-def _check_photoshop():
+def _check_photoshop(workspace_dir=None):
     from . import safety
     try:
-        installs = safety.detect_photoshop_installations()
+        installs = safety.detect_photoshop_installations(workspace_dir=workspace_dir)
     except Exception as exc:
         installs = []
         detail_exc = repr(exc)
@@ -297,39 +297,69 @@ def _check_compiled_portability(workspace_dir):
                   manifests=len(manifests), pages_checked=pages_checked, problems=problems)
 
 
-def _authenticode(path):
-    try:
-        key = (os.path.abspath(path), int(os.path.getmtime(path)))
-    except OSError:
-        key = (os.path.abspath(path), -1)
-    cached = _AUTHENTICODE_CACHE.get(key)
-    if cached is not None:
-        return cached
-    cmd = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-           "$s = Get-AuthenticodeSignature -LiteralPath '%s'; "
-           "$s.Status.ToString() + '|' + $s.SignerCertificate.Subject"
-           % str(path).replace("'", "''")]
-    try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
-                             creationflags=_NO_WINDOW)
-    except Exception as exc:
-        result = ("desconocido (%r)" % exc, "")
-        _AUTHENTICODE_CACHE[key] = result
+def _authenticode_batch(paths: list[str]) -> dict[str, tuple[str, str]]:
+    """Verifica Authenticode de varios archivos en una sola llamada PowerShell (timeout 12s)."""
+    result: dict[str, tuple[str, str]] = {}
+    missing_keys = []
+    for p in paths:
+        ap = os.path.abspath(p)
+        try:
+            key = (ap, int(os.path.getmtime(ap)))
+        except OSError:
+            key = (ap, -1)
+        cached = _AUTHENTICODE_CACHE.get(key)
+        if cached is not None:
+            result[ap] = cached
+        else:
+            missing_keys.append((ap, key))
+    if not missing_keys:
         return result
-    line = (out.stdout or "").strip().splitlines()
-    status, _, subject = (line[-1] if line else "").partition("|")
-    result = (status.strip() or "desconocido", subject.strip())
-    _AUTHENTICODE_CACHE[key] = result
+    ps_items = ",".join("'%s'" % ap.replace("'", "''") for ap, _ in missing_keys)
+    cmd = [
+        "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+        "foreach ($p in @(%s)) { $s = Get-AuthenticodeSignature -LiteralPath $p; "
+        "Write-Output ($p + '|' + $s.Status.ToString() + '|' + $s.SignerCertificate.Subject) }"
+        % ps_items,
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=12,
+                             creationflags=_NO_WINDOW)
+        parsed = {}
+        for line in (out.stdout or "").splitlines():
+            parts = line.split("|", 2)
+            if len(parts) == 3:
+                parsed[os.path.normcase(parts[0].strip())] = (parts[1].strip() or "desconocido", parts[2].strip())
+        for ap, key in missing_keys:
+            val = parsed.get(os.path.normcase(ap), ("desconocido", ""))
+            _AUTHENTICODE_CACHE[key] = val
+            result[ap] = val
+    except Exception as exc:
+        for ap, key in missing_keys:
+            val = ("desconocido (%r)" % exc, "")
+            _AUTHENTICODE_CACHE[key] = val
+            result[ap] = val
     return result
 
 
-def _check_psf_runtime(workspace_dir):
+def _authenticode(path):
+    ap = os.path.abspath(path)
+    return _authenticode_batch([ap]).get(ap, ("desconocido", ""))
+
+
+def _check_psf_runtime(workspace_dir, fast: bool = False):
     ws = os.path.abspath(str(workspace_dir))
     runtime = os.path.join(ws, "runtime")
     targets = [os.path.join(runtime, "pythonw.exe"), os.path.join(runtime, "python312.dll")]
     if not any(os.path.isfile(t) for t in targets):
         return _check("psf_runtime_signature", "info",
                       "runtime/ PSF no presente (modo codigo fuente)")
+    if fast:
+        present = all(os.path.isfile(t) for t in targets)
+        return _check("psf_runtime_signature", "ok" if present else "error",
+                      "runtime/ PSF presente (verificacion de firma en Diagnostico)" if present
+                      else "Faltan binarios en runtime/")
+    existing = [t for t in targets if os.path.isfile(t)]
+    sigs = _authenticode_batch(existing)
     results = []
     ok = True
     for target in targets:
@@ -337,7 +367,7 @@ def _check_psf_runtime(workspace_dir):
             results.append({"file": os.path.basename(target), "status": "faltante", "subject": ""})
             ok = False
             continue
-        status, subject = _authenticode(target)
+        status, subject = sigs.get(os.path.abspath(target), ("desconocido", ""))
         valid = status == "Valid" and "Python Software Foundation" in subject
         ok = ok and valid
         results.append({"file": os.path.basename(target), "status": status, "subject": subject})
@@ -346,8 +376,9 @@ def _check_psf_runtime(workspace_dir):
     return _check("psf_runtime_signature", "ok" if ok else "error", detail, signatures=results)
 
 
-def run_doctor(workspace_dir, db_path=None, settings=None) -> dict:
-    """Pre-flight completo del workspace portable. Nunca lanza por entorno roto."""
+def run_doctor(workspace_dir, db_path=None, settings=None, fast: bool = False) -> dict:
+    """Pre-flight del workspace portable. Con ``fast=True`` evita subprocesos
+    lentos (PowerShell/tasklist/escaneo total de fuentes) al arrancar la app."""
     ws = os.path.abspath(str(workspace_dir))
     cfg = _load_config(ws, settings)
     masters_root = cfg.get("masters_root") or None
@@ -355,11 +386,13 @@ def run_doctor(workspace_dir, db_path=None, settings=None) -> dict:
         _check_os(),
         _check_disk(ws),
         _check_sqlite(ws, db_path, masters_root),
-        _check_fonts(ws),
-        _check_photoshop(),
+        (_check("fonts", "ok", "Fuentes verificadas bajo demanda", required=[], installed=[], missing=[])
+         if fast else _check_fonts(ws)),
+        (_check("photoshop", "ok", "Verificacion diferida", installations=[], running_pids=[])
+         if fast else _check_photoshop(ws)),
         _check_webview2(),
         _check_compiled_portability(ws),
-        _check_psf_runtime(ws),
+        _check_psf_runtime(ws, fast=fast),
     ]
     errors = [c["detail"] for c in checks if c["status"] == "error"]
     warnings = [c["detail"] for c in checks if c["status"] == "warning"]

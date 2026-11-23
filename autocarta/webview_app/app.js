@@ -2023,8 +2023,6 @@
       if (multiNote) maybeShowQuickPreviewInfo();
       if (fontWarnEl) {
         const canCompile = !!(
-          state.bootstrap &&
-          state.bootstrap.photoshop_available &&
           fwarns.some((w) => /ocultas|maximizar compatibilidad|composite|fondo individual/i.test(w))
         );
         if (fwarns.length) {
@@ -7469,6 +7467,20 @@
       if (res.ok) { toast("Carpeta de diseños vinculada"); openDoctorModal(); }
       else { toast(res.error || "No se pudo ubicar la carpeta", true); }
     });
+    if ($("btnPickPhotoshopExe")) {
+      $("btnPickPhotoshopExe").addEventListener("click", async () => {
+        const f = await api("pick_photoshop_exe");
+        if (!f.ok || !f.path) return;
+        const res = await api("set_photoshop_exe", f.path);
+        if (res.ok) {
+          state.photoshopAvailable = true;
+          toast("Photoshop vinculado correctamente");
+          openDoctorModal();
+        } else {
+          toast(res.error || "No se pudo vincular Photoshop.exe", true);
+        }
+      });
+    }
     $("btnBackupZip").addEventListener("click", async () => {
       const res = await api("backup_workspace_zip");
       if (res.ok) toast(`Copia de seguridad creada: ${res.zip || "backups/"}`);
@@ -7550,7 +7562,7 @@
     }
     if (subEl) {
       subEl.textContent = locked
-        ? "Ingresa la clave de acceso que te compartieron para desbloquear el estudio. Funciona 100% sin internet."
+        ? "Ingresa la clave de acceso que te compartieron para desbloquear el estudio."
         : "Tu copia está activada. Aquí puedes revisar su vigencia o ingresar una clave nueva.";
     }
     if (infoEl) {
