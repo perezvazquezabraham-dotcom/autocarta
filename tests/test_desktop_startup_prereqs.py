@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
@@ -229,3 +230,73 @@ def test_build_portable_psf_pins_all_deps_and_blocks_bloat(tmp_path):
     (sp / "onnxruntime").mkdir()
     with pytest.raises(RuntimeError, match="onnxruntime"):
         bpsf.verify_no_bloat_packages(str(rt))
+
+
+def test_main_creates_log_from_startup(monkeypatch, tmp_path):
+    ws, fatal_msgs, launched = _patch_env(
+        monkeypatch, tmp_path, dotnet_ok=True, dotnet_rel=528040, webview2_ver="157.0.0.1"
+    )
+    rc = desktop_main.main(["--workspace", str(ws)])
+    assert rc == 0
+    assert not fatal_msgs
+    assert len(launched) == 1
+    log = ws / "logs" / "autocarta.log"
+    assert log.is_file()
+    text = log.read_text(encoding="utf-8")
+    assert "Arranque AutoCarta" in text
+    assert str(ws) in text
+
+
+def test_main_logs_fatal_error_before_showing_dialog(monkeypatch, tmp_path):
+    def _boom(**_kwargs):
+        raise RuntimeError("boom de prueba")
+
+    ws, fatal_msgs, _launched = _patch_env(
+        monkeypatch, tmp_path, dotnet_ok=True, dotnet_rel=528040, webview2_ver="157.0.0.1",
+        launch_fn=_boom,
+    )
+    rc = desktop_main.main(["--workspace", str(ws)])
+    assert rc == 2
+    assert len(fatal_msgs) == 1
+    text = (ws / "logs" / "autocarta.log").read_text(encoding="utf-8")
+    assert "Fallo fatal iniciando AutoCarta" in text
+    assert "boom de prueba" in text
+
+
+def test_write_launchers_creates_only_main_cmd(tmp_path):
+    bpsf.write_launchers(str(tmp_path))
+    assert sorted(fn.name for fn in tmp_path.glob("*.cmd")) == ["AutoCarta.cmd"]
+    assert not (tmp_path / "AutoCarta_Diagnostico.cmd").exists()
+    assert not (tmp_path / "AutoCarta_Canario.cmd").exists()
+    leeme = (tmp_path / "LEEME_OFICINA.txt").read_text(encoding="utf-8")
+    assert "AutoCarta_Diagnostico.cmd" not in leeme
+    assert "AutoCarta_Canario.cmd" not in leeme
+    assert "UNICO archivo .cmd" in leeme
+
+
+def test_clean_db_and_clean_dist_artifacts(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    db = data / "autocarta.sqlite"
+    bpsf.build_clean_db(str(db))
+
+    for name in ("autocarta.sqlite-wal", "autocarta.sqlite-shm",
+                 "autocarta.sqlite.v0_20260101_000000_000000.bak.sqlite", "license.json"):
+        (data / name).touch()
+    (logs / "autocarta.log").write_text("smoke", encoding="utf-8")
+
+    bpsf.clean_dist_artifacts(str(tmp_path))
+    assert sorted(os.listdir(data)) == ["autocarta.sqlite"]
+    assert list(logs.iterdir()) == []
+    conn = sqlite3.connect(str(db))
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] >= 2
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    finally:
+        conn.close()
+
+    (data / "basura.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Basura"):
+        bpsf.clean_dist_artifacts(str(tmp_path))

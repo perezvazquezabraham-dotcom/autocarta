@@ -11,9 +11,12 @@
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import json
+import logging
 import os
+import time
 import re
 import sqlite3
 import struct
@@ -1548,13 +1551,15 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     )
     if use_multi_pages:
         # Motor nativo 0% Photoshop: si el archivo tiene capas binarias reales,
-        # compila automaticamente un fondo limpio por cada pagina (sin popup de fondo compartido).
+        # compila automaticamente un fondo limpio por cada pagina a resolucion de vista
+        # previa (<=1600 px) para no congelar ni agotar RAM en cartas grandes; al exportar
+        # a imprenta se renderizan solo las paginas elegidas a 300 DPI completos.
         native_ok = False
+        _onb_log = logging.getLogger("autocarta.onboarding")
         try:
             ext_low = os.path.splitext(file_path)[1].lower()
             if ext_low in (".tif", ".tiff", ".psd", ".psb"):
                 from autocarta.exporter import native_compositor as NC
-                from autocarta.exporter import template_compiler as TC
                 doc = NC.open_layered_document(file_path)
                 if doc.records and doc.width > 0 and doc.height > 0:
                     all_page_roots = {str(pr or pn) for pn, _, pr in grouped_pages}
@@ -1562,9 +1567,23 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     used_slugs = set()
                     icc_name = (inspected or {}).get("icc_profile_name") or "Coated FOGRA39"
                     dpi_val = float(doc.dpi or (inspected or {}).get("dpi") or 300.0)
+                    preview_scale = (
+                        float(_PREVIEW_MAX_PX) / float(max(doc.width, doc.height))
+                        if max(doc.width, doc.height) > _PREVIEW_MAX_PX else 1.0
+                    )
+                    preview_dpi = round(dpi_val * preview_scale, 2)
+                    preview_w = max(1, int(round(doc.width * preview_scale)))
+                    preview_h = max(1, int(round(doc.height * preview_scale)))
+                    t_imp0 = time.perf_counter()
+                    _onb_log.info(
+                        "Compilando vista previa multipagina %s (%dx%d -> %dx%d, %d paginas)",
+                        os.path.basename(file_path), doc.width, doc.height,
+                        preview_w, preview_h, len(grouped_pages),
+                    )
                     for idx, (page_name, _page_layers, page_root) in enumerate(grouped_pages, start=1):
+                        t_p0 = time.perf_counter()
                         p_slots = [s for s in all_slots if s.get("page_name") == page_name]
-                        p_layers = _build_price_layers_for_page(p_slots, layers_by_index, 1.0)
+                        p_layers = _build_price_layers_for_page(p_slots, layers_by_index, preview_scale)
                         slug = _page_slug(page_name, idx)
                         base_slug, dup = slug, 2
                         while slug in used_slugs:
@@ -1573,50 +1592,47 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         used_slugs.add(slug)
                         hide_idx = {int(pl["layer_index"]) for pl in p_layers
                                     if pl.get("layer_index") is not None}
-                        bg_arr, orig_arr = NC.render_page_bg_and_orig_native(
+                        bg_arr, _orig_arr = NC.render_page_bg_and_orig_native(
                             doc,
                             page_name=str(page_root or page_name),
                             all_page_names=all_page_roots,
                             hide_layer_indices=hide_idx,
-                            also_render_orig=bool(hide_idx),
+                            also_render_orig=False,
+                            max_dim=_PREVIEW_MAX_PX,
                         )
+                        actual_h, actual_w = int(bg_arr.shape[0]), int(bg_arr.shape[1])
                         bg_name = "%s_bg_cmyk.tif" % slug
                         bg_path = os.path.join(out_dir, bg_name)
                         NC.save_cmyk_tiff(
                             bg_arr, bg_path, color_mode=doc.color_mode,
-                            dpi=dpi_val, icc_profile=doc.icc_profile,
+                            dpi=preview_dpi, icc_profile=doc.icc_profile,
                         )
-                        if orig_arr is not None:
-                            orig_path = os.path.join(out_dir, "%s_orig_cmyk.tif" % slug)
-                            try:
-                                NC.save_cmyk_tiff(
-                                    orig_arr, orig_path, color_mode=doc.color_mode,
-                                    dpi=dpi_val, icc_profile=doc.icc_profile,
-                                )
-                                cal_map = TC.calibrate_layer_baselines(orig_path, bg_path, p_layers)
-                                for pl in p_layers:
-                                    cal = cal_map.get(pl.get("layer_index"))
-                                    if cal:
-                                        pl["calibration"] = cal
-                            finally:
-                                try:
-                                    if os.path.exists(orig_path):
-                                        os.remove(orig_path)
-                                except OSError:
-                                    pass
+                        del bg_arr
+                        gc.collect()
+                        _onb_log.info(
+                            "  pagina %d/%d (%s) lista en %.2fs (%dx%d)",
+                            idx, len(grouped_pages), page_name,
+                            time.perf_counter() - t_p0, actual_w, actual_h,
+                        )
                         manifest_pages.append({
                             "name": page_name,
+                            "page_root": str(page_root or page_name),
                             "slug": slug,
                             "background": bg_name,
                             "background_exists": True,
                             "background_info": {
-                                "width": int(doc.width), "height": int(doc.height),
-                                "dpi": dpi_val, "color_mode": "CMYK",
+                                "width": actual_w, "height": actual_h,
+                                "dpi": preview_dpi, "color_mode": "CMYK",
                                 "icc_profile_name": icc_name,
                                 "source_dpi": dpi_val,
+                                "preview_scale": round(preview_scale, 6),
                             },
                             "price_layers": p_layers,
                         })
+                    _onb_log.info(
+                        "Vista previa multipagina %s completada en %.2fs",
+                        os.path.basename(file_path), time.perf_counter() - t_imp0,
+                    )
                     manifest = {
                         "manifest_version": 1,
                         "generated_by": "autocarta.exporter.native_compositor",
@@ -1628,10 +1644,12 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                             "menu_type": template.get("menu_type"),
                             "source_name": os.path.basename(file_path),
                         },
-                        "width": int(doc.width), "height": int(doc.height),
-                        "dpi": dpi_val, "color_mode": "CMYK",
-                        "icc_profile_name": icc_name,
-                        "preview_scale": 1.0,
+                        "width": preview_w, "height": preview_h,
+                        "source_width": int(doc.width), "source_height": int(doc.height),
+                        "dpi": preview_dpi, "source_dpi": dpi_val,
+                        "color_mode": "CMYK", "icc_profile_name": icc_name,
+                        "preview_scale": round(preview_scale, 6),
+                        "all_page_roots": sorted(all_page_roots),
                         "pages": manifest_pages,
                     }
                     manifest_path = os.path.join(out_dir, "manifest.json")
@@ -1641,6 +1659,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     native_ok = True
                     return manifest_path
         except Exception:
+            _onb_log.exception("Fallo compilacion nativa de vista previa para %s", file_path)
             native_ok = False
 
         if not native_ok:
@@ -2198,6 +2217,68 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
         k = float(fw) / denom if denom else 1.0
         page["price_layers"] = _scale_price_layers_for_fullres(
             page.get("price_layers"), k)
+
+    if (manifest.get("generated_by") == "autocarta.exporter.native_compositor"
+            and ext in (".tif", ".tiff", ".psd", ".psb")):
+        from autocarta.exporter import native_compositor as NC
+        doc = NC.open_layered_document(master_path)
+        if not doc.records or doc.width <= 0 or doc.height <= 0:
+            return None
+        doc_dpi = float(doc.dpi or source_dpi or 300.0)
+        if doc_dpi > 350.0:
+            resize_factor = min(resize_factor, 300.0 / doc_dpi)
+        full_dpi = doc_dpi * resize_factor
+        target_max_dim = (
+            max(1, int(round(max(doc.width, doc.height) * resize_factor)))
+            if resize_factor < 0.9999 else None
+        )
+        all_roots = set(full.get("all_page_roots") or [
+            str(p.get("page_root") or p.get("name") or "") for p in pages
+        ])
+        if doc.icc_profile:
+            icc = doc.icc_profile
+            _set_icc_name()
+        last_w = int(doc.width)
+        last_h = int(doc.height)
+        for idx, page in enumerate(pages):
+            p_root = str(page.get("page_root") or page.get("name") or "")
+            hide_idx = {
+                int(pl["layer_index"]) for pl in (page.get("price_layers") or [])
+                if pl.get("layer_index") is not None
+            }
+            bg_arr, _ = NC.render_page_bg_and_orig_native(
+                doc,
+                page_name=p_root,
+                all_page_names=all_roots,
+                hide_layer_indices=hide_idx,
+                also_render_orig=False,
+                max_dim=target_max_dim,
+            )
+            fw, fh = int(bg_arr.shape[1]), int(bg_arr.shape[0])
+            last_w, last_h = fw, fh
+            bg_name = "full_%s_bg_cmyk.tif" % (page.get("slug") or ("pag_%02d" % (idx + 1)))
+            bg_path = os.path.join(work_dir, bg_name)
+            NC.save_cmyk_tiff(
+                bg_arr, bg_path, color_mode=doc.color_mode,
+                dpi=full_dpi, icc_profile=doc.icc_profile,
+            )
+            del bg_arr
+            gc.collect()
+            bi = page.get("background_info") or {}
+            _page_info(
+                page, bg_name, fw, fh,
+                int(bi.get("width") or preview_w),
+                int(bi.get("height") or preview_h),
+            )
+        full["width"] = last_w
+        full["height"] = last_h
+        if resize_factor < 0.9999:
+            full["resize_factor"] = round(resize_factor, 6)
+        full["dpi"] = round(full_dpi, 2)
+        full["source_dpi"] = round(doc_dpi, 2)
+        full["preview_scale"] = 1.0
+        full["full_res_export"] = True
+        return full
 
     if is_ai:
         _set_icc_name()

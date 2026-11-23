@@ -6752,9 +6752,18 @@
     setImportBusy(true);
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "Creando…";
+      btn.textContent = "Importando…";
     }
+    let progressTimer = null;
     try {
+      progressTimer = setInterval(async () => {
+        try {
+          const p = await api("get_import_progress");
+          if (p && p.ok && p.active && p.message && btn) {
+            btn.textContent = p.message;
+          }
+        } catch (_e) { /* ignore */ }
+      }, 600);
       const res = await api("commit_design_import_batch", state.analysisJobId, config);
 
       if (!res || !res.ok) {
@@ -6789,6 +6798,7 @@
         toast(priceRes.error || "No se pudieron aplicar los precios", true);
       }
     } finally {
+      if (progressTimer) clearInterval(progressTimer);
       setImportBusy(false);
       if (btn) {
         btn.textContent = "Crear proyecto";

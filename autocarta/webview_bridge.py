@@ -269,6 +269,7 @@ class AutoCartaBridge:
         self._session_dirty = False
         self._analysis_lock = threading.Lock()
         self._analysis_jobs = {}
+        self._import_progress = {"active": False, "current": 0, "total": 0, "file": "", "message": ""}
         self._thumb_cache = {}
         self._session_checkpoint_path = None
         self._snapshot_session_start()
@@ -2664,9 +2665,17 @@ class AutoCartaBridge:
                         else os.path.join(base, str(bg))
                 fullres_dir = None
                 fullres_manifest = None
-                if (data.get("generated_by") == "autocarta.onboarding"
+                needs_fullres = (
+                    (
+                        data.get("generated_by") == "autocarta.onboarding"
                         and float(data.get("dpi") or 300.0) < 250.0
-                        and not want_editable):
+                    )
+                    or (
+                        data.get("generated_by") == "autocarta.exporter.native_compositor"
+                        and float(data.get("preview_scale") or 1.0) < 0.999
+                    )
+                )
+                if needs_fullres and not want_editable:
                     master = workspace.resolve_template_path(
                         trow, self._settings().get("masters_root"))
                     if master.get("exists"):
@@ -2972,7 +2981,10 @@ class AutoCartaBridge:
                             detected_dpi = int(round(float(raw_dpi)))
                         except (TypeError, ValueError):
                             pass
-                    if manifest.get("generated_by") == "autocarta.onboarding":
+                    if manifest.get("generated_by") in (
+                        "autocarta.onboarding",
+                        "autocarta.exporter.native_compositor",
+                    ):
                         master = workspace.resolve_template_path(
                             trow, self._settings().get("masters_root"))
                         if master.get("exists"):
@@ -4040,6 +4052,11 @@ class AutoCartaBridge:
             }
 
     @_guard
+    def get_import_progress(self) -> dict:
+        """Devuelve el progreso en vivo del lote de importación en curso."""
+        return {"ok": True, **dict(self._import_progress or {})}
+
+    @_guard
     def commit_design_import_batch(self, job_id: str | None, config: dict) -> dict:
         """Importa un lote de 1..N diseños usando el análisis cacheado + respuestas del usuario."""
         from autocarta import onboarding
@@ -4077,41 +4094,55 @@ class AutoCartaBridge:
         total_dishes = total_prices = total_slots = 0
         brand_code = None
 
-        for orig_idx, entry in ordered:
-            fpath = os.path.abspath(str(entry.get("file_path") or ""))
-            menu_type = str(entry.get("menu_type") or "").strip().lower() or None
-            language = str(entry.get("language") or "es").strip().lower() or "es"
-            share_tid = entry.get("share_prices_from_template_id")
-            if not share_tid and entry.get("share_prices_with_menu"):
-                share_tid = imported_by_menu.get(
-                    str(entry["share_prices_with_menu"]).strip().lower()
-                )
+        total_files = len(ordered)
+        self._import_progress = {
+            "active": True, "current": 0, "total": total_files,
+            "file": "", "message": "Preparando importación…",
+        }
+        try:
+            for step_i, (orig_idx, entry) in enumerate(ordered, start=1):
+                fpath = os.path.abspath(str(entry.get("file_path") or ""))
+                fname = os.path.basename(fpath)
+                self._import_progress = {
+                    "active": True, "current": step_i, "total": total_files,
+                    "file": fname,
+                    "message": "Importando %d/%d: %s…" % (step_i, total_files, fname),
+                }
+                menu_type = str(entry.get("menu_type") or "").strip().lower() or None
+                language = str(entry.get("language") or "es").strip().lower() or "es"
+                share_tid = entry.get("share_prices_from_template_id")
+                if not share_tid and entry.get("share_prices_with_menu"):
+                    share_tid = imported_by_menu.get(
+                        str(entry["share_prices_with_menu"]).strip().lower()
+                    )
 
-            res = onboarding.import_new_design_file(
-                fpath, self.db_path,
-                brand_name=brand_name,
-                category_name=primary_cat,
-                menu_type=menu_type,
-                compiled_root=self.compiled_root,
-                inspected_cache=cache_by_path.get(fpath),
-                extra_categories=extra_cats if not share_tid else None,
-                language=language,
-                currency=currency,
-                share_prices_from_template_id=share_tid,
-                page_mode=entry.get("page_mode"),
-                page_folders=entry.get("page_folders"),
-            )
-            results.append({"index": orig_idx, "file_name": os.path.basename(fpath), **res})
-            warnings.extend(res.get("warnings") or [])
-            if res.get("ok") and res.get("template_id") is not None:
-                brand_code = brand_code or res.get("brand_code")
-                if not share_tid and res.get("menu_type"):
-                    imported_by_menu.setdefault(str(res["menu_type"]).lower(), res["template_id"])
-                total_dishes += int(res.get("dishes_created") or 0)
-                total_prices += int(res.get("prices_created") or 0)
-                total_slots += int(res.get("slots_created") or 0)
-                if not share_tid and int(res.get("prices_created") or 0) == 0 and int(res.get("slots_created") or 0) == 0:
-                    warnings.append("%s: 0 precios detectados (¿es portada?)" % os.path.basename(fpath))
+                res = onboarding.import_new_design_file(
+                    fpath, self.db_path,
+                    brand_name=brand_name,
+                    category_name=primary_cat,
+                    menu_type=menu_type,
+                    compiled_root=self.compiled_root,
+                    inspected_cache=cache_by_path.get(fpath),
+                    extra_categories=extra_cats if not share_tid else None,
+                    language=language,
+                    currency=currency,
+                    share_prices_from_template_id=share_tid,
+                    page_mode=entry.get("page_mode"),
+                    page_folders=entry.get("page_folders"),
+                )
+                results.append({"index": orig_idx, "file_name": fname, **res})
+                warnings.extend(res.get("warnings") or [])
+                if res.get("ok") and res.get("template_id") is not None:
+                    brand_code = brand_code or res.get("brand_code")
+                    if not share_tid and res.get("menu_type"):
+                        imported_by_menu.setdefault(str(res["menu_type"]).lower(), res["template_id"])
+                    total_dishes += int(res.get("dishes_created") or 0)
+                    total_prices += int(res.get("prices_created") or 0)
+                    total_slots += int(res.get("slots_created") or 0)
+                    if not share_tid and int(res.get("prices_created") or 0) == 0 and int(res.get("slots_created") or 0) == 0:
+                        warnings.append("%s: 0 precios detectados (¿es portada?)" % fname)
+        finally:
+            self._import_progress = {"active": False, "current": total_files, "total": total_files, "file": "", "message": ""}
 
         ok_count = sum(1 for r in results if r.get("ok") and r.get("template_id") is not None)
         self._session_dirty = True

@@ -290,12 +290,21 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     ws, db_path = resolve_paths(args.workspace, args.db)
+    logger = None
+    try:
+        from autocarta.logging_setup import setup_logging
+        logger = setup_logging(ws)
+    except Exception:
+        pass
     compiled_root = resolve_compiled_root(ws, args.compiled)
     initial_archive = None
     if args.archive:
         candidate = os.path.abspath(str(args.archive))
         if candidate.lower().endswith(".autocarta") and os.path.isfile(candidate):
             initial_archive = candidate
+    if logger is not None:
+        logger.info("Arranque AutoCarta: workspace=%s python=%s archivo_inicial=%s",
+                    ws, sys.version.split()[0], initial_archive or "-")
     try:
         register_autocarta_association(ws)
         seed_dev_workspace(ws, db_path, compiled_root)
@@ -318,6 +327,8 @@ def main(argv=None) -> int:
             initial_archive=initial_archive,
         )
     except Exception as exc:
+        if logger is not None:
+            logger.exception("Fallo fatal iniciando AutoCarta")
         _fatal(_format_startup_error(exc))
         return 2
 

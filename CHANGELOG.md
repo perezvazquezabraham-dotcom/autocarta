@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.2.2 — 2026-11-22 · Corrección de congelamiento y fuga de RAM al importar, log activo desde arranque, BD limpia y un solo AutoCarta.cmd
+
+- **Importación rápida y sin colapsar RAM**: el compositor nativo ahora recorta cada capa al tamaño visible antes de leerla en streaming, redimensiona cada canal `uint8` al vuelo en vista previa (<= 1600 px), procesa fusiones grandes por franjas y aplana grupos `norm` equivalentes. Al exportar a imprenta se renderizan a 300 DPI solo las páginas elegidas. En pruebas reales con cartas de 230 MB–2.7 GB, el consumo bajó de > 5.1 GB / 4+ min (OOM) a ~310–500 MB pico y 9–26 s.
+- **Progreso visible al importar**: muestra qué carta se está procesando en lugar de quedarse inmóvil.
+- **Log siempre activo**: `logs/autocarta.log` se crea e inicializa desde el arranque de `desktop_main.py`, registrando inicio, importación y cualquier error fatal.
+- **Empaquetado limpio**: el `.zip` ahora entrega únicamente `AutoCarta.cmd` (un solo lanzador) y `data/autocarta.sqlite` limpia en versión de esquema 2, sin archivos `-wal`, `-shm` ni `.bak.sqlite`.
+
+---
+
 ## 1.2.1 — 2026-11-22 · Dependencias fijadas en el build portable (sin onnxruntime ni extras LLM)
 
 - **Dependencias fijadas con versión exacta** en `build_portable_psf.py` (incluyendo `pymupdf==1.27.2.3`, sin extras). Se eliminan del paquete portable `onnxruntime`, `pymupdf4llm`, `pymupdf_layout`, `protobuf`, `flatbuffers`, `networkx`, `tabulate`, `yaml`, `psutil` y `google-*`.

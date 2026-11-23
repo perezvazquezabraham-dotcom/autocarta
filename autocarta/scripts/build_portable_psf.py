@@ -15,8 +15,8 @@ Arquitectura del paquete ``AutoCarta_Portable_PSF/``:
   data/      autocarta.sqlite sanitizada (sin rutas de esta maquina).
   compiled/  fondos CMYK con manifests portables (background relativo).
   assets/icc/ perfiles Coated FOGRA39 y Japan Web Coated (Ad).
-  AutoCarta.cmd / AutoCarta_Diagnostico.cmd / AutoCarta_Canario.cmd
-  LEEME_OFICINA.txt
+   AutoCarta.cmd (unico lanzador; doble clic para abrir)
+   LEEME_OFICINA.txt
 
 Ademas genera ``AutoCarta_Canario_DISENO2.zip``: runtime PSF + pywebview +
 ventana WebView2 de estado ("AutoCarta Canario OK — Trend Micro + WebView2 +
@@ -108,26 +108,23 @@ LEEME_TEXT = """================================================================
      puertos TCP / localhost: la ventana usa Edge WebView2 (NavigateToString),
      no un servidor web.
 
-2. COMO ABRIRLA (DOBLE CLIC, SIN INSTALAR NADA)
-   - AutoCarta.cmd ............ abre el estudio completo de escritorio WebView2
-     con el runtime firmado (pythonw.exe -m autocarta.desktop_main): hoja de
-     precios tipo Excel, vista previa CMYK en tiempo real (5 perfiles ICC),
-     Ligas interactivas, corrector ortografico, importacion PSD/TIF/AI/Excel y
-     exportacion directa a JPG + PDF CMYK 300 DPI.
-   - AutoCarta_Canario.cmd .... ventana minima de prueba ("AutoCarta Canario
-     OK — Trend Micro + WebView2 + Doctor") por si deseas validar primero
-     Trend Micro y WebView2 en una PC nueva.
-   - AutoCarta_Diagnostico.cmd  ejecuta el Doctor (fuentes, disco, Photoshop,
-     WebView2, BD, firmas) y deja el resultado en pantalla. Genera tambien
-     logs\\autocarta.log.
+ 2. COMO ABRIRLA (DOBLE CLIC, SIN INSTALAR NADA)
+    - AutoCarta.cmd ............ es el UNICO archivo .cmd del paquete: haz
+      doble clic para abrir el estudio completo de escritorio WebView2 con el
+      runtime firmado (pythonw.exe -m autocarta.desktop_main): hoja de precios
+      tipo Excel, vista previa CMYK en tiempo real (5 perfiles ICC), Ligas
+      interactivas, corrector ortografico, importacion PSD/TIF/AI/Excel y
+      exportacion directa a JPG + PDF CMYK 300 DPI.
+    - No hay otros lanzadores: todo se abre desde AutoCarta.cmd. El programa
+      crea su propio log en logs\\autocarta.log desde el primer segundo.
 
-3. PRIMERA VEZ EN LA OFICINA (30 SEGUNDOS)
-   - Copia la carpeta completa a Documentos o al Escritorio (tambien sirve
-     una USB). No se escribe nada fuera de esta carpeta.
-   - Ejecuta AutoCarta_Diagnostico.cmd. Si avisa que faltan maestros .tif,
-     usa "Ubicar .tif maestro" / re-vincular la carpeta de maestros: la ruta
-     queda en config.json de ESTA PC (nunca dentro de la BD distribuible).
-   - Los maestros originales SIEMPRE se abren en solo lectura.
+ 3. PRIMERA VEZ EN LA OFICINA (30 SEGUNDOS)
+    - Copia la carpeta completa a Documentos o al Escritorio (tambien sirve
+      una USB). No se escribe nada fuera de esta carpeta.
+    - Haz doble clic en AutoCarta.cmd. Si avisa que faltan maestros .tif,
+      usa "Ubicar .tif maestro" / re-vincular la carpeta de maestros: la ruta
+      queda en config.json de ESTA PC (nunca dentro de la BD distribuible).
+    - Los maestros originales SIEMPRE se abren en solo lectura.
 
 4. DONDE QUEDAN TUS ARCHIVOS
    - Base de datos:  data\\autocarta.sqlite (respaldo automatico al migrar)
@@ -137,11 +134,12 @@ LEEME_TEXT = """================================================================
    - Perfiles ICC:   assets\\icc\\
    - Log:            logs\\autocarta.log (2 MB x 3 respaldos)
 
-5. SI TREND MICRO VUELVE A MARCAR ALGO
-   - Ejecuta AutoCarta_Diagnostico.cmd y envia a Sistemas el .zip de
-     diagnostico (python -m autocarta.doctor --workspace . --zip diag.zip).
-     El reporte incluye la firma Authenticode del runtime: todo binario de
-     este paquete es oficial y firmado (PSF / Microsoft / PyPI).
+ 5. SI TREND MICRO VUELVE A MARCAR ALGO
+    - Abre un terminal en la carpeta y ejecuta
+      runtime\\python.exe -m autocarta.doctor --workspace . --zip diag.zip,
+      y envia el diag.zip a Sistemas. El reporte incluye la firma Authenticode
+      del runtime: todo binario de este paquete es oficial y firmado
+      (PSF / Microsoft / PyPI).
 ================================================================================
 """
 
@@ -505,25 +503,16 @@ def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=T
 
 
 def write_launchers(target_dir):
-    launchers = {
-        "AutoCarta.cmd":
-            '@echo off\r\n'
-            'start "" "%~dp0runtime\\pythonw.exe" -m autocarta.desktop_main'
-            ' --workspace "%~dp0." %*\r\n',
-        "AutoCarta_Diagnostico.cmd":
-            '@echo off\r\n'
-            '"%~dp0runtime\\python.exe" -m autocarta.doctor --workspace "%~dp0."\r\n'
-            'echo.\r\n'
-            'pause\r\n',
-        "AutoCarta_Canario.cmd":
-            '@echo off\r\n'
-            'start "" "%~dp0runtime\\pythonw.exe" "%~dp0app\\webview_boot.py"\r\n',
-    }
-    for name, text in launchers.items():
-        with open(os.path.join(target_dir, name), "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+    with open(os.path.join(target_dir, "AutoCarta.cmd"), "w",
+              encoding="utf-8", newline="") as fh:
+        fh.write('@echo off\r\n'
+                 'start "" "%~dp0runtime\\pythonw.exe" -m autocarta.desktop_main'
+                 ' --workspace "%~dp0." %*\r\n')
     with open(os.path.join(target_dir, "LEEME_OFICINA.txt"), "w", encoding="utf-8") as fh:
         fh.write(LEEME_TEXT)
+    cmds = sorted(fn for fn in os.listdir(target_dir) if fn.lower().endswith(".cmd"))
+    if cmds != ["AutoCarta.cmd"]:
+        raise RuntimeError("Solo debe existir AutoCarta.cmd en la raiz del paquete: %s" % cmds)
 
 
 def run_determinism_gate(target_dir):
@@ -576,6 +565,7 @@ def build_canario(embed_zip) -> str:
 
 def build_clean_db(dst_db) -> dict:
     """Crea una BD vacía con el esquema actual (build Day 0 sin out/)."""
+    from autocarta.db import migrations
     from autocarta.db.schema import init_db
 
     dst_db = os.path.abspath(str(dst_db))
@@ -586,10 +576,41 @@ def build_clean_db(dst_db) -> dict:
     conn = sqlite3.connect(dst_db)
     try:
         init_db(conn)
+        migrations.migrate(conn, db_path=dst_db, make_backup=False)
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.commit()
     finally:
         conn.close()
     return {"dst_db": dst_db, "schema_version": 2, "templates_cleared": 0,
             "values_scrubbed": 0, "clean_day0": True}
+
+
+def clean_dist_artifacts(target_dir) -> None:
+    """Deja data/ con solo autocarta.sqlite y sin rastros del smoke test."""
+    data_dir = os.path.join(target_dir, "data")
+    db_file = os.path.join(data_dir, "autocarta.sqlite")
+    if os.path.isfile(db_file):
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.commit()
+        finally:
+            conn.close()
+    for fn in os.listdir(data_dir):
+        low = fn.lower()
+        if (low.endswith("-wal") or low.endswith("-shm")
+                or low.endswith(".bak.sqlite") or low == "license.json"):
+            os.remove(os.path.join(data_dir, fn))
+    logs_dir = os.path.join(target_dir, "logs")
+    if os.path.isdir(logs_dir):
+        for fn in os.listdir(logs_dir):
+            path = os.path.join(logs_dir, fn)
+            if os.path.isfile(path):
+                os.remove(path)
+    remaining = sorted(os.listdir(data_dir))
+    if remaining != ["autocarta.sqlite"]:
+        raise RuntimeError("Basura en data/ del paquete: %s" % remaining)
 
 
 def main() -> int:
@@ -639,6 +660,7 @@ def main() -> int:
     write_launchers(TARGET_DIR)
     gate_out = run_determinism_gate(TARGET_DIR)
     smoke_out = smoke_test(TARGET_DIR)
+    clean_dist_artifacts(TARGET_DIR)
     canario = build_canario(embed_zip)
     print("\n=== BUILD OK ===", flush=True)
     print("Paquete: %s" % TARGET_DIR, flush=True)

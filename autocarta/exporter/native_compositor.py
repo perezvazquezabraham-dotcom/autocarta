@@ -15,6 +15,7 @@ Convencion interna de color:
 """
 from __future__ import annotations
 
+import gc
 import io
 import math
 import os
@@ -842,22 +843,32 @@ def composite_over(canvas_c: np.ndarray, canvas_a: np.ndarray,
     sy0, sx0 = y0 - top, x0 - left
     sy1, sx1 = sy0 + (y1 - y0), sx0 + (x1 - x0)
 
-    sa = np.clip(src_a[sy0:sy1, sx0:sx1], 0.0, 1.0)
-    if float(sa.max()) <= 1e-6:
-        return
-    sc = src_c[sy0:sy1, sx0:sx1]
-    dc = canvas_c[y0:y1, x0:x1]
-    da = canvas_a[y0:y1, x0:x1]
+    roi_h = y1 - y0
+    roi_w = x1 - x0
+    # Procesa en franjas horizontales cuando el ROI es grande para evitar picos de varios GB en float32
+    strip_h = 256 if (roi_h * roi_w > 500_000) else roi_h
+    for off_y in range(0, roi_h, strip_h):
+        dy0 = y0 + off_y
+        dy1 = min(y1, dy0 + strip_h)
+        ly0 = sy0 + off_y
+        ly1 = ly0 + (dy1 - dy0)
 
-    sa3 = sa[..., None]
-    da3 = da[..., None]
-    blended = blend_colors(dc, sc, mode)
-    out_a = sa + da * (1.0 - sa)
-    # Formula W3C Porter-Duff con modo de fusion
-    num = sa3 * ((1.0 - da3) * sc + da3 * blended) + (1.0 - sa3) * da3 * dc
-    safe_a = np.where(out_a > 1e-6, out_a, 1.0)[..., None]
-    canvas_c[y0:y1, x0:x1] = np.where(out_a[..., None] > 1e-6, np.clip(num / safe_a, 0.0, 1.0), dc)
-    canvas_a[y0:y1, x0:x1] = out_a
+        sa = np.clip(src_a[ly0:ly1, sx0:sx1], 0.0, 1.0)
+        if float(sa.max()) <= 1e-6:
+            continue
+        sc = src_c[ly0:ly1, sx0:sx1]
+        dc = canvas_c[dy0:dy1, x0:x1]
+        da = canvas_a[dy0:dy1, x0:x1]
+
+        sa3 = sa[..., None]
+        da3 = da[..., None]
+        blended = blend_colors(dc, sc, mode)
+        out_a = sa + da * (1.0 - sa)
+        # Formula W3C Porter-Duff con modo de fusion
+        num = sa3 * ((1.0 - da3) * sc + da3 * blended) + (1.0 - sa3) * da3 * dc
+        safe_a = np.where(out_a > 1e-6, out_a, 1.0)[..., None]
+        canvas_c[dy0:dy1, x0:x1] = np.where(out_a[..., None] > 1e-6, np.clip(num / safe_a, 0.0, 1.0), dc)
+        canvas_a[dy0:dy1, x0:x1] = out_a
 
 
 # ---------------------------------------------------------------------------
@@ -1537,6 +1548,134 @@ class LayeredDocument:
         raw = f.read(length)
         return decode_channel_bytes(raw, h, w, self.wide, self.fe, bps=self.bps)
 
+    def read_channel_cropped(
+        self, f, rec: dict, cid: int, h: int, w: int,
+        ry0: int, ry1: int, rx0: int, rx1: int,
+    ) -> np.ndarray | None:
+        """Decodifica en streaming solo el recorte ``[ry0:ry1, rx0:rx1]`` de un canal.
+
+        Evita asignar cientos de MB o varios GB en capas con bbox gigante fuera del canvas
+        (p. ej. objetos inteligentes de 15,000+ px o 33,161x51,697 px).
+        """
+        ry0 = max(0, min(h, int(ry0)))
+        ry1 = max(0, min(h, int(ry1)))
+        rx0 = max(0, min(w, int(rx0)))
+        rx1 = max(0, min(w, int(rx1)))
+        rh, rw = ry1 - ry0, rx1 - rx0
+        if rh <= 0 or rw <= 0 or h <= 0 or w <= 0:
+            return None
+        if ry0 == 0 and ry1 == h and rx0 == 0 and rx1 == w and (h * w) <= 16_000_000:
+            return self.read_channel(f, rec, cid, h, w)
+
+        info = rec["channel_offsets"].get(cid)
+        if not info:
+            return None
+        off, length = info
+        if length <= 2:
+            return None
+
+        bpx = 2 if self.bps == 16 else 1
+        f.seek(off)
+        hdr2 = f.read(2)
+        if len(hdr2) < 2:
+            return None
+        comp = struct.unpack_from(self.fe + "H", hdr2, 0)[0]
+
+        if comp == 0:  # Raw: leer unicamente las filas [ry0:ry1]
+            row_bytes = w * bpx
+            avail = max(0, length - 2)
+            start_b = ry0 * row_bytes
+            need_b = rh * row_bytes
+            if start_b >= avail:
+                return np.zeros((rh, rw), dtype=np.uint8)
+            f.seek(off + 2 + start_b)
+            chunk = f.read(min(need_b, avail - start_b))
+            if len(chunk) < need_b:
+                chunk = chunk + b"\x00" * (need_b - len(chunk))
+            if self.bps == 16:
+                arr16 = np.frombuffer(chunk, dtype=">u2").reshape(rh, w)
+                return (arr16[:, rx0:rx1] >> 8).astype(np.uint8)
+            return np.frombuffer(chunk, dtype=np.uint8).reshape(rh, w)[:, rx0:rx1].copy()
+
+        if comp == 1:  # PackBits RLE: saltar filas antes de ry0 y decodificar por franjas
+            cnt_sz = 4 if self.wide else 2
+            hdr_sz = h * cnt_sz
+            if length - 2 <= hdr_sz:
+                return np.zeros((rh, rw), dtype=np.uint8)
+            counts_raw = f.read(hdr_sz)
+            if len(counts_raw) < hdr_sz:
+                return np.zeros((rh, rw), dtype=np.uint8)
+            dt_cnt = (self.fe + "u4") if self.wide else (self.fe + "u2")
+            row_lens = np.frombuffer(counts_raw, dtype=dt_cnt)
+            skip_bytes = int(row_lens[:ry0].sum())
+            f.seek(off + 2 + hdr_sz + skip_bytes)
+
+            out = np.empty((rh, rw), dtype=np.uint8)
+            chunk_rows = max(1, min(256, 8_000_000 // max(1, w * bpx)))
+            for r_off in range(0, rh, chunk_rows):
+                c_end = min(rh, r_off + chunk_rows)
+                c_h = c_end - r_off
+                slice_lens = row_lens[ry0 + r_off:ry0 + c_end]
+                c_bytes = int(slice_lens.sum())
+                comp_data = f.read(c_bytes)
+                decoded = None
+                if self.bps == 8 and comp_data:
+                    try:
+                        im = Image.frombytes("L", (w, c_h), comp_data, "packbits", "L")
+                        arr = np.asarray(im)
+                        if arr.shape == (c_h, w):
+                            decoded = arr[:, rx0:rx1]
+                    except Exception:
+                        decoded = None
+                if decoded is None:
+                    # Fallback fila por fila para 16-bit o streams irregulares
+                    mini_hdr = slice_lens.astype(dt_cnt).tobytes()
+                    full_chunk = _decode_packbits_per_row(
+                        mini_hdr + comp_data, c_h, w, self.wide, self.fe, bps=self.bps,
+                    )
+                    decoded = full_chunk[:, rx0:rx1]
+                out[r_off:c_end, :] = decoded
+            return out
+
+        if comp in (2, 3):  # ZIP / ZIP + prediccion horizontal en streaming
+            row_bytes = w * bpx
+            rem = length - 2
+            dobj = zlib.decompressobj()
+            out = np.zeros((rh, rw), dtype=np.uint8)
+            buf = bytearray()
+            cur_row = 0
+            while cur_row < ry1 and (rem > 0 or dobj.unconsumed_tail):
+                if dobj.unconsumed_tail:
+                    raw_in = dobj.unconsumed_tail
+                else:
+                    take = min(524_288, rem)
+                    raw_in = f.read(take)
+                    rem -= len(raw_in)
+                    if not raw_in:
+                        break
+                piece = dobj.decompress(raw_in, max(row_bytes * 16, 1_048_576))
+                if piece:
+                    buf.extend(piece)
+                while len(buf) >= row_bytes and cur_row < ry1:
+                    if cur_row >= ry0:
+                        rb = bytes(buf[:row_bytes])
+                        if self.bps == 16:
+                            row_arr = np.frombuffer(rb, dtype=">u2").copy()
+                            if comp == 3:
+                                row_arr = np.cumsum(row_arr.astype(np.uint32), dtype=np.uint32).astype(np.uint16)
+                            out[cur_row - ry0, :] = (row_arr[rx0:rx1] >> 8).astype(np.uint8)
+                        else:
+                            row_arr = np.frombuffer(rb, dtype=np.uint8).copy()
+                            if comp == 3:
+                                row_arr = (np.cumsum(row_arr.astype(np.uint16)) & 0xFF).astype(np.uint8)
+                            out[cur_row - ry0, :] = row_arr[rx0:rx1]
+                    del buf[:row_bytes]
+                    cur_row += 1
+            return out
+
+        # Compresion desconocida: fallback seguro
+        return np.zeros((rh, rw), dtype=np.uint8)
+
 
 def open_layered_document(path: str) -> LayeredDocument:
     return LayeredDocument(path)
@@ -1570,21 +1709,86 @@ def _apply_raster_mask_to_alpha(f, doc: LayeredDocument, rec: dict,
     m_roi = np.full((sh, sw), default_val, dtype=np.float32)
 
     if mh > 0 and mw > 0 and cid in rec["channel_offsets"]:
-        m_u8 = doc.read_channel(f, rec, cid, mh, mw)
-        if m_u8 is not None:
-            mf = (1.0 - m_u8.astype(np.float32) / 255.0) if m.get("invert") else (m_u8.astype(np.float32) / 255.0)
-            y0 = max(top, m["top"])
-            x0 = max(left, m["left"])
-            y1 = min(top + sh, m["bottom"])
-            x1 = min(left + sw, m["right"])
-            if y1 > y0 and x1 > x0:
-                m_roi[y0 - top:y1 - top, x0 - left:x1 - left] = mf[
-                    y0 - m["top"]:y1 - m["top"], x0 - m["left"]:x1 - m["left"]
-                ]
+        y0 = max(top, m["top"])
+        x0 = max(left, m["left"])
+        y1 = min(top + sh, m["bottom"])
+        x1 = min(left + sw, m["right"])
+        if y1 > y0 and x1 > x0:
+            m_u8 = doc.read_channel_cropped(
+                f, rec, cid, mh, mw,
+                y0 - m["top"], y1 - m["top"],
+                x0 - m["left"], x1 - m["left"],
+            )
+            if m_u8 is not None:
+                mf = (1.0 - m_u8.astype(np.float32) / 255.0) if m.get("invert") else (m_u8.astype(np.float32) / 255.0)
+                m_roi[y0 - top:y1 - top, x0 - left:x1 - left] = mf
     return alpha * m_roi
 
 
-def _build_layer_pixels(f, doc: LayeredDocument, rec: dict) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+def _layer_fx_pad(rec: dict) -> int:
+    """Margen en pixeles que los efectos externos (sombra/resplandor/trazo) pueden proyectar."""
+    fx_obj = rec.get("effects")
+    if not isinstance(fx_obj, dict) or not fx_obj.get("masterFXSwitch", True):
+        return 0
+    pad = 0
+    for fx in fx_obj.get("effects") or []:
+        if not fx.get("enabled", True):
+            continue
+        k = fx.get("key")
+        p = fx.get("params") or {}
+        if k == "DrSh":
+            pad = max(pad, int(math.ceil(float(p.get("blur", 0.0)) * 1.5 + abs(float(p.get("Dstn", 0.0))))) + 8)
+        elif k == "OrGl":
+            pad = max(pad, int(math.ceil(float(p.get("blur", 5.0)) * 1.5)) + 8)
+        elif k == "FrFX":
+            pad = max(pad, int(math.ceil(float(p.get("Sz", 1.0)))) + 6)
+    return pad
+
+
+def _scale_effects(effects: dict | None, scale: float) -> dict | None:
+    """Escala radios/distancias de efectos lfx2 para renderizado de vista previa."""
+    if not isinstance(effects, dict) or scale >= 0.9999:
+        return effects
+    eff_list = effects.get("effects")
+    if not eff_list:
+        return effects
+    scaled_list = []
+    for fx in eff_list:
+        p = dict(fx.get("params") or {})
+        for key in ("Dstn", "blur", "Sz"):
+            if key in p and p[key] is not None:
+                try:
+                    p[key] = float(p[key]) * scale
+                except (TypeError, ValueError):
+                    pass
+        scaled_list.append({**fx, "params": p})
+    return {**effects, "effects": scaled_list}
+
+
+def _downscale_layer_roi(
+    col: np.ndarray, alpha: np.ndarray, top: int, left: int, scale: float,
+) -> tuple[np.ndarray, np.ndarray, int, int] | None:
+    if scale >= 0.9999:
+        return col, alpha, top, left
+    h, w = alpha.shape[:2]
+    s_top = int(round(top * scale))
+    s_left = int(round(left * scale))
+    s_bottom = int(round((top + h) * scale))
+    s_right = int(round((left + w) * scale))
+    sw = max(1, s_right - s_left)
+    sh = max(1, s_bottom - s_top)
+    if sw == w and sh == h:
+        return col, alpha, s_top, s_left
+    col_s = cv2.resize(col, (sw, sh), interpolation=cv2.INTER_AREA)
+    if col_s.ndim == 2:
+        col_s = col_s[..., None]
+    alpha_s = cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_AREA)
+    return col_s.astype(np.float32, copy=False), alpha_s.astype(np.float32, copy=False), s_top, s_left
+
+
+def _build_layer_pixels(
+    f, doc: LayeredDocument, rec: dict, scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, int, int] | None:
     """Construye ``(color_float32, alpha_float32, top, left)`` para una capa."""
     n_ch = doc.n_color_channels
     b = rec["bbox"]
@@ -1646,8 +1850,8 @@ def _build_layer_pixels(f, doc: LayeredDocument, rec: dict) -> tuple[np.ndarray,
                         out_a = p_a.copy()
                         st_c = np.broadcast_to(s_clr[None, None, :], out_c.shape)
                         composite_over(out_c, out_a, st_c, st_a, 0, 0, "norm")
-                        return out_c, out_a, vt - pad, vl - pad
-                return col, va, vt, vl
+                        return _downscale_layer_roi(out_c, out_a, vt - pad, vl - pad, scale)
+                return _downscale_layer_roi(col, va, vt, vl, scale)
 
         # Solid/Gradient con mascara raster (-2/-3) o canvas completo
         if has_real_m or has_user_m:
@@ -1671,63 +1875,148 @@ def _build_layer_pixels(f, doc: LayeredDocument, rec: dict) -> tuple[np.ndarray,
                     (rec["gradient_fill"] or {}).get("Grad"), rh, rw, ang, n_ch,
                     reverse=bool((rec["gradient_fill"] or {}).get("Rvrs", False)),
                 )
-            return col, va, rt, rl
+            return _downscale_layer_roi(col, va, rt, rl, scale)
 
         # Relleno solido/gradiente a pantalla completa sin mascara
         if rec.get("solid_color") is not None:
+            th = max(1, int(round(doc.height * scale))) if scale < 0.9999 else doc.height
+            tw = max(1, int(round(doc.width * scale))) if scale < 0.9999 else doc.width
             clr = _descriptor_color_to_doc(rec["solid_color"], n_ch)
-            col = np.broadcast_to(clr[None, None, :], (doc.height, doc.width, n_ch)).copy()
-            return col, np.ones((doc.height, doc.width), dtype=np.float32), 0, 0
+            col = np.broadcast_to(clr[None, None, :], (th, tw, n_ch)).copy()
+            return col, np.ones((th, tw), dtype=np.float32), 0, 0
         if rec.get("gradient_fill") is not None:
+            th = max(1, int(round(doc.height * scale))) if scale < 0.9999 else doc.height
+            tw = max(1, int(round(doc.width * scale))) if scale < 0.9999 else doc.width
             ang = _extract_unit_float((rec["gradient_fill"] or {}).get("Angl"), 90.0)
             col = _render_gradient_array(
-                (rec["gradient_fill"] or {}).get("Grad"), doc.height, doc.width, ang, n_ch,
+                (rec["gradient_fill"] or {}).get("Grad"), th, tw, ang, n_ch,
                 reverse=bool((rec["gradient_fill"] or {}).get("Rvrs", False)),
             )
-            return col, np.ones((doc.height, doc.width), dtype=np.float32), 0, 0
+            return col, np.ones((th, tw), dtype=np.float32), 0, 0
 
     # Caso 2: Capa raster / texto cacheado / Smart Object cacheado
     if h <= 0 or w <= 0:
         return None
 
-    # Recorta mentalmente? No: decodificamos la capa completa porque PackBits/ZIP
-    # va por el bbox de la capa, luego solo componemos la interseccion con el canvas.
-    col = np.ones((h, w, n_ch), dtype=np.float32)
+    # Recorta inmediatamente al canvas (+ margen de efectos externos) ANTES de decodificar
+    # canales: evita asignar GB en capas gigantes parcialmente o totalmente fuera del lienzo.
+    fx_pad = _layer_fx_pad(rec)
+    cy0 = max(top, -fx_pad)
+    cx0 = max(left, -fx_pad)
+    cy1 = min(bottom, doc.height + fx_pad)
+    cx1 = min(right, doc.width + fx_pad)
+    ch_h, ch_w = cy1 - cy0, cx1 - cx0
+    if ch_h <= 0 or ch_w <= 0:
+        return None
+
+    ry0, ry1 = cy0 - top, cy1 - top
+    rx0, rx1 = cx0 - left, cx1 - left
+
+    downscale_early = scale < 0.9999
+    if downscale_early:
+        s_top = int(round(cy0 * scale))
+        s_left = int(round(cx0 * scale))
+        s_bottom = int(round(cy1 * scale))
+        s_right = int(round(cx1 * scale))
+        out_h = max(1, s_bottom - s_top)
+        out_w = max(1, s_right - s_left)
+    else:
+        s_top, s_left = cy0, cx0
+        out_h, out_w = ch_h, ch_w
+
+    def _fit_ch_u8(arr_u8: np.ndarray) -> np.ndarray:
+        if downscale_early and (arr_u8.shape[0] != out_h or arr_u8.shape[1] != out_w):
+            return cv2.resize(arr_u8, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        return arr_u8
+
+    # En modo vista previa (scale < 1), redimensionamos cada canal uint8 al vuelo ANTES
+    # de pasar a float32: evita asignar >1 GB por capa en TIFFs 6750x9750 (2.7 GB).
+    col = np.ones((out_h, out_w, n_ch), dtype=np.float32)
     any_color = False
     for cid in range(n_ch):
-        ch_u8 = doc.read_channel(f, rec, cid, h, w)
+        ch_u8 = doc.read_channel_cropped(f, rec, cid, h, w, ry0, ry1, rx0, rx1)
         if ch_u8 is not None:
-            col[..., cid] = ch_u8.astype(np.float32) / 255.0
+            ch_fit = _fit_ch_u8(ch_u8)
+            del ch_u8
+            col[..., cid] = ch_fit
+            col[..., cid] *= (1.0 / 255.0)
+            del ch_fit
             any_color = True
     if not any_color:
         return None
 
-    alpha_u8 = doc.read_channel(f, rec, -1, h, w)
+    alpha_u8 = doc.read_channel_cropped(f, rec, -1, h, w, ry0, ry1, rx0, rx1)
     if alpha_u8 is not None:
-        alpha = alpha_u8.astype(np.float32) / 255.0
+        a_fit = _fit_ch_u8(alpha_u8)
+        del alpha_u8
+        alpha = a_fit.astype(np.float32)
+        alpha *= (1.0 / 255.0)
+        del a_fit
     else:
-        alpha = np.ones((h, w), dtype=np.float32)
+        alpha = np.ones((out_h, out_w), dtype=np.float32)
 
-    # Mascara raster (-2 / -3)
+    # Mascara raster (-2 / -3) sobre el ROI recortado
     if rec.get("mask") is not None:
-        alpha = _apply_raster_mask_to_alpha(f, doc, rec, alpha, top, left)
+        if downscale_early:
+            minfo = rec.get("mask") or {}
+            use_real_m = (-3 in rec["channel_offsets"] and minfo.get("real") is not None)
+            m_desc = minfo["real"] if use_real_m else minfo
+            m_cid = -3 if use_real_m else -2
+            if not m_desc.get("disabled"):
+                def_v = (1.0 - m_desc["default_color"] / 255.0) if m_desc.get("invert") else (m_desc["default_color"] / 255.0)
+                m_small = np.full((out_h, out_w), def_v, dtype=np.float32)
+                mh_m = m_desc["bottom"] - m_desc["top"]
+                mw_m = m_desc["right"] - m_desc["left"]
+                if mh_m > 0 and mw_m > 0 and m_cid in rec["channel_offsets"]:
+                    my0 = max(cy0, m_desc["top"])
+                    mx0 = max(cx0, m_desc["left"])
+                    my1 = min(cy1, m_desc["bottom"])
+                    mx1 = min(cx1, m_desc["right"])
+                    if my1 > my0 and mx1 > mx0:
+                        m_u8 = doc.read_channel_cropped(
+                            f, rec, m_cid, mh_m, mw_m,
+                            my0 - m_desc["top"], my1 - m_desc["top"],
+                            mx0 - m_desc["left"], mx1 - m_desc["left"],
+                        )
+                        if m_u8 is not None:
+                            sy0_m = max(0, min(out_h, int(round((my0 - cy0) * scale))))
+                            sx0_m = max(0, min(out_w, int(round((mx0 - cx0) * scale))))
+                            sy1_m = max(sy0_m + 1, min(out_h, int(round((my1 - cy0) * scale))))
+                            sx1_m = max(sx0_m + 1, min(out_w, int(round((mx1 - cx0) * scale))))
+                            m_res = cv2.resize(m_u8, (sx1_m - sx0_m, sy1_m - sy0_m), interpolation=cv2.INTER_AREA)
+                            del m_u8
+                            mf = m_res.astype(np.float32)
+                            mf *= (1.0 / 255.0)
+                            if m_desc.get("invert"):
+                                mf = 1.0 - mf
+                            m_small[sy0_m:sy1_m, sx0_m:sx1_m] = mf
+                            del m_res, mf
+                alpha *= m_small
+                del m_small
+        else:
+            alpha = _apply_raster_mask_to_alpha(f, doc, rec, alpha, cy0, cx0)
 
     # Mascara vectorial sin mascara -3 precalculada
     vm = rec.get("vector_mask")
     if vm and not vm.get("disable") and not (-3 in rec["channel_offsets"] and (rec.get("mask") or {}).get("real")):
         va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
-        vm_roi = np.zeros((h, w), dtype=np.float32)
+        vm_roi = np.zeros((ch_h, ch_w), dtype=np.float32)
         if va.size > 0:
-            y0, x0 = max(top, vt), max(left, vl)
-            y1, x1 = min(bottom, vb), min(right, vr)
+            y0, x0 = max(cy0, vt), max(cx0, vl)
+            y1, x1 = min(cy1, vb), min(cx1, vr)
             if y1 > y0 and x1 > x0:
-                vm_roi[y0 - top:y1 - top, x0 - left:x1 - left] = va[y0 - vt:y1 - vt, x0 - vl:x1 - vl]
+                vm_roi[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0] = va[y0 - vt:y1 - vt, x0 - vl:x1 - vl]
+        if downscale_early and vm_roi.shape != (out_h, out_w):
+            vm_roi = cv2.resize(vm_roi, (out_w, out_h), interpolation=cv2.INTER_AREA)
         alpha *= vm_roi
+        del vm_roi
 
-    return col, alpha, top, left
+    return col, alpha, s_top, s_left
 
 
-def _build_full_mask_for_node(f, doc: LayeredDocument, rec: dict) -> np.ndarray | None:
+def _build_full_mask_for_node(
+    f, doc: LayeredDocument, rec: dict, scale: float = 1.0,
+) -> np.ndarray | None:
     """Construye una mascara a tamano completo del documento para un grupo o capa de ajuste."""
     if not rec:
         return None
@@ -1745,7 +2034,39 @@ def _build_full_mask_for_node(f, doc: LayeredDocument, rec: dict) -> np.ndarray 
         if va.size > 0:
             full_vm[vt:vb, vl:vr] = va
         m *= full_vm
+    if scale < 0.9999:
+        th = max(1, int(round(doc.height * scale)))
+        tw = max(1, int(round(doc.width * scale)))
+        m = cv2.resize(m, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
     return m
+
+
+def _group_can_flatten(children: list[dict], rec_by_index: dict[int, dict]) -> bool:
+    """True si un grupo en modo 'norm' sin mascara/opacidad/efectos es equivalente a aplanarlo.
+
+    En Photoshop, componer hijos 'norm' en un buffer aislado y luego en 'norm' sobre el lienzo
+    es matematicamente identico a componer directo sobre el lienzo mientras ningun descendiente
+    visible use un modo de fusion distinto a 'norm'/'pass' ni una capa de ajuste.
+    """
+    for ch in children:
+        if ch.get("kind") == "group":
+            if not ch.get("visible", True):
+                continue
+            frec = rec_by_index.get(ch.get("folder_index"))
+            gm = (frec.get("blend_mode") if frec else "pass") or "pass"
+            if gm not in ("pass", "norm"):
+                return False
+            if not _group_can_flatten(ch.get("children") or [], rec_by_index):
+                return False
+        else:
+            if not ch.get("visible", True):
+                continue
+            if ch.get("adjustment") is not None:
+                return False
+            bm = ch.get("blend_mode") or "norm"
+            if bm not in ("norm", "pass"):
+                return False
+    return True
 
 
 def _render_children(
@@ -1756,6 +2077,7 @@ def _render_children(
     canvas_a: np.ndarray,
     skip_layer_indices: set[int],
     rec_by_index: dict[int, dict],
+    scale: float = 1.0,
 ) -> None:
     """Compone una lista de nodos (bottom-to-top) respetando clipping masks y grupos."""
     idx = 0
@@ -1771,17 +2093,32 @@ def _render_children(
             frec = rec_by_index.get(node.get("folder_index"))
             g_mode = (frec.get("blend_mode") if frec else "pass") or "pass"
             g_op = (float(frec.get("opacity", 255)) / 255.0) if frec else 1.0
-            g_fx = frec.get("effects") if frec else None
-            g_mask = _build_full_mask_for_node(f, doc, frec) if frec else None
+            g_fx = _scale_effects(frec.get("effects") if frec else None, scale)
+            g_mask = _build_full_mask_for_node(f, doc, frec, scale=scale) if frec else None
             has_fx = bool(isinstance(g_fx, dict) and g_fx.get("masterFXSwitch", True) and g_fx.get("effects"))
 
-            if g_mode == "pass" and g_op >= 0.999 and g_mask is None and not has_fx:
-                _render_children(f, doc, node["children"], canvas_c, canvas_a, skip_layer_indices, rec_by_index)
+            can_direct = (
+                g_op >= 0.999
+                and g_mask is None
+                and not has_fx
+                and (
+                    g_mode == "pass"
+                    or (g_mode == "norm" and _group_can_flatten(node["children"], rec_by_index))
+                )
+            )
+            if can_direct:
+                _render_children(
+                    f, doc, node["children"], canvas_c, canvas_a,
+                    skip_layer_indices, rec_by_index, scale=scale,
+                )
             else:
                 # Grupo aislado (o Pass Through con opacidad/mascara/efectos)
                 sub_c = np.ones_like(canvas_c) if g_mode != "pass" else canvas_c.copy()
                 sub_a = np.zeros_like(canvas_a)
-                _render_children(f, doc, node["children"], sub_c, sub_a, skip_layer_indices, rec_by_index)
+                _render_children(
+                    f, doc, node["children"], sub_c, sub_a,
+                    skip_layer_indices, rec_by_index, scale=scale,
+                )
                 if g_mask is not None:
                     sub_a *= g_mask
                 eff_mode = "norm" if g_mode == "pass" else g_mode
@@ -1789,6 +2126,7 @@ def _render_children(
                     canvas_c, canvas_a, sub_c, sub_a, 0, 0,
                     eff_mode, g_op, 1.0, g_fx,
                 )
+                del sub_c, sub_a
             continue
 
         # Capa normal / ajuste / base de clipping mask
@@ -1811,11 +2149,11 @@ def _render_children(
 
         # Capa de ajuste independiente (no clipped)
         if rec.get("adjustment") is not None and not clipped_children:
-            adj_mask = _build_full_mask_for_node(f, doc, rec)
+            adj_mask = _build_full_mask_for_node(f, doc, rec, scale=scale)
             apply_adjustment_to_canvas(canvas_c, canvas_a, rec["adjustment"], adj_mask, op, rec["blend_mode"])
             continue
 
-        built = _build_layer_pixels(f, doc, rec)
+        built = _build_layer_pixels(f, doc, rec, scale=scale)
         if built is None:
             continue
         col, alpha, top, left = built
@@ -1835,17 +2173,20 @@ def _render_children(
                     # Ajuste recortado a la capa base
                     apply_adjustment_to_canvas(clip_c, clip_a, crec["adjustment"], None, c_op, crec["blend_mode"])
                     continue
-                cbuilt = _build_layer_pixels(f, doc, crec)
+                cbuilt = _build_layer_pixels(f, doc, crec, scale=scale)
                 if cbuilt is None:
                     continue
                 ccol, calpha, ctop, cleft = cbuilt
                 composite_over(clip_c, clip_a, ccol, calpha * c_op, ctop - top, cleft - left, crec["blend_mode"])
+                del ccol, calpha
             col = clip_c
+            del clip_a
 
         composite_layer_with_effects(
             canvas_c, canvas_a, col, alpha, top, left,
-            rec["blend_mode"], op, fill_op, rec.get("effects"),
+            rec["blend_mode"], op, fill_op, _scale_effects(rec.get("effects"), scale),
         )
+        del col, alpha
 
 
 def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tuple[list[dict], bool]:
@@ -1923,18 +2264,25 @@ def render_page_bg_and_orig_native(
     all_page_names: set[str] | None = None,
     hide_layer_indices: set[int] | None = None,
     also_render_orig: bool = True,
+    max_dim: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Renderiza el fondo limpio (ocultando precios) y opcionalmente ``orig`` en una pasada.
 
-    Para ``orig``, solo compone las capas de precio encima de una copia del fondo
-    ya renderizado (~50 ms extra en lugar de duplicar el tiempo total).
+    Reutiliza ``canvas_c``/``canvas_a`` in-place para ``orig`` (sin duplicar memoria) y
+    admite ``max_dim`` para generar vistas previas rapidas y ligeras en RAM durante importacion.
     """
     h, w, n_ch = doc.height, doc.width, doc.n_color_channels
     if h <= 0 or w <= 0:
         raise ValueError(f"Dimensiones invalidas en {doc.path}: {w}x{h}")
 
-    canvas_c = np.ones((h, w, n_ch), dtype=np.float32)
-    canvas_a = np.ones((h, w), dtype=np.float32)
+    scale = 1.0
+    if max_dim and int(max_dim) > 0 and max(h, w) > int(max_dim):
+        scale = float(int(max_dim)) / float(max(h, w))
+    ch = max(1, int(round(h * scale)))
+    cw = max(1, int(round(w * scale)))
+
+    canvas_c = np.ones((ch, cw, n_ch), dtype=np.float32)
+    canvas_a = np.ones((ch, cw), dtype=np.float32)
 
     rec_by_index = {r["index"]: r for r in doc.records}
     skip = set(hide_layer_indices or ())
@@ -1955,13 +2303,11 @@ def render_page_bg_and_orig_native(
         return u8
 
     with open(doc.path, "rb") as f:
-        _render_children(f, doc, nodes, canvas_c, canvas_a, skip, rec_by_index)
+        _render_children(f, doc, nodes, canvas_c, canvas_a, skip, rec_by_index, scale=scale)
         bg_out = _to_out(canvas_c)
         orig_out = None
         if also_render_orig and skip:
-            # Compone unicamente las capas de precio omitidas sobre el fondo ya listo
-            orig_c = canvas_c.copy()
-            orig_a = canvas_a.copy()
+            # Compone in-place las capas de precio omitidas sobre canvas_c (sin duplicar RAM)
             for idx_p in sorted(skip):
                 rec = rec_by_index.get(idx_p)
                 if not rec or not rec.get("visible", True):
@@ -1969,16 +2315,19 @@ def render_page_bg_and_orig_native(
                 op = float(rec.get("opacity", 255)) / 255.0
                 if op <= 1e-5:
                     continue
-                built = _build_layer_pixels(f, doc, rec)
+                built = _build_layer_pixels(f, doc, rec, scale=scale)
                 if built is None:
                     continue
                 col, alpha, top, left = built
                 composite_layer_with_effects(
-                    orig_c, orig_a, col, alpha, top, left,
+                    canvas_c, canvas_a, col, alpha, top, left,
                     rec["blend_mode"], op, float(rec.get("fill_opacity", 255)) / 255.0,
-                    rec.get("effects"),
+                    _scale_effects(rec.get("effects"), scale),
                 )
-            orig_out = _to_out(orig_c)
+                del col, alpha
+            orig_out = _to_out(canvas_c)
+    del canvas_c, canvas_a
+    gc.collect()
     return bg_out, orig_out
 
 
