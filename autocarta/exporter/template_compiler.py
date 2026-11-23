@@ -64,11 +64,32 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
             roots.append(nm)
     names = roots
     if any(_PAG_RE.match(n.strip()) for n in roots):
-        # Ya hay paginas en la raiz: descartar carpetas sueltas ("Fondo",
-        # "Desayunos ") conservando solo Pag N / Frente / Reverso.
+        # Ya hay paginas en la raiz: descartar fondos y carpetas ocultas vacias
+        # ("Fondo", "Desayunos "), conservando Pag N, Frente/Reverso y grupos
+        # raiz visibles con contenido (p. ej. "Cara A").
         if not explicit:
-            names = [n for n in roots
-                     if _PAG_RE.match(n.strip()) or _FACE_RE.match(n.strip())]
+            group_meta = {
+                (g.get("name") or ""): g for g in groups
+                if " / " not in g.get("path", "")
+            }
+            layer_roots = {
+                (l.get("path") or "").split(" / ")[0]
+                for l in (inspect_result.get("text_layers") or inspect_result.get("layers") or [])
+                if l.get("path")
+            }
+
+            def _keep_root(nm: str) -> bool:
+                st = nm.strip()
+                if _PAG_RE.match(st) or _FACE_RE.match(st):
+                    return True
+                if st.lower() in ("fondo", "background", "bg"):
+                    return False
+                g = group_meta.get(nm) or {}
+                if g.get("visible") is False and nm not in layer_roots:
+                    return False
+                return True
+
+            names = [n for n in roots if _keep_root(n)]
     else:
         nested = []
         for g in groups:
@@ -106,6 +127,19 @@ def _layer_by_path(inspect_result: dict, path: str):
     return hits[0] if len(hits) == 1 else None
 
 
+def _same_page_name(a: str, b: str) -> bool:
+    """Iguala 'Pag 1' y 'Pag 01' (o distintas mayusculas/espacios)."""
+    if a == b:
+        return True
+    sa, sb = (a or "").strip(), (b or "").strip()
+    if sa.lower() == sb.lower():
+        return True
+    ma, mb = _PAG_RE.match(sa), _PAG_RE.match(sb)
+    if ma and mb:
+        return int(ma.group(1)) == int(mb.group(1))
+    return False
+
+
 def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> list:
     """Capas de precio ACTIVAS del blueprint en una pagina (1 spec por capa fisica).
 
@@ -121,7 +155,7 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
     specs, seen = [], set()
     for slot in blueprint.get("slots") or []:
         page = _slot_page(slot)
-        if page != page_name:
+        if not _same_page_name(page, page_name):
             continue
         li = slot.get("layer_index")
         if li in seen:

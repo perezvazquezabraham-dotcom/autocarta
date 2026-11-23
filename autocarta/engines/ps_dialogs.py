@@ -11,6 +11,30 @@ SAFE_PATTERNS = (
     "missing fonts",
     "fuentes perdidas",
     "algunas fuentes no se pueden encontrar",
+    "tiene más de 2 gb",
+    "tiene mas de 2 gb",
+    "más de 2 gb",
+    "mas de 2 gb",
+    "larger than 2 gb",
+    "exceeds 2 gb",
+    "greater than 2 gb",
+    "more than 2 gb",
+    "grupos de capas anidadas",
+    "nested layer groups",
+    "anteriores a photoshop cs6",
+    "prior to photoshop cs6",
+)
+
+_SAFE_OK_BUTTONS = (
+    "ok",
+    "aceptar",
+    "guardar",
+    "save",
+    "sí",
+    "si",
+    "yes",
+    "continuar",
+    "continue",
 )
 
 
@@ -66,7 +90,8 @@ def dismiss_safe_dialogs(verbose=False):
             continue
         ok = None
         for k in kids:
-            if _cls(k) == "Button" and _text(k).strip().lower() in ("ok", "aceptar"):
+            btn_lbl = _text(k).replace("&", "").strip().lower()
+            if _cls(k) == "Button" and btn_lbl in _SAFE_OK_BUTTONS:
                 ok = k
                 break
         if ok:

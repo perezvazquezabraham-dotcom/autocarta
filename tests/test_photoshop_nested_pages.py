@@ -125,8 +125,85 @@ class TestBatchUpdateNestedSupport(unittest.TestCase):
         restore = _fn_body(self.src, "restoreTopVisibility")
         self.assertIn("subs", snap)
         self.assertIn("LayerSet", snap)
+        self.assertIn("isPageName", snap)
         self.assertIn("subs", restore)
         self.assertIn("LayerSet", restore)
+
+    def test_resolve_container_and_leaf_handles_slash_in_layer_name(self):
+        self.assertIn("function resolveContainerAndLeaf(", self.src)
+        self.assertIn("resolveContainerAndLeaf(", _fn_body(self.src, "findLayerByPathAndText"))
+
+    def test_zero_padded_page_names_match_slots(self):
+        self.assertTrue(TC._same_page_name("Pag 1", "Pag 01"))
+        self.assertTrue(TC._same_page_name("Pag 09", "Pag 9"))
+        self.assertFalse(TC._same_page_name("Pag 1", "Pag 10"))
+
+    def test_ps_dialogs_handles_large_2gb_tiff_prompt(self):
+        from autocarta.engines import ps_dialogs
+        msg = "este documento tiene más de 2 gb (puede que algunos visores tiff no puedan leerlo)"
+        self.assertTrue(any(p in msg for p in ps_dialogs.SAFE_PATTERNS))
+        msg_cs6 = "este documento contiene grupos de capas anidadas que pueden cambiar su apariencia"
+        self.assertTrue(any(p in msg_cs6 for p in ps_dialogs.SAFE_PATTERNS))
+        self.assertIn("guardar", ps_dialogs._SAFE_OK_BUTTONS)
+        self.assertIn("save", ps_dialogs._SAFE_OK_BUTTONS)
+
+
+class TestDynamicPhotoshopExeResolution(unittest.TestCase):
+    def test_run_photoshop_job_uses_configured_exe_dynamically(self):
+        from unittest import mock
+        from autocarta.engines import photoshop_bridge as PB
+
+        orig_ps = PB.PS_EXE
+        orig_init = PB._INITIAL_PS_EXE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                fake_exe = os.path.join(tmp, "Photoshop.exe")
+                with open(fake_exe, "wb") as f:
+                    f.write(b"MZ")
+                PB._INITIAL_PS_EXE = ""
+                PB.set_configured_photoshop_exe(fake_exe)
+                sentinel = os.path.join(tmp, "ps", "ps_result.json")
+                captured = {}
+
+                class _FakeProc:
+                    pid = 999999
+                    def poll(self):
+                        return 0
+
+                def _fake_popen(cmd, **kwargs):
+                    captured["cmd"] = cmd
+                    os.makedirs(os.path.dirname(sentinel), exist_ok=True)
+                    with open(sentinel, "w", encoding="utf-8") as sf:
+                        sf.write('{"ok": true}')
+                    return _FakeProc()
+
+                with mock.patch.object(PB.subprocess, "Popen", side_effect=_fake_popen), \
+                     mock.patch.object(PB, "ps_pids", return_value=[]), \
+                     mock.patch.object(PB, "dismiss_safe_dialogs", return_value=[]):
+                    res = PB.run_photoshop_job({}, tmp, exe="")
+                self.assertEqual(captured["cmd"][0], os.path.abspath(fake_exe))
+                self.assertEqual(res["runner"]["exe"], os.path.abspath(fake_exe))
+                self.assertTrue(res["ok"])
+        finally:
+            PB.PS_EXE = orig_ps
+            PB._INITIAL_PS_EXE = orig_init
+
+    def test_run_photoshop_job_missing_exe_raises_clear_error(self):
+        from unittest import mock
+        from autocarta.engines import photoshop_bridge as PB
+
+        orig_ps = PB.PS_EXE
+        orig_init = PB._INITIAL_PS_EXE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                PB.PS_EXE = ""
+                PB._INITIAL_PS_EXE = ""
+                with mock.patch.object(PB, "_discover_photoshop_exe", return_value=""):
+                    with self.assertRaises(FileNotFoundError):
+                        PB.run_photoshop_job({}, tmp, exe="")
+        finally:
+            PB.PS_EXE = orig_ps
+            PB._INITIAL_PS_EXE = orig_init
 
 
 if __name__ == "__main__":

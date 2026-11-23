@@ -152,20 +152,42 @@ function childSetByName(container, name) {
 }
 
 // Navega "Pag 2 / Grupo 28 / $113..." por TODA la jerarquia de LayerSets.
-function resolvePathContainer(doc, layerPath) {
-    var parts = String(layerPath).split(" / "), cur = doc, i;
-    for (i = 0; i < parts.length - 1; i++) {
-        cur = childSetByName(cur, parts[i]);
-        if (!cur) { return null; }
+// Tolera " / " dentro del nombre de una capa (p. ej. "IND $270 / HAZLO PAQUETE")
+// o de un grupo: avanza mientras exista un LayerSet hijo y conserva el resto
+// unido con " / " como nombre exacto de la capa hoja.
+function resolveContainerAndLeaf(doc, layerPath) {
+    var parts = String(layerPath).split(" / "), cur = doc, i = 0, nextSet, merged;
+    while (i < parts.length - 1) {
+        nextSet = childSetByName(cur, parts[i]);
+        if (nextSet) {
+            cur = nextSet;
+            i++;
+            continue;
+        }
+        if (i + 1 < parts.length - 1) {
+            merged = childSetByName(cur, parts[i] + " / " + parts[i + 1]);
+            if (merged) {
+                cur = merged;
+                i += 2;
+                continue;
+            }
+        }
+        break;
     }
-    return cur;
+    var leafParts = [], k;
+    for (k = i; k < parts.length; k++) { leafParts.push(parts[k]); }
+    return { container: cur, leaf: leafParts.join(" / ") };
+}
+
+function resolvePathContainer(doc, layerPath) {
+    var r = resolveContainerAndLeaf(doc, layerPath);
+    return r ? r.container : null;
 }
 
 function findLayerByPath(doc, layerPath) {
-    var container = resolvePathContainer(doc, layerPath);
-    if (!container) { return null; }
-    var parts = String(layerPath).split(" / ");
-    var leaf = parts[parts.length - 1];
+    var r = resolveContainerAndLeaf(doc, layerPath);
+    if (!r || !r.container) { return null; }
+    var container = r.container, leaf = r.leaf;
     for (var i = 0; i < container.layers.length; i++) {
         var it = container.layers[i];
         if (it.typename !== "LayerSet" && it.name === leaf) { return it; }
@@ -185,10 +207,9 @@ function layerInArray(arr, layer) {
 // ascendente de layer_index, asi que el duplicado k-esimo del job corresponde
 // al k-esimo match contando desde el fondo.
 function findLayerByPathAndText(doc, layerPath, matchText, used) {
-    var container = resolvePathContainer(doc, layerPath);
-    if (!container) { return null; }
-    var parts = String(layerPath).split(" / ");
-    var leaf = parts[parts.length - 1];
+    var r = resolveContainerAndLeaf(doc, layerPath);
+    if (!r || !r.container) { return null; }
+    var container = r.container, leaf = r.leaf;
     var want = normText(matchText), alt = stripTrailingCR(want);
     var i, it, c;
     for (i = container.layers.length - 1; i >= 0; i--) {
@@ -746,10 +767,24 @@ function editTextLayerAM(jl) {
             " (tsr " + tsr.ranges.length + "->" + after.tsr.length +
             ", psr " + psr.ranges.length + "->" + after.psr.length + ")");
     }
-    for (var i = 0; i < fontsBefore.length && i < fontsAfter.length; i++) {
-        var fb = fontsBefore[i], fa = fontsAfter[i];
-        if (fb && fb !== "MyriadPro-Regular" && fa === "MyriadPro-Regular") {
-            throw new Error("fuente cayo a MyriadPro-Regular en " + jl.id + " run[" + i + "]: original=" + fb);
+    var expFonts = styleKeysOfRanges(tsr.list);
+    for (var i = 0; i < after.tsr.length; i++) {
+        var fa = fontsAfter[i];
+        if (fa !== "MyriadPro-Regular") { continue; }
+        var af = after.tsr[i][0], at = after.tsr[i][1];
+        var seg = after.text.substr(af, at - af);
+        var isWsOnly = /^[\s\r\n]*$/.test(seg);
+        for (var j = 0; j < tsr.ranges.length; j++) {
+            var ef = tsr.ranges[j][0], et = tsr.ranges[j][1];
+            if (et <= af || ef >= at) { continue; }
+            var fb = expFonts[j];
+            if (fb && fb !== "MyriadPro-Regular") {
+                if (isWsOnly && resolveAppFont(fb) === null) {
+                    RESULT.notes.push("run solo espacios con fuente ausente '" + fb + "' normalizado en " + jl.id);
+                    continue;
+                }
+                throw new Error("fuente cayo a MyriadPro-Regular en " + jl.id + " run[" + i + "]: original=" + fb);
+            }
         }
     }
     return {

@@ -115,7 +115,7 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         src = source_by_index.get(upd["layer_index"]) or {}
         layers.append({
             "id": "layer_%d" % upd["layer_index"],
-            "page_name": path.split(" / ")[0],
+            "page_name": TC._slot_page({"layer_path": path}),
             "layer_path": path,
             "layer_name": upd.get("layer_name"),
             "match_text": upd["match_text"],
@@ -394,6 +394,11 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
             if nf == "Futura-75Bold":
                 futura75_runs += 1
             if nf == MYRIAD and of not in (None, "", MYRIAD):
+                nr = new_runs[i] if i < len(new_runs) else {}
+                rs, re_ = nr.get("start"), nr.get("end")
+                seg = new_text[rs:re_] if isinstance(rs, int) and isinstance(re_, int) else None
+                if seg is not None and seg.strip() == "" and not font_map.get(of):
+                    continue
                 myriad_fallbacks.append({"layer_index": li, "run": i, "old": of, "new": nf})
                 continue
             expected = font_map.get(of, {}).get("postscript") if of else None

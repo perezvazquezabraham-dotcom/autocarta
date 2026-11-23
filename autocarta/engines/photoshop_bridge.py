@@ -93,6 +93,7 @@ def _discover_photoshop_exe(workspace_dir: str | None = None) -> str:
 
 
 PS_EXE = _discover_photoshop_exe()
+_INITIAL_PS_EXE = PS_EXE
 
 
 def set_configured_photoshop_exe(exe_path: str | None) -> str:
@@ -365,6 +366,10 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
     """
     if ps_exe:
         exe = ps_exe
+    elif (not exe or exe == _INITIAL_PS_EXE) and PS_EXE and os.path.isfile(PS_EXE):
+        exe = PS_EXE
+    elif not exe:
+        exe = _discover_photoshop_exe()
     ps_dir = os.path.join(out_dir, "ps")
     os.makedirs(ps_dir, exist_ok=True)
     os.makedirs(os.path.join(out_dir, "compiled"), exist_ok=True)
@@ -399,8 +404,16 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
 
     try:
         t0 = time.perf_counter()
-        proc = subprocess.Popen([exe, launcher],
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            proc = subprocess.Popen([exe, launcher],
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as exc:
+            if not exe or not os.path.isfile(exe):
+                raise FileNotFoundError(
+                    "Photoshop.exe no encontrado (%r). Configura la ruta de Photoshop en Ajustes."
+                    % (exe,)
+                ) from exc
+            raise
         th = threading.Thread(target=watchdog, daemon=True)
         th.start()
 

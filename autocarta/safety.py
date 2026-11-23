@@ -269,8 +269,9 @@ def _year_from_name(name: str):
 # solo ``os.scandir`` con tope de profundidad, carpetas y tiempo.
 _PORTABLE_MAX_DEPTH = 3
 _PORTABLE_MAX_DIRS = 400
-_PORTABLE_MAX_SECONDS = 0.35
+_PORTABLE_MAX_SECONDS = 1.2
 _PORTABLE_CACHE_TTL_S = 60.0
+_PORTABLE_EMPTY_CACHE_TTL_S = 3.0
 _PORTABLE_IGNORED_DIRS = frozenset({
     "windows", "program files", "program files (x86)", "programdata", "appdata",
     ".git", "node_modules", "$recycle.bin", "system volume information",
@@ -322,8 +323,10 @@ def _portable_search_roots(workspace_dir=None) -> list[str]:
     key = os.path.normcase(os.path.abspath(str(workspace_dir))) if workspace_dir else ""
     cached = _PORTABLE_ROOTS_CACHE.get(key)
     now = time.monotonic()
-    if cached and now - cached[0] < _PORTABLE_CACHE_TTL_S:
-        return list(cached[1])
+    if cached:
+        ttl = _PORTABLE_CACHE_TTL_S if cached[1] else _PORTABLE_EMPTY_CACHE_TTL_S
+        if now - cached[0] < ttl:
+            return list(cached[1])
     roots = _build_portable_roots(workspace_dir)
     _PORTABLE_ROOTS_CACHE[key] = (time.monotonic(), list(roots))
     return roots
@@ -443,8 +446,10 @@ def _portable_photoshop_exes(roots) -> list[str]:
     key = "|".join(os.path.normcase(r) for r in roots)
     cached = _PORTABLE_PS_CACHE.get(key)
     now = time.monotonic()
-    if cached and now - cached[0] < _PORTABLE_CACHE_TTL_S:
-        return list(cached[1])
+    if cached:
+        ttl = _PORTABLE_CACHE_TTL_S if cached[1] else _PORTABLE_EMPTY_CACHE_TTL_S
+        if now - cached[0] < ttl:
+            return list(cached[1])
     exes = _scan_portable_photoshop(roots)
     _PORTABLE_PS_CACHE[key] = (time.monotonic(), list(exes))
     return exes

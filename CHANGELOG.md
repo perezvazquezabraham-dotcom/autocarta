@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.3.2 — 2026-11-23 · Endurecimiento validado en producción real con Adobe Photoshop 2024 portátil (5 cartas Zacatlán, 24 páginas, hasta 2.70 GB)
+
+- **Ejecutable dinámico de Photoshop portátil (`photoshop_bridge.py`):** corregido el enlace en tiempo de importación (`exe=PS_EXE`) que fallaba con `[WinError 87]` al usar Photoshop portátil sin variable de entorno; ahora resuelve en caliente `set_configured_photoshop_exe` y entrega un mensaje claro si falta el ejecutable.
+- **Nombres de capa con `" / "` y fuentes en saltos vacíos (`batch_update.jsx` / `photoshop_exporter.py`):** `resolveContainerAndLeaf` localiza capas cuyo nombre contiene `" / "` (p. ej. `IND $270 / HAZLO PAQUETE`), y la verificación post-edición compara por rango de caracteres tolerando saltos `\r` vacíos cuya fuente no esté instalada sin relajar el bloqueo en texto visible.
+- **Confirmación automática de avisos seguros de guardado (`ps_dialogs.py`):** se atienden automáticamente los avisos de Photoshop para TIFF mayores a 2 GB (`&Guardar` / `&Save`) y de grupos de capas anidadas anteriores a CS6 (`OK`), evitando pausas indefinidas al exportar archivos grandes.
+- **Compilación de páginas con cero a la izquierda y disco ocupado (`template_compiler.py` / `safety.py`):** `Pag 1` ahora empareja con `Pag 01` al ocultar capas de precio en fondos compilados, y el escaneo de Photoshop portátil tolera discos ocupados (`1.2 s`, caché vacía de solo `3 s`).
+
+---
+
 ## 1.3.1 — 2026-11-23 · Soporte de páginas anidadas en Photoshop, filtrado limpio de páginas y preflight de fuentes sin falsos positivos
 
 - **Páginas anidadas en Photoshop (`batch_update.jsx`):** `showOnlyPage`, `setPageVisible` y el respaldo/restauración de visibilidad ahora soportan carpetas de página un nivel abajo (p. ej. `Bebidas (Impares) / Pag 11`), aislando cada página al exportar fondos, JPG y PDF sin tocar subgrupos internos de páginas ocultas.
