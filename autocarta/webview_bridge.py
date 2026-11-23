@@ -2349,14 +2349,17 @@ class AutoCartaBridge:
             doc = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
         warnings.extend(doc.get("warnings") or [])
 
-        if want_editable and ps_pids():
-            return {"ok": False, "error": "Cierra Photoshop antes de exportar el TIFF editable"}
+        use_photoshop_editable = False
         if want_editable:
             installs = [i for i in safety.detect_photoshop_installations(self.workspace_dir) if i.get("exists")]
-            if not installs:
-                return {"ok": False, "error": "Photoshop no está instalado en esta PC (ubícalo en Diagnóstico o exporta JPG/PDF sin Photoshop)"}
-            from autocarta.engines import photoshop_bridge as _pb
-            _pb.set_configured_photoshop_exe(installs[0]["exe_path"])
+            if installs and not ps_pids():
+                use_photoshop_editable = True
+                from autocarta.engines import photoshop_bridge as _pb
+                _pb.set_configured_photoshop_exe(installs[0]["exe_path"])
+            elif installs and ps_pids():
+                warnings.append(
+                    "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
+                )
 
         export_parent = self.exports_root
         if chosen_output_dir is not None and str(chosen_output_dir).strip():
@@ -2485,22 +2488,50 @@ class AutoCartaBridge:
                         if parity:
                             editable_out = os.path.join(base_out, parity)
                     os.makedirs(editable_out, exist_ok=True)
-                    report = PE.export_updated_tiff(
-                        master["path"], self.db_path, tid, editable_out,
-                        compiled_dir=compiled_dir,
-                        variant_id=tpl_variants[tid]["id"],
-                        actions={"compile_backgrounds": True,
-                                 "save_editable_tiff": True,
-                                 "clean_legacy_groups": True,
-                                 "export_review_jpg": want_jpg,
-                                 "export_print_pdf": want_pdf,
-                                 "apply_edits": True,
-                                 "export_originals": False})
-                    reports.append(("photoshop", trow, report))
-                    if report.get("editable_tiff"):
-                        files.append({"type": "editable_tiff",
-                                      "path": report["editable_tiff"]})
-                    continue
+                    if use_photoshop_editable:
+                        report = PE.export_updated_tiff(
+                            master["path"], self.db_path, tid, editable_out,
+                            compiled_dir=compiled_dir,
+                            variant_id=tpl_variants[tid]["id"],
+                            actions={"compile_backgrounds": True,
+                                     "save_editable_tiff": True,
+                                     "clean_legacy_groups": True,
+                                     "export_review_jpg": want_jpg,
+                                     "export_print_pdf": want_pdf,
+                                     "apply_edits": True,
+                                     "export_originals": False})
+                        reports.append(("photoshop", trow, report))
+                        if report.get("editable_tiff"):
+                            files.append({"type": "editable_tiff",
+                                          "path": report["editable_tiff"]})
+                        continue
+                    else:
+                        # Motor nativo 0% Photoshop: parcheo quirurgico de capas de texto TySh
+                        from autocarta.blueprint import validator as _val
+                        from autocarta.exporter import native_editable_writer as _new
+                        from autocarta.inspector import tiff_psd_inspector as _insp
+                        bp = PE.load_blueprint_readonly(self.db_path, tid)
+                        prices_map = PE.load_active_prices(
+                            self.db_path, tpl_variants[tid]["id"]
+                        )
+                        insp_m = _insp.inspect_file(master["path"])
+                        planned = _val.plan_updates(bp, prices_map, insp_m)
+                        src_stem, src_ext = os.path.splitext(os.path.basename(master["path"]))
+                        dst_editable = os.path.join(
+                            editable_out,
+                            "%s_%s_EDITABLE%s" % (
+                                _sanitize_filename(src_stem),
+                                _slug(category_code),
+                                src_ext or ".tif",
+                            ),
+                        )
+                        nres = _new.export_editable_native(
+                            master["path"], dst_editable, planned.get("updates") or [], verify=True
+                        )
+                        reports.append(("native_editable", trow, nres))
+                        files.append({"type": "editable_tiff", "path": nres["path"]})
+                        if not (want_jpg or want_pdf) or path is None:
+                            continue
 
                 data = json.loads(json.dumps(manifest))
                 base = os.path.dirname(path)

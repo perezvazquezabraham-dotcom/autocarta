@@ -1054,6 +1054,7 @@ body.is-resizing-split .preview-table-wrap {
 }
 .preview-table tbody tr.is-section-row td {
   padding: 7px var(--gutter-x);
+  text-align: center;
   font-family: var(--font-header);
   font-size: 11px;
   font-weight: 700;
@@ -2300,7 +2301,7 @@ body.links-active .specimen-img {
 .sheet-table tbody tr.sheet-section-row td {
   height: 32px;
   padding: 0 12px;
-  text-align: left;
+  text-align: center;
   background: var(--surface-section);
   border-top: 1px solid var(--border-strong);
   border-bottom: 1px solid var(--border-strong);

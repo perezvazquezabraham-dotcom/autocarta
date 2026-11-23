@@ -136,3 +136,51 @@ def test_native_compositor_blend_modes_effects_and_adjustments():
     mask, rect = NC.rasterize_vector_mask(vm, 100, 100)
     assert mask.size > 0
     assert float(mask[mask.shape[0] // 2, mask.shape[1] // 2]) > 0.99
+
+
+def test_strip_price_labels_preserves_balanced_parentheses_and_ignores_fondo():
+    from autocarta import onboarding
+    assert onboarding._strip_price_labels("BOWL DE FRUTOS ROJOS (240 g)") == "BOWL DE FRUTOS ROJOS (240 g)"
+    assert onboarding._strip_price_labels("CON CHORIZO O JAMÓN O TOCINO (40 g)") == "CON CHORIZO O JAMÓN O TOCINO (40 g)"
+    assert onboarding._strip_price_labels("CHILAQUILES ()") == "CHILAQUILES"
+    assert onboarding._strip_price_labels("JUMBO (2 Pz))") == "JUMBO (2 Pz)"
+    assert onboarding._GENERIC_GROUP_RE.match("Fondo")
+    assert onboarding._GENERIC_GROUP_RE.match("Información")
+    assert onboarding._section_for("Pag 5 / Fondo / CON CHORIZO", {}, [], "Pag 5") == "Pag 5"
+
+
+def test_brand_name_no_28char_truncation_and_sheet_autoscroll_present():
+    root = Path(__file__).resolve().parents[1] / "autocarta" / "webview_app"
+    js = (root / "app.js").read_text(encoding="utf-8")
+    css = (root / "styles.css").read_text(encoding="utf-8")
+    assert ".slice(0, 28)" not in js
+    assert "stepSheetAutoScroll" in js
+    assert "extendSheetSelectionAtPoint" in js
+    assert ".sheet-table tbody tr.sheet-section-row td" in css
+
+
+def test_native_editable_tysh_patcher_roundtrip():
+    import struct
+    from autocarta.exporter import native_editable_writer as NEW
+    from autocarta.inspector import tiff_psd_inspector as INSP
+
+    # Construye un bloque TySh minimo sintetico con Txt TEXT + EngineData
+    old_txt = "$51\r$57\x00"
+    old_eng_txt = "$51\r$57\r"
+    eng = (
+        b"\n<<\n/EngineDict <<\n/Editor << /Text ("
+        + NEW._ps_escape_utf16be(old_eng_txt)
+        + b") >>\n/ParagraphRun << /RunLengthArray [ 4 4 ] >>\n"
+        + b"/StyleRun << /RunLengthArray [ 4 4 ] >>\n>>\n>>\n"
+    )
+    tysh = (
+        b"\x01\x00" + b"\x00" * 48
+        + b"Txt TEXT" + struct.pack(">I", len(old_txt)) + old_txt.encode("utf-16-be")
+        + b"EngineDatatdta" + struct.pack(">I", len(eng)) + eng
+        + b"\x00\x00\x00\x00"
+    )
+    patched = NEW.patch_tysh_block(tysh, "$151\r$157", span_edits=[(0, 3, "$151"), (4, 7, "$157")])
+    ex = INSP.extract_tysh(patched)
+    assert ex["text"].rstrip("\x00\r") == "$151\r$157"
+    assert b"/RunLengthArray [ 5 5 ]" in patched
+

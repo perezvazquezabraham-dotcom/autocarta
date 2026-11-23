@@ -2834,6 +2834,13 @@
   }
 
   // ---------- Preview Left Table (solo categoría activa, sin complementos repetidos) ----------
+  function portionBadgeHtml(displayName, portion) {
+    if (!portion) return "";
+    const norm = (s) => String(s || "").toLowerCase().replace(/[\s.()]+/g, "");
+    if (norm(displayName).includes(norm(portion))) return "";
+    return `<span class="dish-portion">(${escapeHtml(portion)})</span>`;
+  }
+
   function renderPreviewTable() {
     const tbody = $("previewTableBody");
     tbody.innerHTML = "";
@@ -2913,7 +2920,7 @@
             <div class="dish-cell">
               <div class="dish-line">
                 <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
-                ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
+                ${portionBadgeHtml(row.display_name, row.portion)}
                 ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
                 ${overflowBadgeHtml(row.product_price_id)}
               </div>
@@ -3173,7 +3180,7 @@
         <td class="col-dish-sheet">
           <div class="dish-flex-row">
             <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
-            ${row.portion ? `<span class="dish-portion">(${escapeHtml(row.portion)})</span>` : ""}
+            ${portionBadgeHtml(row.display_name, row.portion)}
             ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
             ${flaggedEntry ? overflowBadgeHtml(flaggedEntry.product_price_id) : ""}
             ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : `<span class="pill-badge badge-unlinked" title="Este producto aún no está enlazado a una capa del diseño">Sin vínculo</span>`}
@@ -3426,11 +3433,115 @@
   }
 
   let isSelectingSheet = false;
-  document.addEventListener("mouseup", () => { isSelectingSheet = false; });
+  let sheetDragPointer = null;
+  let sheetAutoScrollRaf = 0;
+
+  function stopSheetAutoScroll() {
+    isSelectingSheet = false;
+    sheetDragPointer = null;
+    if (sheetAutoScrollRaf) {
+      cancelAnimationFrame(sheetAutoScrollRaf);
+      sheetAutoScrollRaf = 0;
+    }
+  }
+
+  function extendSheetSelectionAtPoint(clientX, clientY) {
+    if (!isSelectingSheet || !state.selStart) return;
+    const wrap = $("sheetGridWrap");
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const thead = $("sheetTableHead");
+    const headH = thead ? thead.getBoundingClientRect().height : 36;
+    const cx = Math.max(rect.left + 8, Math.min(rect.right - 8, clientX));
+    const cy = Math.max(rect.top + headH + 4, Math.min(rect.bottom - 8, clientY));
+    const el = document.elementFromPoint(cx, cy);
+    let td = el && el.closest ? el.closest("#sheetTableBody td.cell-editable") : null;
+    if (!td) {
+      // Si el cursor está sobre un separador de sección o fuera de una columna editable,
+      // selecciona la fila editable más cercana en Y manteniendo la columna actual.
+      const fallbackCol = state.selEnd ? state.selEnd.c : state.selStart.c;
+      const cells = document.querySelectorAll(`#sheetTableBody td.cell-editable[data-c="${fallbackCol}"]`);
+      let best = null;
+      let bestDist = Infinity;
+      cells.forEach((cell) => {
+        const cr = cell.getBoundingClientRect();
+        const midY = (cr.top + cr.bottom) * 0.5;
+        const d = Math.abs(midY - cy);
+        if (d < bestDist) {
+          bestDist = d;
+          best = cell;
+        }
+      });
+      td = best;
+    }
+    if (td) {
+      const nr = Number(td.dataset.r);
+      const nc = Number(td.dataset.c);
+      if (!state.selEnd || state.selEnd.r !== nr || state.selEnd.c !== nc) {
+        state.selEnd = { r: nr, c: nc };
+        updateSheetSelectionVisuals();
+      }
+    }
+  }
+
+  function stepSheetAutoScroll() {
+    sheetAutoScrollRaf = 0;
+    if (!isSelectingSheet || !sheetDragPointer) return;
+    const wrap = $("sheetGridWrap");
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const thead = $("sheetTableHead");
+    const headH = thead ? thead.getBoundingClientRect().height : 36;
+    const topEdge = rect.top + headH + 28;
+    const bottomEdge = rect.bottom - 34;
+    const leftEdge = rect.left + 32;
+    const rightEdge = rect.right - 32;
+
+    let dy = 0;
+    if (sheetDragPointer.clientY > bottomEdge) {
+      const over = sheetDragPointer.clientY - bottomEdge;
+      dy = Math.min(28, Math.max(4, Math.round(over * 0.32)));
+    } else if (sheetDragPointer.clientY < topEdge) {
+      const over = topEdge - sheetDragPointer.clientY;
+      dy = -Math.min(28, Math.max(4, Math.round(over * 0.32)));
+    }
+
+    let dx = 0;
+    if (sheetDragPointer.clientX > rightEdge) {
+      const over = sheetDragPointer.clientX - rightEdge;
+      dx = Math.min(24, Math.max(4, Math.round(over * 0.28)));
+    } else if (sheetDragPointer.clientX < leftEdge) {
+      const over = leftEdge - sheetDragPointer.clientX;
+      dx = -Math.min(24, Math.max(4, Math.round(over * 0.28)));
+    }
+
+    if (dy !== 0 || dx !== 0) {
+      const prevTop = wrap.scrollTop;
+      const prevLeft = wrap.scrollLeft;
+      wrap.scrollTop += dy;
+      wrap.scrollLeft += dx;
+      if (wrap.scrollTop !== prevTop || wrap.scrollLeft !== prevLeft) {
+        extendSheetSelectionAtPoint(sheetDragPointer.clientX, sheetDragPointer.clientY);
+      }
+    }
+    sheetAutoScrollRaf = requestAnimationFrame(stepSheetAutoScroll);
+  }
+
+  document.addEventListener("mousemove", (e) => {
+    if (!isSelectingSheet) return;
+    sheetDragPointer = { clientX: e.clientX, clientY: e.clientY };
+    extendSheetSelectionAtPoint(e.clientX, e.clientY);
+    if (!sheetAutoScrollRaf) {
+      sheetAutoScrollRaf = requestAnimationFrame(stepSheetAutoScroll);
+    }
+  });
+  document.addEventListener("mouseup", stopSheetAutoScroll);
+  window.addEventListener("blur", stopSheetAutoScroll);
 
   function onSheetCellMouseDown(e, td) {
     if (e.button !== 0) return;
     isSelectingSheet = true;
+    sheetDragPointer = { clientX: e.clientX, clientY: e.clientY };
     const r = Number(td.dataset.r);
     const c = Number(td.dataset.c);
     state.selStart = { r, c };
@@ -6417,7 +6528,7 @@
     state.pickedDesignFiles = paths.map(buildDesignFileRow);
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if ($("designBrandName") && !$("designBrandName").value.trim()) {
-      $("designBrandName").value = startOfFile(paths[0]).replace(/\.[^.]+$/, "").slice(0, 28);
+      $("designBrandName").value = startOfFile(paths[0]).replace(/\.[^.]+$/, "").trim().slice(0, 96);
     }
     renderDesignFileList();
     renderDesignMenuTable();
@@ -6435,7 +6546,7 @@
     }
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if ($("designBrandName") && !$("designBrandName").value.trim()) {
-      $("designBrandName").value = startOfFile(designPaths[0]).replace(/\.[^.]+$/, "").slice(0, 28);
+      $("designBrandName").value = startOfFile(designPaths[0]).replace(/\.[^.]+$/, "").trim().slice(0, 96);
     }
     renderDesignFileList();
     renderDesignMenuTable();

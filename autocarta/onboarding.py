@@ -43,7 +43,12 @@ _ANALYZE_SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _PAGE_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
 _FACE_RE = re.compile(r"^(frente|reverso)(?:\s*(\d+))?(?:\b|$)", re.IGNORECASE)
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
-_GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer|precios|platos|texto|text)\s*\d*$", re.IGNORECASE)
+_GENERIC_GROUP_RE = re.compile(
+    r"^(grupo|group|capa|layer|precios|platos|texto|textos|text|"
+    r"fondo|fondos|background|bg|informaci[oó]n|flores|marco|marcos|"
+    r"decoraci[oó]n|elementos|im[aá]genes|fotos)\s*\d*$",
+    re.IGNORECASE,
+)
 _JUNK_LABEL_WORDS = frozenset({
     "ind", "paq", "pza", "pzas", "pz", "precio", "precios",
     "mxn", "ml", "gr", "g", "kg", "oz", "lt", "l", "cc",
@@ -1080,10 +1085,59 @@ def _load_preview_composite(file_path: str, inspected: dict | None = None,
         thumb = _psd_embedded_thumbnail(file_path)
         if thumb is not None and not _is_blank_composite(thumb):
             image = thumb
-        elif status is not None:
-            status["background_blank"] = True
-            status["preview_warning"] = _BLANK_COMPOSITE_WARNING
+        else:
+            # Respaldo nativo 0% Photoshop: renderiza capas directamente para .psb,
+            # PSD sin 'Maximizar compatibilidad' o archivos guardados con paginas ocultas.
+            recovered = _native_render_fallback_composite(file_path, inspected)
+            if recovered is not None:
+                image, dpi, scale, icc = recovered
+            elif status is not None:
+                status["background_blank"] = True
+                status["preview_warning"] = _BLANK_COMPOSITE_WARNING
     return image, dpi, scale, icc
+
+
+def _native_render_fallback_composite(file_path: str, inspected: dict | None = None):
+    """Renderiza una vista previa real desde las capas binarias cuando el composite
+    del archivo falta o esta en blanco (.psb, sin Maximizar compatibilidad, paginas ocultas)."""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".tif", ".tiff", ".psd", ".psb"):
+        return None
+    try:
+        from autocarta.exporter import native_compositor as NC
+        doc = NC.open_layered_document(file_path)
+        if not doc.records or doc.width <= 0 or doc.height <= 0:
+            return None
+        arr = NC.render_page_native(doc)
+        im = Image.fromarray(arr, mode="CMYK" if doc.color_mode == "CMYK" else "RGB")
+        if _is_blank_composite(im):
+            # Si todas las paginas/grupos estaban ocultos al guardar, activa el primer grupo no-legacy
+            legacy_words = ("viejo", "antiguo", "old", "baja")
+            cand_pages = [
+                g["name"] for g in (doc.groups or [])
+                if " / " not in (g.get("path") or "")
+                and g.get("name")
+                and not any(w in g["name"].lower() for w in legacy_words)
+            ]
+            all_set = set(cand_pages)
+            for pname in cand_pages:
+                arr2 = NC.render_page_native(doc, page_name=pname, all_page_names=all_set)
+                im2 = Image.fromarray(arr2, mode="CMYK" if doc.color_mode == "CMYK" else "RGB")
+                if not _is_blank_composite(im2):
+                    im = im2
+                    break
+        if _is_blank_composite(im):
+            return None
+        icc = doc.icc_profile
+        if im.mode != "CMYK":
+            im = im.convert("CMYK")
+            icc = _default_cmyk_icc()
+        elif not icc:
+            icc = _default_cmyk_icc()
+        dpi = float(doc.dpi or (inspected or {}).get("dpi") or 300.0)
+        return (im, dpi, 1.0, icc)
+    except Exception:
+        return None
 
 
 def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
@@ -2400,7 +2454,13 @@ def _strip_price_labels(text: str) -> str:
     if not text:
         return ""
     stripped = _ALL_LABEL_WORDS_RE.sub(" ", str(text))
-    stripped = re.sub(r"^[\s/:,\-|().]+|[\s/:,\-|().]+$", "", stripped)
+    # Quita parentesis vacios '()' pero conserva parentesis balanceados como '(240 g)' o '(2 Pz)'
+    stripped = re.sub(r"\(\s*\)", " ", stripped)
+    stripped = re.sub(r"^[\s/:,\-|.)]+|[\s/:,\-|(]+$", "", stripped)
+    while stripped.endswith(")") and stripped.count(")") > stripped.count("("):
+        stripped = stripped[:-1].rstrip(" /:,-|.")
+    while stripped.startswith("(") and stripped.count("(") > stripped.count(")"):
+        stripped = stripped[1:].lstrip(" /:,-|.")
     return _clean(stripped)
 
 
