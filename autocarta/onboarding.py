@@ -1280,6 +1280,7 @@ def _build_price_layers_for_page(
     bg_scale: float,
     offset_x: float = 0.0,
     offset_y: float = 0.0,
+    clean_background: bool = False,
 ) -> list[dict]:
     if not page_slots:
         return []
@@ -1331,7 +1332,7 @@ def _build_price_layers_for_page(
             "layer_name": layer.get("name"),
             "visible": True,
             "effective_visible": True,
-            "composite_inpaint": True,
+            "composite_inpaint": (not clean_background),
             "bbox": scaled_bbox,
             "transform": scaled_tr,
             "text": raw_text,
@@ -1403,7 +1404,8 @@ def _rasterize_ai_preview_pages(file_path: str, out_dir: str, inspected: dict | 
 def _build_preview_manifest(compiled_root, template_id, file_path, template,
                             meta: dict, inspected: dict | None = None,
                             prepared_slots: list | None = None,
-                            grouped_pages: list | None = None) -> str | None:
+                            grouped_pages: list | None = None,
+                            compile_multipage_native: bool = False) -> str | None:
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in (".tif", ".tiff", ".psd", ".psb", ".ai"):
         return None
@@ -1558,7 +1560,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         _onb_log = logging.getLogger("autocarta.onboarding")
         try:
             ext_low = os.path.splitext(file_path)[1].lower()
-            if ext_low in (".tif", ".tiff", ".psd", ".psb"):
+            if compile_multipage_native and ext_low in (".tif", ".tiff", ".psd", ".psb"):
                 from autocarta.exporter import native_compositor as NC
                 doc = NC.open_layered_document(file_path)
                 if doc.records and doc.width > 0 and doc.height > 0:
@@ -1583,7 +1585,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     for idx, (page_name, _page_layers, page_root) in enumerate(grouped_pages, start=1):
                         t_p0 = time.perf_counter()
                         p_slots = [s for s in all_slots if s.get("page_name") == page_name]
-                        p_layers = _build_price_layers_for_page(p_slots, layers_by_index, preview_scale)
+                        p_layers = _build_price_layers_for_page(
+                            p_slots, layers_by_index, preview_scale, clean_background=True)
                         slug = _page_slug(page_name, idx)
                         base_slug, dup = slug, 2
                         while slug in used_slugs:

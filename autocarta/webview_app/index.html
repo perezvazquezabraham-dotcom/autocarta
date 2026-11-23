@@ -825,9 +825,18 @@
           </div>
           <div id="snapshotsList" class="snapshots-list"></div>
         </div>
+        <div class="form-block render-engine-block">
+          <label class="form-label" for="renderEngineSelect">Motor de renderizado</label>
+          <select id="renderEngineSelect" class="modal-select">
+            <option value="auto">Automático — Photoshop si está disponible (recomendado)</option>
+            <option value="photoshop">Solo Photoshop (máxima fidelidad de imprenta)</option>
+            <option value="native">Sin Photoshop (respaldo nativo aproximado)</option>
+          </select>
+          <div id="renderEngineStatus" class="muted-note"></div>
+        </div>
         <div class="doctor-actions">
           <button type="button" id="btnRebindMasters" class="secondary-btn">Ubicar carpeta de diseños...</button>
-          <button type="button" id="btnPickPhotoshopExe" class="secondary-btn">Ubicar Photoshop.exe...</button>
+          <button type="button" id="btnPickPhotoshopExe" class="secondary-btn">Ubicar Photoshop.exe (instalado o portátil)...</button>
           <button type="button" id="btnBackupZip" class="secondary-btn">Guardar copia de seguridad</button>
           <button type="button" id="btnExportProjectArchive" class="secondary-btn">Guardar proyecto (.autocarta)</button>
           <button type="button" id="btnDiagZip" class="secondary-btn">Exportar reporte de soporte</button>

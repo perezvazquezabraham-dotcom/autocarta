@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.3.0 — 2026-11-23 · Photoshop como motor principal (instalado o portátil), selector de motor, cero fallback silencioso y fix de cierre colgado
+
+- **Photoshop por defecto (instalado o portátil):** el motor de renderizado ahora es seleccionable en Ajustes (`Automático — Photoshop si está disponible`, `Solo Photoshop`, `Sin Photoshop`). Se amplió la detección automática para encontrar Photoshop portátil en unidades secundarias, Descargas y OneDrive sin rutas fijas, y el botón *"Ubicar Photoshop.exe"* guarda `photoshop_exe` de forma persistente en `config.json`.
+- **Importación instantánea nuevamente:** al importar cartas multipágina ya no se fuerza el compositor nativo; los fondos de imprenta se compilan con Photoshop (o con el respaldo nativo si no existe Photoshop).
+- **Cero fallback silencioso y trazabilidad completa:** si el motor elegido es Photoshop y no está disponible o está abierto, se detiene con un aviso claro en español en lugar de cambiar en silencio al nativo. Cada exportación registra `engine_used`, `engines_used`, `photoshop_exe` en la respuesta, en `logs/autocarta.log` y en `export_metadata.json` / `manifest.json` (`compiled_with`).
+- **Corrección de artefactos en respaldo nativo:** eliminado el parche gris (`composite_inpaint`) sobre fondos limpios y corregido el emparejamiento de carpetas de página anidadas (p. ej. `Bebidas (Impares) / Pag 11`).
+- **Cierre sin congelarse:** corregido el bloqueo (deadlock en el hilo UI de WinForms) al cerrar la ventana con cambios sin guardar.
+
+---
+
 ## 1.2.2 — 2026-11-22 · Corrección de congelamiento y fuga de RAM al importar, log activo desde arranque, BD limpia y un solo AutoCarta.cmd
 
 - **Importación rápida y sin colapsar RAM**: el compositor nativo ahora recorta cada capa al tamaño visible antes de leerla en streaming, redimensiona cada canal `uint8` al vuelo en vista previa (<= 1600 px), procesa fusiones grandes por franjas y aplana grupos `norm` equivalentes. Al exportar a imprenta se renderizan a 300 DPI solo las páginas elegidas. En pruebas reales con cartas de 230 MB–2.7 GB, el consumo bajó de > 5.1 GB / 4+ min (OOM) a ~310–500 MB pico y 9–26 s.

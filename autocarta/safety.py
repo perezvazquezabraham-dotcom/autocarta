@@ -18,6 +18,8 @@ import ctypes
 import os
 import re
 import sqlite3
+import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,6 +33,7 @@ __all__ = [
     "assert_safe_delete_path",
     "auto_backup_db",
     "detect_photoshop_installations",
+    "clear_photoshop_detection_cache",
 ]
 
 
@@ -261,6 +264,192 @@ def _year_from_name(name: str):
     return int(m.group(1)) if m else None
 
 
+# --- Busqueda acotada de Photoshop portatil ---------------------------------
+# Presupuesto estricto para no frenar ``get_bootstrap()``: nada de subprocesos,
+# solo ``os.scandir`` con tope de profundidad, carpetas y tiempo.
+_PORTABLE_MAX_DEPTH = 3
+_PORTABLE_MAX_DIRS = 400
+_PORTABLE_MAX_SECONDS = 0.35
+_PORTABLE_CACHE_TTL_S = 60.0
+_PORTABLE_IGNORED_DIRS = frozenset({
+    "windows", "program files", "program files (x86)", "programdata", "appdata",
+    ".git", "node_modules", "$recycle.bin", "system volume information",
+    "out", "compiled", "runtime", "backups", "exports", "entregas",
+})
+_PORTABLE_PRIORITY_WORDS = (
+    "photoshop", "adobe", "onedrive", "portable", "programas", "apps",
+    "diseno", "diseño", "descargas", "downloads", "herramientas", "tools",
+)
+# Clave -> (marca de tiempo monotona, rutas de Photoshop.exe encontradas).
+_PORTABLE_PS_CACHE: dict[str, tuple[float, list[str]]] = {}
+# Clave -> (marca de tiempo monotona, raices existentes) para no repetir isdir.
+_PORTABLE_ROOTS_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def clear_photoshop_detection_cache() -> None:
+    """Vacia la cache del escaneo portatil (util en pruebas o tras mover carpetas)."""
+    _PORTABLE_PS_CACHE.clear()
+    _PORTABLE_ROOTS_CACHE.clear()
+
+
+def _portable_scan_drives(workspace_dir=None) -> list[str]:
+    """Unidades fijas o removibles existentes, empezando por la del workspace."""
+    letters: list[str] = []
+    if workspace_dir:
+        drive, _ = os.path.splitdrive(os.path.abspath(str(workspace_dir)))
+        if drive:
+            letters.append(drive.upper())
+    for letter in ("C:", "D:", "E:", "F:"):
+        if letter not in letters:
+            letters.append(letter)
+    usable: list[str] = []
+    for drive in letters:
+        try:
+            if not os.path.isdir(drive + os.sep):
+                continue
+            if os.name == "nt":
+                kind = ctypes.windll.kernel32.GetDriveTypeW(drive + "\\")
+                if kind not in (2, 3):  # DRIVE_REMOVABLE, DRIVE_FIXED
+                    continue
+        except Exception:
+            continue
+        usable.append(drive)
+    return usable
+
+
+def _portable_search_roots(workspace_dir=None) -> list[str]:
+    """Raices razonables, existentes y sin duplicados, cacheadas por proceso."""
+    key = os.path.normcase(os.path.abspath(str(workspace_dir))) if workspace_dir else ""
+    cached = _PORTABLE_ROOTS_CACHE.get(key)
+    now = time.monotonic()
+    if cached and now - cached[0] < _PORTABLE_CACHE_TTL_S:
+        return list(cached[1])
+    roots = _build_portable_roots(workspace_dir)
+    _PORTABLE_ROOTS_CACHE[key] = (time.monotonic(), list(roots))
+    return roots
+
+
+def _build_portable_roots(workspace_dir=None) -> list[str]:
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def add(path) -> None:
+        if not path:
+            return
+        try:
+            abspath = os.path.abspath(str(path))
+        except (OSError, ValueError):
+            return
+        if not os.path.isdir(abspath):
+            return
+        key = os.path.normcase(abspath)
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append(abspath)
+
+    if workspace_dir:
+        try:
+            ws = os.path.abspath(str(workspace_dir))
+        except (OSError, ValueError):
+            ws = ""
+        if ws:
+            add(ws)
+            add(os.path.dirname(ws))
+            add(os.path.dirname(os.path.dirname(ws)))
+
+    for drive in _portable_scan_drives(workspace_dir):
+        for sub in ("Descargas", "Downloads", "Portable", "Programas", "Adobe"):
+            add(os.path.join(drive + os.sep, sub))
+
+    for var in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        add(os.environ.get(var))
+
+    home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    if home:
+        for sub in ("Downloads", "Descargas", "Desktop", "Escritorio",
+                    "Documents", "Documentos"):
+            add(os.path.join(home, sub))
+        add(home)
+
+    return roots
+
+
+def _portable_keyword_dir(name: str) -> bool:
+    low = name.lower()
+    return any(word in low for word in _PORTABLE_PRIORITY_WORDS)
+
+
+def _scan_portable_photoshop(roots) -> list[str]:
+    """BFS acotado: encuentra ``Photoshop.exe`` directo dentro de las carpetas visitadas."""
+    found: list[str] = []
+    deadline = time.monotonic() + _PORTABLE_MAX_SECONDS
+    seen_dirs: set[str] = set()
+    dirs_left = _PORTABLE_MAX_DIRS
+
+    # shortcut: el presupuesto se comparte entre raices; una raiz lenta puede
+    # agotarlo. Subir max_dirs o repartirlo por raiz si aparece un equipo con
+    # Descargas gigantes y Photoshop en otra unidad.
+    for root in roots:
+        if dirs_left <= 0 or time.monotonic() >= deadline:
+            break
+        root_key = os.path.normcase(root)
+        if root_key in seen_dirs:
+            continue
+        seen_dirs.add(root_key)
+        queue: deque[tuple[str, int]] = deque([(root, 0)])
+        while queue and dirs_left > 0 and time.monotonic() < deadline:
+            folder, depth = queue.popleft()
+            dirs_left -= 1
+            try:
+                if os.path.isfile(os.path.join(folder, "Photoshop.exe")):
+                    found.append(os.path.join(folder, "Photoshop.exe"))
+                    continue
+            except OSError:
+                pass
+            if depth >= _PORTABLE_MAX_DEPTH:
+                continue
+            try:
+                with os.scandir(folder) as entries:
+                    subdirs: list[tuple[str, str]] = []
+                    for entry in entries:
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        if entry.name.lower() in _PORTABLE_IGNORED_DIRS:
+                            continue
+                        subdirs.append((entry.name, entry.path))
+            except OSError:
+                continue
+            if depth == 0:
+                chosen = subdirs  # cualquier subcarpeta directa de la raiz
+            else:
+                chosen = [s for s in subdirs if _portable_keyword_dir(s[0])]
+                if not chosen and depth == 1 and len(subdirs) <= 12:
+                    chosen = subdirs  # pocas carpetas: bajar a buscar palabras clave
+            for _name, path in chosen:
+                key = os.path.normcase(path)
+                if key in seen_dirs:
+                    continue
+                seen_dirs.add(key)
+                queue.append((path, depth + 1))
+    return found
+
+
+def _portable_photoshop_exes(roots) -> list[str]:
+    """Devuelve las rutas portatiles cacheadas por proceso (TTL corto para pruebas)."""
+    key = "|".join(os.path.normcase(r) for r in roots)
+    cached = _PORTABLE_PS_CACHE.get(key)
+    now = time.monotonic()
+    if cached and now - cached[0] < _PORTABLE_CACHE_TTL_S:
+        return list(cached[1])
+    exes = _scan_portable_photoshop(roots)
+    _PORTABLE_PS_CACHE[key] = (time.monotonic(), list(exes))
+    return exes
+
+
 def _configured_photoshop_exe(workspace_dir=None) -> str:
     """Lee ``photoshop_exe`` guardado por el usuario en ``<workspace>/config.json``."""
     if not workspace_dir:
@@ -282,20 +471,26 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
     """Busca instalaciones de Adobe Photoshop en SOLO LECTURA.
 
     Orden de preferencia:
-      1. Variable ``AUTOCARTA_PHOTOSHOP_EXE`` (eleccion explicita del usuario).
-      2. ``photoshop_exe`` guardado en ``<workspace>/config.json`` (boton Ubicar).
-      3. ``Adobe Photoshop CC 2019`` en ``C:\\Program Files\\Adobe\\``.
-      4. Anos 2020..2026 en orden ascendente.
-      5. Registro de Windows / ruta detectada por ``photoshop_bridge``.
+      1. ``photoshop_exe`` guardado en ``<workspace>/config.json`` (boton Ubicar).
+      2. Variable ``AUTOCARTA_PHOTOSHOP_EXE`` (eleccion explicita del usuario).
+      3. Instalaciones estandar (Program Files, registro de Windows).
+      4. Busqueda portatil acotada y rapida (sin variables ni rutas fijas): BFS
+         con tope de profundidad (3), carpetas (400) y tiempo (0.35 s), sin
+         seguir symlinks y con cache por proceso. Cubre ``Descargas``,
+         ``Downloads``, ``Portable``, OneDrive y el perfil del usuario.
 
-    Nunca lanza ni mata procesos: solo ``os.listdir`` / ``os.path.isfile``.
+    Nunca lanza subprocesos ni mata procesos: solo ``os.scandir`` /
+    ``os.path.isfile`` y una cache en memoria.
     """
     results: list[dict] = []
     seen: set[str] = set()
 
     def add(name, exe, source):
         exe = os.path.abspath(str(exe))
-        key = os.path.normcase(exe)
+        try:
+            key = canonical_path(exe)
+        except (OSError, ValueError):
+            key = os.path.normcase(exe)
         if key in seen:
             return
         seen.add(key)
@@ -304,17 +499,17 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
             "source": source, "exists": os.path.isfile(exe),
         })
 
+    cfg_exe = _configured_photoshop_exe(workspace_dir)
+    if cfg_exe:
+        add(os.path.basename(os.path.dirname(cfg_exe)) or "Photoshop (configurado)",
+            cfg_exe, "config")
+
     env_exe = os.environ.get("AUTOCARTA_PHOTOSHOP_EXE")
     if env_exe:
         env_exe = env_exe.strip().strip('"')
     if env_exe:
         add(os.path.basename(os.path.dirname(env_exe)) or "Photoshop (env)",
             env_exe, "env")
-
-    cfg_exe = _configured_photoshop_exe(workspace_dir)
-    if cfg_exe:
-        add(os.path.basename(os.path.dirname(cfg_exe)) or "Photoshop (configurado)",
-            cfg_exe, "config")
 
     for base in (os.environ.get("ProgramFiles") or r"C:\Program Files",
                  os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"):
@@ -341,10 +536,19 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
     except Exception:
         pass
 
+    # Busqueda portatil acotada: Descargas/Downloads/Portable/OneDrive/perfil.
+    # El resultado se cachea por proceso para que las llamadas siguientes sean
+    # instantaneas y nunca frenen el arranque de la app.
+    try:
+        for exe in _portable_photoshop_exes(_portable_search_roots(workspace_dir)):
+            add(os.path.basename(os.path.dirname(exe)) or "Photoshop", exe, "portable")
+    except Exception:
+        pass
+
     def rank(item):
-        if item["source"] == "env":
-            return (0, 0, item["name"])
         if item["source"] == "config":
+            return (0, 0, item["name"])
+        if item["source"] == "env":
             return (1, 0, item["name"])
         if item["source"] == "registry":
             return (3, item["year"] or 9999, item["name"])

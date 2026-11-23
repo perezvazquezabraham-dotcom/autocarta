@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -35,6 +36,8 @@ from autocarta.exporter import icc_profiles as IP
 from autocarta.exporter import standalone_exporter as SE
 from autocarta.inspector import fonts_check
 from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
+
+logger = logging.getLogger("autocarta.bridge")
 
 
 def _guard(func):
@@ -375,6 +378,51 @@ class AutoCartaBridge:
             json.dump(data, fh, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
         return data
+
+    def _resolve_render_engine(self, explicit_engine: str | None = None,
+                               check_running: bool = True) -> dict:
+        """Preferencia guardada + deteccion real de Photoshop (instalado o portatil)."""
+        pref = str(explicit_engine or self._settings().get("render_engine") or "auto").strip().lower()
+        if pref not in ("auto", "photoshop", "native"):
+            pref = "auto"
+        try:
+            installs = [i for i in safety.detect_photoshop_installations(self.workspace_dir)
+                        if i.get("exists")]
+        except Exception:
+            installs = []
+        ps_running = False
+        if check_running:
+            try:
+                from autocarta.engines import ps_dialogs
+                ps_running = bool(ps_dialogs.ps_pids())
+            except Exception:
+                ps_running = False
+        if pref == "native":
+            effective = "native"
+        elif pref == "photoshop":
+            effective = "photoshop"
+        else:
+            effective = "photoshop" if installs else "native"
+        return {
+            "render_engine": pref,
+            "effective_engine": effective,
+            "photoshop_available": bool(installs),
+            "photoshop_exe": installs[0]["exe_path"] if installs else "",
+            "photoshop_running": ps_running,
+        }
+
+    @_guard
+    def get_render_engine_status(self) -> dict:
+        return {"ok": True, **self._resolve_render_engine()}
+
+    @_guard
+    def set_render_engine(self, engine: str) -> dict:
+        eng = str(engine or "").strip().lower()
+        if eng not in ("auto", "photoshop", "native"):
+            return {"ok": False,
+                    "error": "Motor inválido: usa 'auto', 'photoshop' o 'native'."}
+        self._save_settings({"render_engine": eng})
+        return self.get_render_engine_status()
 
     @_guard
     def save_ui_state(self, state_patch: dict) -> dict:
@@ -893,6 +941,7 @@ class AutoCartaBridge:
             "workspace": self.workspace_dir,
             "db_path": self.db_path,
             "icc_profiles": IP.list_available_profiles(),
+            "render_engine": self._resolve_render_engine(check_running=False),
         }
 
     # ------------------------------------------------------------------ #
@@ -2203,28 +2252,28 @@ class AutoCartaBridge:
     # ------------------------------------------------------------------ #
     @_guard
     def compile_template_backgrounds(self, template_id: int, engine: str = "auto") -> dict:
-        """Compila los fondos reales de cada página (motor nativo 0% Photoshop por defecto)."""
-        from autocarta.engines import ps_dialogs
+        """Compila los fondos reales de cada página (Photoshop si está disponible, nativo si no)."""
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import template_compiler as TC
 
         eng = str(engine or "auto").strip().lower()
-        if eng == "photoshop":
-            try:
-                installed = any(bool(item.get("exists"))
-                                for item in safety.detect_photoshop_installations(self.workspace_dir))
-            except Exception:
-                installed = False
-            if not installed:
-                return {"ok": False, "error": "Photoshop no está instalado en este equipo."}
-            try:
-                pids = ps_dialogs.ps_pids()
-            except Exception:
-                pids = []
-            if pids:
+        st = self._resolve_render_engine(None if eng == "auto" else eng)
+        used_engine = st["effective_engine"]
+        warning = None
+        if used_engine == "photoshop":
+            if not st["photoshop_available"]:
                 return {"ok": False,
-                        "error": ("Cierra Photoshop antes de compilar los fondos por página "
-                                  "para no interrumpir tu trabajo.")}
+                        "error": ("Photoshop no está instalado ni configurado. Si tienes "
+                                  "Photoshop portátil, selecciona Photoshop.exe en Ajustes.")}
+            if st["photoshop_running"]:
+                return {"ok": False,
+                        "error": ("Cierra Photoshop antes de compilar los fondos por página: "
+                                  "compilar con Photoshop abierto interrumpe tu trabajo y "
+                                  "arriesga la fidelidad de imprenta. También puedes cambiar "
+                                  "el motor a 'Sin Photoshop' en Ajustes.")}
+        elif st["render_engine"] == "auto" and not st["photoshop_available"]:
+            warning = ("Photoshop no está instalado: los fondos se compilaron con el motor "
+                       "nativo 0% Photoshop.")
 
         tid = int(template_id)
         repo = self._repo()
@@ -2243,12 +2292,26 @@ class AutoCartaBridge:
         blueprint = PE.load_blueprint_readonly(self.db_path, tid)
         out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
 
-        if eng == "photoshop":
+        if used_engine == "photoshop":
+            from autocarta.engines import photoshop_bridge as _pb
+            _pb.set_configured_photoshop_exe(st["photoshop_exe"])
             result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
-            used_engine = "photoshop"
         else:
             result = TC.compile_template_native(master_path, blueprint, out_dir)
-            used_engine = "native"
+
+        manifest_path = result.get("manifest_path")
+        if manifest_path and os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, encoding="utf-8") as fh:
+                    mdata = json.load(fh)
+                if isinstance(mdata, dict):
+                    mdata["compiled_with"] = used_engine
+                    tmp_manifest = manifest_path + ".tmp"
+                    with open(tmp_manifest, "w", encoding="utf-8") as fh:
+                        json.dump(mdata, fh, ensure_ascii=False, indent=2)
+                    os.replace(tmp_manifest, manifest_path)
+            except (OSError, ValueError):
+                pass
 
         rel = os.path.relpath(result["manifest_path"], self.compiled_root).replace(os.sep, "/")
 
@@ -2269,8 +2332,16 @@ class AutoCartaBridge:
         finally:
             repo.close()
         pages = (result.get("manifest") or {}).get("pages") or []
+        logger.info(
+            "compile_template_backgrounds: engine=%s photoshop_exe=%s template_id=%s pages=%d",
+            used_engine, st.get("photoshop_exe") if used_engine == "photoshop" else "",
+            tid, len(pages))
         self._session_dirty = True
-        return {"ok": True, "template_id": tid, "pages_compiled": len(pages), "engine": used_engine}
+        payload = {"ok": True, "template_id": tid, "pages_compiled": len(pages),
+                   "engine": used_engine}
+        if warning:
+            payload["warning"] = warning
+        return payload
 
     def _collect_missing_fonts(self, tpl_rows, wanted_slugs: set[str] | None = None) -> list[str]:
         """Devuelve la lista exacta (sin truncar) de fuentes sin instalar usadas en precios."""
@@ -2364,8 +2435,8 @@ class AutoCartaBridge:
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import post_validator as PV
         from autocarta.exporter import standalone_exporter as SE
-        from autocarta.engines.ps_dialogs import ps_pids
 
+        eng_st = self._resolve_render_engine()
         formats = dict(formats or {})
         organize_by_menu = bool(formats.get("organize_by_menu", False))
         odd_even_mode = str(formats.get("odd_even_mode") or "default").strip().lower()
@@ -2432,6 +2503,72 @@ class AutoCartaBridge:
             doc = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
         warnings.extend(doc.get("warnings") or [])
 
+        # --- Trazabilidad del motor: cero fallback silencioso ---
+        render_pref = eng_st["render_engine"]
+        ps_available = bool(eng_st["photoshop_available"])
+        ps_running = bool(eng_st["photoshop_running"])
+        engines_used: list[str] = []
+        engines_by_template: dict[str, str] = {}
+        needs_photoshop = bool(want_editable)
+        if not needs_photoshop:
+            for trow in tpl_rows:
+                try:
+                    _p, _man = self._find_manifest(int(trow["id"]))
+                except Exception:
+                    _p, _man = None, None
+                if (_p and _man and _man.get("generated_by") == "autocarta.onboarding"
+                        and len(_man.get("pages") or []) > 1):
+                    needs_photoshop = True
+                    break
+
+        def _engine_summary() -> dict:
+            if "photoshop" in engines_used:
+                used = "photoshop"
+            elif "native_editable" in engines_used or "native" in engines_used:
+                used = "native"
+            else:
+                used = "standalone"
+            return {"engine_used": used,
+                    "engines_used": sorted(set(engines_used)),
+                    "engines_by_template": dict(engines_by_template),
+                    "photoshop_exe": eng_st.get("photoshop_exe") or ""}
+
+        def _engine_block(msg: str) -> dict:
+            return {"ok": False, "blocked": True, "engine_used": "none",
+                    "engines_used": [], "engines_by_template": {},
+                    "photoshop_exe": eng_st.get("photoshop_exe") or "",
+                    "error": msg, "errors": [msg], "warnings": warnings,
+                    "out_dir": None, "files": [], "qa_ok": False,
+                    "elapsed_s": 0.0, "doctor": doc}
+
+        if render_pref == "photoshop" and not ps_available:
+            return _engine_block(
+                "El motor seleccionado es Photoshop pero no se detectó ninguna instalación "
+                "(ni portátil). Ubica Photoshop.exe en Ajustes o cambia el motor a "
+                "'Sin Photoshop'.")
+        if needs_photoshop and ps_running:
+            if render_pref == "photoshop":
+                return _engine_block(
+                    "El motor seleccionado es Photoshop y está abierto. Cierra Photoshop "
+                    "para exportar el archivo editable o compilar los fondos con fidelidad "
+                    "de imprenta.")
+            if render_pref == "auto" and ps_available:
+                return _engine_block(
+                    "Photoshop está abierto y esta exportación lo necesita para garantizar "
+                    "la fidelidad de imprenta. Cierra Photoshop para continuar, o cambia el "
+                    "motor a 'Sin Photoshop' en Ajustes.")
+        if render_pref == "auto" and not ps_available and needs_photoshop:
+            warnings.append(
+                "Photoshop no detectado: se usó el motor nativo de respaldo (aproximado)")
+            engines_used.append("native")
+            for trow in tpl_rows:
+                engines_by_template[str(int(trow["id"]))] = "native"
+
+        logger.info(
+            "export_formats inicio: engine_used=%s render_engine_pref=%s photoshop_exe=%s "
+            "out_dir=%s", "pending", render_pref, eng_st.get("photoshop_exe") or "",
+            chosen_output_dir or "")
+
         protected_masters = self._collect_protected_masters(tpl_rows)
         if output_file:
             try:
@@ -2442,6 +2579,9 @@ class AutoCartaBridge:
                     "ok": False, "blocked": True, "error": msg, "errors": [msg],
                     "warnings": warnings, "out_dir": None, "files": [],
                     "qa_ok": False, "elapsed_s": 0.0, "doctor": doc,
+                    "engine_used": "none", "engines_used": [],
+                    "engines_by_template": dict(engines_by_template),
+                    "photoshop_exe": eng_st.get("photoshop_exe") or "",
                 }
 
         def _norm_slug(value: str) -> str:
@@ -2469,16 +2609,24 @@ class AutoCartaBridge:
                 "error": msg, "errors": [msg], "warnings": warnings,
                 "out_dir": None, "files": [], "qa_ok": False,
                 "elapsed_s": 0.0, "doctor": doc,
+                "engine_used": "none", "engines_used": [],
+                "engines_by_template": dict(engines_by_template),
+                "photoshop_exe": eng_st.get("photoshop_exe") or "",
             }
 
         use_photoshop_editable = False
         if want_editable:
-            installs = [i for i in safety.detect_photoshop_installations(self.workspace_dir) if i.get("exists")]
-            if installs and not ps_pids():
+            if (eng_st["effective_engine"] == "photoshop"
+                    and eng_st["photoshop_available"]
+                    and not eng_st["photoshop_running"]):
                 use_photoshop_editable = True
                 from autocarta.engines import photoshop_bridge as _pb
-                _pb.set_configured_photoshop_exe(installs[0]["exe_path"])
-            elif installs and ps_pids():
+                _pb.set_configured_photoshop_exe(eng_st["photoshop_exe"])
+            elif eng_st["render_engine"] == "native":
+                warnings.append(
+                    "Motor nativo seleccionado: el archivo editable se generó 0% Photoshop."
+                )
+            elif eng_st["photoshop_available"] and eng_st["photoshop_running"]:
                 warnings.append(
                     "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
                 )
@@ -2545,6 +2693,7 @@ class AutoCartaBridge:
             try:
                 report = SE.export_from_manifest(data, self.db_path, out_path, opts)
                 reports.append(("standalone", trow, report, data))
+                engines_used.append("standalone")
                 files.extend(report.files)
                 warnings.extend(getattr(report, "warnings", []) or [])
             except FileNotFoundError as fexc:
@@ -2598,6 +2747,8 @@ class AutoCartaBridge:
                                      "apply_edits": True,
                                      "export_originals": False})
                         reports.append(("photoshop", trow, report))
+                        engines_used.append("photoshop")
+                        engines_by_template[str(tid)] = "photoshop"
                         if report.get("editable_tiff"):
                             files.append({"type": "editable_tiff",
                                           "path": report["editable_tiff"]})
@@ -2638,14 +2789,54 @@ class AutoCartaBridge:
                             master["path"], dst_editable, planned.get("updates") or [], verify=True
                         )
                         reports.append(("native_editable", trow, nres))
+                        engines_used.append("native_editable")
                         files.append({"type": "editable_tiff", "path": nres["path"]})
                         if not (want_jpg or want_pdf) or path is None:
                             continue
 
                 data = json.loads(json.dumps(manifest))
+                _origin = str(data.get("compiled_with") or "").strip().lower()
+                if _origin in ("photoshop", "native") and str(tid) not in engines_by_template:
+                    engines_by_template[str(tid)] = _origin
                 base = os.path.dirname(path)
                 data["compiled_dir"] = base
                 data.setdefault("template", {})["variant_id"] = tpl_variants[tid]["id"]
+                uncompiled_multipage = (
+                    not want_editable
+                    and data.get("generated_by") == "autocarta.onboarding"
+                    and len(data.get("pages") or []) > 1
+                )
+                if uncompiled_multipage:
+                    if (eng_st["effective_engine"] == "photoshop"
+                            and eng_st["photoshop_available"]
+                            and not eng_st["photoshop_running"]):
+                        master_ps = workspace.resolve_template_path(
+                            trow, self._settings().get("masters_root"))
+                        if master_ps.get("exists"):
+                            try:
+                                from autocarta.engines import photoshop_bridge as _pb
+                                from autocarta.exporter import template_compiler as _tc
+                                _pb.set_configured_photoshop_exe(eng_st["photoshop_exe"])
+                                bp_ps = PE.load_blueprint_readonly(self.db_path, tid)
+                                cres = _tc.compile_template_with_photoshop(
+                                    master_ps["path"], bp_ps, base)
+                                data = json.loads(json.dumps(cres.get("manifest") or {}))
+                                data["compiled_dir"] = base
+                                data.setdefault("template", {})["variant_id"] = \
+                                    tpl_variants[tid]["id"]
+                                data["compiled_with"] = "photoshop"
+                                engines_used.append("photoshop")
+                                engines_by_template[str(tid)] = "photoshop"
+                            except Exception as exc:
+                                warnings.append(
+                                    "%s: no se pudo compilar con Photoshop (%s); se exporta "
+                                    "con el motor nativo." % (trow["name"], exc))
+                                engines_used.append("native")
+                                engines_by_template[str(tid)] = "native"
+                    elif eng_st["render_engine"] == "native" and eng_st["photoshop_available"]:
+                        warnings.append(
+                            "%s: motor nativo seleccionado; los fondos se generan 0%% Photoshop."
+                            % trow["name"])
                 if wanted_set:
                     slug_check = True
                     filtered_pages = [
@@ -2759,14 +2950,16 @@ class AutoCartaBridge:
             return {"ok": False, "error": "Ninguna página coincide con el rango seleccionado",
                     "out_dir": None, "files": [], "qa_ok": False,
                     "elapsed_s": round(time.perf_counter() - t0, 3),
-                    "errors": errors, "warnings": warnings, "doctor": doc}
+                    "errors": errors, "warnings": warnings, "doctor": doc,
+                    **_engine_summary()}
 
         if errors and not files:
             shutil.rmtree(staging, ignore_errors=True)
             return {"ok": False, "error": "; ".join(errors), "out_dir": None,
                     "files": [], "qa_ok": False,
                     "elapsed_s": round(time.perf_counter() - t0, 3),
-                    "errors": errors, "warnings": warnings, "doctor": doc}
+                    "errors": errors, "warnings": warnings, "doctor": doc,
+                    **_engine_summary()}
 
         qa_ok, qa_errors = True, []
         for entry in reports:
@@ -2864,7 +3057,7 @@ class AutoCartaBridge:
                         "ok": False, "blocked": True, "error": msg, "errors": [msg],
                         "warnings": warnings, "out_dir": None, "files": [],
                         "qa_ok": False, "elapsed_s": round(time.perf_counter() - t0, 3),
-                        "doctor": doc,
+                        "doctor": doc, **_engine_summary(),
                     }
                 planned_moves.append((item, src, target))
             for item, src, target in planned_moves:
@@ -2910,6 +3103,33 @@ class AutoCartaBridge:
             qa_ok = False
             errors.append("archivos de salida faltantes o vacios")
 
+        engine_summary = _engine_summary()
+        if not user_output and os.path.isdir(out_dir):
+            try:
+                out_abs = os.path.abspath(out_dir) + os.sep
+                rel_files = sorted(
+                    os.path.relpath(f["path"], out_dir).replace(os.sep, "/")
+                    for f in file_list
+                    if os.path.abspath(str(f["path"])).startswith(out_abs))
+                meta = {"engine_used": engine_summary["engine_used"],
+                        "engines_used": engine_summary["engines_used"],
+                        "engines_by_template": engine_summary["engines_by_template"],
+                        "render_engine_pref": render_pref,
+                        "photoshop_exe": engine_summary["photoshop_exe"],
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        "files": rel_files}
+                meta_path = os.path.join(out_dir, "export_metadata.json")
+                tmp_meta = meta_path + ".tmp"
+                with open(tmp_meta, "w", encoding="utf-8") as fh:
+                    json.dump(meta, fh, ensure_ascii=False, indent=2)
+                os.replace(tmp_meta, meta_path)
+            except OSError:
+                pass
+        logger.info(
+            "export_formats fin: engine_used=%s render_engine_pref=%s photoshop_exe=%s "
+            "archivos=%d out_dir=%s", engine_summary["engine_used"], render_pref,
+            engine_summary["photoshop_exe"], len(file_list), out_dir)
+
         ok_final = qa_ok and not errors
         opened_folder = False
         if ok_final and chosen_output_dir and str(chosen_output_dir).strip():
@@ -2928,6 +3148,7 @@ class AutoCartaBridge:
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
+                **engine_summary,
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),
                            "warnings": doc.get("warnings")}}
@@ -3552,7 +3773,8 @@ class AutoCartaBridge:
         self._save_settings({"photoshop_exe": cand})
         from autocarta.engines import photoshop_bridge as _pb
         _pb.set_configured_photoshop_exe(cand)
-        return {"ok": True, "photoshop_exe": cand}
+        return {"ok": True, "photoshop_exe": cand,
+                "render_engine": self._resolve_render_engine()}
 
     @_guard
     def export_diagnostic_zip(self) -> dict:

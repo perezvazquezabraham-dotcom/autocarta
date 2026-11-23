@@ -1004,6 +1004,23 @@
   }
 
   // ---------- Bootstrap ----------
+  function syncRenderEngineUi(info) {
+    if (!info) return;
+    const select = $("renderEngineSelect");
+    const status = $("renderEngineStatus");
+    const mode = info.engine || info.active_engine || info.render_engine || info.mode || "auto";
+    if (select && ["auto", "photoshop", "native"].includes(mode)) select.value = mode;
+    if (!status) return;
+    if (info.photoshop_available) {
+      const detail = info.photoshop_path || info.photoshop_version || info.photoshop || "";
+      status.textContent = mode === "native"
+        ? "Respaldo sin Photoshop seleccionado (aunque Photoshop está disponible)."
+        : (detail ? `Photoshop detectado: ${detail}` : "Photoshop detectado: listo para usar.");
+    } else {
+      status.textContent = "Photoshop no detectado — se usará el respaldo nativo (aproximado). Si tienes Photoshop portátil, ubícalo abajo.";
+    }
+  }
+
   async function loadBootstrap(opts = {}) {
     const res = await api("get_bootstrap");
     if (!res.ok) {
@@ -1022,6 +1039,8 @@
     state.totalBrands = res.total_brands ?? state.brands.length;
 
     renderDoctorBadge(res.doctor);
+    if (res.render_engine) syncRenderEngineUi(res.render_engine);
+    else syncRenderEngineUi({ photoshop_available: res.photoshop_available });
     applyLicenseState(res.license);
     renderIccDropdowns();
     renderBrandSelect();
@@ -5350,6 +5369,8 @@
   async function openDoctorModal() {
     openModal("doctorModal");
     loadSnapshotsList();
+    const engineInfo = await api("get_render_engine_status");
+    if (engineInfo && engineInfo.ok !== false) syncRenderEngineUi(engineInfo.render_engine || engineInfo);
     $("doctorReportBox").textContent = "Ejecutando diagnóstico…";
     const res = await api("run_doctor");
     if (!res.ok) {
@@ -7695,11 +7716,28 @@
         const res = await api("set_photoshop_exe", f.path);
         if (res.ok) {
           state.photoshopAvailable = true;
+          if (res.render_engine) syncRenderEngineUi(res.render_engine);
+          else {
+            const engineInfo = await api("get_render_engine_status");
+            if (engineInfo && engineInfo.ok !== false) syncRenderEngineUi(engineInfo.render_engine || engineInfo);
+          }
           toast("Photoshop vinculado correctamente");
           openDoctorModal();
         } else {
           toast(res.error || "No se pudo vincular Photoshop.exe", true);
         }
+      });
+    }
+    if ($("renderEngineSelect")) {
+      $("renderEngineSelect").addEventListener("change", async (e) => {
+        const res = await api("set_render_engine", e.target.value);
+        if (!res || res.ok === false) {
+          toast((res && res.error) || "No se pudo cambiar el motor de renderizado", true);
+          return;
+        }
+        syncRenderEngineUi(res.render_engine || res);
+        const labels = { auto: "Automático", photoshop: "Solo Photoshop", native: "Sin Photoshop" };
+        toast(`Motor de renderizado: ${labels[e.target.value] || e.target.value}`);
       });
     }
     $("btnBackupZip").addEventListener("click", async () => {

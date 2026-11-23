@@ -2204,36 +2204,53 @@ def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tu
         low = (nm or "").strip().lower()
         return any(w in low for w in legacy_words)
 
-    def _clone_for_page(children: list[dict], matched_flag: list[bool]) -> list[dict]:
-        out = []
+    def _norm(s) -> str:
+        return str(s or "").strip().casefold()
+
+    page_norm = _norm(page_name)
+    pages_norm = {_norm(n) for n in (all_page_names or ()) if _norm(n)}
+
+    def _clone_for_page(children: list[dict], prefix: tuple[str, ...],
+                        matched_flag: list[bool]) -> tuple[list[dict], bool]:
+        out: list[dict] = []
+        has_page_group = False
         for ch in children:
-            if ch.get("kind") == "group":
-                nm = (ch.get("name") or "").strip()
-                if nm == page_name:
+            if ch.get("kind") != "group":
+                out.append(ch)
+                continue
+            nm = (ch.get("name") or "").strip()
+            path = prefix + (nm,)
+            nm_norm = _norm(nm)
+            full_norm = _norm(" / ".join(path))
+            is_page = nm_norm in pages_norm or full_norm in pages_norm
+            if nm_norm == page_norm or full_norm == page_norm:
+                matched_flag[0] = True
+                has_page_group = True
+                cp = dict(ch)
+                cp["visible"] = True
+                out.append(cp)
+            elif is_page or _is_legacy(nm):
+                has_page_group = True
+                continue
+            else:
+                sub_match = [False]
+                sub_children, sub_has_page = _clone_for_page(ch["children"], path, sub_match)
+                if sub_match[0]:
                     matched_flag[0] = True
+                    has_page_group = True
                     cp = dict(ch)
                     cp["visible"] = True
+                    cp["children"] = sub_children
                     out.append(cp)
-                elif nm in all_page_names or _is_legacy(nm):
-                    continue
-                else:
-                    # Puede ser un grupo contenedor (p.ej. "Menu / Pag 1")
-                    sub_match = [False]
-                    sub_children = _clone_for_page(ch["children"], sub_match)
-                    if sub_match[0]:
-                        matched_flag[0] = True
-                        cp = dict(ch)
-                        cp["visible"] = True
-                        cp["children"] = sub_children
-                        out.append(cp)
-                    elif ch.get("visible", True):
-                        out.append(ch)
-            else:
-                out.append(ch)
-        return out
+                elif sub_has_page:
+                    # Contenedor de otras paginas: no renderizar el arbol entero.
+                    has_page_group = True
+                elif ch.get("visible", True):
+                    out.append(ch)
+        return out, has_page_group
 
     matched = [False]
-    selected = _clone_for_page(tree["children"], matched)
+    selected, _ = _clone_for_page(tree["children"], (), matched)
     return selected, matched[0]
 
 
