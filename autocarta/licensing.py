@@ -17,6 +17,7 @@ Activación:
 """
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import hmac
@@ -25,6 +26,43 @@ import os
 import re
 import secrets
 from typing import Any
+
+try:  # verificador Ed25519 en Python puro, sin dependencias
+    from .ed25519_verify import verify as _ed25519_verify
+except Exception:  # pragma: no cover - carga directa del archivo
+    try:
+        from autocarta.ed25519_verify import verify as _ed25519_verify
+    except Exception:
+        import importlib.util as _ilu
+        import pathlib as _pl
+
+        _spec = _ilu.spec_from_file_location(
+            "_edv", _pl.Path(__file__).with_name("ed25519_verify.py"))
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _ed25519_verify = _mod.verify
+
+# Llave PÚBLICA Ed25519 del autor. Con ella solo se verifica: no permite firmar.
+# La llave privada vive en F:\Descargas\Documentos\AutoCarta-Llaves\clave_privada.txt
+_PUBLIC_KEY_B64 = "tGmTolL9XZIUYy+LFP2Aj/l14PveQ2w9HZIaIHgq6ZQ="
+_PUBLIC_KEY = base64.b64decode(_PUBLIC_KEY_B64)
+
+# Claves v2 (Ed25519, actuales): AC2-TIER-AAAAMMDD-XXXX-<103 chars base32>
+_KEY2_RE = re.compile(r"^AC2-(EVAL|FULL|PERM)-(\d{8})-([0-9A-F]{4})-([A-Z2-7]{103})$")
+# Claves v1 (HMAC, heredadas). Se siguen aceptando para no romper las ya entregadas.
+_ALLOW_V1 = True
+
+
+def _verify_v2(tier: str, yyyymmdd: str, key_id: str, sig_b32: str) -> bool:
+    """Verifica la firma Ed25519 de una clave v2."""
+    try:
+        pad = "=" * (-len(sig_b32) % 8)
+        sig = base64.b32decode(sig_b32 + pad)
+    except Exception:
+        return False
+    mensaje = f"AC2|{tier}|{yyyymmdd}|{key_id}".encode("ascii")
+    return bool(_ed25519_verify(_PUBLIC_KEY, mensaje, sig))
+
 
 # Secreto dividido en fragmentos para firma HMAC-SHA256 offline.
 _K_PARTS = (
@@ -105,24 +143,57 @@ def parse_and_verify_key(
 ) -> dict[str, Any]:
     """Valida sintaxis, firma criptográfica y fecha de vencimiento de una clave."""
     key = normalize_key(raw_key)
-    m = _KEY_RE.match(key)
-    if not m:
-        return {
-            "ok": False,
-            "status": "invalid",
-            "error": (
-                "Formato de clave inválido. Debe verse como "
-                "AC-EVAL-AAAAMMDD-XXXX-XXXXXXXXXXXX."
-            ),
-        }
-    tier, exp_str, key_id, sig = m.groups()
-    expected = _compute_sig(tier, exp_str, key_id)
-    if not hmac.compare_digest(sig, expected):
-        return {
-            "ok": False,
-            "status": "invalid",
-            "error": "Clave de acceso incorrecta. Revisa que no falte ningún carácter.",
-        }
+
+    if key.startswith("AC2-"):
+        m2 = _KEY2_RE.match(key)
+        if not m2:
+            return {
+                "ok": False,
+                "status": "invalid",
+                "error": (
+                    "Formato de clave inválido. Debe empezar con AC2- y tener "
+                    "5 bloques separados por guiones."
+                ),
+            }
+        tier, exp_str, key_id, sig = m2.groups()
+        if not _verify_v2(tier, exp_str, key_id, sig):
+            return {
+                "ok": False,
+                "status": "invalid",
+                "error": (
+                    "Clave de acceso incorrecta: la firma no corresponde. "
+                    "Revisa que esté completa y sin espacios."
+                ),
+            }
+        # fin de la rama v2
+    else:
+        m = _KEY_RE.match(key)
+        if not m:
+            return {
+                "ok": False,
+                "status": "invalid",
+                "error": (
+                    "Formato de clave inválido. Debe verse como "
+                    "AC2-EVAL-AAAAMMDD-XXXX-<firma>."
+                ),
+            }
+        if not _ALLOW_V1:
+            return {
+                "ok": False,
+                "status": "retired",
+                "error": (
+                    "Esta clave pertenece a una versión anterior de AutoCarta. "
+                    "Solicita una clave nueva."
+                ),
+            }
+        tier, exp_str, key_id, sig = m.groups()
+        expected = _compute_sig(tier, exp_str, key_id)
+        if not hmac.compare_digest(sig, expected):
+            return {
+                "ok": False,
+                "status": "invalid",
+                "error": "Clave de acceso incorrecta. Revisa que no falte ningún carácter.",
+            }
 
     if tier == "PERM" and exp_str == "99991231":
         return {

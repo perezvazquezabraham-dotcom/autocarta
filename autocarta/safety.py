@@ -14,6 +14,7 @@ registro de Windows: es filesystem puro + sqlite3.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import sqlite3
@@ -22,6 +23,9 @@ from pathlib import Path
 
 __all__ = [
     "SafetyViolationError",
+    "canonical_path",
+    "is_same_file_or_path",
+    "assert_not_master_file",
     "is_within",
     "assert_safe_write_path",
     "assert_safe_delete_path",
@@ -45,8 +49,105 @@ _BACKUP_PREFIX = "autocarta_db_"
 _BACKUP_SUFFIX = ".sqlite"
 
 
+def _win_long_path(path: str) -> str:
+    """Resuelve nombres cortos 8.3 de Windows (p. ej. MAESTR~1\\ORIGIN~1.TIF) a su ruta larga."""
+    if os.name != "nt" or not path:
+        return path
+    try:
+        fn = ctypes.windll.kernel32.GetLongPathNameW
+        buf_len = fn(path, None, 0)
+        if buf_len > 0:
+            buf = ctypes.create_unicode_buffer(buf_len + 1)
+            out_len = fn(path, buf, buf_len + 1)
+            if out_len > 0:
+                return buf.value
+    except Exception:
+        pass
+    return path
+
+
+def _strip_win_trailing_dots_spaces(path: str) -> str:
+    """En NTFS, los espacios y puntos finales en un nombre se ignoran ('a.tif.' == 'a.tif')."""
+    if os.name != "nt" or not path:
+        return path
+    drive, tail = os.path.splitdrive(path)
+    leading = tail.startswith(os.sep) or tail.startswith("/")
+    parts = [p for p in re.split(r"[\\/]+", tail) if p]
+    cleaned = []
+    for p in parts:
+        if p in (".", ".."):
+            cleaned.append(p)
+        else:
+            s = p.rstrip(" .")
+            cleaned.append(s if s else p)
+    prefix = drive + (os.sep if leading else "")
+    return os.path.join(prefix, *cleaned) if cleaned else (prefix or path)
+
+
+def canonical_path(path) -> str:
+    """Normaliza una ruta resolviendo symlinks, junctions, rutas cortas 8.3, mayúsculas y puntos finales."""
+    raw = os.path.abspath(str(path))
+    if os.name == "nt":
+        raw = _strip_win_trailing_dots_spaces(raw)
+        if os.path.exists(raw):
+            resolved = _win_long_path(os.path.realpath(raw))
+        else:
+            tail_parts: list[str] = []
+            cur = raw
+            while cur and not os.path.exists(cur):
+                parent, leaf = os.path.split(cur)
+                if not leaf or parent == cur:
+                    break
+                tail_parts.append(leaf)
+                cur = parent
+            base = _win_long_path(os.path.realpath(cur)) if cur and os.path.exists(cur) else cur
+            resolved = os.path.join(base, *reversed(tail_parts)) if tail_parts else base
+        resolved = _strip_win_trailing_dots_spaces(resolved)
+    else:
+        resolved = os.path.realpath(raw)
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def is_same_file_or_path(path_a, path_b) -> bool:
+    """``True`` si dos rutas apuntan al mismo archivo (exacto, mayúsculas, 8.3, symlink, hardlink)."""
+    if not path_a or not path_b:
+        return False
+    sa, sb = str(path_a).strip(), str(path_b).strip()
+    if not sa or not sb:
+        return False
+    try:
+        if os.path.exists(sa) and os.path.exists(sb) and os.path.samefile(sa, sb):
+            return True
+    except OSError:
+        pass
+    try:
+        if canonical_path(sa) == canonical_path(sb):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        ra = os.path.normcase(os.path.realpath(os.path.abspath(sa)))
+        rb = os.path.normcase(os.path.realpath(os.path.abspath(sb)))
+        if ra == rb:
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def assert_not_master_file(target_path, master_paths) -> None:
+    """Lanza ``SafetyViolationError`` si ``target_path`` coincide con algún archivo maestro."""
+    if not target_path:
+        return
+    for master in master_paths or ():
+        if master and is_same_file_or_path(target_path, master):
+            raise SafetyViolationError(
+                f"Operación bloqueada: el destino sobrescribiría el archivo maestro original: {master}"
+            )
+
+
 def _norm(path) -> str:
-    return os.path.normcase(os.path.realpath(os.path.abspath(str(path))))
+    return canonical_path(path)
 
 
 def is_within(path, allowed_root) -> bool:

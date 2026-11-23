@@ -2271,6 +2271,86 @@ class AutoCartaBridge:
         self._session_dirty = True
         return {"ok": True, "template_id": tid, "pages_compiled": len(pages), "engine": used_engine}
 
+    def _collect_missing_fonts(self, tpl_rows, wanted_slugs: set[str] | None = None) -> list[str]:
+        """Devuelve la lista exacta (sin truncar) de fuentes sin instalar usadas en precios."""
+        def _nslug(value: str) -> str:
+            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
+
+        used_price_fonts: list[str] = []
+        for trow in tpl_rows or []:
+            tid = int(trow["id"])
+            _path, manifest = self._find_manifest(tid)
+            if not manifest:
+                continue
+            mpages = manifest.get("pages") or []
+            if wanted_slugs:
+                mpages = [
+                    p for p in mpages
+                    if _nslug(p.get("slug")) in wanted_slugs
+                    or _nslug(p.get("name")) in wanted_slugs
+                ]
+            for mp in mpages:
+                for pl in (mp.get("price_layers") or []):
+                    runs = pl.get("style_runs") or []
+                    if runs:
+                        for sr in runs:
+                            fn = sr.get("font_name")
+                            if fn and fn not in used_price_fonts:
+                                used_price_fonts.append(str(fn))
+                    else:
+                        fn = pl.get("font_name")
+                        if fn and fn not in used_price_fonts:
+                            used_price_fonts.append(str(fn))
+        if not used_price_fonts:
+            return []
+        try:
+            font_overrides = fonts_check.load_font_overrides(self.db_path)
+            effective_fonts = [
+                fonts_check.resolve_font_override(fn, font_overrides) or fn
+                for fn in used_price_fonts
+            ]
+            fchk = fonts_check.check_fonts(effective_fonts)
+            return list(fchk.get("missing") or [])
+        except Exception:
+            return []
+
+    def _collect_protected_masters(self, tpl_rows=None) -> list[str]:
+        """Reúne todas las rutas de archivos maestros registrados para impedir sobrescritura."""
+        masters: list[str] = []
+        masters_root = self._settings().get("masters_root")
+
+        def _add(p):
+            if p and str(p).strip():
+                sp = str(p).strip()
+                if sp not in masters:
+                    masters.append(sp)
+
+        repo = self._repo()
+        try:
+            all_rows = repo.conn.execute("SELECT * FROM templates").fetchall()
+        except Exception:
+            all_rows = list(tpl_rows or [])
+        finally:
+            repo.close()
+
+        for trow in all_rows:
+            fp = trow["file_path"] if "file_path" in trow.keys() else None
+            _add(fp)
+            try:
+                resolved = workspace.resolve_template_path(trow, masters_root)
+                _add(resolved.get("path"))
+            except Exception:
+                pass
+            try:
+                _p, manifest = self._find_manifest(int(trow["id"]))
+                if manifest:
+                    _add(manifest.get("source"))
+                    tpl_meta = manifest.get("template") or {}
+                    _add(tpl_meta.get("file_path"))
+            except Exception:
+                pass
+        return masters
+
     @_guard
     def export_formats(self, template_ids, category_code: str,
                        formats: dict | None = None,
@@ -2351,6 +2431,45 @@ class AutoCartaBridge:
             doc = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
         warnings.extend(doc.get("warnings") or [])
 
+        protected_masters = self._collect_protected_masters(tpl_rows)
+        if output_file:
+            try:
+                safety.assert_not_master_file(output_file, protected_masters)
+            except safety.SafetyViolationError as sexc:
+                msg = str(sexc)
+                return {
+                    "ok": False, "blocked": True, "error": msg, "errors": [msg],
+                    "warnings": warnings, "out_dir": None, "files": [],
+                    "qa_ok": False, "elapsed_s": 0.0, "doctor": doc,
+                }
+
+        def _norm_slug(value: str) -> str:
+            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
+
+        wanted_slugs = formats.get("page_slugs")
+        wanted_set = {_norm_slug(s) for s in wanted_slugs if _norm_slug(s)} \
+            if isinstance(wanted_slugs, (list, tuple)) and wanted_slugs else set()
+        slug_check, pages_matched = False, False
+
+        allow_fallback_here = bool(
+            allow_font_fallback_jpg and want_jpg and not want_pdf and not want_editable
+        )
+        missing_fonts = self._collect_missing_fonts(tpl_rows, wanted_set or None)
+        if missing_fonts and not allow_fallback_here:
+            fonts_label = ", ".join(missing_fonts)
+            msg = (
+                "Exportación bloqueada: falta instalar la(s) fuente(s) %s en Windows "
+                "(sin ellas Windows sustituye por Arial, el texto se desborda y puede cortar "
+                "dígitos de precios). Instálalas o usa 'Reemplazar fuentes...' antes de exportar."
+                % fonts_label
+            )
+            return {
+                "ok": False, "blocked": True, "missing_fonts": missing_fonts,
+                "error": msg, "errors": [msg], "warnings": warnings,
+                "out_dir": None, "files": [], "qa_ok": False,
+                "elapsed_s": 0.0, "doctor": doc,
+            }
+
         use_photoshop_editable = False
         if want_editable:
             installs = [i for i in safety.detect_photoshop_installations(self.workspace_dir) if i.get("exists")]
@@ -2390,14 +2509,6 @@ class AutoCartaBridge:
                 out_dir = os.path.join(export_parent, "%s_%d" % (base_name, suffix))
             staging = out_dir + ".tmp"
         os.makedirs(staging, exist_ok=True)
-
-        def _norm_slug(value: str) -> str:
-            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
-
-        wanted_slugs = formats.get("page_slugs")
-        wanted_set = {_norm_slug(s) for s in wanted_slugs if _norm_slug(s)} \
-            if isinstance(wanted_slugs, (list, tuple)) and wanted_slugs else set()
-        slug_check, pages_matched = False, False
 
         t0 = time.perf_counter()
         files, errors, reports = [], [], []
@@ -2510,8 +2621,16 @@ class AutoCartaBridge:
                                 src_ext or ".tif",
                             ),
                         )
-                        while (os.path.normcase(os.path.abspath(dst_editable)) ==
-                               os.path.normcase(os.path.abspath(master["path"]))):
+                        def _collides_master(candidate: str) -> bool:
+                            rel_cand = os.path.relpath(candidate, staging)
+                            final_cand = os.path.join(export_parent, rel_cand)
+                            return any(
+                                safety.is_same_file_or_path(candidate, m)
+                                or safety.is_same_file_or_path(final_cand, m)
+                                for m in protected_masters + [master["path"]]
+                            )
+
+                        while _collides_master(dst_editable):
                             stem, ext = os.path.splitext(dst_editable)
                             dst_editable = stem + "_EDITABLE" + ext
                         nres = _new.export_editable_native(
@@ -2706,6 +2825,7 @@ class AutoCartaBridge:
             if custom_raw:
                 custom_stem = _sanitize_filename(os.path.splitext(custom_raw)[0]
                                                  or custom_raw, "carta")
+            planned_moves = []
             for item in files:
                 src = os.path.abspath(str(item["path"]))
                 rel = os.path.relpath(src, staging_abs)
@@ -2726,6 +2846,19 @@ class AutoCartaBridge:
                 else:
                     new_name = os.path.basename(rel)
                 target = os.path.join(export_parent, rel_dir, new_name)
+                try:
+                    safety.assert_not_master_file(target, protected_masters)
+                except safety.SafetyViolationError as sexc:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    msg = str(sexc)
+                    return {
+                        "ok": False, "blocked": True, "error": msg, "errors": [msg],
+                        "warnings": warnings, "out_dir": None, "files": [],
+                        "qa_ok": False, "elapsed_s": round(time.perf_counter() - t0, 3),
+                        "doctor": doc,
+                    }
+                planned_moves.append((item, src, target))
+            for item, src, target in planned_moves:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 os.replace(src, target)
                 item["path"] = target
@@ -2940,25 +3073,19 @@ class AutoCartaBridge:
         except Exception:
             pass
 
-        missing_fonts = []
-        if used_price_fonts:
-            try:
-                from autocarta.inspector import fonts_check
-                font_overrides = fonts_check.load_font_overrides(self.db_path)
-                effective_fonts = [
-                    fonts_check.resolve_font_override(fn, font_overrides) or fn
-                    for fn in used_price_fonts
-                ]
-                fchk = fonts_check.check_fonts(effective_fonts)
-                missing_fonts = list(fchk.get("missing") or [])
-            except Exception:
-                missing_fonts = []
+        missing_fonts = self._collect_missing_fonts(tpl_rows, wanted or None)
+        blocking_errors = [
+            "Exportación bloqueada: falta instalar la fuente '%s' en Windows "
+            "(sin ella el texto puede desbordarse y cortar dígitos de precios)."
+            % fn
+            for fn in missing_fonts
+        ]
 
         pf_warnings = []
         if missing_compiled:
             pf_warnings.append("Sin compilar: %s" % ", ".join(missing_compiled[:3]))
         if missing_fonts:
-            pf_warnings.append("Fuentes sin instalar: %s" % ", ".join(missing_fonts[:3]))
+            pf_warnings.append("Fuentes sin instalar: %s" % ", ".join(missing_fonts))
         if unlinked_products:
             pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
         if overflow_count:
@@ -2971,6 +3098,9 @@ class AutoCartaBridge:
 
         return {
             "ok": True,
+            "blocked": bool(missing_fonts),
+            "can_export": not bool(missing_fonts),
+            "blocking_errors": blocking_errors,
             "templates_count": len(tids),
             "compiled_templates": compiled_count,
             "missing_compiled_templates": missing_compiled,

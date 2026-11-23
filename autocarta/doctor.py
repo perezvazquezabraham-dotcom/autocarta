@@ -227,6 +227,26 @@ def _check_photoshop(workspace_dir=None):
                   installations=installs, running_pids=pids)
 
 
+DOTNET_MIN_RELEASE = 461808  # .NET Framework 4.7.2
+
+
+def check_dotnet_framework() -> tuple[bool, int | None]:
+    """Verifica .NET Framework >= 4.7.2 en solo lectura (HKLM NDP\\v4\\Full Release)."""
+    if sys.platform != "win32":
+        return True, None
+    import winreg
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full",
+        ) as key:
+            release, _ = winreg.QueryValueEx(key, "Release")
+        rel_int = int(release)
+        return rel_int >= DOTNET_MIN_RELEASE, rel_int
+    except (OSError, ValueError, TypeError):
+        return False, None
+
+
 def _webview2_registry_version():
     if sys.platform != "win32":
         return None

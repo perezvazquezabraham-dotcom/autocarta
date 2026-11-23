@@ -5189,9 +5189,9 @@
     state.lastPreflightMissingFonts = missingFonts;
     syncExportFontFallbackBox();
     if (missingFonts.length > 0) {
-      const fList = missingFonts.slice(0, 2).join(", ");
+      const fList = missingFonts.join(", ");
       badges.push(
-        `<span class="preflight-badge is-err" title="Instala ${escapeHtml(missingFonts.join(", "))} en Windows antes de exportar a imprenta">Falta fuente: ${escapeHtml(fList)}</span>`
+        `<span class="preflight-badge is-err" title="Exportación bloqueada: instala ${escapeHtml(fList)} en Windows o usa Reemplazar fuentes">Falta fuente: ${escapeHtml(fList)}</span>`
       );
     }
     const iccShort = shortIccLabel(res.icc_profile || icc);
@@ -5230,6 +5230,18 @@
     }
     if (unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked) {
       toast("Confirma la exportación con avisos de ortografía o corrige las palabras marcadas.", true);
+      return;
+    }
+    const missingFonts = Array.isArray(state.lastPreflightMissingFonts)
+      ? state.lastPreflightMissingFonts.filter(Boolean)
+      : [];
+    const allowFallbackJpg = Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked);
+    const allowFallbackHere = allowFallbackJpg && wantJpg && !wantPdf && !wantTif;
+    if (missingFonts.length > 0 && !allowFallbackHere) {
+      toast(
+        `Exportación bloqueada: falta instalar ${missingFonts.join(", ")} en Windows (sin ella el texto puede desbordarse y cortar precios). Instálala o usa "Reemplazar fuentes...".`,
+        true
+      );
       return;
     }
 

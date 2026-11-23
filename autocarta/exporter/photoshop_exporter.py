@@ -70,13 +70,18 @@ def load_db_prices(db_path: str, variant_id: int) -> dict:
 
 def check_output_safety(source_tif: str, *out_paths: str) -> None:
     """Rechaza cualquier salida que coincida con el archivo fuente original."""
+    from autocarta import safety
     src = os.path.normcase(os.path.abspath(source_tif))
     for out in out_paths:
         if not out:
             continue
         dst = os.path.normcase(os.path.abspath(out))
-        if dst == src or (os.path.exists(dst) and os.path.exists(src)
-                          and os.path.samefile(dst, src)):
+        if (
+            dst == src
+            or safety.is_same_file_or_path(out, source_tif)
+            or (os.path.exists(dst) and os.path.exists(src)
+                and os.path.samefile(dst, src))
+        ):
             raise ValueError(
                 "salida rechazada: coincidiria con el maestro original %r (NUNCA se sobrescribe)"
                 % source_tif)

@@ -1095,18 +1095,22 @@ class ExportReport:
 
 
 def _same_or_subpath(parent: str, child: str) -> bool:
+    from autocarta import safety
     try:
-        return os.path.commonpath([os.path.abspath(parent), os.path.abspath(child)]) == os.path.abspath(parent)
+        p = safety.canonical_path(parent)
+        c = safety.canonical_path(child)
+        return os.path.commonpath([p, c]) == p
     except ValueError:
         return False
 
 
 def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) -> str:
+    from autocarta import safety
     out = os.path.abspath(out_dir)
     if os.path.isfile(out):
         raise ValueError("out_dir apunta a un archivo (maestro?): %s" % out)
     for p in protected_files:
-        if p and _same_or_subpath(out, p):
+        if p and (safety.is_same_file_or_path(out, p) or _same_or_subpath(out, p)):
             raise ValueError("out_dir contiene un archivo maestro: %s" % p)
     for base in protected_dirs:
         if base and _same_or_subpath(base, out):

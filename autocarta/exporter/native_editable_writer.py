@@ -638,7 +638,11 @@ def patch_editable_file(
     """
     src_path = os.path.abspath(src_path)
     dst_path = os.path.abspath(dst_path)
-    if src_path == dst_path:
+    from autocarta import safety
+    if (
+        safety.is_same_file_or_path(src_path, dst_path)
+        or safety.is_same_file_or_path(src_path, dst_path + ".tmp")
+    ):
         raise ValueError("Por seguridad nunca se sobreescribe el archivo original")
     os.makedirs(os.path.dirname(dst_path), exist_ok=True)
     ext = os.path.splitext(src_path)[1].lower()

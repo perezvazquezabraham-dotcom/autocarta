@@ -147,6 +147,22 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 WS = HERE if os.path.isdir(os.path.join(HERE, "data")) else os.path.dirname(HERE)
 WEBVIEW2_KEY = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+DOTNET_MIN_RELEASE = 461808
+
+
+def dotnet_release():
+    if sys.platform != "win32":
+        return None
+    import winreg
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\\\Microsoft\\\\NET Framework Setup\\\\NDP\\\\v4\\\\Full",
+        ) as k:
+            rel, _ = winreg.QueryValueEx(k, "Release")
+        return int(rel)
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def webview2_pv():
@@ -169,11 +185,15 @@ def webview2_pv():
     return None
 
 
-def collect():
+def collect(check_backend=True):
+    dn_rel = dotnet_release()
+    dn_ok = (sys.platform != "win32") or (dn_rel is not None and dn_rel >= DOTNET_MIN_RELEASE)
     checks = {
         "python": sys.version.split()[0],
         "bits": platform.architecture()[0],
         "workspace": WS,
+        "dotnet_release": dn_rel,
+        "dotnet_ok": dn_ok,
         "webview2_runtime": webview2_pv() or "no detectado",
     }
     try:
@@ -181,27 +201,31 @@ def collect():
         checks["disk_free_gb"] = round(shutil.disk_usage(anchor).free / 1e9, 1)
     except OSError as exc:
         checks["disk_free_gb"] = "error: %r" % exc
-    try:
-        import webview
-        checks["pywebview"] = str(getattr(webview, "__version__", "ok"))
-    except Exception as exc:
-        checks["pywebview"] = "ERROR: %r" % exc
-    try:
-        import webview.platforms.edgechromium  # noqa: F401
-        checks["edgechromium_backend"] = "ok"
-    except Exception as exc:
-        checks["edgechromium_backend"] = "ERROR: %r" % exc
-    try:
-        from autocarta import doctor
-        rep = doctor.run_doctor(WS)
-        checks["doctor"] = {"ok": rep["ok"], "errors": rep["errors"],
-                            "warnings": rep["warnings"]}
-    except Exception:
-        checks["doctor"] = None
-    checks["ok"] = (
-        not str(checks["pywebview"]).startswith("ERROR")
-        and checks["edgechromium_backend"] == "ok"
-        and checks["webview2_runtime"] != "no detectado")
+    if check_backend:
+        try:
+            import webview
+            checks["pywebview"] = str(getattr(webview, "__version__", "ok"))
+        except Exception as exc:
+            checks["pywebview"] = "ERROR: %r" % exc
+        try:
+            import webview.platforms.edgechromium  # noqa: F401
+            checks["edgechromium_backend"] = "ok"
+        except Exception as exc:
+            checks["edgechromium_backend"] = "ERROR: %r" % exc
+        try:
+            from autocarta import doctor
+            rep = doctor.run_doctor(WS)
+            checks["doctor"] = {"ok": rep["ok"], "errors": rep["errors"],
+                                "warnings": rep["warnings"]}
+        except Exception:
+            checks["doctor"] = None
+        checks["ok"] = (
+            dn_ok
+            and not str(checks["pywebview"]).startswith("ERROR")
+            and checks["edgechromium_backend"] == "ok"
+            and checks["webview2_runtime"] != "no detectado")
+    else:
+        checks["ok"] = dn_ok and checks["webview2_runtime"] != "no detectado"
     return checks
 
 
@@ -212,6 +236,7 @@ def render_html(checks):
     labels = {
         "python": "Python embeddable (PSF)",
         "bits": "Arquitectura",
+        "dotnet_release": ".NET Framework (>= 4.7.2)",
         "webview2_runtime": "Edge WebView2 Runtime",
         "pywebview": "pywebview",
         "edgechromium_backend": "Backend EdgeChromium (.NET)",
@@ -219,8 +244,13 @@ def render_html(checks):
         "workspace": "Carpeta",
     }
     for key, label in labels.items():
-        val = str(checks.get(key, ""))
-        bad = val.startswith("ERROR") or val == "no detectado"
+        if key == "dotnet_release":
+            rel = checks.get("dotnet_release")
+            val = ("OK (Release %s)" % rel) if checks.get("dotnet_ok") else ("no detectado" if rel is None else "desactualizado (Release %s)" % rel)
+            bad = not checks.get("dotnet_ok")
+        else:
+            val = str(checks.get(key, ""))
+            bad = val.startswith("ERROR") or val == "no detectado"
         color = "#ff6b6b" if bad else "#7ee787"
         rows.append('<tr><td>%s</td><td style="color:%s">%s</td></tr>'
                     % (html.escape(label), color, html.escape(val)))
@@ -333,6 +363,23 @@ def extract_runtime(zip_path, runtime_dir):
     os.makedirs(runtime_dir)
     with zipfile.ZipFile(zip_path) as zf:
         zf.extractall(runtime_dir)
+
+
+CLR_APP_CONFIG_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<configuration>\n'
+    '  <runtime>\n'
+    '    <loadFromRemoteSources enabled="true"/>\n'
+    '  </runtime>\n'
+    '</configuration>\n'
+)
+
+
+def write_runtime_clr_config(runtime_dir):
+    """Permite al CLR .NET cargar Python.Runtime.dll aunque el .zip tenga Mark-of-the-Web."""
+    for exe_name in ("pythonw.exe.config", "python.exe.config"):
+        with open(os.path.join(runtime_dir, exe_name), "w", encoding="utf-8") as fh:
+            fh.write(CLR_APP_CONFIG_XML)
 
 
 def write_pth(runtime_dir, with_app=True):
@@ -454,6 +501,7 @@ def build_canario(embed_zip) -> str:
     os.makedirs(staging)
     runtime = os.path.join(staging, "runtime")
     extract_runtime(embed_zip, runtime)
+    write_runtime_clr_config(runtime)
     write_pth(runtime, with_app=False)
     install_wheels(runtime, CANARIO_PACKAGES)
     verify_signatures(runtime)
@@ -508,6 +556,7 @@ def main() -> int:
     os.makedirs(TARGET_DIR)
     runtime = os.path.join(TARGET_DIR, "runtime")
     extract_runtime(embed_zip, runtime)
+    write_runtime_clr_config(runtime)
     sig_report = verify_signatures(runtime)
     write_pth(runtime, with_app=True)
     download_wheels()
