@@ -127,7 +127,12 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         })
     pages = []
     price_paths = set()
-    for name in TC.identify_pages(inspect_result):
+    tpl = blueprint.get("template") or {}
+    meta = tpl.get("metadata_json")
+    if not isinstance(meta, dict):
+        meta = blueprint.get("metadata") or {}
+    page_folders = meta.get("page_folders")
+    for name in TC.identify_pages(inspect_result, page_folders=page_folders):
         specs = TC.price_layer_specs(inspect_result, blueprint, name)
         price_paths.update(s["layer_path"] for s in specs)
         pages.append({"name": name, "slug": TC.page_slug(name), "price_layer_specs": specs})
@@ -560,6 +565,7 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
                 raise RuntimeError(report["error"])
         manifest = TC.build_manifest_from_existing_backgrounds(
             inspect_result, blueprint, compiled_dir, font_map=job.get("font_map"))
+        manifest["compiled_with"] = "photoshop"
         report["manifest_path"] = TC.write_manifest(manifest, compiled_dir)
 
     if job["actions"].get("save_editable_tiff"):

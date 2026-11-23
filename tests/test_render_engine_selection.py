@@ -337,3 +337,34 @@ def test_compile_records_compiled_with_and_logs(tmp_path, monkeypatch):
     log_path = os.path.join(ws, "logs", "autocarta.log")
     with open(log_path, encoding="utf-8") as fh:
         assert "compile_template_backgrounds: engine=photoshop" in fh.read()
+
+
+def test_export_photoshop_includes_editable_jpg_and_pdf(tmp_path, monkeypatch):
+    bridge, tid, ws = _make_bridge(tmp_path)
+    exe = _fake_portable_exe(ws)
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [])
+    _run_doctor_ok(monkeypatch)
+    assert bridge.set_photoshop_exe(str(exe))["ok"] is True
+
+    def _fake_export(source_tif, db_path, template_id, out_dir, **kwargs):
+        os.makedirs(os.path.join(out_dir, "jpg"), exist_ok=True)
+        os.makedirs(os.path.join(out_dir, "pdf"), exist_ok=True)
+        editable = os.path.join(out_dir, "editable.tif")
+        with open(editable, "wb") as fh:
+            fh.write(b"II*\x00")
+        with open(os.path.join(out_dir, "jpg", "pag1_review.jpg"), "wb") as fh:
+            fh.write(b"jpg")
+        with open(os.path.join(out_dir, "pdf", "pag1_print.pdf"), "wb") as fh:
+            fh.write(b"pdf")
+        return {"ok": True, "editable_tiff": editable}
+
+    monkeypatch.setattr("autocarta.exporter.photoshop_exporter.export_updated_tiff",
+                        _fake_export)
+
+    res = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": True, "pdf_cmyk": True, "tif_editable": True},
+        output_dir=str(tmp_path / "salida_ps"))
+    assert res["ok"] is True, res
+    types = {f["type"] for f in res["files"]}
+    assert {"editable_tiff", "review_jpg", "print_pdf"} <= types, res["files"]

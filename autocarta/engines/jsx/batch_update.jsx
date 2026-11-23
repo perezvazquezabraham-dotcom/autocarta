@@ -226,37 +226,97 @@ function isLegacyName(nm) {
     return low.indexOf("viejo") >= 0 || low.indexOf("antiguos") >= 0;
 }
 
+// Grupos de pagina en nivel 0 y dentro de LayerSet no-legacy de nivel 0
+// (paginas anidadas un nivel abajo, p. ej. Bebidas (Impares) / Pag 11).
+// Devuelve [{ set, parent, name }] con parent null en nivel 0.
+function collectPageSets(doc, names) {
+    var out = [], i, j, top;
+    for (i = 0; i < doc.layers.length; i++) {
+        top = doc.layers[i];
+        if (top.typename !== "LayerSet") { continue; }
+        if (isPageName(names, top.name)) {
+            out.push({ set: top, parent: null, name: top.name });
+            continue;
+        }
+        if (isLegacyName(top.name)) { continue; }
+        for (j = 0; j < top.layers.length; j++) {
+            if (top.layers[j].typename === "LayerSet" && isPageName(names, top.layers[j].name)) {
+                out.push({ set: top.layers[j], parent: top, name: top.layers[j].name });
+            }
+        }
+    }
+    return out;
+}
+
 // Muestra SOLO la pagina indicada; oculta grupos legacy; conserva el resto de
 // capas raiz (p. ej. "Fondo") tal cual estaban.
 function showOnlyPage(doc, pageName) {
-    var names = pageNames();
-    for (var i = 0; i < doc.layers.length; i++) {
-        var it = doc.layers[i];
-        if (it.typename === "LayerSet") {
-            if (isPageName(names, it.name)) { it.visible = (it.name === pageName); }
-            else if (isLegacyName(it.name)) { it.visible = false; }
+    var names = pageNames(), pageSets = collectPageSets(doc, names), parents = [];
+    var i, j, it, parent;
+    for (i = 0; i < doc.layers.length; i++) {
+        it = doc.layers[i];
+        if (it.typename === "LayerSet" && isLegacyName(it.name)) { it.visible = false; }
+    }
+    // Un contenedor (nivel 0) de paginas anidadas solo queda visible si
+    // contiene la pagina pedida.
+    for (i = 0; i < pageSets.length; i++) {
+        parent = pageSets[i].parent;
+        if (!parent || layerInArray(parents, parent)) { continue; }
+        parents.push(parent);
+        parent.visible = false;
+        for (j = 0; j < pageSets.length; j++) {
+            if (pageSets[j].parent === parent && pageSets[j].name === pageName) {
+                parent.visible = true;
+            }
         }
+    }
+    for (i = 0; i < pageSets.length; i++) {
+        pageSets[i].set.visible = (pageSets[i].name === pageName);
     }
 }
 
 function snapshotTopVisibility(doc) {
-    var snap = [];
-    for (var i = 0; i < doc.layers.length; i++) {
-        snap.push({ idx: i, name: doc.layers[i].name, vis: doc.layers[i].visible });
+    var names = pageNames(), snap = [], i, j, top, entry;
+    for (i = 0; i < doc.layers.length; i++) {
+        top = doc.layers[i];
+        entry = { idx: i, name: top.name, vis: top.visible, subs: [] };
+        // Solo capturar hijos nivel-1 que sean grupos de pagina reales (nunca
+        // subgrupos internos de una pagina oculta, donde DOM devuelve visibilidad efectiva).
+        if (top.typename === "LayerSet" && !isPageName(names, top.name) && !isLegacyName(top.name)) {
+            for (j = 0; j < top.layers.length; j++) {
+                if (top.layers[j].typename === "LayerSet" && isPageName(names, top.layers[j].name)) {
+                    entry.subs.push({ subIdx: j, name: top.layers[j].name, vis: top.layers[j].visible });
+                }
+            }
+        }
+        snap.push(entry);
     }
     return snap;
 }
 
+// Restaura primero hijos (nivel 1) y luego padres para no dejar bits alterados.
 function restoreTopVisibility(doc, snap) {
-    for (var i = 0; i < snap.length; i++) { doc.layers[snap[i].idx].visible = snap[i].vis; }
+    var i, j, top;
+    for (i = 0; i < snap.length; i++) {
+        try {
+            top = doc.layers[snap[i].idx];
+            if (!top || top.typename !== "LayerSet") { continue; }
+            for (j = 0; j < snap[i].subs.length; j++) {
+                try { top.layers[snap[i].subs[j].subIdx].visible = snap[i].subs[j].vis; } catch (e1) {}
+            }
+        } catch (e) {}
+    }
+    for (i = 0; i < snap.length; i++) {
+        try { doc.layers[snap[i].idx].visible = snap[i].vis; } catch (e2) {}
+    }
 }
 
 function setPageVisible(doc, pageName, vis) {
-    var names = pageNames();
-    for (var i = 0; i < doc.layers.length; i++) {
-        var it = doc.layers[i];
-        if (it.typename === "LayerSet" && isPageName(names, it.name) && it.name === pageName) {
-            it.visible = vis;
+    var names = pageNames(), pageSets = collectPageSets(doc, names), i;
+    for (i = 0; i < pageSets.length; i++) {
+        if (pageSets[i].name === pageName) {
+            pageSets[i].set.visible = vis;
+            if (vis && pageSets[i].parent) { pageSets[i].parent.visible = true; }
             return;
         }
     }
@@ -993,16 +1053,20 @@ try {
         if (flag("clean_legacy_groups", true)) {
             removeLegacyGroups(doc, "");
         }
-        // garantiza al menos una pagina vigente visible (si ninguna, Pag 1)
-        var names = pageNames(), anyVisible = false, firstSet = null;
-        for (i = 0; i < doc.layers.length; i++) {
-            var it = doc.layers[i];
-            if (it.typename === "LayerSet" && isPageName(names, it.name)) {
-                if (!firstSet) { firstSet = it; }
-                if (it.visible) { anyVisible = true; }
+        // garantiza al menos una pagina vigente visible (si ninguna, la primera)
+        var names = pageNames(), pageSets = collectPageSets(doc, names);
+        var anyVisible = false, firstEntry = null;
+        for (i = 0; i < pageSets.length; i++) {
+            if (!firstEntry) { firstEntry = pageSets[i]; }
+            if (pageSets[i].set.visible &&
+                    (!pageSets[i].parent || pageSets[i].parent.visible)) {
+                anyVisible = true;
             }
         }
-        if (!anyVisible && firstSet) { firstSet.visible = true; }
+        if (!anyVisible && firstEntry) {
+            if (firstEntry.parent) { firstEntry.parent.visible = true; }
+            firstEntry.set.visible = true;
+        }
         var edPath = JOB.editable_tiff_path || (OUT_DIR + "/editable.tif");
         ensureFolder(parentDir(edPath));
         saveLayeredTiff(doc, edPath);

@@ -2343,7 +2343,8 @@ class AutoCartaBridge:
             payload["warning"] = warning
         return payload
 
-    def _collect_missing_fonts(self, tpl_rows, wanted_slugs: set[str] | None = None) -> list[str]:
+    def _collect_missing_fonts(self, tpl_rows, wanted_slugs: set[str] | None = None,
+                               photoshop_exe: str | None = None) -> list[str]:
         """Devuelve la lista exacta (sin truncar) de fuentes sin instalar usadas en precios."""
         def _nslug(value: str) -> str:
             return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
@@ -2363,9 +2364,21 @@ class AutoCartaBridge:
                 ]
             for mp in mpages:
                 for pl in (mp.get("price_layers") or []):
+                    raw_text = pl.get("text") or pl.get("raw_text") or ""
+                    has_text = isinstance(raw_text, str) and bool(raw_text)
                     runs = pl.get("style_runs") or []
                     if runs:
                         for sr in runs:
+                            if has_text:
+                                s = sr.get("start")
+                                e = sr.get("end")
+                                if s is None or e is None:
+                                    s = sr.get("from")
+                                    e = sr.get("to")
+                                if (isinstance(s, int) and isinstance(e, int)
+                                        and 0 <= s < e <= len(raw_text)
+                                        and not raw_text[s:e].strip()):
+                                    continue
                             fn = sr.get("font_name")
                             if fn and fn not in used_price_fonts:
                                 used_price_fonts.append(str(fn))
@@ -2375,6 +2388,21 @@ class AutoCartaBridge:
                             used_price_fonts.append(str(fn))
         if not used_price_fonts:
             return []
+        bundled_fonts: set[str] = set()
+        if photoshop_exe and os.path.isfile(photoshop_exe):
+            ps_dir = os.path.dirname(os.path.abspath(photoshop_exe))
+            for sub in ("Required/PDFL/Resource/Fonts", "Required/Fonts"):
+                fdir = os.path.join(ps_dir, *sub.split("/"))
+                if not os.path.isdir(fdir):
+                    continue
+                try:
+                    names = os.listdir(fdir)
+                except OSError:
+                    continue
+                for name in names:
+                    stem, ext = os.path.splitext(name)
+                    if ext.lower() in (".otf", ".ttf"):
+                        bundled_fonts.add(_nslug(stem))
         try:
             font_overrides = fonts_check.load_font_overrides(self.db_path)
             effective_fonts = [
@@ -2382,7 +2410,10 @@ class AutoCartaBridge:
                 for fn in used_price_fonts
             ]
             fchk = fonts_check.check_fonts(effective_fonts)
-            return list(fchk.get("missing") or [])
+            missing = list(fchk.get("missing") or [])
+            if bundled_fonts:
+                missing = [m for m in missing if _nslug(m) not in bundled_fonts]
+            return missing
         except Exception:
             return []
 
@@ -2595,7 +2626,25 @@ class AutoCartaBridge:
         allow_fallback_here = bool(
             allow_font_fallback_jpg and want_jpg and not want_pdf and not want_editable
         )
-        missing_fonts = self._collect_missing_fonts(tpl_rows, wanted_set or None)
+        use_photoshop_editable = False
+        if want_editable:
+            if (eng_st["effective_engine"] == "photoshop"
+                    and eng_st["photoshop_available"]
+                    and not eng_st["photoshop_running"]):
+                use_photoshop_editable = True
+                from autocarta.engines import photoshop_bridge as _pb
+                _pb.set_configured_photoshop_exe(eng_st["photoshop_exe"])
+            elif eng_st["render_engine"] == "native":
+                warnings.append(
+                    "Motor nativo seleccionado: el archivo editable se generó 0% Photoshop."
+                )
+            elif eng_st["photoshop_available"] and eng_st["photoshop_running"]:
+                warnings.append(
+                    "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
+                )
+        missing_fonts = self._collect_missing_fonts(
+            tpl_rows, wanted_set or None,
+            photoshop_exe=eng_st.get("photoshop_exe") if use_photoshop_editable else None)
         if missing_fonts and not allow_fallback_here:
             fonts_label = ", ".join(missing_fonts)
             msg = (
@@ -2613,23 +2662,6 @@ class AutoCartaBridge:
                 "engines_by_template": dict(engines_by_template),
                 "photoshop_exe": eng_st.get("photoshop_exe") or "",
             }
-
-        use_photoshop_editable = False
-        if want_editable:
-            if (eng_st["effective_engine"] == "photoshop"
-                    and eng_st["photoshop_available"]
-                    and not eng_st["photoshop_running"]):
-                use_photoshop_editable = True
-                from autocarta.engines import photoshop_bridge as _pb
-                _pb.set_configured_photoshop_exe(eng_st["photoshop_exe"])
-            elif eng_st["render_engine"] == "native":
-                warnings.append(
-                    "Motor nativo seleccionado: el archivo editable se generó 0% Photoshop."
-                )
-            elif eng_st["photoshop_available"] and eng_st["photoshop_running"]:
-                warnings.append(
-                    "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
-                )
 
         export_parent = self.exports_root
         if chosen_output_dir is not None and str(chosen_output_dir).strip():
@@ -2752,6 +2784,22 @@ class AutoCartaBridge:
                         if report.get("editable_tiff"):
                             files.append({"type": "editable_tiff",
                                           "path": report["editable_tiff"]})
+                        if want_jpg:
+                            jpg_dir = os.path.join(editable_out, "jpg")
+                            if os.path.isdir(jpg_dir):
+                                known = {f.get("path") for f in files}
+                                for name in sorted(os.listdir(jpg_dir)):
+                                    full = os.path.join(jpg_dir, name)
+                                    if (name.lower().endswith(".jpg")
+                                            and os.path.isfile(full) and full not in known):
+                                        files.append({"type": "review_jpg", "path": full})
+                        if want_pdf:
+                            pdf_dir = os.path.join(editable_out, "pdf")
+                            if os.path.isdir(pdf_dir):
+                                for name in sorted(os.listdir(pdf_dir)):
+                                    full = os.path.join(pdf_dir, name)
+                                    if name.lower().endswith(".pdf") and os.path.isfile(full):
+                                        files.append({"type": "print_pdf", "path": full})
                         continue
                     else:
                         # Motor nativo 0% Photoshop: parcheo quirurgico de capas de texto TySh

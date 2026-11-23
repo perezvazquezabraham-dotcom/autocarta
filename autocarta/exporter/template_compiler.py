@@ -51,7 +51,8 @@ def page_slug(name: str) -> str:
 def identify_pages(inspect_result: dict, page_folders=None) -> list:
     """Paginas vigentes = grupos raiz no legacy, o los ``page_folders`` explicitos."""
     groups = inspect_result.get("groups") or []
-    names, seen = [], set()
+    explicit = isinstance(page_folders, (list, tuple)) and len(page_folders) > 0
+    roots, seen = [], set()
     for g in groups:
         if " / " in g.get("path", ""):
             continue
@@ -60,8 +61,15 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
             continue
         if _PAG_RE.match(nm.strip()) or not is_legacy_name(nm):
             seen.add(nm)
-            names.append(nm)
-    if not any(_PAG_RE.match(n.strip()) for n in names):
+            roots.append(nm)
+    names = roots
+    if any(_PAG_RE.match(n.strip()) for n in roots):
+        # Ya hay paginas en la raiz: descartar carpetas sueltas ("Fondo",
+        # "Desayunos ") conservando solo Pag N / Frente / Reverso.
+        if not explicit:
+            names = [n for n in roots
+                     if _PAG_RE.match(n.strip()) or _FACE_RE.match(n.strip())]
+    else:
         nested = []
         for g in groups:
             parts = g.get("path", "").split(" / ")
@@ -74,7 +82,7 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
             nested.append(nm)
         if nested:
             names = nested
-    if isinstance(page_folders, (list, tuple)) and len(page_folders) > 0:
+    if explicit:
         return [n for n in page_folders if n in seen]
     return sorted(names, key=page_sort_key)
 

@@ -14,7 +14,8 @@ from autocarta.inspector import fonts_check
 from autocarta.webview_bridge import AutoCartaBridge
 
 
-def _make_project(tmp_path, font_names: list[str]):
+def _make_project(tmp_path, font_names: list[str], text: str = "$110",
+                  style_runs: list[dict] | None = None):
     ws = tmp_path / "ws"
     db = str(ws / "data" / "autocarta.sqlite")
     comp = ws / "compiled" / "carta_test"
@@ -41,7 +42,7 @@ def _make_project(tmp_path, font_names: list[str]):
     finally:
         repo.close()
 
-    runs = [
+    runs = style_runs if style_runs is not None else [
         {
             "start": 0, "end": 4, "font_name": fn, "font_size": 18.0,
             "index": 0, "tracking": 0, "leading": 22.0,
@@ -63,7 +64,7 @@ def _make_project(tmp_path, font_names: list[str]):
             "price_layers": [{
                 "layer_index": 10,
                 "layer_path": "Pag 1/Precio",
-                "text": "$110",
+                "text": text,
                 "visible": True,
                 "bbox": {"left": 40, "top": 40, "right": 160, "bottom": 80},
                 "transform": [1.0, 0.0, 0.0, 1.0, 40.0, 68.0],
@@ -155,3 +156,82 @@ def test_preflight_and_export_unblock_after_font_override(tmp_path):
     )
     assert res["ok"] is True, res
     assert len(res["files"]) >= 1
+
+
+def _run_doctor_ok(monkeypatch):
+    monkeypatch.setattr(
+        "autocarta.doctor.run_doctor",
+        lambda *a, **k: {"ok": True, "errors": [], "warnings": [], "counts": {}})
+
+
+def _fake_photoshop_with_bundled_font(tmp_path):
+    ps_dir = tmp_path / "PhotoshopPortable"
+    fonts = ps_dir / "Required" / "PDFL" / "Resource" / "Fonts"
+    fonts.mkdir(parents=True)
+    (fonts / "MyriadPro-Regular.otf").write_bytes(b"OTTO")
+    exe = ps_dir / "Photoshop.exe"
+    exe.write_bytes(b"MZ")
+    return exe
+
+
+def test_newline_only_run_with_missing_font_does_not_block(tmp_path):
+    runs = [{"start": 0, "end": 1, "font_name": "NexaLightMissing"}]
+    bridge, tid = _make_project(tmp_path, [], text="\r", style_runs=runs)
+    pf = bridge.get_export_preflight([tid], "General")
+    assert pf["ok"] is True
+    assert pf["blocked"] is False
+    assert pf["missing_fonts"] == []
+
+
+def test_visible_run_with_same_missing_font_blocks(tmp_path):
+    runs = [{"start": 0, "end": 4, "font_name": "NexaLightMissing"}]
+    bridge, tid = _make_project(tmp_path, [], text="$128", style_runs=runs)
+    pf = bridge.get_export_preflight([tid], "General")
+    assert pf["blocked"] is True
+    assert pf["can_export"] is False
+    assert "NexaLightMissing" in pf["missing_fonts"]
+
+
+def test_bundled_photoshop_font_not_blocked_when_photoshop_renders(tmp_path, monkeypatch):
+    runs = [{"start": 0, "end": 1, "font_name": "MyriadPro-Regular"}]
+    bridge, tid = _make_project(tmp_path, [], text="+", style_runs=runs)
+    exe = _fake_photoshop_with_bundled_font(tmp_path)
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [])
+    _run_doctor_ok(monkeypatch)
+    assert bridge.set_photoshop_exe(str(exe))["ok"] is True
+
+    def _fake_export(source_tif, db_path, template_id, out_dir, **kwargs):
+        os.makedirs(out_dir, exist_ok=True)
+        editable = os.path.join(out_dir, "editable.tif")
+        with open(editable, "wb") as fh:
+            fh.write(b"II*\x00")
+        return {"ok": True, "editable_tiff": editable}
+
+    monkeypatch.setattr("autocarta.exporter.photoshop_exporter.export_updated_tiff",
+                        _fake_export)
+
+    res = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": False, "pdf_cmyk": False, "tif_editable": True},
+        output_dir=str(tmp_path / "salida_ps"),
+    )
+    assert res["ok"] is True, res
+    assert any(f["type"] == "editable_tiff" for f in res["files"]), res
+
+
+def test_bundled_photoshop_font_blocks_when_not_editable(tmp_path, monkeypatch):
+    runs = [{"start": 0, "end": 1, "font_name": "MyriadPro-Regular"}]
+    bridge, tid = _make_project(tmp_path, [], text="+", style_runs=runs)
+    exe = _fake_photoshop_with_bundled_font(tmp_path)
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [])
+    _run_doctor_ok(monkeypatch)
+    bridge.set_photoshop_exe(str(exe))
+
+    res = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": True, "pdf_cmyk": False, "tif_editable": False},
+        output_dir=str(tmp_path / "salida_native"),
+    )
+    assert res["ok"] is False, res
+    assert res.get("blocked") is True
+    assert "MyriadPro-Regular" in (res.get("missing_fonts") or [])

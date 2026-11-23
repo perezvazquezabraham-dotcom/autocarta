@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.3.1 — 2026-11-23 · Soporte de páginas anidadas en Photoshop, filtrado limpio de páginas y preflight de fuentes sin falsos positivos
+
+- **Páginas anidadas en Photoshop (`batch_update.jsx`):** `showOnlyPage`, `setPageVisible` y el respaldo/restauración de visibilidad ahora soportan carpetas de página un nivel abajo (p. ej. `Bebidas (Impares) / Pag 11`), aislando cada página al exportar fondos, JPG y PDF sin tocar subgrupos internos de páginas ocultas.
+- **Identificación limpia de páginas (`identify_pages` / `photoshop_exporter`):** cuando una carta ya tiene carpetas `Pag N` en raíz, se omiten carpetas sueltas o vacías (como `Desayunos` o `Fondo`) para no exportar páginas extra en blanco; `build_edit_job` respeta `page_folders` y marca `compiled_with = "photoshop"`.
+- **Preflight de fuentes inteligente y reporte completo de archivos:** se ignoran saltos de línea vacíos (`\r`) al validar fuentes faltantes, se reconocen las fuentes incluidas dentro de la carpeta de Photoshop cuando Photoshop renderiza (sin relajar el bloqueo en modo sin Photoshop), y `export_formats` incluye los JPG y PDF generados por Photoshop en la lista final de archivos.
+
+---
+
 ## 1.3.0 — 2026-11-23 · Photoshop como motor principal (instalado o portátil), selector de motor, cero fallback silencioso y fix de cierre colgado
 
 - **Photoshop por defecto (instalado o portátil):** el motor de renderizado ahora es seleccionable en Ajustes (`Automático — Photoshop si está disponible`, `Solo Photoshop`, `Sin Photoshop`). Se amplió la detección automática para encontrar Photoshop portátil en unidades secundarias, Descargas y OneDrive sin rutas fijas, y el botón *"Ubicar Photoshop.exe"* guarda `photoshop_exe` de forma persistente en `config.json`.
