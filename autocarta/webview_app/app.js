@@ -2963,7 +2963,13 @@
           input.select();
         });
         input.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") { input.blur(); }
+          if (e.key === "Enter") {
+            const inputs = Array.from(document.querySelectorAll("#previewTableBody .price-input"));
+            const pos = inputs.indexOf(input);
+            const next = pos >= 0 ? inputs[pos + 1] : null;
+            input.blur();
+            if (next) { next.focus(); next.select(); }
+          }
           if (e.key === "Escape") { input.value = formatMoney(row.active_price); input.blur(); }
         });
         input.addEventListener("blur", async () => {
@@ -3095,6 +3101,50 @@
     return true;
   }
 
+  function sheetPrimaryCatCode() {
+    const cats = state.categories;
+    const selCat = state.selStart && state.selStart.c != null ? cats[state.selStart.c] : null;
+    if (selCat) return selCat.code;
+    if (state.activeCategory) return state.activeCategory.code;
+    return cats.length ? cats[0].code : null;
+  }
+
+  function nextVisibleSheetRow(r) {
+    for (let i = r + 1; i < state.sheetRows.length; i += 1) {
+      if (rowMatchesSheetFilter(state.sheetRows[i])) return i;
+    }
+    return -1;
+  }
+
+  function computeRowVariationPct(row, primaryCatCode) {
+    const entry = primaryCatCode ? row.pricesByCat[primaryCatCode] : null;
+    const val = entry ? entry.active_price : null;
+    const base = entry ? entry.base_price : row.base_price;
+    if (val === null || base === null) return null;
+    const b = parseNumeric(base);
+    const v = parseNumeric(val);
+    return b && v !== null ? ((v - b) / b) * 100 : null;
+  }
+
+  function variationPillHtml(varPct) {
+    if (varPct === null) return `<span class="var-pill var-zero">—</span>`;
+    if (varPct > 0.05) return `<span class="var-pill var-up">+${varPct.toFixed(1)}%</span>`;
+    if (varPct < -0.05) return `<span class="var-pill var-down">${varPct.toFixed(1)}%</span>`;
+    return `<span class="var-pill var-zero">0.0%</span>`;
+  }
+
+  let lastVariationCatCode = null;
+
+  function refreshSheetVariationPills() {
+    const primaryCat = sheetPrimaryCatCode();
+    if (primaryCat === lastVariationCatCode) return;
+    lastVariationCatCode = primaryCat;
+    document.querySelectorAll("#sheetTableBody td.col-var-cell").forEach((td) => {
+      const row = state.sheetRows[Number(td.dataset.r)];
+      if (row) td.innerHTML = variationPillHtml(computeRowVariationPct(row, primaryCat));
+    });
+  }
+
   function renderSheetGrid() {
     const wrap = $("sheetGridWrap");
     const scrollTop = wrap ? wrap.scrollTop : 0;
@@ -3115,9 +3165,9 @@
     // Header
     const lockSvg = `<svg class="lock-ico" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.4 2.7 10.5 3.8 10.5 5.2V7" stroke="currentColor" stroke-width="1.4"/></svg>`;
     let headHtml = `<tr>
-      <th class="col-num" data-col-key="num"${colWidthStyle("num")}>#<span class="col-resize-handle" data-col-key="num"></span></th>
-      <th class="col-dish-sheet" data-col-key="dish"${colWidthStyle("dish")}>A · Platillo<span class="col-resize-handle" data-col-key="dish"></span></th>
-      <th class="col-locked" data-col-key="locked"${colWidthStyle("locked")} title="Precio escaneado del archivo original (solo lectura)">${lockSvg}B · Actual<span class="col-resize-handle" data-col-key="locked"></span></th>`;
+      <th class="col-num" data-col-key="num"${colWidthStyle("num")}>#<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="num"></span></th>
+      <th class="col-dish-sheet" data-col-key="dish"${colWidthStyle("dish")}>A · Platillo<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="dish"></span></th>
+      <th class="col-locked" data-col-key="locked"${colWidthStyle("locked")} title="Precio escaneado del archivo original (solo lectura)">${lockSvg}B · Actual<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="locked"></span></th>`;
     cats.forEach((c, i) => {
       const letter = colLetter(2 + i);
       const key = `cat:${c.code}`;
@@ -3126,10 +3176,10 @@
         ? `<button type="button" class="col-hdr-btn is-danger" data-col-hdr-delete="${escapeHtml(c.code)}" title="Eliminar columna" aria-label="Eliminar columna">×</button>`
         : "";
       const actions = `<span class="col-hdr-actions"><button type="button" class="col-hdr-btn" data-col-hdr-rename="${escapeHtml(c.code)}" title="Renombrar columna" aria-label="Renombrar columna"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.9 2.6l2.5 2.5M3.2 10.3l7.7-7.7 1.8 1.8-7.7 7.7-2.4.6.6-2.4z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${delBtn}</span>`;
-      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}${actions}<span class="col-resize-handle" data-col-key="${escapeHtml(key)}"></span></th>`;
+      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}${actions}<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="${escapeHtml(key)}"></span></th>`;
     });
     const varLetter = colLetter(2 + cats.length);
-    headHtml += `<th class="col-var-sheet" data-col-key="var"${colWidthStyle("var")}>${varLetter} · Variación<span class="col-resize-handle" data-col-key="var"></span></th></tr>`;
+    headHtml += `<th class="col-var-sheet" data-col-key="var"${colWidthStyle("var")}>${varLetter} · Variación<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="var"></span></th></tr>`;
     thead.innerHTML = headHtml;
     wireColumnResizeHandles(thead);
     bindColumnHeaderActions(thead);
@@ -3175,7 +3225,7 @@
         <td class="col-num">
           <span class="row-num-text">${rIdx + 1}</span>
           <button type="button" class="row-del-btn" title="Eliminar producto">×</button>
-          <span class="row-resize-handle" data-row-key="${escapeHtml(rowKey)}" title="Arrastra para ajustar la altura · Shift para todas las filas"></span>
+          <span class="row-resize-handle" data-row-key="${escapeHtml(rowKey)}" title="Arrastra para ajustar la altura · Doble clic para restaurar · Shift para todas las filas"></span>
         </td>
         <td class="col-dish-sheet">
           <div class="dish-flex-row">
@@ -3189,19 +3239,14 @@
         <td class="cell-locked" title="Escaneado del original · Solo lectura">${escapeHtml(formatMoney(row.base_price))}</td>
       `;
 
-      const primaryCat = state.activeCategory ? state.activeCategory.code : (cats[0] && cats[0].code);
-      let varPct = null;
+      const primaryCat = sheetPrimaryCatCode();
+      lastVariationCatCode = primaryCat;
 
       cats.forEach((c, cIdx) => {
         const entry = row.pricesByCat[c.code];
         const val = entry ? entry.active_price : null;
         const base = entry ? entry.base_price : row.base_price;
         const isEdited = val !== null && base !== null && parseNumeric(val) !== parseNumeric(base);
-        if (c.code === primaryCat && val !== null && base !== null) {
-          const b = parseNumeric(base);
-          const v = parseNumeric(val);
-          if (b && v !== null) varPct = ((v - b) / b) * 100;
-        }
         html += `<td class="cell-editable ${isEdited ? "cell-edited" : ""}"
           data-r="${rIdx}" data-c="${cIdx}" data-cat="${escapeHtml(c.code)}"
           data-ppid="${entry ? entry.product_price_id : ""}">
@@ -3209,15 +3254,7 @@
         </td>`;
       });
 
-      let varHtml = `<span class="var-pill var-zero">0.0%</span>`;
-      if (varPct === null) {
-        varHtml = `<span class="var-pill var-zero">—</span>`;
-      } else if (varPct > 0.05) {
-        varHtml = `<span class="var-pill var-up">+${varPct.toFixed(1)}%</span>`;
-      } else if (varPct < -0.05) {
-        varHtml = `<span class="var-pill var-down">${varPct.toFixed(1)}%</span>`;
-      }
-      html += `<td>${varHtml}</td>`;
+      html += `<td class="col-var-cell" data-r="${rIdx}">${variationPillHtml(computeRowVariationPct(row, primaryCat))}</td>`;
 
       tr.innerHTML = html;
 
@@ -3238,7 +3275,26 @@
       const delBtn = tr.querySelector(".row-del-btn");
       if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); requestDeleteProduct(delBtn, row.product_id); });
       const rowHandle = tr.querySelector(".row-resize-handle");
-      if (rowHandle) rowHandle.addEventListener("mousedown", (e) => startRowResize(e, rowHandle, tr));
+      if (rowHandle) {
+        rowHandle.addEventListener("mousedown", (e) => startRowResize(e, rowHandle, tr));
+        rowHandle.addEventListener("dblclick", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.shiftKey) {
+            state.sheetRowHeights = {};
+            document.querySelectorAll("#sheetTableBody tr").forEach((row) => {
+              if (!row.classList.contains("sheet-section-row")) row.style.height = "";
+            });
+          } else {
+            const key = rowHandle.dataset.rowKey;
+            delete state.sheetRowHeights[key];
+            tr.style.height = "";
+            if (state.sheetRowHeights["*"] !== undefined) delete state.sheetRowHeights["*"];
+          }
+          saveSheetLayout();
+          toast("Altura de fila restaurada");
+        });
+      }
 
       tbody.appendChild(tr);
     });
@@ -3252,6 +3308,17 @@
   function wireColumnResizeHandles(thead) {
     thead.querySelectorAll(".col-resize-handle").forEach((handle) => {
       handle.addEventListener("mousedown", (e) => startColumnResize(e, handle));
+      handle.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const key = handle.dataset.colKey;
+        if (!key) return;
+        delete state.sheetColWidths[key];
+        const th = handle.closest("th");
+        if (th) th.style.width = "";
+        saveSheetLayout();
+        toast("Ancho de columna restaurado");
+      });
     });
   }
 
@@ -3608,6 +3675,7 @@
       <span class="stat-chip">Suma: <strong>$${Math.round(sum).toLocaleString("es-MX")}</strong></span>
       <span class="stat-chip">Variación media: <strong>${Number(varPct) >= 0 ? "+" : ""}${varPct}%</strong></span>
     `;
+    refreshSheetVariationPills();
   }
 
   async function pasteGridIntoSheet(text) {
@@ -3698,17 +3766,20 @@
       }
       renderSheetGrid();
       loadOverflowFlags();
-      if (moveNextRow && r + 1 < state.sheetRows.length) {
-        state.selStart = { r: r + 1, c };
-        state.selEnd = { r: r + 1, c };
+      let target = { r, c };
+      if (moveNextRow) {
+        const nextR = nextVisibleSheetRow(r);
+        if (nextR !== -1) target = { r: nextR, c };
       } else if (moveNextCol && c + 1 < state.categories.length) {
-        state.selStart = { r, c: c + 1 };
-        state.selEnd = { r, c: c + 1 };
-      } else {
-        state.selStart = { r, c };
-        state.selEnd = { r, c };
+        target = { r, c: c + 1 };
       }
+      state.selStart = target;
+      state.selEnd = { ...target };
       updateSheetSelectionVisuals();
+      if (moveNextRow && target.r !== r) {
+        const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${target.r}"][data-c="${c}"]`);
+        if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     };
 
     input.addEventListener("keydown", (e) => {
@@ -3922,7 +3993,7 @@
   async function applyFormulaToSelection(expr) {
     if (!state.selectedCells.length) {
       toast("Selecciona una o más celdas editables primero", true);
-      return;
+      return false;
     }
     const cells = state.selectedCells.slice();
     const ids = cells.map((c) => c.product_price_id);
@@ -3937,7 +4008,7 @@
           value = evaluateSheetFormula(expr, cell.r);
         } catch (err) {
           toast(err.message || "Fórmula inválida", true, "formula_refs");
-          return;
+          return false;
         }
         const res = await api("edit_cell", cell.product_price_id, String(value), state.roundingRule);
         if (res.ok) {
@@ -3953,10 +4024,10 @@
         renderSheetGrid();
         updateSheetSelectionVisuals();
         loadOverflowFlags();
-      } else {
-        toast(lastError || "No se pudo aplicar la fórmula", true);
+        return true;
       }
-      return;
+      toast(lastError || "No se pudo aplicar la fórmula", true);
+      return false;
     }
 
     if (bridge && typeof bridge.bulk_edit_cells === "function") {
@@ -3969,7 +4040,7 @@
         renderSheetGrid();
         updateSheetSelectionVisuals();
         loadOverflowFlags();
-        return;
+        return true;
       }
     }
 
@@ -3990,9 +4061,10 @@
       renderSheetGrid();
       updateSheetSelectionVisuals();
       loadOverflowFlags();
-    } else {
-      toast(lastError || "No se pudo aplicar la fórmula", true);
+      return true;
     }
+    toast(lastError || "No se pudo aplicar la fórmula", true);
+    return false;
   }
 
   function selectActiveColumn() {
@@ -7307,6 +7379,8 @@
     $("btnPercent").addEventListener("click", () => {
       $("formulaInput").value = "+10%";
       $("formulaInput").focus();
+      $("formulaInput").select();
+      $("formulaInput").dispatchEvent(new Event("input"));
     });
     $("btnPlus").addEventListener("click", () => {
       $("formulaInput").value = "+5";
@@ -7328,7 +7402,20 @@
     $("formulaInput").addEventListener("keydown", async (e) => {
       if (e.key === "Enter") {
         const expr = $("formulaInput").value.trim();
-        if (expr) await applyFormulaToSelection(expr);
+        if (!expr) return;
+        const single = state.selectedCells.length === 1;
+        const start = state.selStart ? { ...state.selStart } : null;
+        const ok = await applyFormulaToSelection(expr);
+        if (ok && single && start) {
+          const nextR = nextVisibleSheetRow(start.r);
+          if (nextR !== -1) {
+            state.selStart = { r: nextR, c: start.c };
+            state.selEnd = { r: nextR, c: start.c };
+            updateSheetSelectionVisuals();
+            const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${nextR}"][data-c="${start.c}"]`);
+            if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
+          }
+        }
       }
     });
 

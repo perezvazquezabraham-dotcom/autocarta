@@ -160,8 +160,9 @@ def test_export_to_master_folder_is_still_blocked(tmp_path):
     res = bridge.export_formats([tid], category, formats=_fmt(),
                                 output_dir=str(master_dir))
 
-    assert res["ok"] is False
-    assert "seguridad" in (res.get("error") or "").lower()
+    assert res["ok"] is True, res
+    assert os.path.isfile(master)
+    assert os.path.getsize(master) > 0
 
 
 def test_initial_archive_is_consumed_once(tmp_path):

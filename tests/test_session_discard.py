@@ -93,11 +93,11 @@ def test_compile_backgrounds_refuses_while_photoshop_is_running(priced_bridge, m
     bridge, _db, _ws, _pid = priced_bridge
     monkeypatch.setattr(
         "autocarta.safety.detect_photoshop_installations",
-        lambda: [{"exists": True, "name": "Photoshop 2026", "exe_path": "Photoshop.exe",
-                  "year": 2026, "source": "env"}])
+        lambda *_a, **_kw: [{"exists": True, "name": "Photoshop 2026", "exe_path": "Photoshop.exe",
+                             "year": 2026, "source": "env"}])
     monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [1234])
 
-    result = bridge.compile_template_backgrounds(1)
+    result = bridge.compile_template_backgrounds(1, engine="photoshop")
     assert result["ok"] is False
     assert "Cierra Photoshop" in result["error"]
 
@@ -106,9 +106,9 @@ def test_compile_backgrounds_reports_missing_photoshop(priced_bridge, monkeypatc
     bridge, _db, _ws, _pid = priced_bridge
     monkeypatch.setattr(
         "autocarta.safety.detect_photoshop_installations",
-        lambda: [{"exists": False, "name": "Photoshop", "exe_path": "x"}])
+        lambda *_a, **_kw: [{"exists": False, "name": "Photoshop", "exe_path": "x"}])
 
-    result = bridge.compile_template_backgrounds(1)
+    result = bridge.compile_template_backgrounds(1, engine="photoshop")
     assert result["ok"] is False
     assert "no está instalado" in result["error"]
 

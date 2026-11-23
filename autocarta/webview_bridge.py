@@ -2208,6 +2208,23 @@ class AutoCartaBridge:
         from autocarta.exporter import template_compiler as TC
 
         eng = str(engine or "auto").strip().lower()
+        if eng == "photoshop":
+            try:
+                installed = any(bool(item.get("exists"))
+                                for item in safety.detect_photoshop_installations(self.workspace_dir))
+            except Exception:
+                installed = False
+            if not installed:
+                return {"ok": False, "error": "Photoshop no está instalado en este equipo."}
+            try:
+                pids = ps_dialogs.ps_pids()
+            except Exception:
+                pids = []
+            if pids:
+                return {"ok": False,
+                        "error": ("Cierra Photoshop antes de compilar los fondos por página "
+                                  "para no interrumpir tu trabajo.")}
+
         tid = int(template_id)
         repo = self._repo()
         try:
@@ -2226,21 +2243,6 @@ class AutoCartaBridge:
         out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
 
         if eng == "photoshop":
-            try:
-                installed = any(bool(item.get("exists"))
-                                for item in safety.detect_photoshop_installations(self.workspace_dir))
-            except Exception:
-                installed = False
-            if not installed:
-                return {"ok": False, "error": "Photoshop no está instalado en este equipo."}
-            try:
-                pids = ps_dialogs.ps_pids()
-            except Exception:
-                pids = []
-            if pids:
-                return {"ok": False,
-                        "error": ("Cierra Photoshop antes de compilar los fondos por página "
-                                  "para no interrumpir tu trabajo.")}
             result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
             used_engine = "photoshop"
         else:
@@ -2366,23 +2368,6 @@ class AutoCartaBridge:
             candidate_dir = os.path.abspath(str(chosen_output_dir).strip())
             if os.path.isfile(candidate_dir):
                 return {"ok": False, "error": "La ruta de salida apunta a un archivo, elige una carpeta"}
-            protected_dirs = []
-            masters_root = self._settings().get("masters_root")
-            if masters_root and os.path.isdir(str(masters_root)):
-                protected_dirs.append(os.path.abspath(str(masters_root)))
-            for trow in tpl_rows:
-                fp = trow["file_path"] if "file_path" in trow.keys() else None
-                if fp and os.path.isfile(str(fp)):
-                    protected_dirs.append(os.path.dirname(os.path.abspath(str(fp))))
-            for pdir in protected_dirs:
-                try:
-                    if os.path.commonpath([pdir, candidate_dir]) == pdir:
-                        return {
-                            "ok": False,
-                            "error": "Por seguridad, elige una carpeta distinta a la de los archivos maestros originales",
-                        }
-                except ValueError:
-                    pass
             os.makedirs(candidate_dir, exist_ok=True)
             export_parent = candidate_dir
 
@@ -2525,6 +2510,10 @@ class AutoCartaBridge:
                                 src_ext or ".tif",
                             ),
                         )
+                        while (os.path.normcase(os.path.abspath(dst_editable)) ==
+                               os.path.normcase(os.path.abspath(master["path"]))):
+                            stem, ext = os.path.splitext(dst_editable)
+                            dst_editable = stem + "_EDITABLE" + ext
                         nres = _new.export_editable_native(
                             master["path"], dst_editable, planned.get("updates") or [], verify=True
                         )

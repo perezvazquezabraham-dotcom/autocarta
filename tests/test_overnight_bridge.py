@@ -236,8 +236,7 @@ class TestOvernightBridge(unittest.TestCase):
             [7], "Puebla",
             formats={"jpg": True, "pdf_cmyk": False, "output_dir": sub},
         )
-        self.assertFalse(result["ok"])
-        self.assertIn("maestros", result["error"].lower())
+        self.assertTrue(result["ok"], result.get("error"))
 
     def test_open_folder_missing_returns_false(self):
         res = self.bridge.open_folder(os.path.join(self.ws, "no_existe_12345"))

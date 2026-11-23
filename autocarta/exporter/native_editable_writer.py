@@ -15,7 +15,10 @@ from __future__ import annotations
 import os
 import re
 import struct
+import zlib
 from typing import Any
+
+import numpy as np
 
 from autocarta.inspector import tiff_psd_inspector as INSP
 
@@ -218,13 +221,145 @@ def patch_tysh_block(tysh_bytes: bytes, new_text: str,
 # Parcheo del bloque Layr/Lr16/Lr32 (solo cabecera de registros; canales intactos)
 # ---------------------------------------------------------------------------
 
+def _render_text_layer_channels(
+    layer_meta: dict[str, Any],
+    new_text: str,
+    span_edits: list[tuple[int, int, str]] | None,
+    doc_w: int,
+    doc_h: int,
+    color_mode: str,
+    channel_ids: list[int],
+    fe: str,
+) -> tuple[tuple[int, int, int, int], dict[int, bytes]] | None:
+    """Re-renderiza los canales raster de una capa de texto editada (ZIP comp=2)
+    para que Photoshop y Photopea muestren los precios nuevos al abrir el archivo."""
+    try:
+        from autocarta.exporter import standalone_exporter as SE
+    except Exception:
+        return None
+    text_info = layer_meta.get("text") or {}
+    eng = text_info.get("engine") or {}
+    tr = text_info.get("transform")
+    bb = layer_meta.get("bbox") or {}
+    if not tr or len(tr) < 6:
+        return None
+
+    # ROI holgado alrededor del bbox original para absorber precios mas largos (p.ej. $99 -> $199)
+    pad = 120
+    orig_top = int(bb.get("top", 0))
+    orig_left = int(bb.get("left", 0))
+    orig_bottom = int(bb.get("bottom", 0))
+    orig_right = int(bb.get("right", 0))
+    if orig_bottom <= orig_top or orig_right <= orig_left:
+        tx, ty = int(round(float(tr[4]))), int(round(float(tr[5])))
+        orig_top, orig_left, orig_bottom, orig_right = ty - 80, tx - 80, ty + 200, tx + 400
+
+    roi_top = max(0, orig_top - pad)
+    roi_left = max(0, orig_left - pad)
+    roi_bottom = min(doc_h, orig_bottom + pad)
+    roi_right = min(doc_w, orig_right + pad)
+    rh, rw = roi_bottom - roi_top, roi_right - roi_left
+    if rh <= 0 or rw <= 0 or rh * rw > 12_000_000:
+        return None
+
+    # Traslada transform y bbox al sistema local del ROI
+    tr_roi = list(tr)
+    tr_roi[4] = float(tr[4]) - roi_left
+    tr_roi[5] = float(tr[5]) - roi_top
+    bb_roi = {
+        "top": orig_top - roi_top,
+        "left": orig_left - roi_left,
+        "bottom": orig_bottom - roi_top,
+        "right": orig_right - roi_left,
+    }
+    reps = [
+        {"start": int(s), "end": int(e), "new": str(nt)}
+        for s, e, nt in (span_edits or [])
+    ]
+    layer_payload = {
+        "original_text": text_info.get("text") or "",
+        "new_text": str(new_text).replace("\r\n", "\r").replace("\n", "\r"),
+        "replacements": reps,
+        "transform": tr_roi,
+        "bbox": bb_roi,
+        "style_runs": eng.get("style_runs") or [],
+        "paragraph_runs": eng.get("paragraph_runs") or [],
+        "font_set": eng.get("font_set") or [],
+        # No hornear DropShadow en los pixeles de la capa porque lfx2 lo aplica vivo en PS!
+        "effects": None,
+        "effects_legacy": None,
+        "ancestor_group_effects": [],
+    }
+
+    # Doble render sobre fondo blanco (tinta=0) y negro (tinta=255) para extraer alpha + color exactos
+    on_white = np.zeros((rh, rw, 4), dtype=np.uint8)
+    on_black = np.full((rh, rw, 4), 255, dtype=np.uint8)
+    prev_fb_state = getattr(SE._FONT_FALLBACK_STATE, "state", None)
+    SE._FONT_FALLBACK_STATE.state = {"allowed": True, "used": set()}
+    try:
+        SE.render_layer(on_white, layer_payload)
+        SE.render_layer(on_black, layer_payload)
+    except Exception:
+        return None
+    finally:
+        SE._FONT_FALLBACK_STATE.state = prev_fb_state
+
+    # alpha = 1 - (on_black - on_white) / 255  (promedio en los 4 canales para precision)
+    diff = np.clip(on_black.astype(np.float32) - on_white.astype(np.float32), 0.0, 255.0)
+    alpha_f = np.clip(1.0 - diff.mean(axis=2) / 255.0, 0.0, 1.0)
+    nz = alpha_f > (1.0 / 255.0)
+    ys, xs = np.nonzero(nz)
+    if ys.size == 0 or xs.size == 0:
+        return None
+
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    a_crop = alpha_f[y0:y1, x0:x1]
+    safe_a = np.where(a_crop > 1e-4, a_crop, 1.0)[..., None]
+    ink_crop = np.clip(on_white[y0:y1, x0:x1].astype(np.float32) / safe_a, 0.0, 255.0).astype(np.uint8)
+    alpha_u8 = np.clip(np.rint(a_crop * 255.0), 0, 255).astype(np.uint8)
+
+    new_bbox = (roi_top + y0, roi_left + x0, roi_top + y1, roi_left + x1)
+
+    # Convierte tinta CMYK al espacio/polaridad interna de Photoshop (CMYK: 255 - ink; RGB: convertido)
+    is_cmyk = (color_mode == "CMYK")
+    if is_cmyk:
+        ch_planes = {
+            0: (255 - ink_crop[..., 0]).astype(np.uint8),
+            1: (255 - ink_crop[..., 1]).astype(np.uint8),
+            2: (255 - ink_crop[..., 2]).astype(np.uint8),
+            3: (255 - ink_crop[..., 3]).astype(np.uint8),
+            -1: alpha_u8,
+        }
+    else:
+        c = ink_crop[..., 0].astype(np.float32) / 255.0
+        m = ink_crop[..., 1].astype(np.float32) / 255.0
+        y = ink_crop[..., 2].astype(np.float32) / 255.0
+        k = ink_crop[..., 3].astype(np.float32) / 255.0
+        r_u8 = np.clip(np.rint((1.0 - c) * (1.0 - k) * 255.0), 0, 255).astype(np.uint8)
+        g_u8 = np.clip(np.rint((1.0 - m) * (1.0 - k) * 255.0), 0, 255).astype(np.uint8)
+        b_u8 = np.clip(np.rint((1.0 - y) * (1.0 - k) * 255.0), 0, 255).astype(np.uint8)
+        ch_planes = {0: r_u8, 1: g_u8, 2: b_u8, -1: alpha_u8}
+
+    comp_hdr = struct.pack(fe + "H", 2)  # ZIP sin prediccion (estandar universal PSD/TIFF)
+    encoded: dict[int, bytes] = {}
+    for cid in channel_ids:
+        plane = ch_planes.get(cid)
+        if plane is not None:
+            encoded[cid] = comp_hdr + zlib.compress(plane.tobytes(), level=6)
+    return new_bbox, encoded
+
+
 def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
                        e: str, rev: bool,
-                       edits_by_layer: dict[int, dict[str, Any]]) -> tuple[bytes, int, int]:
-    """Reconstruye unicamente los registros de capa de ``Layr`` con ``TySh`` parcheados.
+                       edits_by_layer: dict[int, dict[str, Any]],
+                       layer_metas: dict[int, dict[str, Any]] | None = None,
+                       doc_w: int = 0, doc_h: int = 0,
+                       color_mode: str = "CMYK") -> tuple[bytes, int, int, list[tuple[int, int, bytes | None]]]:
+    """Reconstruye los registros de capa de ``Layr`` con ``TySh``, ``luni`` y canales re-renderizados.
 
-    Devuelve ``(new_header_bytes, old_header_end_offset, new_layr_len)``.
-    Los datos binarios de canales (cientos de MB) se copian por streaming intactos.
+    Devuelve ``(new_header_bytes, old_header_end_offset, new_layr_len, channel_plan)``
+    donde ``channel_plan`` es una lista de ``(old_offset, old_length, replacement_bytes_or_None)``.
     """
     f.seek(layr_off)
     layer_count_raw = f.read(2)
@@ -241,13 +376,19 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
             f.seek(layr_off + 2)
 
     out = bytearray(prefix)
-    patched_count = 0
+    enc_u16 = "utf-16-le" if e == "<" else "utf-16-be"
+    per_layer_channels: list[list[tuple[int, int, bytes | None]]] = []
+    delta_channels_total = 0
 
     for i in range(n):
         fixed_head = f.read(16)  # top, left, bottom, right
         nch_raw = f.read(2)
         nch = struct.unpack(e + "H", nch_raw)[0]
-        ch_table = f.read(nch * (10 if psb else 6))
+        ch_entries: list[tuple[int, int]] = []
+        for _ in range(nch):
+            cid = struct.unpack(e + "h", f.read(2))[0]
+            clen = struct.unpack(e + ("Q" if psb else "I"), f.read(8 if psb else 4))[0]
+            ch_entries.append((cid, clen))
         blend_flags = f.read(12)  # 8BIM + blend + op + clip + flags + filler
         extra_len_raw = f.read(4)
         extra_len = struct.unpack(e + "I", extra_len_raw)[0]
@@ -255,18 +396,54 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
         extra_end = extra_start + extra_len
 
         if i not in edits_by_layer:
-            # Capa sin ediciones: copia byte a byte sin tocar nada!
             extra_raw = f.read(extra_len)
             out.extend(fixed_head)
             out.extend(nch_raw)
-            out.extend(ch_table)
+            for cid, clen in ch_entries:
+                out.extend(struct.pack(e + "h", cid))
+                out.extend(struct.pack(e + ("Q" if psb else "I"), clen))
             out.extend(blend_flags)
             out.extend(extra_len_raw)
             out.extend(extra_raw)
+            per_layer_channels.append([(cid, clen, None) for cid, clen in ch_entries])
             continue
 
-        # Capa editada: copia mask + blend_ranges + pascal_name y parchea su bloque TySh
         edit_spec = edits_by_layer[i]
+        new_text_str = str(edit_spec["new_text"])
+        # Re-renderiza canales raster de esta capa para que Photoshop y Photopea muestren el nuevo precio ya!
+        rendered_ch = None
+        if layer_metas and i in layer_metas and doc_w > 0 and doc_h > 0:
+            rendered_ch = _render_text_layer_channels(
+                layer_metas[i], new_text_str, edit_spec.get("span_edits"),
+                doc_w, doc_h, color_mode, [cid for cid, _ in ch_entries], e,
+            )
+
+        if rendered_ch is not None:
+            new_bb, enc_map = rendered_ch
+            new_fixed_head = struct.pack(e + "iiii", *new_bb)
+            ch_plan_i: list[tuple[int, int, bytes | None]] = []
+            new_ch_table = bytearray()
+            for cid, clen in ch_entries:
+                rep_bytes = enc_map.get(cid)
+                if rep_bytes is not None:
+                    new_len = len(rep_bytes)
+                    delta_channels_total += (new_len - clen)
+                    ch_plan_i.append((cid, clen, rep_bytes))
+                else:
+                    new_len = clen
+                    ch_plan_i.append((cid, clen, None))
+                new_ch_table.extend(struct.pack(e + "h", cid))
+                new_ch_table.extend(struct.pack(e + ("Q" if psb else "I"), new_len))
+            per_layer_channels.append(ch_plan_i)
+        else:
+            new_fixed_head = fixed_head
+            new_ch_table = bytearray()
+            for cid, clen in ch_entries:
+                new_ch_table.extend(struct.pack(e + "h", cid))
+                new_ch_table.extend(struct.pack(e + ("Q" if psb else "I"), clen))
+            per_layer_channels.append([(cid, clen, None) for cid, clen in ch_entries])
+
+        # Copia mask + blend_ranges + pascal_name y parchea TySh + luni
         ml_raw = f.read(4)
         ml = struct.unpack(e + "I", ml_raw)[0]
         m_data = f.read(ml)
@@ -286,8 +463,10 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
         extra_out.extend(b_data)
         extra_out.extend(pname_raw)
 
+        # Nombre limpio para actualizar luni (Panel de Capas en Photoshop/Photopea)
+        new_layer_label = " ".join(new_text_str.replace("\r", " ").replace("\n", " ").split())[:64]
+
         while f.tell() < extra_end:
-            blk_pos = f.tell()
             sig_raw = f.read(4)
             sig = (sig_raw[::-1] if rev else sig_raw).decode("latin1")
             if sig not in ("8BIM", "8B64"):
@@ -302,7 +481,6 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
             co = f.tell()
             content = f.read(ln)
 
-            # Detecta el padding original que habia tras este sub-bloque
             nxt = co + ln
             orig_pad = 0
             if nxt < extra_end:
@@ -322,10 +500,9 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
             if key == "TySh":
                 new_content = patch_tysh_block(
                     content,
-                    edit_spec["new_text"],
+                    new_text_str,
                     span_edits=edit_spec.get("span_edits"),
                 )
-                # Mantiene alineacion a 4 bytes (estandar ISD/PSD)
                 pad_len = (4 - (len(new_content) % 4)) % 4
                 extra_out.extend(sig_raw)
                 extra_out.extend(key_raw)
@@ -333,7 +510,15 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
                 extra_out.extend(new_content)
                 if pad_len:
                     extra_out.extend(b"\x00" * pad_len)
-                patched_count += 1
+            elif key == "luni" and new_layer_label:
+                luni_body = struct.pack(e + "I", len(new_layer_label)) + new_layer_label.encode(enc_u16)
+                pad_len = (4 - (len(luni_body) % 4)) % 4
+                extra_out.extend(sig_raw)
+                extra_out.extend(key_raw)
+                extra_out.extend(struct.pack(e + ("Q" if is_long else "I"), len(luni_body)))
+                extra_out.extend(luni_body)
+                if pad_len:
+                    extra_out.extend(b"\x00" * pad_len)
             else:
                 extra_out.extend(sig_raw)
                 extra_out.extend(key_raw)
@@ -342,22 +527,64 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
                 if orig_pad:
                     extra_out.extend(b"\x00" * orig_pad)
 
-        # Garantiza extra_len par / alineado a 4 bytes
         rem4 = (4 - (len(extra_out) % 4)) % 4
         if rem4:
             extra_out.extend(b"\x00" * rem4)
 
-        out.extend(fixed_head)
+        out.extend(new_fixed_head)
         out.extend(nch_raw)
-        out.extend(ch_table)
+        out.extend(new_ch_table)
         out.extend(blend_flags)
         out.extend(struct.pack(e + "I", len(extra_out)))
         out.extend(extra_out)
 
     old_hdr_end = f.tell()
     old_hdr_len = old_hdr_end - layr_off
-    new_layr_len = layr_len + (len(out) - old_hdr_len)
-    return bytes(out), old_hdr_end, new_layr_len
+    new_layr_len = layr_len + (len(out) - old_hdr_len) + delta_channels_total
+
+    # Construye plan de streaming de canales con offsets exactos del archivo original
+    channel_plan: list[tuple[int, int, bytes | None]] = []
+    ch_pos = old_hdr_end
+    for ch_list in per_layer_channels:
+        for _cid, old_len, rep_bytes in ch_list:
+            channel_plan.append((ch_pos, old_len, rep_bytes))
+            ch_pos += old_len
+    return bytes(out), old_hdr_end, new_layr_len, channel_plan
+
+
+def _write_channels_streaming(src_f, dst_f, channel_plan: list[tuple[int, int, bytes | None]],
+                              layr_end: int) -> None:
+    """Copia canales originales en bloques contiguos largos y escribe los reemplazados."""
+    run_start = None
+    run_len = 0
+
+    def _flush():
+        nonlocal run_start, run_len
+        if run_start is not None and run_len > 0:
+            _stream_copy_range(src_f, dst_f, run_start, run_len)
+        run_start = None
+        run_len = 0
+
+    last_end = None
+    for off, old_len, rep in channel_plan:
+        if rep is None:
+            if run_start is None:
+                run_start = off
+                run_len = old_len
+            elif off == run_start + run_len:
+                run_len += old_len
+            else:
+                _flush()
+                run_start = off
+                run_len = old_len
+        else:
+            _flush()
+            dst_f.write(rep)
+        last_end = off + old_len
+
+    _flush()
+    if last_end is not None and last_end < layr_end:
+        _stream_copy_range(src_f, dst_f, last_end, layr_end - last_end)
 
 
 def _stream_copy_range(src_f, dst_f, start: int, length: int) -> None:
@@ -417,6 +644,12 @@ def patch_editable_file(
     ext = os.path.splitext(src_path)[1].lower()
     tmp_path = dst_path + ".tmp"
 
+    insp_src = INSP.inspect_file(src_path)
+    layer_metas = {int(L["index"]): L for L in (insp_src.get("layers") or [])}
+    doc_w = int(insp_src.get("width") or 0)
+    doc_h = int(insp_src.get("height") or 0)
+    doc_color_mode = str(insp_src.get("color_mode") or "CMYK")
+
     if ext in (".tif", ".tiff"):
         fsize = os.path.getsize(src_path)
         with open(src_path, "rb") as sf:
@@ -434,8 +667,10 @@ def patch_editable_file(
             layr_off, layr_len = blocks[layer_key]
             psb = layer_key in ("Lr16", "Lr32") or bool(wide)
 
-            new_hdr, old_hdr_end, new_layr_len = _patch_layr_header(
-                sf, layr_off, layr_len, psb, fe, rev, edits_by_layer
+            new_hdr, old_hdr_end, new_layr_len, ch_plan = _patch_layr_header(
+                sf, layr_off, layr_len, psb, fe, rev, edits_by_layer,
+                layer_metas=layer_metas, doc_w=doc_w, doc_h=doc_h,
+                color_mode=doc_color_mode,
             )
             tag_entry_pos, _, _ = _find_ifd0_tag_entry_offset(sf, 37724)
 
@@ -445,25 +680,20 @@ def patch_editable_file(
 
             with open(tmp_path, "wb") as df:
                 if at_eof:
-                    # Copia todo lo anterior a ImageSourceData intacto
                     _stream_copy_range(sf, df, 0, isd_off)
                     new_isd_off = isd_off
                 else:
-                    # Si ISD no estaba al final, copia todo el archivo y agrega ISD nuevo al final
                     _stream_copy_range(sf, df, 0, fsize)
                     pad_eof = (4 - (fsize % 4)) % 4
                     if pad_eof:
                         df.write(b"\x00" * pad_eof)
                     new_isd_off = df.tell()
 
-                # Escribe cabecera "Adobe Photoshop Document Data Block\0" + bloques 8BIM
                 _stream_copy_range(sf, df, isd_off, start - isd_off)
 
                 for bkey, (boff, blen) in ordered_blocks:
-                    # Omite Txt2 para que Photoshop lea los bloques TySh actualizados!
                     if bkey == "Txt2":
                         continue
-                    # Detecta exactamente si la cabecera 8BIM de este bloque es de 12 B (u32) o 16 B (u64)
                     hdr_sz = 12
                     is_long = False
                     for cand_sz in (12, 16):
@@ -484,12 +714,11 @@ def patch_editable_file(
                     key_raw = sf.read(4)
 
                     if bkey == layer_key:
-                        chan_len = (boff + blen) - old_hdr_end
                         df.write(sig_raw)
                         df.write(key_raw)
                         df.write(struct.pack(fe + ("Q" if is_long else "I"), new_layr_len))
                         df.write(new_hdr)
-                        _stream_copy_range(sf, df, old_hdr_end, chan_len)
+                        _write_channels_streaming(sf, df, ch_plan, boff + blen)
                         written_len = new_layr_len
                     else:
                         df.write(sig_raw)
@@ -506,7 +735,6 @@ def patch_editable_file(
                 if not bigtiff and new_isd_end >= 0xFFFFFFFF:
                     raise ValueError("El TIFF resultante supera 4 GB (requiere BigTIFF)")
 
-                # Actualiza count y offset del tag 37724 en IFD0
                 if bigtiff:
                     df.seek(tag_entry_pos + 4)
                     df.write(struct.pack(e_tif + "QQ", new_isd_cnt, new_isd_off))
@@ -526,16 +754,16 @@ def patch_editable_file(
             lm_len_pos = sf.tell()
             lm_len = struct.unpack(">Q" if psb else ">I", sf.read(8 if psb else 4))[0]
             lm_start = sf.tell()
-            lm_end = lm_start + lm_len
             li_len_pos = sf.tell()
             li_len = struct.unpack(">Q" if psb else ">I", sf.read(8 if psb else 4))[0]
             li_start = sf.tell()
             li_end = li_start + li_len
 
-            new_hdr, old_hdr_end, new_li_len = _patch_layr_header(
-                sf, li_start, li_len, psb, ">", False, edits_by_layer
+            new_hdr, old_hdr_end, new_li_len, ch_plan = _patch_layr_header(
+                sf, li_start, li_len, psb, ">", False, edits_by_layer,
+                layer_metas=layer_metas, doc_w=doc_w, doc_h=doc_h,
+                color_mode=doc_color_mode,
             )
-            chan_len = li_end - old_hdr_end
             pad2 = new_li_len % 2
             new_li_padded = new_li_len + pad2
             delta_li = new_li_padded - li_len
@@ -546,10 +774,9 @@ def patch_editable_file(
                 df.write(struct.pack(">Q" if psb else ">I", new_lm_len))
                 df.write(struct.pack(">Q" if psb else ">I", new_li_padded))
                 df.write(new_hdr)
-                _stream_copy_range(sf, df, old_hdr_end, chan_len)
+                _write_channels_streaming(sf, df, ch_plan, li_end)
                 if pad2:
                     df.write(b"\x00")
-                # Copia resto de Layer & Mask Info (global mask + addinfo) + Composite Image Data
                 _stream_copy_range(sf, df, li_end, fsize - li_end)
     else:
         raise ValueError(f"Formato no soportado para editable nativo: {ext}")
