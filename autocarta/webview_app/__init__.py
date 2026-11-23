@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 
 WEBVIEW_APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,16 +55,43 @@ def launch_webview_app(
     )
     bridge.window = window
 
+    _close_prompt_lock = threading.Lock()
+    _close_prompt_pending = False
+
     def _on_closing():
+        nonlocal _close_prompt_pending
         if getattr(bridge, "_allow_close", False):
             return True
         if not getattr(bridge, "_session_dirty", False):
             return True
-        try:
-            window.evaluate_js("window.__acRequestCloseConfirm && window.__acRequestCloseConfirm()")
-            return False
-        except Exception:
-            return True
+        with _close_prompt_lock:
+            if _close_prompt_pending:
+                return False
+            _close_prompt_pending = True
+
+        def _trigger_confirm():
+            nonlocal _close_prompt_pending
+            try:
+                window.evaluate_js(
+                    "window.__acRequestCloseConfirm && window.__acRequestCloseConfirm()"
+                )
+            except Exception:
+                # Si el WebView no responde al modal, permite cerrar para no atrapar al usuario
+                bridge._allow_close = True
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+            finally:
+                with _close_prompt_lock:
+                    _close_prompt_pending = False
+
+        threading.Thread(
+            target=_trigger_confirm,
+            name="autocarta-close-confirm",
+            daemon=True,
+        ).start()
+        return False
 
     window.events.closing += _on_closing
 
