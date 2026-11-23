@@ -2071,7 +2071,12 @@
         fontWarnEl.textContent = "";
       }
       const msg = empty.querySelector("p");
-      if (msg) msg.textContent = "Sin paquete compilado para esta plantilla.";
+      if (msg) {
+        const errTxt = String((res && res.error) || "").trim();
+        msg.textContent = (!errTxt || /sin paquete compilado/i.test(errTxt))
+          ? "Sin paquete compilado para esta plantilla."
+          : `No se pudo generar la vista previa: ${errTxt}`;
+      }
       empty.hidden = false;
       if (res.error) toast(res.error, true);
     }

@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.3.5 — 2026-11-23 · Vista previa con gestión de color real para maestros RGB (como Carta Bebidas con Adobe RGB 1998)
+
+- **Conversión RGB → CMYK coherente en vista previa (`icc_profiles.py`, `preview_engine.py`):** al abrir fondos compilados cuyo maestro es RGB (p. ej. `Adobe RGB (1998)`), ahora se convierten primero con LittleCMS2 (`RGB → Coated FOGRA39` con compensación de punto negro) asignando el perfil CMYK correspondiente, en lugar de convertir píxeles con Pillow manteniendo el perfil RGB original (lo que causaba `PyCMSError: cannot build transform`).
+- **Tolerancia a perfiles no CMYK en vista previa y mensaje fiel en la UI (`preview_engine.py`, `webview_app/app.js`):** pasar `Original`, `sRGB`, `Adobe RGB (1998)` o cualquier perfil CMYK ahora renderiza correctamente la vista previa; además, ante cualquier error real de vista previa la interfaz muestra el error concreto en lugar de afirmar «Sin paquete compilado».
+- **Pruebas dedicadas para maestros RGB (`test_rgb_master_preview.py`):** cubre maestros RGB con perfil ICC embebido, RGB sin perfil ICC, todos los valores de `icc_profile` y la carta real de Bebidas Zacatlán.
+
+---
+
 ## 1.3.4 — 2026-11-23 · Corrección crítica de arranque en blanco / "(No responde)" por introspección recursiva de pywebview sobre `bridge.window`
 
 - **Arranque rápido y sin cuelgues (`webview_bridge.py`, `webview_app/__init__.py`):** la referencia a la ventana `pywebview` dejó de ser un atributo público (`self.window` → `self._window` mediante `_attach_window`, además de `window._serializable = False`). Así `pywebview.util.get_functions()` ya no recorre recursivamente el árbol WinForms/CoreWebView2 COM (`window.native`) desde el hilo secundario, eliminando los errores de recursión infinita, las excepciones entre hilos de `CoreWebView2` y la pantalla en blanco `(No responde)`.

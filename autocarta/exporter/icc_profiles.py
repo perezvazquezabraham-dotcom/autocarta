@@ -244,6 +244,39 @@ def _get_cmyk_to_srgb_transform(
         return xform
 
 
+def icc_color_space(icc: bytes | None) -> str:
+    """Devuelve el espacio de color del perfil ICC ('CMYK', 'RGB', 'GRAY' o '')."""
+    if not icc:
+        return ""
+    try:
+        prof = _get_cms_profile(bytes(icc))
+        return str(getattr(prof.profile, "xcolor_space", "") or "").strip().upper()
+    except Exception:
+        return ""
+
+
+def _get_rgb_to_cmyk_transform(
+    src_icc: bytes | None,
+    dst_icc: bytes,
+    intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
+    flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
+) -> ImageCms.ImageCmsTransform:
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    src_key = _profile_digest(src_icc) if src_icc else ("sRGB_builtin",)
+    key = ("RGB->CMYK", src_key, _profile_digest(dst_icc), int(intent), eff_flags)
+    with _ICC_LOCK:
+        xform = _CMS_TRANSFORM_CACHE.get(key)
+        if xform is None:
+            src_prof = _get_cms_profile(src_icc) if src_icc else _get_srgb_profile()
+            dst_prof = _get_cms_profile(dst_icc)
+            xform = ImageCms.buildTransform(
+                src_prof, dst_prof, "RGB", "CMYK",
+                renderingIntent=intent, flags=eff_flags,
+            )
+            _CMS_TRANSFORM_CACHE[key] = xform
+        return xform
+
+
 def _has_traversal(ref: str) -> bool:
     return ".." in ref.replace("\\", "/").split("/")
 
@@ -577,6 +610,29 @@ def cmyk_to_srgb(img_cmyk: Image.Image, src_icc: bytes) -> Image.Image:
     out.info["icc_profile"] = get_srgb_icc_bytes()
     out.info["dpi"] = img_cmyk.info.get("dpi", (300.0, 300.0))
     return out
+
+
+def rgb_to_cmyk(
+    img_rgb: Image.Image,
+    src_icc: bytes | None = None,
+    dst_icc: bytes | None = None,
+    intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
+) -> tuple[Image.Image, bytes]:
+    """Convierte una imagen RGB (con su perfil ICC RGB o sRGB) a CMYK con LittleCMS2 + BPC."""
+    rgb = img_rgb if img_rgb.mode == "RGB" else img_rgb.convert("RGB")
+    eff_src = bytes(src_icc) if src_icc and icc_color_space(src_icc) == "RGB" else None
+    if dst_icc is not None and icc_color_space(dst_icc) == "CMYK":
+        eff_dst = bytes(dst_icc)
+    else:
+        eff_dst, _ = load_icc_bytes("Coated FOGRA39")
+    xform = _get_rgb_to_cmyk_transform(
+        eff_src, eff_dst, intent=intent,
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
+    )
+    out = _apply_cms_transform(rgb, xform, in_place=False)
+    out.info["icc_profile"] = eff_dst
+    out.info["dpi"] = img_rgb.info.get("dpi", (300.0, 300.0))
+    return out, eff_dst
 
 
 def cmyk_patch_to_srgb_array(

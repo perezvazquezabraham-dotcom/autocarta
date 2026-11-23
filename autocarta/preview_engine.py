@@ -192,16 +192,29 @@ class PreviewCache:
 
         with Image.open(path) as im:
             orig_w, orig_h = im.size
-            icc = im.info.get("icc_profile")
-            if not icc:
+            orig_mode = im.mode
+            raw_icc = im.info.get("icc_profile")
+            if orig_mode == "CMYK" and not raw_icc:
                 raise ValueError("fondo sin perfil ICC: %s" % path)
             if max_height and orig_h > max_height:
                 scale = max_height / float(orig_h)
                 size = (max(1, int(round(orig_w * scale))), int(max_height))
-                small = im.convert("CMYK").resize(size, Image.LANCZOS)
+                resized = im.resize(size, Image.LANCZOS)
             else:
                 scale = 1.0
-                small = im.convert("CMYK").copy()
+                resized = im.copy()
+
+        if orig_mode == "CMYK":
+            small = resized
+            if IP.icc_color_space(raw_icc) == "CMYK":
+                icc = bytes(raw_icc)
+            else:
+                icc, _ = IP.load_icc_bytes("Coated FOGRA39")
+        else:
+            # Maestro RGB (p. ej. Adobe RGB 1998): convertir con LittleCMS2 RGB->CMYK
+            # para conservar un perfil CMYK coherente con los pixeles CMYK internos.
+            rgb_src_icc = bytes(raw_icc) if raw_icc and IP.icc_color_space(raw_icc) == "RGB" else None
+            small, icc = IP.rgb_to_cmyk(resized, src_icc=rgb_src_icc)
 
         arr = np.asarray(small).copy()
         srgb_im = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
@@ -1239,8 +1252,11 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         t0 = time.perf_counter()
         target_icc = None
         icc_profile_applied = "Original"
-        if icc_profile and str(icc_profile).strip().casefold() not in ("", "original", "none"):
-            target_icc, icc_profile_applied = IP.load_icc_bytes(icc_profile)
+        icc_norm = str(icc_profile or "").strip().casefold()
+        if icc_norm not in ("", "original", "none", "srgb", "rgb", "adobe rgb", "adobe rgb (1998)"):
+            loaded_icc, loaded_name = IP.load_icc_bytes(icc_profile)
+            if IP.icc_color_space(loaded_icc) == "CMYK":
+                target_icc, icc_profile_applied = loaded_icc, loaded_name
 
         manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
         page = _page(manifest, page_slug)

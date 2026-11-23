@@ -304,6 +304,41 @@ def _any_installed_font_path(sr: list) -> str:
     raise FileNotFoundError("ninguna fuente de la capa esta instalada")
 
 
+def _fill_color_to_cmyk(fill_color: dict) -> np.ndarray:
+    """Convierte FillColor de EngineData (CMYK Type=2, RGB Type=1 o Gray Type=0) a CMYK [0..255]."""
+    raw = (fill_color or {}).get("Values") or ()
+    ctype = (fill_color or {}).get("Type")
+    vals = tuple(float(v) for v in raw[1:5])
+    key = (ctype, vals)
+    cached = _FILL_ARRAY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(vals) == 4:
+        arr = np.array([int(round(max(0.0, min(1.0, v)) * 255)) for v in vals], dtype=np.float64)
+    elif len(vals) == 3:
+        r, g, b = (int(round(max(0.0, min(1.0, v)) * 255)) for v in vals)
+        try:
+            px_cmyk, _ = icc_profiles.rgb_to_cmyk(Image.new("RGB", (1, 1), (r, g, b)))
+            arr = np.asarray(px_cmyk)[0, 0].astype(np.float64)
+        except Exception:
+            rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+            k = 1.0 - max(rf, gf, bf)
+            if k >= 0.9999:
+                c, m, y = 0.0, 0.0, 0.0
+            else:
+                c = (1.0 - rf - k) / (1.0 - k)
+                m = (1.0 - gf - k) / (1.0 - k)
+                y = (1.0 - bf - k) / (1.0 - k)
+            arr = np.array([round(v * 255) for v in (c, m, y, k)], dtype=np.float64)
+    elif len(vals) == 1:
+        k = int(round((1.0 - max(0.0, min(1.0, vals[0]))) * 255))
+        arr = np.array([0.0, 0.0, 0.0, float(k)], dtype=np.float64)
+    else:
+        arr = np.array([0.0, 0.0, 0.0, 255.0], dtype=np.float64)
+    _FILL_ARRAY_CACHE[key] = arr
+    return arr
+
+
 def _line_layout(line: str, ls: int, sr: list, pr: list,
                  scale: float, size_ratio: float):
     chars = []
@@ -333,11 +368,7 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
             g_len = font.getlength(ch)
             _GLYPH_ADV_CACHE[gkey] = g_len
         adv = g_len + tracking
-        vals = tuple(run["fill_color"]["Values"][1:5])
-        fill = _FILL_ARRAY_CACHE.get(vals)
-        if fill is None:
-            fill = np.array([int(round(v * 255)) for v in vals], dtype=np.float64)
-            _FILL_ARRAY_CACHE[vals] = fill
+        fill = _fill_color_to_cmyk(run.get("fill_color") or {})
         chars.append({"ch": ch, "font": font, "adv": adv, "fill": fill,
                       "run": run.get("index", 0), "gi": gi})
         x += adv
@@ -490,7 +521,10 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
     clr = (p.get("Clr") or {}).get("Values")
     color = sc.get("color_cmyk")
     if color is None:
-        color = [int(round(v * 255)) for v in clr[1:5]] if clr else [59, 60, 83, 0]
+        if clr:
+            color = _fill_color_to_cmyk(p.get("Clr")).tolist()
+        else:
+            color = [59, 60, 83, 0]
     return {
         "opacity": float(sc.get("opacity", float((p.get("Opct") or {}).get("value", 75.0)) / 100.0)),
         "spread_px": float(sc.get("spread_px", blur * 0.52)),
