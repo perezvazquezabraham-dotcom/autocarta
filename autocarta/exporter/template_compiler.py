@@ -48,6 +48,15 @@ def page_slug(name: str) -> str:
     return re.sub(r"\s+", "", (name or "").strip()).lower()
 
 
+def delivery_page_slug(name: str) -> str:
+    """Slug uniforme de entrega: ``Pag 1``..``Pag 14`` -> ``pag01``..``pag14``."""
+    nm = (name or "").strip()
+    m = _PAG_RE.match(nm)
+    if m:
+        return "pag%02d" % int(m.group(1))
+    return page_slug(name)
+
+
 def identify_pages(inspect_result: dict, page_folders=None) -> list:
     """Paginas vigentes = grupos raiz no legacy, o los ``page_folders`` explicitos."""
     groups = inspect_result.get("groups") or []

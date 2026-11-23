@@ -102,5 +102,37 @@ def dismiss_safe_dialogs(verbose=False):
     return closed
 
 
+def inspect_visible_dialogs():
+    """Enumera (solo lectura) ventanas visibles de Photoshop: titulo y textos."""
+    try:
+        pids = ps_pids()
+        if not pids:
+            return []
+        tops = []
+
+        def cb(hwnd, lp):
+            pid = wintypes.DWORD()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids and u.IsWindowVisible(hwnd):
+                tops.append(hwnd)
+            return True
+
+        u.EnumWindows(CB(cb), 0)
+        dialogs = []
+        for t in tops:
+            kids = []
+
+            def cb2(hwnd, lp):
+                kids.append(hwnd)
+                return True
+
+            u.EnumChildWindows(t, CB(cb2), 0)
+            texts = [x for x in (_text(k).strip() for k in kids) if x][:8]
+            dialogs.append({"title": _text(t).strip(), "texts": texts})
+        return dialogs
+    except Exception:  # noqa: BLE001 - diagnostico: nunca debe romper el lote
+        return []
+
+
 if __name__ == "__main__":
     print(dismiss_safe_dialogs(verbose=True))

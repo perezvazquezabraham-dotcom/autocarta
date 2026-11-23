@@ -1055,8 +1055,9 @@ try {
         for (i = 0; i < pages.length; i++) {
             pg = pages[i];
             showOnlyPage(doc, pg.name);
-            var jpgPath = flag("export_review_jpg", false) ? OUT_DIR + "/jpg/" + pg.slug + "_review.jpg" : null;
-            var pdfPath = flag("export_print_pdf", false) ? OUT_DIR + "/pdf/" + pg.slug + "_print.pdf" : null;
+            var outSlug = pg.output_slug ? pg.output_slug : pg.slug;
+            var jpgPath = flag("export_review_jpg", false) ? OUT_DIR + "/jpg/" + outSlug + "_review.jpg" : null;
+            var pdfPath = flag("export_print_pdf", false) ? OUT_DIR + "/pdf/" + outSlug + "_print.pdf" : null;
             exportPageReview(doc, jpgPath, pdfPath);
             log("review " + pg.name + " ok");
         }

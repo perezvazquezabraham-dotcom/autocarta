@@ -50,7 +50,7 @@ PY_VERSION = "3.12.10"
 EMBED_URL = "https://www.python.org/ftp/python/%s/python-%s-embed-amd64.zip" % (
     PY_VERSION, PY_VERSION)
 TARGET_DIR = os.path.join(PARENT, "AutoCarta_Portable_PSF")
-CANARIO_ZIP = os.path.join(PARENT, "AutoCarta_Canario_DISENO2.zip")
+CANARIO_ZIP = os.path.join(PARENT, "entregas", "AutoCarta_Canario_DISENO2.zip")
 CACHE = os.path.join(REPO, "out", "runtime_cache")
 WHEELS = os.path.join(CACHE, "wheels")
 SRC_DB = os.path.join(REPO, "out", "phase2", "mvc_bound.sqlite")
@@ -552,6 +552,7 @@ def build_canario(embed_zip) -> str:
     _run([os.path.join(runtime, "python.exe"), os.path.join(staging, "canario.py"),
           "--check"], cwd=staging, capture=True)
     tmp_zip = CANARIO_ZIP + ".tmp"
+    os.makedirs(os.path.dirname(CANARIO_ZIP), exist_ok=True)
     with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         for base, _dirs, files in os.walk(staging):
             for fn in sorted(files):

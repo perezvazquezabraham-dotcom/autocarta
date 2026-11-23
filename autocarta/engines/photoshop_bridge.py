@@ -23,7 +23,11 @@ import subprocess
 import threading
 import time
 
-from autocarta.engines.ps_dialogs import dismiss_safe_dialogs, ps_pids
+from autocarta.engines.ps_dialogs import (
+    dismiss_safe_dialogs,
+    inspect_visible_dialogs,
+    ps_pids,
+)
 from autocarta.inspector.fonts_check import _norm, _strip_subset, scan_installed_fonts
 
 logger = logging.getLogger(__name__)
@@ -388,6 +392,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
     stop = threading.Event()
     dismissed: list = []
     status = "error"
+    timeout_detail = None
     result = None
     t_result = 0.0
     clean_exit = False
@@ -431,6 +436,28 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                 break
             time.sleep(0.25)
         t_result = time.perf_counter() - t0
+        if status == "timeout":
+            # Diagnostico ANTES de matar Photoshop: dialogos y ultimo paso del log.
+            try:
+                dialogs_at_timeout = inspect_visible_dialogs() if ps_pids() else []
+            except Exception:  # noqa: BLE001 - diagnostico best-effort
+                dialogs_at_timeout = []
+            log_tail = []
+            try:
+                log_path = os.path.join(out_dir, "ps_batch_log.txt")
+                if os.path.exists(log_path):
+                    with open(log_path, encoding="utf-8", errors="replace") as f:
+                        log_tail = [l.rstrip() for l in f if l.strip()][-5:]
+            except OSError:
+                log_tail = []
+            parts = ["Photoshop excedió el tiempo límite (%.0fs)" % timeout_s]
+            if log_tail:
+                parts.append("último paso del log: " + log_tail[-1])
+            dialog_texts = [t for d in dialogs_at_timeout
+                            for t in (d.get("texts") or []) if t]
+            if dialog_texts:
+                parts.append("diálogos visibles: " + " | ".join(dialog_texts))
+            timeout_detail = ". ".join(parts)
         # salida limpia (el JSX ejecuta quit); si no, forzar solo el PID propio
         exit_deadline = time.perf_counter() + exit_grace_s
         while proc.poll() is None and time.perf_counter() < exit_deadline:
@@ -463,7 +490,10 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         "dialogs_dismissed": dismissed,
         "remaining_photoshop_pids": ps_pids(),
         "exe": exe,
+        "timeout_detail": timeout_detail,
     }
+    if status == "timeout" and not out.get("error"):
+        out["error"] = timeout_detail
     return out
 
 

@@ -2787,18 +2787,30 @@ class AutoCartaBridge:
                         if want_jpg:
                             jpg_dir = os.path.join(editable_out, "jpg")
                             if os.path.isdir(jpg_dir):
-                                known = {f.get("path") for f in files}
+                                known_j = {
+                                    os.path.normcase(os.path.abspath(str(f.get("path") or "")))
+                                    for f in files if f.get("path")
+                                }
                                 for name in sorted(os.listdir(jpg_dir)):
                                     full = os.path.join(jpg_dir, name)
+                                    norm_full = os.path.normcase(os.path.abspath(full))
                                     if (name.lower().endswith(".jpg")
-                                            and os.path.isfile(full) and full not in known):
+                                            and os.path.isfile(full) and norm_full not in known_j):
+                                        known_j.add(norm_full)
                                         files.append({"type": "review_jpg", "path": full})
                         if want_pdf:
                             pdf_dir = os.path.join(editable_out, "pdf")
                             if os.path.isdir(pdf_dir):
+                                known_p = {
+                                    os.path.normcase(os.path.abspath(str(f.get("path") or "")))
+                                    for f in files if f.get("path")
+                                }
                                 for name in sorted(os.listdir(pdf_dir)):
                                     full = os.path.join(pdf_dir, name)
-                                    if name.lower().endswith(".pdf") and os.path.isfile(full):
+                                    norm_full = os.path.normcase(os.path.abspath(full))
+                                    if (name.lower().endswith(".pdf")
+                                            and os.path.isfile(full) and norm_full not in known_p):
+                                        known_p.add(norm_full)
                                         files.append({"type": "print_pdf", "path": full})
                         continue
                     else:
@@ -3001,7 +3013,7 @@ class AutoCartaBridge:
                     "errors": errors, "warnings": warnings, "doctor": doc,
                     **_engine_summary()}
 
-        if errors and not files:
+        if errors:
             shutil.rmtree(staging, ignore_errors=True)
             return {"ok": False, "error": "; ".join(errors), "out_dir": None,
                     "files": [], "qa_ok": False,
@@ -3053,6 +3065,12 @@ class AutoCartaBridge:
                         qa_errors.extend(res["errors"])
         if qa_errors:
             errors.extend(qa_errors)
+            shutil.rmtree(staging, ignore_errors=True)
+            return {"ok": False, "error": "; ".join(errors), "out_dir": None,
+                    "files": [], "qa_ok": False,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "errors": errors, "warnings": warnings, "doctor": doc,
+                    **_engine_summary()}
 
         if want_changes_xlsx and brand is not None:
             try:
@@ -3193,6 +3211,7 @@ class AutoCartaBridge:
 
         return {"ok": ok_final, "out_dir": out_dir, "files": file_list,
                 "qa_ok": qa_ok, "opened_folder": opened_folder,
+                "error": None if ok_final else "; ".join(errors),
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
@@ -3388,6 +3407,7 @@ class AutoCartaBridge:
             "uncompiled_multipage_count": len(uncompiled_multipage),
             "uncompiled_multipage_templates": uncompiled_multipage,
             "missing_fonts": missing_fonts,
+            "required_fonts": sorted(used_price_fonts),
             "pages_count": pages_count,
             "total_products": total_products,
             "changed_prices_count": changed_prices,

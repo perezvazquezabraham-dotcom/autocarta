@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.3.3 — 2026-11-23 · Exportación atómica todo-o-nada, diagnóstico concreto de timeout, páginas uniformes (`pag01`–`pag14`), preflight de fuentes requeridas y canario fuera de raíz
+
+- **Exportación atómica (`webview_bridge.py`):** si una carta falla o no pasa QA, `export_formats` descarta `staging` y devuelve `ok: false`, `files: []` y `out_dir: null` (nunca deja entregas parciales en disco ni `error: null`).
+- **Diagnóstico concreto en timeout (`ps_dialogs.py`, `photoshop_bridge.py`, `photoshop_exporter.py`):** ante un timeout captura los diálogos visibles de Photoshop y las últimas 5 líneas de `ps_batch_log.txt`, devolviendo la causa exacta en español (nunca `Photoshop fallido: None`).
+- **Nombres uniformes de página (`template_compiler.py`, `photoshop_exporter.py`, `batch_update.jsx`, `onboarding.py`):** los archivos de entrega JPG/PDF usan numeración uniforme con cero a la izquierda (`pag01`–`pag14`) y `Resumen_Cambios.xlsx` normaliza a `Pag 01`–`Pag 14`. `_resolve_layer` en `verify_editable` localiza capas renombradas con `" / "`.
+- **Preflight de fuentes antes de exportar (`webview_bridge.py`):** `get_export_preflight` reporta `required_fonts`, `missing_fonts` y avisa si alguna fuente solo está instalada en la carpeta del usuario (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`).
+- **Canario ordenado (`build_portable_psf.py`):** `AutoCarta_Canario_DISENO2.zip` se genera directamente dentro de `entregas\` para no volver a aparecer en la raíz.
+
+---
+
 ## 1.3.2 — 2026-11-23 · Endurecimiento validado en producción real con Adobe Photoshop 2024 portátil (5 cartas Zacatlán, 24 páginas, hasta 2.70 GB)
 
 - **Ejecutable dinámico de Photoshop portátil (`photoshop_bridge.py`):** corregido el enlace en tiempo de importación (`exe=PS_EXE`) que fallaba con `[WinError 87]` al usar Photoshop portátil sin variable de entorno; ahora resuelve en caliente `set_configured_photoshop_exe` y entrega un mensaje claro si falta el ejecutable.

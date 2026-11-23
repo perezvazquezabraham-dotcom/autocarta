@@ -135,7 +135,9 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
     for name in TC.identify_pages(inspect_result, page_folders=page_folders):
         specs = TC.price_layer_specs(inspect_result, blueprint, name)
         price_paths.update(s["layer_path"] for s in specs)
-        pages.append({"name": name, "slug": TC.page_slug(name), "price_layer_specs": specs})
+        pages.append({"name": name, "slug": TC.page_slug(name),
+                      "output_slug": TC.delivery_page_slug(name),
+                      "price_layer_specs": specs})
     font_names = TC._collect_font_names(inspect_result, edit_paths | price_paths)
     return {
         "source": PB.fwd(inspect_result["file"]),
@@ -330,6 +332,18 @@ def _resolve_layer(new_layers: list, path: str, layer_index=None, expected_text=
         rank = _occurrence_rank(source_layers, path, layer_index)
         if rank is not None and rank < len(cands):
             return cands[rank]
+    # Fallback: el nombre de la capa contiene " / ", asi que el padre real difiere
+    # del esperado. Se compara por prefijo de pagina + texto normalizado exacto.
+    prefix = path.split(" / ")[0] + " / "
+    prefix_cands = [l for l in new_layers
+                    if (l.get("path") or "").startswith(prefix)
+                    and _norm_cr(((l.get("text") or {}).get("text")) or "") == want]
+    if len(prefix_cands) == 1:
+        return prefix_cands[0]
+    if len(prefix_cands) > 1 and layer_index is not None and source_layers:
+        rank = _occurrence_rank(source_layers, path, layer_index)
+        if rank is not None and rank < len(prefix_cands):
+            return prefix_cands[rank]
     return None
 
 
@@ -558,7 +572,9 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         "ps_error": res.get("error"),
     }
     if not res.get("ok") or runner.get("status") != "ok":
-        report["error"] = "Photoshop fallido: %s (runner=%s)" % (res.get("error"), runner.get("status"))
+        detail = (res.get("error") or runner.get("timeout_detail")
+                  or runner.get("status") or "error desconocido")
+        report["error"] = "Photoshop fallido: %s (runner=%s)" % (detail, runner.get("status"))
         _write_report(report, out_dir)
         raise RuntimeError(report["error"])
 

@@ -368,3 +368,109 @@ def test_export_photoshop_includes_editable_jpg_and_pdf(tmp_path, monkeypatch):
     assert res["ok"] is True, res
     types = {f["type"] for f in res["files"]}
     assert {"editable_tiff", "review_jpg", "print_pdf"} <= types, res["files"]
+
+
+def test_export_is_all_or_nothing_when_one_template_fails(tmp_path, monkeypatch):
+    """Si la plantilla 2 falla, la 1 no deja archivos: todo o nada."""
+    from autocarta import onboarding
+    from autocarta.exporter import standalone_exporter as SE
+
+    bridge, imp1 = _import_export_bridge(tmp_path)
+    _no_photoshop(monkeypatch)
+    _run_doctor_ok(monkeypatch)
+
+    master2 = tmp_path / "master_exp_2.tif"
+    Image.fromarray(np.full((1600, 1200, 4), 40, dtype=np.uint8), "CMYK").save(
+        str(master2), format="TIFF", dpi=(300, 300))
+    imp2 = onboarding.import_new_design_file(
+        str(master2), bridge.db_path, brand_name="EXP", category_name="General",
+        menu_type="comidas", compiled_root=bridge.compiled_root,
+        inspected_cache=_inspected(1200, 1600))
+    assert imp2["ok"] is True, imp2
+    assert imp2["template_id"] != imp1["template_id"]
+
+    class _Report:
+        def __init__(self, files):
+            self.files = files
+            self.pages = len(files)
+            self.warnings = []
+
+    calls = {"n": 0}
+
+    def _fake_export(data, db_path, out_path, opts):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("plantilla 2 falló")
+        os.makedirs(out_path, exist_ok=True)
+        jpg = os.path.join(out_path, "pag_1_review.jpg")
+        Image.new("RGB", (32, 32), (200, 200, 200)).save(jpg, format="JPEG")
+        return _Report([{"type": "review_jpg", "path": jpg, "page": 1}])
+
+    monkeypatch.setattr(SE, "export_from_manifest", _fake_export)
+    monkeypatch.setattr(
+        "autocarta.exporter.post_validator.validate_review_jpgs",
+        lambda *a, **k: {"ok": True, "errors": []})
+
+    out_dir = tmp_path / "salida_atomica"
+    res = bridge.export_formats(
+        [imp1["template_id"], imp2["template_id"]], "General",
+        formats={"jpg": True, "pdf_cmyk": False},
+        output_dir=str(out_dir))
+
+    assert calls["n"] == 2, calls
+    assert res["ok"] is False, res
+    assert res["error"] is not None and "plantilla 2" in res["error"], res
+    assert res["files"] == [], res
+    assert res["out_dir"] is None, res
+    written = [p for p in out_dir.rglob("*") if p.is_file()] if out_dir.exists() else []
+    assert written == [], written
+
+
+
+def test_photoshop_export_two_templates_same_menu_no_duplicate_pdf_move(tmp_path, monkeypatch):
+    """Dos cartas del mismo menu (Impares + Pares) en organize_by_menu no duplican PDFs/JPGs."""
+    from autocarta import onboarding
+    from autocarta.exporter import photoshop_exporter as PE
+    from PIL import Image
+    import numpy as np
+
+    bridge, imp1 = _import_export_bridge(tmp_path)
+    _run_doctor_ok(monkeypatch)
+    master2 = tmp_path / "master_exp_pares.tif"
+    Image.fromarray(np.full((1600, 1200, 4), 40, dtype=np.uint8), "CMYK").save(
+        str(master2), format="TIFF", dpi=(300, 300))
+    imp2 = onboarding.import_new_design_file(
+        str(master2), bridge.db_path, brand_name="EXP", category_name="General",
+        menu_type="comidas", compiled_root=bridge.compiled_root,
+        inspected_cache=_inspected(1200, 1600))
+    assert imp2["ok"] is True, imp2
+
+    exe = _fake_portable_exe(tmp_path)
+    bridge.set_photoshop_exe(str(exe))
+    bridge.set_render_engine("photoshop")
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [])
+
+    calls = {"n": 0}
+    def _fake_ps_export(src, db, tid, out_dir, **kwargs):
+        calls["n"] += 1
+        os.makedirs(os.path.join(out_dir, "jpg"), exist_ok=True)
+        os.makedirs(os.path.join(out_dir, "pdf"), exist_ok=True)
+        tag = "pag01" if calls["n"] == 1 else "pag02"
+        ed = os.path.join(out_dir, f"carta_{calls['n']}_editable.tif")
+        for p in (ed, os.path.join(out_dir, "jpg", f"{tag}_review.jpg"),
+                  os.path.join(out_dir, "pdf", f"{tag}_print.pdf")):
+            with open(p, "wb") as fh:
+                fh.write(b"DATA")
+        return {"ok": True, "editable_tiff": ed}
+
+    monkeypatch.setattr(PE, "export_updated_tiff", _fake_ps_export)
+    out_dir = tmp_path / "salida_comidas"
+    res = bridge.export_formats(
+        [imp1["template_id"], imp2["template_id"]], "General",
+        formats={"tif_editable": True, "jpg": True, "pdf_cmyk": True,
+                 "organize_by_menu": True, "flat_output": True},
+        output_dir=str(out_dir))
+    assert res["ok"] is True, res
+    pdfs = [f for f in res["files"] if f["type"] == "print_pdf"]
+    jpgs = [f for f in res["files"] if f["type"] == "review_jpg"]
+    assert len(pdfs) == 2 and len(jpgs) == 2, res["files"]

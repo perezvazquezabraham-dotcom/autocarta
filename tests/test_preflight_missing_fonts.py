@@ -113,7 +113,25 @@ def test_preflight_lists_all_missing_fonts_without_truncating(tmp_path):
         assert name in joined_warns
 
 
-def test_export_formats_blocks_in_preflight_before_writing_files(tmp_path):
+def test_preflight_reports_required_and_missing_fonts_before_export(tmp_path):
+    """El preflight debe informar las fuentes requeridas y las faltantes antes de exportar."""
+    bridge, tid = _make_project(
+        tmp_path, ["FuenteRequeridaDos-Regular", "FuenteRequeridaUno-Bold"])
+    out_dir = tmp_path / "salida_no_creada"
+
+    pf = bridge.get_export_preflight([tid], "General")
+
+    assert pf["ok"] is True, pf
+    assert pf["required_fonts"] == [
+        "FuenteRequeridaDos-Regular", "FuenteRequeridaUno-Bold"]
+    assert pf["missing_fonts"] == pf["required_fonts"]
+    assert pf["can_export"] is False
+    assert not out_dir.exists()
+
+
+def test_export_formats_blocks_in_preflight_before_writing_files(tmp_path, monkeypatch):
+    from autocarta.engines import ps_dialogs
+    monkeypatch.setattr(ps_dialogs, "ps_pids", lambda: [])
     bridge, tid = _make_project(tmp_path, ["NoExisteFuentePrecio-Heavy"])
     out_dir = tmp_path / "salida_bloqueada"
 

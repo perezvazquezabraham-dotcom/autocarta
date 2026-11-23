@@ -3779,6 +3779,17 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
             "rows_written": rows_written}
 
 
+def _fmt_page_label(value) -> str:
+    """Normaliza 'Pag 1', 'pag_01' o '1' al formato uniforme 'Pag 01'."""
+    m = re.search(r"(\d+)", str(value or ""))
+    return "Pag %02d" % int(m.group(1)) if m else ""
+
+
+def _page_label_order(label: str) -> int:
+    m = re.search(r"(\d+)", str(label or ""))
+    return int(m.group(1)) if m else 0
+
+
 def export_changes_summary_xlsx(
     db_path: str,
     brand_code: str,
@@ -3872,6 +3883,20 @@ def export_changes_summary_xlsx(
             params.append(str(menu_type).strip())
         sql += " ORDER BY p.menu_type, p.section, p.display_name, pp.id"
         rows = conn.execute(sql, params).fetchall()
+
+        page_labels: list[str] = []
+        if tpl_id_list:
+            marks = ",".join("?" * len(tpl_id_list))
+            try:
+                page_rows = conn.execute(
+                    f"SELECT DISTINCT page_name FROM blueprint_slots "
+                    f"WHERE template_id IN ({marks}) AND page_name IS NOT NULL",
+                    tpl_id_list,
+                ).fetchall()
+            except Exception:
+                page_rows = []
+            labels = {_fmt_page_label(r["page_name"]) for r in page_rows}
+            page_labels = sorted((lbl for lbl in labels if lbl), key=_page_label_order)
     finally:
         repo.close()
 
@@ -3961,6 +3986,8 @@ def export_changes_summary_xlsx(
         ("Sin cambio", unchanged_count),
         ("Incremento promedio (%)", avg_pct_ratio),
     ]
+    if page_labels:
+        summary_items.append(("Páginas", ", ".join(page_labels)))
     for label, val in summary_items:
         ws_res.append([label, val])
         lbl_cell = ws_res.cell(row=ws_res.max_row, column=1)

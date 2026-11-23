@@ -206,5 +206,106 @@ class TestDynamicPhotoshopExeResolution(unittest.TestCase):
             PB._INITIAL_PS_EXE = orig_init
 
 
+class TestDeliveryPageSlug(unittest.TestCase):
+    def test_zero_padded_and_bare(self):
+        self.assertEqual(TC.delivery_page_slug("Pag 1"), "pag01")
+        self.assertEqual(TC.delivery_page_slug("Pag 01"), "pag01")
+        self.assertEqual(TC.delivery_page_slug("Pag 11"), "pag11")
+        self.assertEqual(TC.delivery_page_slug("Pag 14"), "pag14")
+
+    def test_fallback_uses_page_slug(self):
+        self.assertEqual(TC.delivery_page_slug("Frente"), "frente")
+
+
+class TestBuildEditJobOutputSlug(unittest.TestCase):
+    def test_page_carries_output_slug(self):
+        inspect = {"file": "C:/fake/carta.tif",
+                   "groups": [_group("Pag 1", "Pag 1", True)], "layers": []}
+        bp = {"template": {"id": 1, "metadata_json": {}}, "slots": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            job = PE.build_edit_job(inspect, bp, {"ready_updates": []},
+                                    tmp, os.path.join(tmp, "compiled"),
+                                    installed_fonts={"fonts": []})
+        page = job["pages"][0]
+        self.assertEqual(page["slug"], "pag1")
+        self.assertEqual(page["output_slug"], "pag01")
+
+
+class TestBatchUpdateOutputSlug(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(JSX_PATH, encoding="utf-8") as f:
+            cls.src = f.read()
+        cls.stripped = _helpers._strip_js_comments_and_strings(cls.src)
+
+    def test_uses_output_slug(self):
+        self.assertIn("var outSlug = pg.output_slug ? pg.output_slug : pg.slug;", self.src)
+
+    def test_still_es3_strict(self):
+        self.assertNotRegex(self.stripped, r"\blet\b")
+        self.assertNotRegex(self.stripped, r"\bconst\b")
+        self.assertNotIn("=>", self.stripped)
+        self.assertNotRegex(self.stripped, r",\s*[}\]]")
+
+
+class TestTimeoutDiagnostics(unittest.TestCase):
+    def test_timeout_error_and_detail_never_none(self):
+        from unittest import mock
+        from autocarta.engines import photoshop_bridge as PB
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "Photoshop.exe")
+            with open(exe, "wb") as f:
+                f.write(b"MZ")
+            with open(os.path.join(tmp, "ps_batch_log.txt"), "w",
+                      encoding="utf-8") as f:
+                f.write("paso 1\npaso 2\nPASO FINAL 42\n")
+
+            class _FakeProc:
+                pid = 999999
+
+                def poll(self):
+                    return None
+
+            with mock.patch.object(PB.subprocess, "Popen", return_value=_FakeProc()), \
+                 mock.patch.object(PB, "ps_pids", return_value=[]), \
+                 mock.patch.object(PB, "dismiss_safe_dialogs", return_value=[]), \
+                 mock.patch.object(PB, "inspect_visible_dialogs",
+                                   return_value=[{"title": "Aviso",
+                                                  "texts": ["no se pueden localizar"]}]), \
+                 mock.patch.object(PB, "_kill_tree", return_value=None):
+                res = PB.run_photoshop_job({}, tmp, timeout_s=0.05,
+                                           exit_grace_s=0.05, exe=exe)
+
+        self.assertEqual(res["runner"]["status"], "timeout")
+        self.assertTrue(res.get("error"))
+        self.assertIn("Photoshop excedió", res["error"])
+        self.assertIn("PASO FINAL 42", res["error"])
+        self.assertIsNotNone(res["runner"]["timeout_detail"])
+        self.assertEqual(res["runner"]["timeout_detail"], res["error"])
+
+
+class TestResolveLayerSlashInName(unittest.TestCase):
+    def test_finds_renamed_layer_with_slash_in_name(self):
+        new_layers = [{"path": "Pag 01 / $283 / HAZLO PAQUETE",
+                       "text": {"text": "$283"}}]
+        got = PE._resolve_layer(
+            new_layers,
+            "Pag 01 / Espagueti XEX IND $270 / HAZLO PAQUETE",
+            expected_text="$283")
+        self.assertIs(got, new_layers[0])
+
+
+class TestCanarioZipLocation(unittest.TestCase):
+    def test_canario_zip_inside_entregas(self):
+        path = os.path.join(ROOT, "autocarta", "scripts", "build_portable_psf.py")
+        spec = importlib.util.spec_from_file_location("build_portable_psf_t", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertIn(os.path.join("entregas"), mod.CANARIO_ZIP)
+        self.assertTrue(mod.CANARIO_ZIP.endswith(
+            os.path.join("entregas", "AutoCarta_Canario_DISENO2.zip")))
+
+
 if __name__ == "__main__":
     unittest.main()
