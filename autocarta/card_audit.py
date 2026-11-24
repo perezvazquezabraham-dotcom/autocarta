@@ -267,6 +267,11 @@ _EQUIV_PHRASES = (
     ("paso de obeja", "paso de oveja"),
     ("sandwitch", "sandwich"),
     ("meztiza", "mestiza"),
+    ("peroleros", "petroleros"),
+    ("espaguetti", "espagueti"),
+    ("macciato", "macchiato"),
+    ("capuccino", "capuchino"),
+    ("cappuccino", "capuchino"),
 )
 
 

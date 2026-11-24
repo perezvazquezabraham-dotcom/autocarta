@@ -2636,9 +2636,44 @@ def _is_non_dish_layer_path(path: str) -> bool:
     return any(_NON_DISH_PATH_SEG_RE.match(seg) for seg in parts[:-1] if seg)
 
 
+_NOTE_LINE_RE = re.compile(
+    r"^(?:acompanad[oa]s?\s+de\b|todos?\s+los?\b|todas?\s+las?\b|"
+    r"el\s+gramaje\b|precio\s+por\b)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_note_line(text: str) -> bool:
+    """Nota/leyenda de carta (no es un platillo)."""
+    clean = _clean(text)
+    if not clean:
+        return True
+    low = _matcher.strip_accents(clean)
+    if _NOTE_LINE_RE.match(low):
+        return True
+    return bool(re.search(r"\bincluyen\b", low, re.IGNORECASE))
+
+
+_PORTION_DESC_RE = re.compile(r"^(?P<title>.*?\([^()]*\d[^()]*\))\s+(?P<tail>.+)$")
+
+
+def _trim_portion_description(text: str) -> str:
+    """Corta una descripcion pegada tras la porcion: 'Latte (350 ml) Taro, ...'."""
+    clean = _clean(text)
+    m = _PORTION_DESC_RE.match(clean)
+    if not m:
+        return clean
+    tail = m.group("tail")
+    if "," in tail or tail.rstrip().endswith("."):
+        return _clean(m.group("title"))
+    return clean
+
+
 def _looks_like_description_line(text: str, font_name: str = "") -> bool:
     clean = _clean(text)
     if not clean:
+        return True
+    if _looks_like_note_line(clean):
         return True
     fn = (font_name or "").lower()
     if ("italic" in fn or "oblique" in fn) and "bold" not in fn:
@@ -2651,6 +2686,20 @@ def _looks_like_description_line(text: str, font_name: str = "") -> bool:
     if len(clean) > 48 or len(clean.split()) >= 7:
         return True
     return False
+
+
+def _group_name_from_path(path: str) -> str:
+    """Ultimo segmento de grupo con nombre util (evita 'Precio ...')."""
+    parts = [_clean(p) for p in (path or "").split(" / ")]
+    for seg in reversed(parts[:-1]):
+        if not seg or _PAGE_RE.match(seg) or _GENERIC_GROUP_RE.match(seg):
+            continue
+        if re.match(r"^precios?(?:\s|$)", seg, re.IGNORECASE):
+            continue
+        if _is_non_dish_layer_path(seg):
+            continue
+        return seg
+    return ""
 
 
 def _resolve_single_price_slot_dish_and_label(
@@ -2721,7 +2770,32 @@ def _resolve_single_price_slot_dish_and_label(
             elif not _is_non_dish_layer_path(dish_path) and cleaned_raw.lower() not in heading_texts:
                 return cleaned_raw, dish_path, plabel
 
+    # 1b. Titulo en un renglon anterior DENTRO de la misma capa mixta
+    #     (MVP: 'PLATO DE FRUTA' / 'JUGOS NATURALES' encima de su precio).
+    if isinstance(ln_idx, int) and ln_idx > 0:
+        try:
+            srecs = _matcher.line_records(layer)
+        except Exception:
+            srecs = []
+        base_size = float(srecs[ln_idx].get("size") or 0.0) if ln_idx < len(srecs) else 0.0
+        for r in reversed(srecs[:ln_idx]):
+            txt = _clean(r.get("text"))
+            if not txt or extract_price_tokens(txt):
+                continue
+            cleaned = _trim_portion_description(_strip_price_labels(txt))
+            if not cleaned or _is_junk_text(cleaned) or _looks_like_note_line(cleaned):
+                continue
+            if _looks_like_description_line(cleaned, str(r.get("font") or "")):
+                continue
+            if cleaned[0].islower():
+                continue
+            size = float(r.get("size") or 0.0)
+            if base_size and size < base_size * 0.85:
+                continue
+            return cleaned, (layer.get("path") or ""), plabel
+
     # 1. Buscar en el mismo subgrupo de PSD (p. ej. 'Menu 01 / 01' o 'Back Side / Group 3')
+    note_seen = False
     if p_parent and " / " in p_parent:
         siblings = []
         for other in active_layers:
@@ -2743,6 +2817,12 @@ def _resolve_single_price_slot_dish_and_label(
             o_clean = _strip_price_labels(_clean(o_text))
             if not o_clean or _is_junk_text(o_clean):
                 continue
+            if _looks_like_note_line(o_clean):
+                note_seen = True
+                continue
+            # Nunca usar el texto completo de una capa con varios platillos.
+            if len(_name_like_lines(other)) >= 2:
+                continue
             runs = ((other.get("text") or {}).get("engine") or {}).get("style_runs") or []
             r0 = runs[0] if runs else {}
             fn = str(r0.get("font_name") or "")
@@ -2754,6 +2834,10 @@ def _resolve_single_price_slot_dish_and_label(
         if siblings:
             siblings.sort(key=lambda item: (item[0], item[1], item[2]))
             return siblings[0][3], siblings[0][4], plabel
+        if note_seen:
+            group_name = _group_name_from_path(layer.get("path") or "")
+            if group_name:
+                return group_name, (layer.get("path") or ""), plabel
 
     # 2. Buscar en la misma fila horizontal a la izquierda del precio (plantillas .ai / planas)
     row_cands = []
@@ -2803,6 +2887,9 @@ def _resolve_single_price_slot_dish_and_label(
 
     if raw_dish and not _is_junk_text(raw_dish):
         return raw_dish, dish_path, plabel
+    group_name = _group_name_from_path(layer.get("path") or "")
+    if group_name:
+        return group_name, (layer.get("path") or ""), plabel
     return "", dish_path, plabel
 
 
@@ -2877,7 +2964,8 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
             continue
         if line[0].islower():
             continue
-        cleaned = _strip_price_labels(_RESUME_DOTS_RE.sub(" ", line))
+        cleaned = _trim_portion_description(
+            _strip_price_labels(_RESUME_DOTS_RE.sub(" ", line)))
         if not cleaned or _is_junk_text(cleaned):
             continue
         if not clear_title:
@@ -2906,7 +2994,11 @@ def _best_name_layer_for_price(player: dict, price_lines: list, name_layers: lis
             continue
         n_parent = _matcher.parent_group(nlayer.get("path") or "")
         if p_parent and n_parent and p_parent != n_parent:
-            continue
+            # Un nombre de capa puede traer ' / ' dentro (p. ej. 'IND $128 / PAQ $197'),
+            # asi que un padre puede ser prefijo valido del otro.
+            if not (p_parent.startswith(n_parent + " / ")
+                    or n_parent.startswith(p_parent + " / ")):
+                continue
         n_box = nlayer.get("bbox") or {}
         n_left = float(n_box.get("left") or 0.0)
         n_right = float(n_box.get("right") or n_left)
@@ -2919,7 +3011,9 @@ def _best_name_layer_for_price(player: dict, price_lines: list, name_layers: lis
         elif n_left >= p_right:
             gap = n_left - p_right
         else:
-            continue
+            # Capas vecinas cuyos bbox se solapan en X (caja de texto ancha):
+            # siguen siendo columnas distintas si comparten grupo y banda Y.
+            gap = 0.0
         if gap > 500.0:
             continue
         first_dy = abs(float(price_lines[0].get("y") or 0.0) - names[0][2])
@@ -3007,6 +3101,55 @@ def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tupl
     return pairs
 
 
+def _augment_missing_price_slots(slots: list, active: list, cat: dict,
+                                 menu_type: str) -> list:
+    """Recupera precios de capas mixtas que el emparejador dejo sin slot."""
+    present = {(s.get("layer_index"), s.get("token_start")) for s in slots}
+    extra = []
+    for layer in active:
+        text = ((layer.get("text") or {}).get("text") or "")
+        if not text.strip():
+            continue
+        toks = extract_price_tokens(text)
+        if not toks:
+            continue
+        missing = [t for t in toks
+                   if (layer.get("index"), t.get("start")) not in present]
+        if not missing:
+            continue
+        try:
+            recs = _matcher.line_records(layer)
+        except Exception:
+            continue
+        pv = {"layer": layer, "recs": recs, "tokens": toks}
+        for t in missing:
+            extra.append(_matcher._make_slot(
+                pv, t, "", "", False, [], None, cat, menu_type, no_dish=True))
+    return extra
+
+
+def _slot_is_hidden_overflow(slot: dict, layer: dict) -> bool:
+    """Precio debajo del text box visible de Photoshop (recortado, no se ve)."""
+    bbox_json = slot.get("bbox_json") or {}
+    line_y = bbox_json.get("line_y")
+    layer_bbox = bbox_json.get("layer_bbox") or layer.get("bbox") or {}
+    bottom = layer_bbox.get("bottom")
+    if line_y is None or bottom is None:
+        return False
+    try:
+        if float(line_y) <= float(bottom) + 2.0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    try:
+        recs = _matcher.line_records(layer)
+    except Exception:
+        return False
+    nonempty = [r for r in recs if r["text"].strip()]
+    return len(nonempty) >= 2 and all(
+        _is_price_only_line(r["text"]) for r in nonempty)
+
+
 def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         category_name: str) -> tuple[list, list, list]:
     """Extrae (detections, sections, warnings) resolviendo lineas multi-precio."""
@@ -3028,6 +3171,7 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
         page_warnings: list = []
         slots = _matcher._build_page(page_name, active, cat, menu_type,
                                      page_warnings, [])
+        slots.extend(_augment_missing_price_slots(slots, active, cat, menu_type))
         warnings.extend(page_warnings)
         parallel_pairs = _parallel_price_name_pairs(active)
         for slot in slots:
@@ -3048,9 +3192,13 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
             by_line.setdefault(key, []).append(slot)
 
         for (l_idx, ln_idx), line_slots in by_line.items():
+            layer = layer_by_idx.get(l_idx) or {}
+            line_slots = [s for s in line_slots
+                          if not _slot_is_hidden_overflow(s, layer)]
+            if not line_slots:
+                continue
             if len(line_slots) >= 2:
                 line_slots.sort(key=lambda s: int(s.get("token_start") or 0))
-                layer = layer_by_idx.get(l_idx) or {}
                 full_text = ((layer.get("text") or {}).get("text") or "")
                 lines = split_lines(full_text)
                 if isinstance(ln_idx, int) and 0 <= ln_idx < len(lines):
@@ -3144,9 +3292,12 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                 continue
             if _matcher._is_heading_layer(l, recs):
                 continue
+            nonempty = [r for r in recs if r["text"].strip()]
+            if nonempty and _looks_like_note_line(nonempty[0]["text"]):
+                continue
             for t in _matcher._titles_of(recs):
                 dish = _clean(t.get("text"))
-                if not dish or _is_junk_text(dish):
+                if not dish or _is_junk_text(dish) or _looks_like_note_line(dish):
                     continue
                 detections.append({
                     "page": page_name,

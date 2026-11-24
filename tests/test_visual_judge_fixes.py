@@ -1,0 +1,210 @@
+"""Regresiones del Juez Visual: 4 fallos deterministas del exportador 0-PSD.
+
+Cubre:
+  * ``_shadow_params`` con ``blur`` / ``Opct`` numericos (no ``{"value":...}``).
+  * ``render_layer`` sobre maestros RGB de 3 canales (sin crash de broadcast).
+  * Texto con saltos ``\\r`` iniciales anclado a ``bbox.top`` (no -39 px).
+  * ``font_caps=2`` (All Caps) y ``horizontal_scale`` en ``_line_layout``.
+  * Bloques multilinea con wrap que conservan su ultimo renglon dentro del bbox.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from autocarta.exporter import standalone_exporter as SE
+
+
+def _run(text: str, size: float = 20.0, leading: float = 0.0,
+         auto_leading: bool = True, **extra) -> dict:
+    return {"index": 0, "start": 0, "end": len(text),
+            "font_name": "ArialMT", "font_size": size, "leading": leading,
+            "auto_leading": auto_leading, "tracking": 0, "baseline_shift": 0.0,
+            "fill_color": {"Type": 2, "Values": [1.0, 0.0, 0.0, 0.0, 1.0]},
+            **extra}
+
+
+def _layer(text: str, bbox: dict, transform: list, runs: list | None = None,
+           effects: dict | None = None, calibration: dict | None = None) -> dict:
+    return {
+        "index": 1,
+        "layer_path": "Pag 1 / test",
+        "layer_name": "test",
+        "match_text": text,
+        "original_text": text,
+        "new_text": text,
+        "bbox": bbox,
+        "transform": transform,
+        "style_runs": runs or [_run(text)],
+        "paragraph_runs": [{"index": 0, "start": 0, "end": len(text),
+                            "justification": "left"}],
+        "calibration": calibration or {},
+        "effects": effects,
+    }
+
+
+def _numeric_shadow(blur=40.0, opacity=30.0) -> dict:
+    return {
+        "masterFXSwitch": True,
+        "effects": [{
+            "key": "DrSh", "enabled": True,
+            "params": {"blur": blur, "Opct": opacity,
+                       "color": {"space": "CMYK", "C": 0.0, "M": 0.0,
+                                 "Y": 0.0, "K": 100.0},
+                       "blend_mode": "Nrml"},
+        }],
+    }
+
+
+@pytest.fixture(autouse=True)
+def _system_font(monkeypatch):
+    path = SE._fallback_font_path()
+    monkeypatch.setattr(SE, "_resolve_font_for_render", lambda _fn: path)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Parametros de efecto numericos                                            #
+# --------------------------------------------------------------------------- #
+
+def test_shadow_params_accepts_numeric_blur_and_opacity():
+    layer = {"transform": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+             "effects": _numeric_shadow(blur=40.0, opacity=30.0)}
+    sc = SE._shadow_params(layer, {})
+    assert sc is not None
+    assert sc["opacity"] == pytest.approx(0.30)
+    assert sc["spread_px"] == pytest.approx(40.0 * 0.52)
+    assert sc["sigma_px"] == pytest.approx(max(1.0, 40.0 * 0.19))
+
+
+def test_fx_num_handles_dict_number_and_garbage():
+    assert SE._fx_num({"value": 12.5}) == pytest.approx(12.5)
+    assert SE._fx_num(7) == pytest.approx(7.0)
+    assert SE._fx_num("3.5") == pytest.approx(3.5)
+    assert SE._fx_num(None, 9.0) == pytest.approx(9.0)
+    assert SE._fx_num("nope", 4.0) == pytest.approx(4.0)
+
+
+# --------------------------------------------------------------------------- #
+# 2. Lienzo RGB de 3 canales                                                   #
+# --------------------------------------------------------------------------- #
+
+def test_adapt_color_for_arr_4_3_and_1_channels():
+    cmyk = np.array([0.0, 0.0, 0.0, 255.0])  # negro
+    assert SE._adapt_color_for_arr(cmyk, 4).tolist() == cmyk.tolist()
+    rgb = SE._adapt_color_for_arr(cmyk, 3)
+    assert rgb.shape == (3,)
+    assert np.allclose(rgb, [0.0, 0.0, 0.0])
+    gray = SE._adapt_color_for_arr(cmyk, 1)
+    assert gray.shape == (1,)
+    assert gray[0] == pytest.approx(0.0)
+
+
+def test_render_layer_rgb_three_channel_with_numeric_shadow():
+    arr = np.full((120, 220, 3), 255, dtype=np.uint8)
+    bbox = {"top": 20, "left": 20, "bottom": 70, "right": 200}
+    layer = _layer("$10", bbox, [1.0, 0.0, 0.0, 1.0, 20.0, 20.0],
+                   effects=_numeric_shadow())
+    regions = SE.render_layer(arr, layer, 2.0)
+    assert regions is not None
+    assert arr.shape == (120, 220, 3)
+    # Hay tinta oscura del texto y no exploto el broadcast 3 vs 4 canales.
+    assert int(arr[:, :, 0].min()) < 120
+
+
+# --------------------------------------------------------------------------- #
+# 3. Saltos \\r iniciales anclados a bbox.top                                   #
+# --------------------------------------------------------------------------- #
+
+def test_leading_cr_text_is_anchored_to_bbox_top():
+    arr = np.full((200, 220, 4), 255, dtype=np.uint8)
+    bbox = {"top": 90, "left": 20, "bottom": 160, "right": 200}
+    layer = _layer("\r$86\r\r", bbox, [1.0, 0.0, 0.0, 1.0, 20.0, 20.0])
+    SE.render_layer(arr, layer, 1.0)
+    ink_rows = np.nonzero(arr[:, :, 0].min(axis=1) < 128)[0]
+    assert ink_rows.size > 0
+    assert ink_rows.min() == pytest.approx(bbox["top"], abs=3)
+
+
+def test_fallback_first_dy_matches_bbox_top_for_leading_empty_line():
+    text = "$86"
+    runs = [{"from": 0, "to": 3, **_run(text)}]
+    pr = [{"from": 0, "to": 3, "justification": "left"}]
+    run = runs[0]
+    size = float(run["font_size"])
+    m = SE._first_line_ink([text], [0], 0, runs, pr, 1.0, 1.0)
+    ty, top = 20.0, 90.0
+    dy = SE._fallback_first_dy([text], [0], 0, runs, pr, 1.0, 1.0,
+                               size, ty, {"top": top}, leading_empty=True)
+    assert ty + dy + float(m["top"]) == pytest.approx(top)
+
+
+# --------------------------------------------------------------------------- #
+# 4. FontCaps, HorizontalScale y bloques multilinea                            #
+# --------------------------------------------------------------------------- #
+
+def test_line_layout_applies_all_caps_and_horizontal_scale():
+    text = "abc"
+    pr = [{"from": 0, "to": 3, "justification": "left"}]
+    plain = [{"from": 0, "to": 3, **_run(text)}]
+    caps = [{"from": 0, "to": 3, **_run(text, font_caps=2)}]
+    wide = [{"from": 0, "to": 3, **_run(text)}]
+    narrow = [{"from": 0, "to": 3, **_run(text, horizontal_scale=0.5)}]
+
+    chars, adv_caps, _mx, _j = SE._line_layout(text, 0, caps, pr, 1.0, 1.0)
+    assert [c["ch"] for c in chars] == ["A", "B", "C"]
+
+    adv_plain, _mx = SE._line_advance(text, 0, plain, pr, 1.0, 1.0)
+    adv_narrow, _mx = SE._line_advance(text, 0, narrow, pr, 1.0, 1.0)
+    assert adv_narrow == pytest.approx(adv_plain * 0.5, rel=1e-6)
+
+
+def test_wrap_tolerates_three_percent_overflow_without_extra_line():
+    text = "AAAA BBBB CCCC DDDD"
+    run = {"from": 0, "to": len(text), **_run(text)}
+    pr = [{"from": 0, "to": len(text), "justification": "left"}]
+    phrase = "AAAA BBBB CCCC"
+    adv, _mx = SE._line_advance(phrase, 0, [run], pr, 1.0, 1.0)
+    box_w = adv / 1.02  # el fragmento se pasa ~2% del ancho de caja
+    vlines = SE._visual_lines([text], [0], [run], pr, 1.0, 1.0,
+                              box_w=box_w, wrap=True)
+    assert vlines[0]["text"] == phrase
+
+
+def test_wrapped_multiline_block_keeps_last_line_inside_bbox():
+    size = 12.0
+    text = "TITULO\r$100\r" + "Palabra " * 12
+    runs = [{"from": 0, "to": len(text), **_run(text, size=size)}]
+    pr = [{"from": 0, "to": len(text), "justification": "left"}]
+    right = 250
+    left = 50
+    top = 100
+    lines = text.split("\r")
+    offsets, pos = [], 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln) + 1
+    box_w = float(right - left)
+
+    # Span natural con un bbox "infinito" para medir sin compresion.
+    vlines = SE._visual_lines(lines, offsets, runs, pr, 1.0, 1.0, box_w, wrap=True)
+    assert len(vlines) > len(lines)
+    natural = SE._assign_baselines(vlines, runs, top, 1.0, 1.0, lines=lines,
+                                   offsets=offsets,
+                                   bbox={"top": top, "bottom": top + 5000})
+    bottom = natural[-1] + 0.05 * vlines[-1]["max_size"]
+    bbox = {"top": top, "left": left, "bottom": bottom, "right": right}
+
+    fitted = SE._assign_baselines(vlines, runs, top, 1.0, 1.0, lines=lines,
+                                  offsets=offsets, bbox=bbox)
+    limit = bottom + 0.35 * vlines[-1]["max_size"]
+    assert all(b <= limit for b in fitted), (fitted, limit)
+
+    arr = np.full((int(bottom) + 80, right + 80, 4), 255, dtype=np.uint8)
+    layer = _layer(text, bbox, [1.0, 0.0, 0.0, 1.0, float(left), float(top)],
+                   runs=runs)
+    SE.render_layer(arr, layer, 1.0)
+    ink_rows = np.nonzero(arr[:, :, 0].min(axis=1) < 128)[0]
+    assert ink_rows.size > 0
+    # La ultima linea (palabra "Palabra") realmente se pinto cerca del fondo.
+    assert ink_rows.max() >= bottom - 1.2 * size
+    assert ink_rows.max() <= limit + 2

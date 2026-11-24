@@ -41,6 +41,32 @@ _NUM_WORDS = {"uno": "1", "una": "1", "dos": "2", "tres": "3", "cuatro": "4",
 _GRAMAJE_RE = re.compile(r"\([^)]*\)")
 _PUNCT_RE = re.compile(r"[^a-z0-9 ]+")
 
+# Errores de dedo / variantes ortograficas seguras (cero falsos positivos).
+# Se aplican dentro de name_similarity, no en normalize_name: esta ultima
+# conserva la forma cruda porque alimenta reportes y offsets del blueprint.
+_TYPO_TOKENS = {
+    "enchildas": "enchiladas",
+    "lasagana": "lasagna",
+    "sandwitch": "sandwich",
+    "peroleros": "petroleros",
+    "espaguetti": "espagueti",
+    "macciato": "macchiato",
+    "capuccino": "capuchino",
+    "cappuccino": "capuchino",
+}
+_TYPO_PHRASES = (("cordon blue", "cordon bleu"),)
+
+# Nucleo demasiado generico para ser el nombre distintivo de un platillo.
+_GENERIC_CORE = {
+    "grande", "grandes", "chico", "chica", "chicos", "chicas",
+    "pequeno", "pequena", "normal", "natural", "naturales", "regular",
+    "especial", "extra", "doble", "sencillo", "sencilla",
+    "roja", "rojo", "rojas", "rojos", "verde", "verdes", "blanca",
+    "blanco", "amarillo", "amarilla", "sol", "agua", "cafe", "te",
+    "salsa", "salsas", "sopa", "sopas", "crema", "platillo", "plato",
+    "porcion", "orden", "menu",
+}
+
 
 # --------------------------------------------------------------------------- #
 # Normalizacion y similitud de nombres                                         #
@@ -70,6 +96,20 @@ def singularize(word: str) -> str:
     if len(word) > 3 and word.endswith("s"):
         return word[:-1]
     return word
+
+
+def _fix_typos(norm: str) -> str:
+    """Canonicaliza typos sobre un nombre ya normalizado (sin acentos/puntuacion)."""
+    padded = f" {norm} "
+    for old, new in _TYPO_PHRASES:
+        padded = padded.replace(f" {old} ", f" {new} ")
+    return " ".join(_TYPO_TOKENS.get(t, t) for t in padded.split())
+
+
+def _distinctive_core(tokens: list) -> bool:
+    """El nucleo compartido basta para identificar el platillo (no es generico)."""
+    meaningful = [t for t in tokens if t and t not in _CONNECTORS]
+    return any(len(t) >= 5 and t not in _GENERIC_CORE for t in meaningful)
 
 
 def _token_fuzzy(ta: list, tb: list) -> float:
@@ -105,6 +145,8 @@ def _subsequence(core_a: list, core_b: list) -> bool:
 def name_similarity(card_norm: str, cat_norm: str) -> float:
     if not card_norm or not cat_norm:
         return 0.0
+    card_norm = _fix_typos(card_norm)
+    cat_norm = _fix_typos(cat_norm)
     if card_norm == cat_norm:
         return 1.0
     seq = SequenceMatcher(None, card_norm, cat_norm).ratio()
@@ -117,7 +159,12 @@ def name_similarity(card_norm: str, cat_norm: str) -> float:
     if ca and cb:
         if set(cb) <= set(ca) and _subsequence(cb, ca):
             extra = [t for t in ca if t not in cb]
-            if all(t in _MODIFIERS for t in extra):
+            if all(t in _MODIFIERS for t in extra) or (
+                    extra and ca[:len(extra)] == extra and ca[len(extra):] == cb
+                    and _distinctive_core(cb)):
+                # Solo se descarta un prefijo de categoria COLANTE (p. ej.
+                # ``desayuno veracruzano`` -> ``veracruzano``). Un calificativo
+                # al final (``cappuccino saborizado``) no es un prefijo.
                 best = max(best, 0.90)
         elif set(ca) <= set(cb) and _subsequence(ca, cb):
             best = max(best, 0.80 + 0.05 * (len(ca) / len(cb)))

@@ -348,6 +348,9 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
     for k, ch in enumerate(line):
         gi = ls + k
         run = _run_at(sr, gi)
+        if run.get("font_caps") == 2:
+            ch = ch.upper()
+        h_scale = float(run.get("horizontal_scale") or 1.0)
         size = float(run["font_size"]) * factor
         try:
             fpath = _resolve_font_for_render(run["font_name"])
@@ -367,7 +370,7 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
         if g_len is None:
             g_len = font.getlength(ch)
             _GLYPH_ADV_CACHE[gkey] = g_len
-        adv = g_len + tracking
+        adv = (g_len + tracking) * h_scale
         fill = _fill_color_to_cmyk(run.get("fill_color") or {})
         chars.append({"ch": ch, "font": font, "adv": adv, "fill": fill,
                       "run": run.get("index", 0), "gi": gi})
@@ -484,7 +487,7 @@ def _first_line_ink(lines: list, offsets: list, idx: int, sr: list, pr: list,
 
 def _fallback_first_dy(lines: list, offsets: list, idx: int, sr: list, pr: list,
                        scale: float, size_ratio: float, first_size: float,
-                       ty: float, bb: dict) -> float:
+                       ty: float, bb: dict, leading_empty: bool = False) -> float:
     """Baseline sin calibracion: punto = ``ty``; caja = glifo tope en ``bbox.top``.
 
     El modelo antiguo (``0.7325 * size``) solo valia para texto de caja; en texto
@@ -498,10 +501,52 @@ def _fallback_first_dy(lines: list, offsets: list, idx: int, sr: list, pr: list,
     try:
         m = _first_line_ink(lines, offsets, idx, sr, pr, scale, size_ratio)
         if m:
+            # Saltos ``\r`` iniciales: ``ty`` queda arriba de la linea visible.
+            # Anclar la tinta del primer renglon visible a ``bbox.top``.
+            if leading_empty and ty < float(top):
+                return (float(top) - ty) - float(m["top"])
             return -float(m["top"])
     except Exception:
         pass
     return 0.9 * first_size
+
+
+def _fx_num(val, default: float = 0.0) -> float:
+    """Valor numerico de un parametro de efecto (dict ``{"value": ...}`` o numero)."""
+    if isinstance(val, dict):
+        val = val.get("value", default)
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _adapt_color_for_arr(cmyk4: np.ndarray, n_ch: int) -> np.ndarray:
+    """Adapta un color CMYK [0..255] a los canales reales del lienzo (4/3/1)."""
+    arr = np.asarray(cmyk4, dtype=np.float64).reshape(-1)
+    if n_ch == 4 or arr.size != 4:
+        return arr
+    c, m, y, k = (float(v) / 255.0 for v in arr[:4])
+    if n_ch == 3:
+        return np.array([255.0 * (1 - c) * (1 - k),
+                         255.0 * (1 - m) * (1 - k),
+                         255.0 * (1 - y) * (1 - k)], dtype=np.float64)
+    if n_ch == 1:
+        r, g, b = (1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)
+        return np.array([255.0 * (0.299 * r + 0.587 * g + 0.114 * b)],
+                        dtype=np.float64)
+    return arr[:n_ch]
+
+
+def _shadow_layer_margin(layer: dict) -> int:
+    """Margen de DropShadow sin asumir que ``blur`` es ``{"value": ...}``."""
+    blur = 0.0
+    for eff in (layer.get("effects") or {}).get("effects", []):
+        if eff.get("key") == "DrSh" and eff.get("enabled"):
+            blur = _fx_num((eff.get("params") or {}).get("blur"), 0.0)
+    if blur <= 0:
+        return 20
+    return max(20, int(blur * 1.5) + 20)
 
 
 def _shadow_params(layer: dict, cal: dict) -> dict | None:
@@ -514,7 +559,7 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
         return None
     p = dr.get("params") or {}
     sc = cal.get("drop_shadow") or {}
-    blur = float((p.get("blur") or {}).get("value", 0.0))
+    blur = _fx_num(p.get("blur"), 0.0)
     # Escalar blur/spread del 300 DPI original a la resolucion actual de la capa (p. ej. vista previa)
     tr = layer.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     try:
@@ -557,7 +602,7 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
         if color is None:
             color = [59, 60, 83, 0]
     return {
-        "opacity": float(sc.get("opacity", float((p.get("Opct") or {}).get("value", 75.0)) / 100.0)),
+        "opacity": float(sc.get("opacity", _fx_num(p.get("Opct"), 75.0) / 100.0)),
         "spread_px": float(sc.get("spread_px", blur_eff * 0.52)),
         "sigma_px": float(sc.get("sigma_px", max(1.0, blur_eff * 0.19))),
         "color_cmyk": np.array(color, dtype=np.float64),
@@ -597,7 +642,7 @@ def _wrap_piece_offsets(line: str, ls: int, sr: list, pr: list,
         adv = 0.0
         for a in advs[cur_start:end]:
             adv += a
-        if adv > box_w:
+        if adv > box_w * 1.03:
             out.append((cur_start, cur_end))
             cur_start, cur_end = start, end
         else:
@@ -794,7 +839,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     if first_dy is None:
         first_dy = _fallback_first_dy([lines[first["line"]]],
                                       [offsets[first["line"]]], 0, sr, pr,
-                                      scale, size_ratio, first_size, ty, bb)
+                                      scale, size_ratio, first_size, ty, bb,
+                                      leading_empty=first["line"] > 0)
     y0 = ty + float(first_dy)
     baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
                                   lines=lines, offsets=offsets, bbox=bb)
@@ -869,7 +915,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
 
     sc = _shadow_params(layer, cal)
     if sc is not None:
-        m = SR.layer_margin(layer)
+        m = _shadow_layer_margin(layer)
         t0, t1 = max(0, bb["top"] - m), min(arr.shape[0], bb["bottom"] + m)
         l0, l1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
         if t1 > t0 and l1 > l0:
@@ -890,10 +936,11 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             a = sc["opacity"] * cv2.GaussianBlur(spread, (0, 0), sc["sigma_px"])
             region = arr[t0:t1, l0:l1]
             reg = region.astype(np.float64)
+            shadow_color = _adapt_color_for_arr(sc["color_cmyk"], region.shape[2])
             if sc["blend"] == "multiply":
-                blended = reg * (sc["color_cmyk"] / 255.0)
+                blended = reg * (shadow_color / 255.0)
             else:
-                blended = np.broadcast_to(sc["color_cmyk"], reg.shape)
+                blended = np.broadcast_to(shadow_color, reg.shape)
             region[:] = np.clip(reg * (1 - a[..., None]) + blended * a[..., None],
                                 0, 255).astype(np.uint8)
             for r in rendered:
@@ -903,11 +950,12 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                     tb = _SEG_BBOX_CACHE.get(id(seg), False)
                     if tb is None:
                         continue
+                    ink = _adapt_color_for_arr(fill, region.shape[2])
                     if tb is not False:
                         r0, r1, c0, c1 = tb
-                        SR._paste_alpha(region, seg[r0:r1, c0:c1], x0 + c0, y0 + r0, fill)
+                        SR._paste_alpha(region, seg[r0:r1, c0:c1], x0 + c0, y0 + r0, ink)
                     else:
-                        SR._paste_alpha(region, seg, x0, y0, fill)
+                        SR._paste_alpha(region, seg, x0, y0, ink)
             if dirty_list is not None:
                 dirty_list.append((t0, t1, l0, l1))
             return regions
@@ -924,7 +972,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 r0, r1, c0, c1 = tb
                 px0, py0 = x0 + c0, y0 + r0
                 sub_seg = seg[r0:r1, c0:c1]
-                SR._paste_alpha(arr, sub_seg, px0, py0, fill)
+                SR._paste_alpha(arr, sub_seg, px0, py0,
+                                _adapt_color_for_arr(fill, arr.shape[2]))
                 if dirty_list is not None:
                     sh, sw = sub_seg.shape
                     sy0, sx0 = max(0, py0), max(0, px0)
@@ -932,7 +981,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                     if sy1 > sy0 and sx1 > sx0:
                         dirty_list.append((sy0, sy1, sx0, sx1))
             else:
-                SR._paste_alpha(arr, seg, x0, y0, fill)
+                SR._paste_alpha(arr, seg, x0, y0,
+                                _adapt_color_for_arr(fill, arr.shape[2]))
                 if dirty_list is not None:
                     sh, sw = seg.shape
                     sy0, sx0 = max(0, y0), max(0, x0)
@@ -1631,7 +1681,8 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         if first_dy is None:
             first_dy = _fallback_first_dy([lines[first["line"]]],
                                           [offsets[first["line"]]], 0, sr, pr,
-                                          scale, size_ratio, font_px, ty, bb)
+                                          scale, size_ratio, font_px, ty, bb,
+                                          leading_empty=first["line"] > 0)
         y0 = ty + float(first_dy)
         ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
                                lines=lines, offsets=offsets, bbox=bb)

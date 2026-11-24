@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.1 — 2026-11-24 · Cero crashes de sombras/RGB, 100% de precios visibles en 17 cartas (Bebidas Pág. 15 + MVP) y alineación `\r` inicial
+
+- **Render determinista sin crashes (`standalone_exporter.py`):** `_fx_num()` elimina los 28 crashes de `DropShadow` con `blur`/`Opct` numérico; `_adapt_color_for_arr()` soporta lienzos RGB de 3 canales (elimina los 9 crashes de `Bebidas Zacatlán-MVP`); `_fallback_first_dy` ancla correctamente capas con `\r` inicial (corrige el desfase vertical de `-39 px` en las 3 capas `$86` de Desayunos Pág. 2 Jugos); `_line_layout` respeta `font_caps == 2` y `horizontal_scale`, y `_wrap_piece_offsets` evita cortar el último renglón en 54 de 56 bloques multi-línea `Carlingford`.
+- **Importación limpia al 100% (`onboarding.py`):** omite los 3 precios sobrantes ocultos bajo la caja de **Bebidas Pág. 15** (adiós filas basura `#09–#11` con todo el texto de la página), detecta los 22 precios visibles que faltaban en MVP Pág. 1 y Pág. 2 (`547/547`, 100% en las 17 cartas reales), recorta descripciones tras el gramaje (`Bebidas Pág. 18`) y filtra notas generales (`Acompañados de...`, `TODOS LOS... INCLUYEN`).
+- **Equivalencias seguras contra Excel (`matcher.py`, `card_audit.py`):** normaliza typos frecuentes del Excel (`enchildas`, `lasagana`, `peroleros`, `macciato`, `capuccino`) y prefijos de sección (`Suizas`↔`Enchiladas suizas`, `Empapelado`↔`Pescado empapelado`, `Irlandés`↔`Café irlandés`) con guardias verificadas contra falsos positivos.
+
+---
+
 ## 1.6.0 — 2026-11-24 · Sincronizador de Carta desde Excel multi-hoja (Quitar / Mantener / Agregar) + mejoras estructurales de motor y fidelidad
 
 - **Sincronizar Excel multi-hoja con última decisión del usuario (`excel_sync.py`, `webview_bridge.py`, `webview_app/`):** nueva pestaña **Sincronizar Excel** dentro del **Revisor de carta**. Lee libros `.xlsx`/`.xlsm` de varias hojas (MVC, MVP y genéricos) en solo lectura, permite elegir qué hojas comparar por canal y presenta tres bloques claros: **Sobran en la carta** (`Mantener` / `Quitar`, por defecto *Mantener*), **Nuevos en el Excel** (`Ignorar` / `Agregar` con selector de página destino y descripción opcional, por defecto *Ignorar*) y **Precios distintos** (actualización opcional). Al confirmar, aplica los cambios en SQLite dentro de `BEGIN IMMEDIATE` y encola bajas (`dish_removals`) y altas quirúrgicas (`text_fixes`) para Photoshop sin romper estilos ni tipografía.
