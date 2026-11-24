@@ -361,6 +361,38 @@ class AutoCartaBridge:
                 return row
         return None
 
+    def _sync_target(self, brand_code=None, variant=None) -> tuple:
+        """Resuelve (brand_id, variant_id, brand_code, variant_name) de la BD."""
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code) if brand_code else None
+            if brand is None:
+                brand = repo.conn.execute(
+                    "SELECT * FROM brands ORDER BY id LIMIT 1").fetchone()
+            if brand is None:
+                raise ValueError("Todavía no hay ninguna marca creada.")
+            brand_id = int(brand["id"])
+            if isinstance(variant, int):
+                row = repo.conn.execute(
+                    "SELECT * FROM variants WHERE id=? AND brand_id=?",
+                    (variant, brand_id)).fetchone()
+                if row is None:
+                    raise ValueError("variante inexistente: %s" % variant)
+            elif variant:
+                row = self._variant(repo, brand_id, variant)
+                if row is None:
+                    raise ValueError("variante inexistente: %s" % variant)
+            else:
+                row = repo.conn.execute(
+                    "SELECT * FROM variants WHERE brand_id=? ORDER BY id LIMIT 1",
+                    (brand_id,)).fetchone()
+            if row is None:
+                raise ValueError("Esta marca todavía no tiene lista de precios.")
+            return (brand_id, int(row["id"]), str(brand["code"] or ""),
+                    str(row["name"] or ""))
+        finally:
+            repo.close()
+
     def _template_row(self, repo, template_id):
         row = repo.conn.execute("SELECT * FROM templates WHERE id=?",
                                 (int(template_id),)).fetchone()
@@ -4447,6 +4479,67 @@ class AutoCartaBridge:
         return {"ok": True, "root": root,
                 "suggested_brand": os.path.basename(root.rstrip("\\/")),
                 "designs": designs, "xlsx": xlsx}
+
+    @_guard
+    def pick_excel_for_sync(self, brand_code: str | None = None,
+                            variant_name: str | None = None) -> dict:
+        """Elige un Excel y devuelve sus hojas listas para sincronizar."""
+        res = self._dialog("file", file_types=(
+            "Excel (*.xlsx;*.xlsm)", "Todos los archivos (*.*)"))
+        if not res.get("ok") or not res.get("path"):
+            return {"ok": False, "cancelled": True}
+        return self.inspect_excel_sync_sheets(
+            res["path"], brand_code=brand_code, variant_name=variant_name)
+
+    @_guard
+    def inspect_excel_sync_sheets(self, xlsx_path: str,
+                                  brand_code: str | None = None,
+                                  variant_name: str | None = None) -> dict:
+        """Describe las hojas del Excel usando la marca/variante activas."""
+        from autocarta import excel_sync
+
+        if not brand_code or not variant_name:
+            ui = self._settings().get("ui_state") or {}
+            brand_code = brand_code or ui.get("brand_code")
+            variant_name = variant_name or ui.get("category_code")
+        code_out, name_out = str(brand_code or ""), str(variant_name or "")
+        try:
+            code_out, resolved = self._sync_target(brand_code, variant_name)[2:]
+            name_out = resolved or name_out
+        except ValueError:
+            pass
+        return excel_sync.inspect_excel_sheets(
+            str(xlsx_path), brand_code=code_out, active_variant=name_out)
+
+    @_guard
+    def preview_excel_sync(self, xlsx_path: str, selected_sheets: list | None = None,
+                           brand_code: str | None = None,
+                           variant_id: int | None = None) -> dict:
+        """Cruza el Excel contra el catálogo de la variante sin modificar nada."""
+        from autocarta import excel_sync
+
+        brand_id, vid, _code, _name = self._sync_target(brand_code, variant_id)
+        return excel_sync.diff_excel_vs_catalog(
+            str(xlsx_path), self.db_path, brand_id, vid,
+            selected_sheets=selected_sheets)
+
+    @_guard
+    def apply_excel_sync(self, decisions: dict, brand_code: str | None = None,
+                         variant_id: int | None = None) -> dict:
+        """Aplica quitar/agregar/precio en una sola transacción."""
+        from autocarta import excel_sync
+
+        brand_id, vid, _code, _name = self._sync_target(brand_code, variant_id)
+        payload = decisions if isinstance(decisions, dict) else {}
+        res = excel_sync.apply_excel_sync_decisions(
+            self.db_path, brand_id, vid, payload) or {}
+        return {
+            "ok": bool(res.get("ok")),
+            "error": res.get("error"),
+            "summary": res.get("summary") or {},
+            "dish_removals": res.get("dish_removals") or [],
+            "text_fixes": res.get("text_fixes") or [],
+        }
 
     @_guard
     def pick_excel_file(self) -> dict:

@@ -98,6 +98,7 @@
     removableDishesHint: "",
     dishRemovalReflow: true,
     lastAuditReport: null,
+    excelSync: null,
   };
 
   // ---------- Layout persistente de la Hoja de Cálculo ----------
@@ -5263,7 +5264,14 @@
   let auditSelected = new Set();
   let dishRemovalSelected = new Set();
 
-  const AUDIT_TAB_KEYS = ["text", "diff", "price", "remove"];
+  const AUDIT_TAB_KEYS = ["text", "diff", "price", "remove", "excel_sync"];
+
+  const ESYNC_MENU_OPTIONS = [
+    { value: "desayunos", label: "Desayunos" },
+    { value: "comidas", label: "Comidas" },
+    { value: "bebidas", label: "Bebidas" },
+    { value: "", label: "Sin canal" },
+  ];
 
   function auditPick(obj, keys) {
     const src = obj && typeof obj === "object" ? obj : {};
@@ -5334,6 +5342,15 @@
     });
     const removeBadge = $("auditCountRemove");
     if (removeBadge) removeBadge.textContent = String(state.removableDishes.length || 0);
+    const excelBadge = $("auditCountExcelSync");
+    if (excelBadge) {
+      const preview = state.excelSync && state.excelSync.preview;
+      const summary = preview && preview.summary ? preview.summary : null;
+      const excelCount = summary
+        ? (Number(summary.to_remove_count) || 0) + (Number(summary.to_add_count) || 0)
+        : 0;
+      excelBadge.textContent = String(excelCount);
+    }
     const badge = $("auditBadge");
     if (!badge) return;
     const approved = state.approvedTextFixes.length + state.approvedDishRemovals.length;
@@ -5366,6 +5383,11 @@
   function syncAuditFixCount() {
     const el = $("auditFixCount");
     if (!el) return;
+    if (auditTab === "excel_sync") {
+      const counts = excelSyncDecisionCounts(state.excelSync);
+      el.textContent = `Sincronizar Excel: ${counts.removals} a quitar · ${counts.additions} a agregar`;
+      return;
+    }
     const textCount = auditSelected.size;
     const dishCount = dishRemovalSelected.size;
     const pieces = [
@@ -5373,6 +5395,444 @@
       `${dishCount} ${dishCount === 1 ? "platillo a quitar" : "platillos a quitar"}`,
     ];
     el.textContent = `${pieces.join(" · ")} para Photoshop`;
+  }
+
+  // ---------- Sincronizar Excel (5a pestaña del Revisor) ----------
+  function ensureExcelSync() {
+    if (!state.excelSync) {
+      state.excelSync = {
+        busy: false,
+        file: null,
+        sheets: [],
+        preview: null,
+        removals: new Set(),
+        additions: new Map(),
+        priceUpdate: false,
+        error: "",
+        success: "",
+      };
+    }
+    return state.excelSync;
+  }
+
+  function excelSyncTarget() {
+    const brandCode = state.activeBrand ? state.activeBrand.code : null;
+    const cat = state.activeCategory || null;
+    let variantId = cat && cat.id !== undefined && cat.id !== null ? Number(cat.id) : null;
+    if (variantId === null || !Number.isFinite(variantId)) variantId = null;
+    const variantName = cat ? (cat.name || cat.code) : null;
+    return { brandCode, variantId, variantName };
+  }
+
+  function excelPageOrder(candidate, pages) {
+    const list = Array.isArray(pages) ? pages : [];
+    const matching = [];
+    const rest = [];
+    list.forEach((p, i) => {
+      if (!candidate || !candidate.menu_type || p.menu_type === candidate.menu_type) matching.push(i);
+      else rest.push(i);
+    });
+    return matching.length ? matching.concat(rest) : list.map((_p, i) => i);
+  }
+
+  function excelDefaultPageIndex(candidate, pages) {
+    const list = Array.isArray(pages) ? pages : [];
+    if (!list.length) return -1;
+    const order = excelPageOrder(candidate, list);
+    const tid = candidate ? candidate.suggested_template_id : null;
+    const hasTemplate = tid !== null && tid !== undefined;
+    if (hasTemplate) {
+      const wanted = String(tid);
+      const exact = order.find((i) => String(list[i].template_id) === wanted
+        && String(list[i].page_name || "") === String(candidate.suggested_page_name || ""));
+      if (exact !== undefined) return exact;
+      const byTemplate = order.find((i) => String(list[i].template_id) === wanted);
+      if (byTemplate !== undefined) return byTemplate;
+    }
+    return order[0];
+  }
+
+  function excelPageOptionsHtml(candidate, pages, selectedIndex) {
+    const list = Array.isArray(pages) ? pages : [];
+    if (!list.length) return `<option value="-1">Solo catálogo (sin página)</option>`;
+    return excelPageOrder(candidate, list).map((i) => {
+      const p = list[i];
+      const label = `${p.page_name ? String(p.page_name) : "Sin página"} · ${p.template_name || "Carta"} (${Number(p.dish_count) || 0})`;
+      return `<option value="${i}"${i === selectedIndex ? " selected" : ""}>${escapeHtml(label)}</option>`;
+    }).join("");
+  }
+
+  function excelSyncDecisionCounts(es) {
+    const preview = es && es.preview ? es.preview : null;
+    const totalRemove = preview && Array.isArray(preview.to_remove_candidates)
+      ? preview.to_remove_candidates.length : 0;
+    const removals = es && es.removals ? es.removals.size : 0;
+    const additions = es && es.additions ? es.additions.size : 0;
+    return { removals, keep: Math.max(0, totalRemove - removals), additions };
+  }
+
+  function buildExcelSyncDecisions(es) {
+    const preview = es && es.preview ? es.preview : {};
+    const pages = Array.isArray(preview.available_pages) ? preview.available_pages : [];
+    const removals = (Array.isArray(preview.to_remove_candidates) ? preview.to_remove_candidates : [])
+      .filter((c) => es.removals.has(c.id))
+      .map((c) => ({ product_id: c.product_id, removal_payload: c.removal_payload || null }));
+    const additions = (Array.isArray(preview.to_add_candidates) ? preview.to_add_candidates : [])
+      .filter((c) => es.additions.has(c.id))
+      .map((c) => {
+        const cfg = es.additions.get(c.id) || {};
+        const page = cfg.pageIndex >= 0 ? pages[cfg.pageIndex] : null;
+        return {
+          excel_name: c.excel_name,
+          portion: c.portion || "",
+          description: cfg.description || "",
+          price: c.excel_price,
+          menu_type: c.menu_type || "",
+          template_id: page ? page.template_id : null,
+          page_name: page ? String(page.page_name || "") : "",
+        };
+      });
+    const price_updates = es.priceUpdate
+      ? (Array.isArray(preview.matched) ? preview.matched : [])
+        .filter((m) => m.price_differs)
+        .map((m) => ({ product_id: m.product_id, new_price: m.excel_price }))
+      : [];
+    return { removals, additions, price_updates };
+  }
+
+  function renderExcelSync() {
+    const es = ensureExcelSync();
+    const busy = Boolean(es.busy);
+    const sheets = Array.isArray(es.sheets) ? es.sheets : [];
+    const actions = [`<button type="button" class="secondary-btn" data-esync-action="pick"${busy ? " disabled" : ""}>Elegir Excel (.xlsx)…</button>`];
+    if (es.file) {
+      actions.push(`<span class="esync-file-badge" title="${escapeHtml(es.file.file_path || "")}">${escapeHtml(es.file.file_name || "Excel cargado")}</span>`);
+    }
+    if (sheets.length) {
+      actions.push(`<button type="button" class="primary-btn" data-esync-action="preview"${busy ? " disabled" : ""}>Comparar con mi carta</button>`);
+    }
+    const bar = `<div class="esync-bar">${actions.join("")}</div>`;
+
+    const chips = sheets.map((s, i) => {
+      const menu = s.menu_type || "";
+      const opts = ESYNC_MENU_OPTIONS.map((o) => `<option value="${o.value}"${o.value === menu ? " selected" : ""}>${o.label}</option>`).join("");
+      return `<div class="esync-sheet-chip${s.checked ? " is-on" : ""}">
+        <label><input type="checkbox" data-esync-sheet="${i}"${s.checked ? " checked" : ""} /> <span>${escapeHtml(s.sheet_name || "Hoja")}</span></label>
+        <span class="esync-count">${Number(s.row_count) || 0}</span>
+        <select data-esync-sheet-menu="${i}" title="Canal de esta hoja">${opts}</select>
+      </div>`;
+    }).join("");
+    const sheetsBlock = sheets.length
+      ? `<div class="esync-sheets">${chips}</div>`
+      : `<p class="audit-hint">Elige el Excel donde llevas tus precios. Solo se lee, nunca se modifica.</p>`;
+
+    const error = es.error ? `<div class="audit-empty">${escapeHtml(es.error)}</div>` : "";
+    const success = es.success ? `<p class="audit-hint">${escapeHtml(es.success)}</p>` : "";
+    const results = es.preview && es.preview.summary ? renderExcelSyncResults(es.preview, es) : "";
+
+    return `<div class="esync">${bar}${sheetsBlock}${error}${success}${results}</div>`;
+  }
+
+  function renderExcelSyncResults(preview, es) {
+    const summary = preview.summary || {};
+    const removals = Array.isArray(preview.to_remove_candidates) ? preview.to_remove_candidates : [];
+    const additions = Array.isArray(preview.to_add_candidates) ? preview.to_add_candidates : [];
+    const pages = Array.isArray(preview.available_pages) ? preview.available_pages : [];
+
+    const kpis = `<div class="esync-summary-row">
+      <div class="esync-kpi is-danger"><strong>${Number(summary.to_remove_count) || 0}</strong><span>Sobran en carta</span></div>
+      <div class="esync-kpi is-success"><strong>${Number(summary.to_add_count) || 0}</strong><span>Nuevos en Excel</span></div>
+      <div class="esync-kpi"><strong>${Number(summary.matched_count) || 0}</strong><span>Coinciden</span></div>
+    </div>`;
+
+    const removeRows = removals.length ? removals.map((c) => {
+      const removing = es.removals.has(c.id);
+      const bits = [];
+      if (c.portion) bits.push(String(c.portion));
+      bits.push(c.page_name ? `Página ${c.page_name}` : "Sin página en el arte");
+      return `<div class="esync-row">
+        <div class="esync-row-info">
+          <strong>${escapeHtml(c.display_name || "Platillo")}</strong>
+          <small>${escapeHtml(bits.join(" · "))}</small>
+        </div>
+        <div class="esync-row-controls">
+          <span class="esync-price">${escapeHtml(formatMoney(c.current_price))}</span>
+          <div class="esync-seg">
+            <button type="button" class="esync-seg-btn${removing ? "" : " is-active"}" data-esync-action="keep" data-esync-id="${escapeHtml(c.id)}">Mantener</button>
+            <button type="button" class="esync-seg-btn is-remove${removing ? " is-active" : ""}" data-esync-action="remove" data-esync-id="${escapeHtml(c.id)}">Quitar</button>
+          </div>
+        </div>
+      </div>`;
+    }).join("") : `<p class="audit-hint">Nada sobra: todos los platillos de esta carta están en el Excel.</p>`;
+
+    const addRows = additions.length ? additions.map((c) => {
+      const cfg = es.additions.get(c.id);
+      const adding = Boolean(cfg);
+      const bits = [];
+      if (c.portion) bits.push(String(c.portion));
+      if (c.sheet_name) bits.push(`Hoja ${c.sheet_name}`);
+      let fields = "";
+      if (adding) {
+        const pageIndex = cfg && Number.isInteger(cfg.pageIndex) ? cfg.pageIndex : -1;
+        fields = `<div class="esync-add-fields">
+          <label>Página</label>
+          <select data-esync-add-page="${escapeHtml(c.id)}">${excelPageOptionsHtml(c, pages, pageIndex)}</select>
+          <input type="text" data-esync-add-desc="${escapeHtml(c.id)}" value="${escapeHtml(cfg.description || "")}" placeholder="Descripción opcional (solo si quieres que salga en la carta)" />
+        </div>`;
+      }
+      return `<div class="esync-row">
+        <div class="esync-row-info">
+          <strong>${escapeHtml(c.excel_name || "Platillo")}</strong>
+          <small>${escapeHtml(bits.join(" · ") || "En el Excel")}</small>
+        </div>
+        <div class="esync-row-controls">
+          <span class="esync-price">${escapeHtml(formatMoney(c.excel_price))}</span>
+          <div class="esync-seg">
+            <button type="button" class="esync-seg-btn${adding ? "" : " is-active"}" data-esync-action="ignore" data-esync-id="${escapeHtml(c.id)}">Ignorar</button>
+            <button type="button" class="esync-seg-btn is-add${adding ? " is-active" : ""}" data-esync-action="add" data-esync-id="${escapeHtml(c.id)}">Agregar</button>
+          </div>
+        </div>
+        ${fields}
+      </div>`;
+    }).join("") : `<p class="audit-hint">No hay platillos nuevos en el Excel.</p>`;
+
+    const priceDiffs = Number(summary.price_diffs_count) || 0;
+    const priceBlock = priceDiffs > 0 ? `<div class="esync-section">
+      <label class="audit-dish-reflow">
+        <input type="checkbox" data-esync-price${es.priceUpdate ? " checked" : ""} />
+        <span>Actualizar también los ${priceDiffs} ${priceDiffs === 1 ? "precio que cambió" : "precios que cambiaron"} en el Excel</span>
+      </label>
+    </div>` : "";
+
+    const sectionA = `<div class="esync-section">
+      <div class="esync-section-head">
+        <h3 class="esync-section-title">Sobran en la carta (no están en el Excel)</h3>
+        <div class="esync-bulk-actions">
+          <button type="button" data-esync-action="remove-all">Quitar todos</button>
+          <button type="button" data-esync-action="keep-all">Mantener todos</button>
+        </div>
+      </div>
+      <div class="audit-list">${removeRows}</div>
+    </div>`;
+
+    const sectionB = `<div class="esync-section">
+      <div class="esync-section-head">
+        <h3 class="esync-section-title">Nuevos en el Excel (no están en la carta)</h3>
+        <div class="esync-bulk-actions">
+          <button type="button" data-esync-action="add-all">Agregar todos</button>
+          <button type="button" data-esync-action="ignore-all">Ignorar todos</button>
+        </div>
+      </div>
+      <div class="audit-list">${addRows}</div>
+    </div>`;
+
+    const counts = excelSyncDecisionCounts(es);
+    const hasChanges = counts.removals + counts.additions + (es.priceUpdate && priceDiffs > 0 ? 1 : 0) > 0;
+    const summaryText = `Tu decisión: Quitar ${counts.removals} · Mantener ${counts.keep} · Agregar ${counts.additions}`;
+    const applyBar = `<div class="esync-apply-bar">
+      <span class="esync-apply-summary">${escapeHtml(summaryText)}</span>
+      <button type="button" class="primary-btn" data-esync-action="apply"${es.busy || !hasChanges ? " disabled" : ""}>${es.busy ? "Aplicando…" : "Aplicar mis decisiones"}</button>
+    </div>`;
+
+    return `${kpis}${sectionA}${sectionB}${priceBlock}${applyBar}`;
+  }
+
+  async function excelSyncPick() {
+    const es = ensureExcelSync();
+    if (es.busy) return;
+    const target = excelSyncTarget();
+    es.busy = true;
+    es.error = "";
+    es.success = "";
+    renderAudit();
+    const res = await api("pick_excel_for_sync", target.brandCode, target.variantName);
+    es.busy = false;
+    if (res && res.cancelled) {
+      renderAudit();
+      return;
+    }
+    if (!res || !res.ok) {
+      es.error = (res && res.error) || "No se pudo abrir el Excel.";
+      renderAudit();
+      toast(es.error, true);
+      return;
+    }
+    es.file = { file_path: res.file_path || "", file_name: res.file_name || "" };
+    es.sheets = (Array.isArray(res.sheets) ? res.sheets : []).map((s) => ({
+      sheet_name: s.sheet_name,
+      row_count: s.row_count,
+      menu_type: s.suggested_menu_type || "",
+      checked: Boolean(s.selected_by_default),
+    }));
+    es.preview = null;
+    es.removals = new Set();
+    es.additions = new Map();
+    es.priceUpdate = false;
+    es.error = "";
+    renderAudit();
+    renderAuditBadges();
+  }
+
+  async function excelSyncPreview() {
+    const es = ensureExcelSync();
+    if (es.busy || !es.file) return;
+    const selected = es.sheets.filter((s) => s.checked)
+      .map((s) => ({ sheet_name: s.sheet_name, menu_type: s.menu_type || "" }));
+    if (!selected.length) {
+      toast("Marca al menos una hoja del Excel.", true);
+      return;
+    }
+    const target = excelSyncTarget();
+    es.busy = true;
+    es.error = "";
+    es.success = "";
+    renderAudit();
+    const res = await api("preview_excel_sync", es.file.file_path, selected, target.brandCode, target.variantId);
+    es.busy = false;
+    if (!res || !res.ok) {
+      es.error = (res && res.error) || "No se pudo comparar el Excel con la carta.";
+      renderAudit();
+      toast(es.error, true);
+      return;
+    }
+    es.preview = res;
+    es.removals = new Set();
+    es.additions = new Map();
+    es.priceUpdate = false;
+    renderAudit();
+    renderAuditBadges();
+  }
+
+  function mergeExcelSyncResults(res) {
+    const dishRemovals = Array.isArray(res.dish_removals) ? res.dish_removals : [];
+    const seen = new Set(state.approvedDishRemovals.map((item, idx) => dishKey(item, idx)));
+    dishRemovals.forEach((payload) => {
+      if (!payload || typeof payload !== "object") return;
+      const key = dishKey(payload, state.approvedDishRemovals.length);
+      if (seen.has(key)) return;
+      seen.add(key);
+      state.approvedDishRemovals.push({ ...payload, reflow: state.dishRemovalReflow });
+    });
+    const fixIds = new Set(state.approvedTextFixes.map((f) => String((f && f.id) || "")));
+    (Array.isArray(res.text_fixes) ? res.text_fixes : []).forEach((fix) => {
+      if (!fix || typeof fix !== "object") return;
+      const id = String(fix.id || "");
+      if (id && fixIds.has(id)) return;
+      if (id) fixIds.add(id);
+      state.approvedTextFixes.push({ ...fix });
+    });
+  }
+
+  async function excelSyncApply() {
+    const es = ensureExcelSync();
+    if (es.busy || !es.preview) return;
+    const counts = excelSyncDecisionCounts(es);
+    const priceDiffs = Number(es.preview.summary && es.preview.summary.price_diffs_count) || 0;
+    if (counts.removals + counts.additions + (es.priceUpdate && priceDiffs > 0 ? 1 : 0) === 0) {
+      toast("No hay cambios que aplicar todavía.", true);
+      return;
+    }
+    const decisions = buildExcelSyncDecisions(es);
+    const target = excelSyncTarget();
+    es.busy = true;
+    es.error = "";
+    es.success = "";
+    renderAudit();
+    const res = await api("apply_excel_sync", decisions, target.brandCode, target.variantId);
+    es.busy = false;
+    if (!res || !res.ok) {
+      es.error = (res && res.error) || "No se pudieron aplicar los cambios.";
+      renderAudit();
+      toast(es.error, true);
+      return;
+    }
+    mergeExcelSyncResults(res);
+    if (state.activeBrand) await loadRemovableDishes(state.activeBrand.code);
+    try {
+      await refreshActiveContext();
+    } catch (_e) {
+      // la vista se puede refrescar luego sin perder lo ya aplicado
+    }
+    const summary = res.summary || {};
+    const removed = Number(summary.removed) || 0;
+    const added = Number(summary.added) || 0;
+    const inArt = Number(summary.added_in_art) || 0;
+    const catalogOnly = Number(summary.added_catalog_only) || 0;
+    const prices = Number(summary.prices_updated) || 0;
+    const queuedRemovals = (Array.isArray(res.dish_removals) ? res.dish_removals : []).length;
+    const queuedFixes = (Array.isArray(res.text_fixes) ? res.text_fixes : []).length;
+    es.preview = null;
+    es.removals = new Set();
+    es.additions = new Map();
+    es.priceUpdate = false;
+    es.success = `Listo. Quitamos ${removed} ${removed === 1 ? "platillo" : "platillos"} del catálogo`
+      + `, agregamos ${added} (${inArt} dentro de la carta, ${catalogOnly} solo en catálogo)`
+      + ` y actualizamos ${prices} ${prices === 1 ? "precio" : "precios"}.`
+      + ` En Photoshop se aplicarán ${queuedRemovals} ${queuedRemovals === 1 ? "platillo quitado" : "platillos quitados"}`
+      + ` y ${queuedFixes} ${queuedFixes === 1 ? "ajuste de arte" : "ajustes de arte"}.`;
+    syncExportTextFixesNote();
+    renderAuditBadges();
+    renderAudit();
+    toast(`Sincronización aplicada · ${added} altas · ${removed} bajas · ${prices} precios`, false, "excel-sync-apply");
+  }
+
+  function onExcelSyncClick(e) {
+    const btn = e.target.closest("[data-esync-action]");
+    if (!btn) return;
+    const action = btn.dataset.esyncAction;
+    const es = ensureExcelSync();
+    const id = btn.dataset.esyncId || "";
+    if (action === "pick") { excelSyncPick(); return; }
+    if (action === "preview") { excelSyncPreview(); return; }
+    if (action === "apply") { excelSyncApply(); return; }
+    const preview = es.preview;
+    if (!preview) return;
+    const removalCandidates = Array.isArray(preview.to_remove_candidates) ? preview.to_remove_candidates : [];
+    const addCandidates = Array.isArray(preview.to_add_candidates) ? preview.to_add_candidates : [];
+    if (action === "remove" || action === "keep") {
+      if (action === "remove") es.removals.add(id);
+      else es.removals.delete(id);
+      renderAudit();
+      return;
+    }
+    if (action === "add" || action === "ignore") {
+      if (action === "ignore") {
+        es.additions.delete(id);
+      } else if (!es.additions.has(id)) {
+        const candidate = addCandidates.find((c) => c.id === id);
+        const pages = Array.isArray(preview.available_pages) ? preview.available_pages : [];
+        es.additions.set(id, {
+          pageIndex: excelDefaultPageIndex(candidate || {}, pages),
+          description: "",
+        });
+      }
+      renderAudit();
+      return;
+    }
+    if (action === "remove-all") {
+      removalCandidates.forEach((c) => es.removals.add(c.id));
+      renderAudit();
+      return;
+    }
+    if (action === "keep-all") {
+      es.removals.clear();
+      renderAudit();
+      return;
+    }
+    if (action === "add-all") {
+      const pages = Array.isArray(preview.available_pages) ? preview.available_pages : [];
+      addCandidates.forEach((c) => {
+        if (!es.additions.has(c.id)) {
+          es.additions.set(c.id, { pageIndex: excelDefaultPageIndex(c, pages), description: "" });
+        }
+      });
+      renderAudit();
+      return;
+    }
+    if (action === "ignore-all") {
+      es.additions.clear();
+      renderAudit();
+    }
   }
 
   function renderAuditText(report) {
@@ -5548,7 +6008,9 @@
       btn.classList.toggle("is-active", btn.dataset.auditTab === auditTab);
     });
     const report = state.lastAuditReport;
-    if (!report) {
+    if (auditTab === "excel_sync") {
+      body.innerHTML = renderExcelSync();
+    } else if (!report) {
       body.innerHTML = `<div class="audit-empty">Todavía no hay una revisión. Pulsa "Volver a revisar".</div>`;
     } else if (report.ok === false) {
       body.innerHTML = `<div class="audit-empty">${escapeHtml(report.error || "No se pudo revisar la carta.")}</div>`;
@@ -5627,6 +6089,38 @@
   }
 
   function onAuditBodyChange(e) {
+    const sheetCheck = e.target.closest("[data-esync-sheet]");
+    if (sheetCheck) {
+      const es = ensureExcelSync();
+      const idx = Number(sheetCheck.dataset.esyncSheet);
+      if (es.sheets[idx]) {
+        es.sheets[idx].checked = Boolean(sheetCheck.checked);
+        const chip = sheetCheck.closest(".esync-sheet-chip");
+        if (chip) chip.classList.toggle("is-on", Boolean(sheetCheck.checked));
+      }
+      return;
+    }
+    const sheetMenu = e.target.closest("[data-esync-sheet-menu]");
+    if (sheetMenu) {
+      const es = ensureExcelSync();
+      const idx = Number(sheetMenu.dataset.esyncSheetMenu);
+      if (es.sheets[idx]) es.sheets[idx].menu_type = sheetMenu.value;
+      return;
+    }
+    const priceToggle = e.target.closest("[data-esync-price]");
+    if (priceToggle) {
+      const es = ensureExcelSync();
+      es.priceUpdate = Boolean(priceToggle.checked);
+      renderAudit();
+      return;
+    }
+    const addPage = e.target.closest("[data-esync-add-page]");
+    if (addPage) {
+      const es = ensureExcelSync();
+      const cfg = es.additions.get(addPage.dataset.esyncAddPage);
+      if (cfg) cfg.pageIndex = Number(addPage.value);
+      return;
+    }
     const reflow = e.target.closest("[data-dish-reflow]");
     if (reflow) {
       state.dishRemovalReflow = Boolean(reflow.checked);
@@ -5652,6 +6146,13 @@
   }
 
   function onAuditBodyInput(e) {
+    const addDesc = e.target.closest("[data-esync-add-desc]");
+    if (addDesc) {
+      const es = ensureExcelSync();
+      const cfg = es.additions.get(addDesc.dataset.esyncAddDesc);
+      if (cfg) cfg.description = addDesc.value;
+      return;
+    }
     const filter = e.target.closest("[data-dish-filter]");
     if (!filter) return;
     const q = filter.value.trim().toLowerCase();
@@ -5662,6 +6163,10 @@
   }
 
   function saveAuditFixes() {
+    if (auditTab === "excel_sync") {
+      toast("En esta pestaña usa el botón 'Aplicar mis decisiones'.");
+      return;
+    }
     const report = state.lastAuditReport;
     const issues = report && Array.isArray(report.text_issues) ? report.text_issues : [];
     const picked = [];
@@ -7778,6 +8283,7 @@
     }
     if ($("auditBody")) $("auditBody").addEventListener("change", onAuditBodyChange);
     if ($("auditBody")) $("auditBody").addEventListener("input", onAuditBodyInput);
+    if ($("auditBody")) $("auditBody").addEventListener("click", onExcelSyncClick);
     if ($("btnAuditRefresh")) $("btnAuditRefresh").addEventListener("click", runAudit);
     if ($("btnAuditSave")) $("btnAuditSave").addEventListener("click", saveAuditFixes);
     if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));

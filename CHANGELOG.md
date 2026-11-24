@@ -9,6 +9,18 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.0 — 2026-11-24 · Sincronizador de Carta desde Excel multi-hoja (Quitar / Mantener / Agregar) + mejoras estructurales de motor y fidelidad
+
+- **Sincronizar Excel multi-hoja con última decisión del usuario (`excel_sync.py`, `webview_bridge.py`, `webview_app/`):** nueva pestaña **Sincronizar Excel** dentro del **Revisor de carta**. Lee libros `.xlsx`/`.xlsm` de varias hojas (MVC, MVP y genéricos) en solo lectura, permite elegir qué hojas comparar por canal y presenta tres bloques claros: **Sobran en la carta** (`Mantener` / `Quitar`, por defecto *Mantener*), **Nuevos en el Excel** (`Ignorar` / `Agregar` con selector de página destino y descripción opcional, por defecto *Ignorar*) y **Precios distintos** (actualización opcional). Al confirmar, aplica los cambios en SQLite dentro de `BEGIN IMMEDIATE` y encola bajas (`dish_removals`) y altas quirúrgicas (`text_fixes`) para Photoshop sin romper estilos ni tipografía.
+- **Fidelidad de color y motor nativo (`native_compositor.py`, `preview_engine.py`, `template_compiler.py`, `standalone_exporter.py`):**
+  - Curva moderna de Brillo/Contraste de Photoshop en CMYK con LUT 256 (error en Pág. 6 reducido a < 1 nivel CMYK) y doble pasada preservando orden de grupos y clipping.
+  - Geometría unificada (`preview_engine.price_layer_geometry()` delega en `standalone_exporter._price_layer_geometry()`) y caché con `style_runs`/`paragraph_runs` + DPI/ICC.
+  - Filtro de visibilidad real (`is_layer_active_in_page`) en `_build_price_layers_for_page` para eliminar precios fantasma de capas ocultas (como `CLASICOS MVC` en Pág. 5).
+  - Prewarm ligero sin renderizar/descartar JPEGs completos, escritura atómica de `manifest.json`, botón «Compilar vistas» siempre en `native_fast` con bloqueo por plantilla, y `photoshop_bridge.py` cerrando solo el proceso lanzado por AutoCarta.
+- **Seguridad y pre-venta (`project_archive.py`, `dish_removal.py`, `docs/RIESGOS_PREVENTA.md`):** rechazo de rutas relativas por unidad (`C:algo`) en `.autocarta`, transacción `BEGIN IMMEDIATE` al sobrescribir marca, eliminación de fallback frágil por ordinal, bloqueo de entrega si falla la verificación de Photoshop, y checklist de riesgos pre-venta documentado.
+
+---
+
 ## 1.5.8 — 2026-11-24 · Aislamiento determinista de Ligas (Pág. 11) y trazos vectoriales abiertos sin cierre falso (Pág. 9 y Pág. 10)
 
 - **Ligas aisladas por plantilla y espacio de coordenadas (`webview_bridge.py`):** `_link_slot_info` ahora filtra siempre por `template_id` (evitando que índices locales `0..3` de un manifest recién importado roben coordenadas 300 DPI de la plantilla 1) y `_enrich_link_group` usa la geometría real en el espacio del manifest.
