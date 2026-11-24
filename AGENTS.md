@@ -271,6 +271,8 @@ El mismo concepto tiene que llamarse igual en el código, en los mensajes y en l
 | **Canal** | Comidas · Desayunos · Bebidas |
 | **Variante** | Sucursal o ciudad (Puebla, Zacatlán, Teziutlán) y también la variante de un precio |
 | **Página** | Hoja física de la carta. En el arte vive en un grupo `Pag N` |
+| **Lista de platillos** | La tabla de la app donde aparecen el `#`, el nombre del platillo y su cajita de precio |
+| **Vista previa** | La hoja visual de la carta que se muestra a la derecha junto a la Lista de platillos |
 | **Plantilla / maestro** | El TIFF, PSD o AI original. **Nunca se modifica** |
 | **Slot** | El hueco de texto donde vive un precio |
 | **Blueprint** | El mapa de slots detectados y a qué producto corresponde cada uno |
