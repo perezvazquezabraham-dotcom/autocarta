@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.0 — 2026-11-23 · Eliminar platillos desde AutoCarta en listas MVC y bloques MVP con reacomodo automático de columna en Photoshop
+
+- **Motor de eliminación de platillos (`dish_removal.py`):** detecta automáticamente platillos en listas corridas (**MVC**, emparejando cada platillo con su renglón en la columna de precios) y en bloques independientes (**MVP**, ocultando la capa de forma no destructiva y calculando el desplazamiento vertical `dy_px` exacto para subir el resto de la columna sin tocar columnas vecinas, encabezados ni textos legales).
+- **Soporte quirúrgico en Photoshop (`batch_update.jsx`, `photoshop_exporter.py`, `text_edit.py`):** permite borrados puros multi-rango sin romper runs de negrita/regular en listas MVC, ejecuta `JOB.hide_layers` y `JOB.layout_moves` en el mismo lote de Photoshop y autoriza únicamente las ocultaciones solicitadas en `verify_editable` manteniendo intactas las reglas 1–3 contra capas fantasma.
+- **Pestaña «Quitar platillos» en el Revisor (`webview_bridge.py`, `webview_app/`):** nueva 4.ª pestaña dentro de *Revisar carta* con buscador, casilla para activar/desactivar el reacomodo automático de columna en MVP y envío conjunto de correcciones de texto + platillos a quitar al exportar en Photoshop.
+
+---
+
 ## 1.4.0 — 2026-11-23 · Revisor de carta previo a exportar, corrección quirúrgica de textos en Photoshop y actualizador local sin zips
 
 - **Revisor de carta (`card_audit.py`, `webview_bridge.py`, `webview_app/`):** nuevo botón **Revisar carta** con 3 pestañas claras antes de exportar: (1) **Textos y ortografía** (unidades pegadas como `100g` → `100 g`, dobles espacios, espacio antes de puntuación, errores de dedo como `d ela` / `acompañdos` / `Omellete`, faltas de punto final y alerta de `Lorem Ipsum`), (2) **Faltan / Sobran** cruzando todas las plantillas de la marca (resuelve categorías desordenadas como Postres en Bebidas vs Comidas y tolera errores de dedo del Excel del chef marcando coincidencias probables), y (3) **Precios por revisar** (baja confianza o saltos > 50 % entre carta y catálogo).

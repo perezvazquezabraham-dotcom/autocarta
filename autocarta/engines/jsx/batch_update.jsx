@@ -32,7 +32,7 @@ var RESULT = {
     ok: false, error: null, stages: {}, compiled_pages: [], edited_layers: [],
     edit_log: [], font_resolutions: [], removed_groups: [], editable_tiff: null,
     notes: [], files: {}, doc: {}, flat_tiffs: [], layout_moves: [],
-    applied_layout_moves: []
+    applied_layout_moves: [], hidden_layers: []
 };
 var OUT_DIR = JOB.out_dir;
 var PS_DIR = OUT_DIR + "/ps";
@@ -442,8 +442,17 @@ function adjustFromTo(f, t, reps) {
         if (t <= s) { continue; }
         if (f >= e) { f += delta; t += delta; }
         else {
-            if (!(f <= s && t >= e)) { throw new Error("reemplazo cruza el limite de un rango"); }
-            t += delta;
+            if (String(ordered[i]["new"]) === "") {
+                // borrado puro: recorta sin cruzar el limite Bold/Regular
+                if (f >= s && t <= e) { f = s; t = s; }
+                else if (f < s && t > s && t <= e) { t = s; }
+                else if (f >= s && f < e && t > e) { f = s; t = t - (e - s); }
+                else if (f <= s && t >= e) { t += delta; }
+                else { throw new Error("reemplazo cruza el limite de un rango"); }
+            } else {
+                if (!(f <= s && t >= e)) { throw new Error("reemplazo cruza el limite de un rango"); }
+                t += delta;
+            }
         }
     }
     return [f, t];
@@ -637,10 +646,18 @@ function extractFontsOfRanges(list) {
 }
 
 function rebuildRangeList(list, reps, layerId, resolveFonts) {
-    var nl = new ActionList(), info = [];
-    for (var i = 0; i < list.count; i++) {
-        var d = list.getObjectValue(i);
-        var ft = adjustFromTo(d.getInteger(cFrom), d.getInteger(cTo), reps);
+    var nl = new ActionList(), info = [], i, d, ft, adj = [], anyContent = false;
+    for (i = 0; i < list.count; i++) {
+        d = list.getObjectValue(i);
+        ft = adjustFromTo(d.getInteger(cFrom), d.getInteger(cTo), reps);
+        adj.push(ft);
+        if (ft[1] > ft[0]) { anyContent = true; }
+    }
+    for (i = 0; i < list.count; i++) {
+        ft = adj[i];
+        // no meter runs de longitud 0 en Photoshop si otro run conserva texto
+        if (anyContent && ft[1] <= ft[0]) { continue; }
+        d = list.getObjectValue(i);
         d.putInteger(cFrom, ft[0]);
         d.putInteger(cTo, ft[1]);
         if (resolveFonts && d.hasKey(cTxtS) && d.getType(cTxtS) === DescValueType.OBJECTTYPE) {
@@ -955,6 +972,21 @@ try {
         PRICE[pg.name] = arr;
     }
 
+    // pre-localizacion de capas a ocultar (borrado de platillos)
+    var HIDE = [];
+    var usedHide = [];
+    var hideLayers = (JOB.hide_layers && (JOB.hide_layers instanceof Array)) ? JOB.hide_layers : [];
+    for (i = 0; i < hideLayers.length; i++) {
+        var hl = hideLayers[i];
+        var hLoc = null;
+        try {
+            hLoc = findLayerByPathAndText(doc, hl.layer_path, hl.match_text, usedHide);
+        } catch (eHideFind) { hLoc = null; }
+        if (!hLoc) { hLoc = findLayerByPath(doc, hl.layer_path); }
+        if (hLoc) { usedHide.push(hLoc); }
+        HIDE.push({ spec: hl, layer: hLoc });
+    }
+
     // ---------------- ORIGINALES (antes de editar, con precios) ---------------
     if (flag("export_originals", false)) {
         var tOrig = nowS();
@@ -1043,6 +1075,23 @@ try {
                     try { remLayer.visible = true; } catch (eVisRem) {}
                 }
             }
+        }
+        // ocultar capas de platillos eliminados DESPUES de congelar fondos y
+        // reacomodar; solo True->False sobre capas explicitamente listadas.
+        for (i = 0; i < HIDE.length; i++) {
+            var hEntry = HIDE[i];
+            if (!hEntry.layer) {
+                RESULT.notes.push("capa a ocultar no encontrada: " + hEntry.spec.layer_path);
+                log("no encontrada capa a ocultar " + hEntry.spec.layer_path);
+                continue;
+            }
+            try { hEntry.layer.visible = false; } catch (eHideApply) {}
+            RESULT.hidden_layers.push({
+                page: hEntry.spec.page_name,
+                layer_path: hEntry.spec.layer_path,
+                layer_name: hEntry.layer.name
+            });
+            log("ocultada capa " + hEntry.layer.name + " (" + hEntry.spec.layer_path + ")");
         }
         RESULT.stages.edit_s = round3(nowS() - tEdit);
     }

@@ -93,6 +93,10 @@
 
     // Revisor de carta antes de exportar
     approvedTextFixes: [],
+    approvedDishRemovals: [],
+    removableDishes: [],
+    removableDishesHint: "",
+    dishRemovalReflow: true,
     lastAuditReport: null,
   };
 
@@ -5251,8 +5255,9 @@
   // ---------- Revisor de carta (antes de exportar) ----------
   let auditTab = "text";
   let auditSelected = new Set();
+  let dishRemovalSelected = new Set();
 
-  const AUDIT_TAB_KEYS = ["text", "diff", "price"];
+  const AUDIT_TAB_KEYS = ["text", "diff", "price", "remove"];
 
   function auditPick(obj, keys) {
     const src = obj && typeof obj === "object" ? obj : {};
@@ -5321,9 +5326,12 @@
       const el = $(map[key]);
       if (el) el.textContent = String(counts[key] || 0);
     });
+    const removeBadge = $("auditCountRemove");
+    if (removeBadge) removeBadge.textContent = String(state.removableDishes.length || 0);
     const badge = $("auditBadge");
     if (!badge) return;
-    const total = state.approvedTextFixes.length || (counts.text + counts.diff + counts.price);
+    const approved = state.approvedTextFixes.length + state.approvedDishRemovals.length;
+    const total = approved || (counts.text + counts.diff + counts.price);
     badge.textContent = String(total);
     badge.hidden = total <= 0;
   }
@@ -5331,9 +5339,17 @@
   function syncExportTextFixesNote() {
     const note = $("exportTextFixesNote");
     if (!note) return;
-    const count = state.approvedTextFixes.length;
-    if (count > 0) {
-      note.textContent = `Se aplicarán ${count} corrección(es) de texto en Photoshop al exportar.`;
+    const textCount = state.approvedTextFixes.length;
+    const dishCount = state.approvedDishRemovals.length;
+    const parts = [];
+    if (textCount > 0) {
+      parts.push(`Se aplicarán ${textCount} ${textCount === 1 ? "corrección" : "correcciones"} de texto`);
+    }
+    if (dishCount > 0) {
+      parts.push(`se quitarán ${dishCount} ${dishCount === 1 ? "platillo" : "platillos"}`);
+    }
+    if (parts.length) {
+      note.textContent = `${parts.join(" y ")} en Photoshop al exportar.`;
       note.hidden = false;
     } else {
       note.hidden = true;
@@ -5344,8 +5360,13 @@
   function syncAuditFixCount() {
     const el = $("auditFixCount");
     if (!el) return;
-    const count = auditSelected.size;
-    el.textContent = `${count} ${count === 1 ? "corrección de texto seleccionada" : "correcciones de texto seleccionadas"} para Photoshop`;
+    const textCount = auditSelected.size;
+    const dishCount = dishRemovalSelected.size;
+    const pieces = [
+      `${textCount} ${textCount === 1 ? "corrección de texto" : "correcciones de texto"}`,
+      `${dishCount} ${dishCount === 1 ? "platillo a quitar" : "platillos a quitar"}`,
+    ];
+    el.textContent = `${pieces.join(" · ")} para Photoshop`;
   }
 
   function renderAuditText(report) {
@@ -5441,6 +5462,79 @@
     return `<div class="audit-list">${rows}</div>`;
   }
 
+  function dishKey(item, idx) {
+    if (item && item.id !== undefined && item.id !== null && item.id !== "") {
+      return String(item.id);
+    }
+    return [item.template_id ?? "", item.page ?? "", item.ordinal ?? "",
+      item.layer_index ?? idx].join(":");
+  }
+
+  function dishTagLabel(mode) {
+    if (mode === "mvc_list") return "Lista · quita renglón y precio";
+    return state.dishRemovalReflow
+      ? "Bloque · oculta y sube columna"
+      : "Bloque · solo oculta";
+  }
+
+  function renderAuditRemovals() {
+    const dishes = Array.isArray(state.removableDishes) ? state.removableDishes : [];
+    if (!dishes.length) {
+      const hint = state.removableDishesHint
+        || "No encontramos platillos para quitar en estas cartas.";
+      return `<div class="audit-empty">${escapeHtml(hint)}</div>`;
+    }
+    const groups = new Map();
+    dishes.forEach((item, idx) => {
+      const key = `${item.template_name || "Carta"}||${item.page ?? ""}`;
+      if (!groups.has(key)) {
+        groups.set(key, {
+          title: item.template_name || "Carta",
+          page: item.page,
+          items: [],
+        });
+      }
+      groups.get(key).items.push({ item, idx });
+    });
+    const blocks = Array.from(groups.values()).map((group) => {
+      const rows = group.items.map(({ item, idx }) => {
+        const key = dishKey(item, idx);
+        const checked = dishRemovalSelected.has(key) ? "checked" : "";
+        const pageText = group.page !== null && group.page !== undefined && group.page !== ""
+          ? `Página ${escapeHtml(group.page)}` : "Página única";
+        const price = item.price_text ? ` · ${escapeHtml(item.price_text)}` : "";
+        const search = escapeHtml(`${item.dish_name || ""} ${item.price_text || ""} ${pageText}`.toLowerCase());
+        return `
+          <label class="audit-item audit-fix audit-dish-row" data-dish-search="${search}">
+            <input type="checkbox" class="audit-check" data-dish-key="${escapeHtml(key)}" ${checked} />
+            <div class="audit-item-main">
+              <div class="audit-item-head">
+                <span class="audit-name">${escapeHtml(item.dish_name || "Platillo")}</span>
+                <span class="audit-page">${pageText}${price}</span>
+              </div>
+              <p class="audit-msg"><span class="audit-tag" data-dish-tag data-dish-mode="${escapeHtml(item.mode || "")}">${escapeHtml(dishTagLabel(item.mode))}</span></p>
+            </div>
+          </label>`;
+      }).join("");
+      const title = group.page !== null && group.page !== undefined && group.page !== ""
+        ? `${group.title} · Página ${group.page}` : group.title;
+      return `
+        <div class="audit-block">
+          <h3 class="audit-block-title">${escapeHtml(title)}</h3>
+          <div class="audit-list">${rows}</div>
+        </div>`;
+    }).join("");
+    return `
+      <div class="audit-dish-toolbar">
+        <input type="search" class="audit-dish-filter" data-dish-filter placeholder="Filtrar platillo..." />
+        <label class="audit-dish-reflow">
+          <input type="checkbox" data-dish-reflow ${state.dishRemovalReflow ? "checked" : ""} />
+          <span>En cartas MVP, subir los demás platillos automáticamente</span>
+        </label>
+      </div>
+      <div class="audit-dish-groups">${blocks}</div>`;
+  }
+
   function renderAudit() {
     const body = $("auditBody");
     if (!body) return;
@@ -5456,6 +5550,8 @@
       body.innerHTML = renderAuditDiff(report);
     } else if (auditTab === "price") {
       body.innerHTML = renderAuditPrices(report);
+    } else if (auditTab === "remove") {
+      body.innerHTML = renderAuditRemovals();
     } else {
       body.innerHTML = renderAuditText(report);
     }
@@ -5472,16 +5568,45 @@
     const brandCode = state.activeBrand ? state.activeBrand.code : null;
     const categoryCode = state.activeCategory ? state.activeCategory.code : null;
     if (!brandCode) {
+      state.removableDishes = [];
+      state.removableDishesHint = "";
       state.lastAuditReport = { ok: false, error: "Primero abre una marca para poder revisarla." };
       renderAudit();
       return;
     }
+    const dishPromise = loadRemovableDishes(brandCode);
     const res = await api("run_card_audit", brandCode, categoryCode, null);
     state.lastAuditReport = res || { ok: false, error: "No se pudo revisar la carta." };
     const issues = Array.isArray(state.lastAuditReport.text_issues)
       ? state.lastAuditReport.text_issues : [];
     issues.forEach((item, idx) => { if (auditIsAutoFix(item)) auditSelected.add(idx); });
+    await dishPromise;
     renderAudit();
+  }
+
+  async function loadRemovableDishes(brandCode) {
+    let dishRes = null;
+    try {
+      dishRes = await api("list_removable_dishes", brandCode, null);
+    } catch (_e) {
+      dishRes = null;
+    }
+    if (dishRes && dishRes.ok !== false && Array.isArray(dishRes.dishes)) {
+      state.removableDishes = dishRes.dishes;
+      state.removableDishesHint = dishRes.hint || "";
+    } else {
+      state.removableDishes = [];
+      state.removableDishesHint = (dishRes && dishRes.error)
+        || "No se pudieron leer los platillos para quitar.";
+    }
+    const approvedIds = new Set(state.approvedDishRemovals
+      .map((entry) => (entry && entry.id !== undefined && entry.id !== null) ? String(entry.id) : null)
+      .filter(Boolean));
+    dishRemovalSelected = new Set();
+    state.removableDishes.forEach((item, idx) => {
+      const key = dishKey(item, idx);
+      if (approvedIds.has(key)) dishRemovalSelected.add(key);
+    });
   }
 
   function openAuditModal() {
@@ -5496,12 +5621,38 @@
   }
 
   function onAuditBodyChange(e) {
+    const reflow = e.target.closest("[data-dish-reflow]");
+    if (reflow) {
+      state.dishRemovalReflow = Boolean(reflow.checked);
+      document.querySelectorAll("[data-dish-tag]").forEach((tag) => {
+        tag.textContent = dishTagLabel(tag.dataset.dishMode);
+      });
+      return;
+    }
+    const dishCheck = e.target.closest("[data-dish-key]");
+    if (dishCheck) {
+      const key = dishCheck.dataset.dishKey;
+      if (dishCheck.checked) dishRemovalSelected.add(key);
+      else dishRemovalSelected.delete(key);
+      syncAuditFixCount();
+      return;
+    }
     const check = e.target.closest("[data-audit-idx]");
     if (!check) return;
     const idx = Number(check.dataset.auditIdx);
     if (check.checked) auditSelected.add(idx);
     else auditSelected.delete(idx);
     syncAuditFixCount();
+  }
+
+  function onAuditBodyInput(e) {
+    const filter = e.target.closest("[data-dish-filter]");
+    if (!filter) return;
+    const q = filter.value.trim().toLowerCase();
+    document.querySelectorAll(".audit-dish-row").forEach((row) => {
+      const text = row.dataset.dishSearch || "";
+      row.hidden = Boolean(q) && !text.includes(q);
+    });
   }
 
   function saveAuditFixes() {
@@ -5512,12 +5663,24 @@
       if (auditIsAutoFix(item) && auditSelected.has(idx)) picked.push({ ...item });
     });
     state.approvedTextFixes = picked;
+    const pickedDishes = [];
+    (state.removableDishes || []).forEach((item, idx) => {
+      if (dishRemovalSelected.has(dishKey(item, idx))) {
+        pickedDishes.push({ ...item, reflow: state.dishRemovalReflow });
+      }
+    });
+    state.approvedDishRemovals = pickedDishes;
     syncExportTextFixesNote();
     renderAuditBadges();
     closeModal("auditModal");
-    toast(picked.length
-      ? `${picked.length} corrección(es) de texto guardada(s) para la próxima exportación`
-      : "No hay correcciones de texto seleccionadas");
+    const parts = [];
+    if (picked.length) parts.push(`${picked.length} corrección(es) de texto`);
+    if (pickedDishes.length) {
+      parts.push(`${pickedDishes.length} ${pickedDishes.length === 1 ? "platillo" : "platillos"} a quitar`);
+    }
+    toast(parts.length
+      ? `${parts.join(" y ")} guardado(s) para la próxima exportación`
+      : "No hay cambios seleccionados");
   }
 
   async function runExport() {
@@ -5615,6 +5778,9 @@
       if (state.approvedTextFixes.length) {
         formatsPayload.text_fixes = state.approvedTextFixes.map((fix) => ({ ...fix }));
       }
+      if (state.approvedDishRemovals.length) {
+        formatsPayload.dish_removals = state.approvedDishRemovals.map((item) => ({ ...item }));
+      }
 
       const res = await api(
         "export_formats",
@@ -5641,6 +5807,7 @@
         }
         toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
         state.approvedTextFixes = [];
+        state.approvedDishRemovals = [];
         syncExportTextFixesNote();
         renderAuditBadges();
       } else {
@@ -7604,6 +7771,7 @@
       });
     }
     if ($("auditBody")) $("auditBody").addEventListener("change", onAuditBodyChange);
+    if ($("auditBody")) $("auditBody").addEventListener("input", onAuditBodyInput);
     if ($("btnAuditRefresh")) $("btnAuditRefresh").addEventListener("click", runAudit);
     if ($("btnAuditSave")) $("btnAuditSave").addEventListener("click", saveAuditFixes);
     if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));

@@ -53,7 +53,7 @@ def adjust_ranges(ranges: list, reps: list, *, clamp_crossings: bool = False) ->
                 r["to"] = t + delta
             elif f <= s and t >= e:
                 r["to"] = t + delta
-            elif clamp_crossings:
+            elif clamp_crossings or rep["new"] == "":
                 if f <= s < t < e:
                     r["to"] = new_end
                 elif s < f < e <= t:

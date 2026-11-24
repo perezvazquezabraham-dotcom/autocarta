@@ -2493,6 +2493,9 @@ class AutoCartaBridge:
         raw_text_fixes = formats.get("text_fixes") or []
         if not isinstance(raw_text_fixes, list):
             raw_text_fixes = []
+        raw_dish_removals = formats.get("dish_removals") or []
+        if not isinstance(raw_dish_removals, list):
+            raw_dish_removals = []
         organize_by_menu = bool(formats.get("organize_by_menu", False))
         odd_even_mode = str(formats.get("odd_even_mode") or "default").strip().lower()
         if odd_even_mode not in ("default", "separate", "interleave"):
@@ -2767,12 +2770,16 @@ class AutoCartaBridge:
                 errors.append("%s: %s" % (trow["name"], texc))
 
         text_fixes_applied_total: list[dict] = []
+        dish_removals_applied_total = 0
         try:
             for trow in tpl_rows:
                 tid = int(trow["id"])
                 tpl_fixes = [f for f in raw_text_fixes
                              if isinstance(f, dict)
                              and f.get("template_id") in (None, tid, str(tid))]
+                tpl_removals = [r for r in raw_dish_removals
+                                if isinstance(r, dict)
+                                and r.get("template_id") in (None, tid, str(tid))]
                 base_out = (os.path.join(staging, _menu_folder_label(trow["menu_type"]))
                             if organize_by_menu else staging)
                 os.makedirs(base_out, exist_ok=True)
@@ -2806,12 +2813,18 @@ class AutoCartaBridge:
                                      "export_print_pdf": want_pdf,
                                       "apply_edits": True,
                                       "export_originals": False},
-                            text_fixes=tpl_fixes or None)
+                            text_fixes=tpl_fixes or None,
+                            dish_removals=tpl_removals or None)
                         reports.append(("photoshop", trow, report))
                         engines_used.append("photoshop")
                         engines_by_template[str(tid)] = "photoshop"
                         if isinstance(report.get("text_fixes_applied"), list):
                             text_fixes_applied_total.extend(report["text_fixes_applied"])
+                        _drs = report.get("dish_removals_summary")
+                        if isinstance(_drs, dict):
+                            dish_removals_applied_total += (
+                                int(_drs.get("mvc_removed") or 0)
+                                + int(_drs.get("mvp_hidden") or 0))
                         if report.get("editable_tiff"):
                             files.append({"type": "editable_tiff",
                                           "path": report["editable_tiff"]})
@@ -3247,6 +3260,7 @@ class AutoCartaBridge:
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
                 "text_fixes_applied": text_fixes_applied_total,
+                "dish_removals_applied": dish_removals_applied_total,
                 **engine_summary,
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),
@@ -3335,6 +3349,87 @@ class AutoCartaBridge:
         result["brand_code"] = brand_code_out
         result["category_code"] = category_code_out
         return result
+
+    @_guard
+    def list_removable_dishes(self, brand_code: str | None = None,
+                              template_ids=None) -> dict:
+        """Lista los platillos que se pueden quitar de las cartas revisadas."""
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code) if brand_code else None
+            if brand is None:
+                brand = repo.conn.execute(
+                    "SELECT * FROM brands ORDER BY id LIMIT 1").fetchone()
+            if brand is None:
+                return {"ok": False, "error": "Todavía no hay ninguna marca creada."}
+            if template_ids is None:
+                tpl_rows = list(repo.conn.execute(
+                    "SELECT id, name, file_path FROM templates WHERE brand_id=? ORDER BY id",
+                    (brand["id"],)))
+            elif isinstance(template_ids, (int, str)):
+                tpl_rows = list(repo.conn.execute(
+                    "SELECT id, name, file_path FROM templates WHERE id=?",
+                    (int(template_ids),)))
+            else:
+                tids = [int(t) for t in template_ids]
+                if tids:
+                    marks = ",".join("?" for _ in tids)
+                    tpl_rows = list(repo.conn.execute(
+                        f"SELECT id, name, file_path FROM templates WHERE id IN ({marks})",
+                        tuple(tids)))
+                else:
+                    tpl_rows = []
+            brand_code_out = brand["code"]
+        finally:
+            repo.close()
+
+        inspect_by_template = {}
+        cache = getattr(self, "_audit_inspect_cache", None)
+        if cache is None:
+            cache = {}
+            self._audit_inspect_cache = cache
+        from autocarta.inspector.tiff_psd_inspector import inspect_file
+        for trow in tpl_rows:
+            fp = str(trow["file_path"] or "").strip()
+            if not fp:
+                continue
+            cand = fp if os.path.isabs(fp) else os.path.join(self.workspace_dir, fp)
+            if not os.path.isfile(cand):
+                continue
+            if not cand.lower().endswith((".tif", ".tiff", ".psd", ".psb")):
+                continue
+            try:
+                mtime = os.path.getmtime(cand)
+                ckey = (os.path.abspath(cand), mtime)
+                cached = cache.get(ckey)
+                if cached is None:
+                    cached = inspect_file(cand)
+                    cache[ckey] = cached
+                inspect_by_template[int(trow["id"])] = cached
+            except Exception:
+                continue
+
+        if not inspect_by_template:
+            return {"ok": True, "brand_code": brand_code_out, "dishes": [],
+                    "templates_inspected": 0,
+                    "hint": "Importa tus cartas TIFF/PSD/PSB para poder quitar "
+                            "platillos desde aquí."}
+
+        from autocarta import dish_removal
+        dishes: list[dict] = []
+        for trow in tpl_rows:
+            tid = int(trow["id"])
+            insp = inspect_by_template.get(tid)
+            if insp is None:
+                continue
+            try:
+                dishes.extend(dish_removal.list_removable_dishes(
+                    insp, template_id=tid,
+                    template_name=str(trow["name"] or "")) or [])
+            except Exception:
+                continue
+        return {"ok": True, "brand_code": brand_code_out, "dishes": dishes,
+                "templates_inspected": len(inspect_by_template)}
 
     @_guard
     def get_export_preflight(self, template_ids, category_code: str,

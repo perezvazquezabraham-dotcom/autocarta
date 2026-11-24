@@ -243,13 +243,17 @@ def _match_parity_layer(old: dict, new_layers: list, resolved: dict,
     return None
 
 
-def _visibility_problems(source_inspect: dict, new: dict, resolved: dict):
+def _visibility_problems(source_inspect: dict, new: dict, resolved: dict,
+                         expected_hidden_paths: set[str] | None = None):
     """Paridad 1:1 de bits `visible` maestro vs editable (capas y subgrupos).
 
     Cualquier flip (True->False o False->True) en una capa de texto no legacy
-    o en un subgrupo dentro de pagina es un fallo de visibilidad.
+    o en un subgrupo dentro de pagina es un fallo de visibilidad. Solo se
+    autoriza un True->False en las capas de ``expected_hidden_paths`` (platillos
+    eliminados a proposito).
     """
     failures, flips = [], []
+    allowed_hidden = expected_hidden_paths or set()
     source_layers = source_inspect.get("layers") or []
     new_layers = [l for l in new.get("layers") or []
                   if not _is_legacy_path(l.get("path") or "")]
@@ -270,6 +274,8 @@ def _visibility_problems(source_inspect: dict, new: dict, resolved: dict):
                     % old.get("path"))
             continue
         if ov != nv:
+            if ov and not nv and (old.get("path") in allowed_hidden):
+                continue
             kind = "disappeared" if ov else "ghost"
             flips.append({"kind": kind, "path": old.get("path"),
                           "saved_path": matched.get("path"),
@@ -348,7 +354,8 @@ def _resolve_layer(new_layers: list, path: str, layer_index=None, expected_text=
 
 
 def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
-                    plan: dict, db_prices: dict, font_map: dict | None = None) -> dict:
+                    plan: dict, db_prices: dict, font_map: dict | None = None,
+                    expected_hidden_paths: set[str] | None = None) -> dict:
     """Re-inspeccion del TIFF editable: precios, fuentes e integridad CMYK/DPI/ICC."""
     font_map = font_map or {}
     new = inspect_file(editable_path)
@@ -430,7 +437,8 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
 
     # 1b) paridad 1:1 de visibilidad (capas de texto + subgrupos dentro de pagina)
     vis_failures, vis_flips, vis_checked, groups_checked = _visibility_problems(
-        source_inspect, new, resolved_by_index)
+        source_inspect, new, resolved_by_index,
+        expected_hidden_paths=expected_hidden_paths)
     problems.extend(vis_failures)
 
     # 2) TODOS los slots vinculados elegibles: precio 2027 en su capa exacta.
@@ -520,7 +528,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
                         compiled_dir: str | None = None, variant_id: int | None = None,
                         actions: dict | None = None, editable_name: str | None = None,
                         timeout_s: float = 900.0, inspect_result: dict | None = None,
-                        text_fixes: list[dict] | None = None) -> dict:
+                        text_fixes: list[dict] | None = None,
+                        dish_removals: list[dict] | None = None) -> dict:
     """Corrida combinada real: compila + edita + reviews + TIFF editable + certifica."""
     source_tif = os.path.abspath(source_tif)
     out_dir = os.path.abspath(out_dir)
@@ -539,6 +548,15 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         from autocarta.card_audit import merge_text_fixes_into_plan
         plan = merge_text_fixes_into_plan(plan, inspect_result, text_fixes)
 
+    rem_plan = None
+    if dish_removals:
+        from autocarta.dish_removal import plan_dish_removals
+        rem_plan = plan_dish_removals(inspect_result, dish_removals)
+        if rem_plan.get("text_replacements"):
+            from autocarta.card_audit import merge_text_fixes_into_plan
+            plan = merge_text_fixes_into_plan(plan, inspect_result,
+                                              rem_plan["text_replacements"])
+
     if compiled_dir is None:
         compiled_dir = os.path.join(out_dir, "compiled")
     compiled_dir = os.path.abspath(compiled_dir)
@@ -546,6 +564,10 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
     acts.setdefault("save_editable_tiff", True)
     job = build_edit_job(inspect_result, blueprint, plan, out_dir, compiled_dir, actions=acts)
     job["editable_tiff_path"] = PB.fwd(editable_path)
+    if rem_plan is not None:
+        job["hide_layers"] = list(rem_plan.get("hide_layers") or [])
+        job["layout_moves"] = (list(job.get("layout_moves") or [])
+                               + list(rem_plan.get("layout_moves") or []))
     for page in job["pages"]:
         check_output_safety(source_tif,
                             os.path.join(compiled_dir, page["slug"] + "_bg_cmyk.tif"),
@@ -578,6 +600,7 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         "removed_groups": res.get("removed_groups"),
         "runner": runner,
         "ps_error": res.get("error"),
+        "dish_removals_summary": (rem_plan or {}).get("summary"),
     }
     if not res.get("ok") or runner.get("status") != "ok":
         detail = (res.get("error") or runner.get("timeout_detail")
@@ -599,7 +622,11 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
 
     if job["actions"].get("save_editable_tiff"):
         verification = verify_editable(editable_path, inspect_result, blueprint,
-                                       plan, db_prices, font_map=job.get("font_map"))
+                                       plan, db_prices, font_map=job.get("font_map"),
+                                       expected_hidden_paths={
+                                           h["layer_path"]
+                                           for h in (job.get("hide_layers") or [])
+                                           if h.get("layer_path")})
         report["verification"] = verification
         report["ok"] = bool(verification["ok"])
         if not verification["ok"]:

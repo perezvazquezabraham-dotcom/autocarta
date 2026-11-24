@@ -4906,3 +4906,35 @@ body[data-reduced-motion="true"] *::after {
 }
 .audit-count { font-size: 11.5px; color: var(--ink-muted); }
 .audit-foot-actions { display: flex; gap: 10px; }
+
+.audit-dish-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+}
+.audit-dish-filter {
+  flex: 1 1 180px;
+  min-width: 140px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  background: var(--surface-white);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+.audit-dish-reflow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.audit-dish-reflow input { accent-color: var(--brand-primary); }
+.audit-dish-groups { display: flex; flex-direction: column; gap: 16px; }
+.audit-dish-row[hidden] { display: none; }
