@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.3 — 2026-11-23 · Máscara de capa respetada en formas vectoriales con trazo y precios visibles en fondos recién compilados
+
+- **Máscara de capa sobre trazos vectoriales (`native_compositor.py`):** cuando una forma vectorial tiene solo trazo (`fillEnabled=False`, `strokeEnabled=True`, como el marco `Rectángulo 3` de Desayunos Pág. 5) y además lleva una máscara de capa de Photoshop (`-2`), ahora la máscara recorta el trazo final igual que en Photoshop (sin atravesar el vaso ni los recuadros).
+- **Precios visibles tras compilar fondo limpio (`template_compiler.py`):** al compilar fondos individuales sin precios, `_rescale_price_layers` limpia `composite_inpaint=False` para que todos los precios se pinten inmediatamente sobre el fondo real de cada página.
+
+---
+
 ## 1.5.2 — 2026-11-23 · Elimina el popup falso de fondo compartido al abrir páginas recién compiladas
 
 - **Sin aviso falso ni popup intrusivo (`preview_engine.py`, `webview_app/app.js`):** cuando la página activa ya tiene su fondo individual compilado (`shared_background=False`), no hereda la nota `preview_note` del manifest mientras las demás páginas terminan en segundo plano, pinta los precios sobre el fondo limpio al instante y deja de abrir automáticamente el popup *«¿Por qué varias páginas muestran el mismo fondo?»*.

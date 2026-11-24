@@ -1885,13 +1885,24 @@ def _build_layer_pixels(
             va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
             if va.size > 0:
                 vh, vw = vb - vt, vr - vl
-                if has_user_m:
-                    va = _apply_raster_mask_to_alpha(f, doc, rec, va, vt, vl)
+                orig_vt, orig_vl, orig_vb, orig_vr = vt, vl, vb, vr
                 va_sil = None
                 if fill_enabled is False:
                     if vstk.get("strokeEnabled"):
-                        va_sil, _ = rasterize_vector_mask(vm, doc.width, doc.height)
+                        va_sil = va.copy()
                     va = np.zeros_like(va)
+                elif vstk.get("strokeEnabled"):
+                    va_sil = va.copy()
+                # La mascara de capa (-2) recorta el resultado final (relleno + trazo),
+                # no el contorno del vector (para no dibujar un borde falso en el corte).
+                user_mask_full = None
+                if has_user_m:
+                    if not vstk.get("strokeEnabled"):
+                        va = _apply_raster_mask_to_alpha(f, doc, rec, va, vt, vl)
+                    else:
+                        user_mask_full = _apply_raster_mask_to_alpha(
+                            f, doc, rec, np.ones((vh, vw), dtype=np.float32), vt, vl
+                        )
                 # En vista previa, reduce la silueta ANTES de rellenar/trazar (evita
                 # asignar buffers float de resolucion completa para un logo pequeno).
                 if scale < 0.9999:
@@ -1945,7 +1956,31 @@ def _build_layer_pixels(
                         out_a = p_a.copy()
                         st_c = np.broadcast_to(s_clr[None, None, :], out_c.shape)
                         composite_over(out_c, out_a, st_c, st_a, 0, 0, "norm")
+                        if has_user_m:
+                            pad_orig = int(math.ceil(pad / scale)) if scale < 0.9999 else pad
+                            m_full = _apply_raster_mask_to_alpha(
+                                f, doc, rec,
+                                np.ones(
+                                    (orig_vb - orig_vt + 2 * pad_orig, orig_vr - orig_vl + 2 * pad_orig),
+                                    dtype=np.float32,
+                                ),
+                                orig_vt - pad_orig,
+                                orig_vl - pad_orig,
+                            )
+                            if m_full.shape != out_a.shape:
+                                m_full = cv2.resize(
+                                    m_full, (out_a.shape[1], out_a.shape[0]),
+                                    interpolation=cv2.INTER_AREA,
+                                )
+                            out_a *= m_full
                         return out_c, out_a, vt - pad, vl - pad
+                if has_user_m and user_mask_full is not None:
+                    if user_mask_full.shape != va.shape:
+                        user_mask_full = cv2.resize(
+                            user_mask_full, (va.shape[1], va.shape[0]),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                    va = va * user_mask_full
                 return col, va, vt, vl
 
         # Solid/Gradient con mascara raster (-2/-3) o canvas completo

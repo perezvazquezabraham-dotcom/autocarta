@@ -790,23 +790,26 @@ def _page_hide_indices(page: dict, inspect_result, blueprint, page_name: str) ->
 
 def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float) -> list:
     old = float(old_scale or 1.0) or 1.0
-    if abs(old - float(new_scale)) < 1e-9:
-        return price_layers
-    factor = float(new_scale) / old
+    same_scale = abs(old - float(new_scale)) < 1e-9
+    factor = 1.0 if same_scale else (float(new_scale) / old)
     out = []
     for pl in price_layers or []:
         pl = dict(pl)
-        bb = pl.get("bbox")
-        if isinstance(bb, dict):
-            pl["bbox"] = {k: (None if bb.get(k) is None
-                              else int(round(float(bb[k]) * factor)))
-                          for k in ("top", "left", "bottom", "right")}
-        tr = pl.get("transform")
-        if isinstance(tr, (list, tuple)) and len(tr) >= 6:
-            # style_runs[].font_size queda intacto: el tamano lo aporta la escala
-            # del transform (hypot(tr[0], tr[1])), igual que en onboarding.
-            pl["transform"] = [round(float(tr[i]) * factor, 6) for i in range(4)] + [
-                round(float(tr[i]) * factor, 4) for i in (4, 5)]
+        # El fondo recien compilado tiene las capas de precio ocultas (fondo limpio),
+        # por lo que SIEMPRE se deben pintar los precios encima sin inpainting.
+        pl["composite_inpaint"] = False
+        if not same_scale:
+            bb = pl.get("bbox")
+            if isinstance(bb, dict):
+                pl["bbox"] = {k: (None if bb.get(k) is None
+                                  else int(round(float(bb[k]) * factor)))
+                              for k in ("top", "left", "bottom", "right")}
+            tr = pl.get("transform")
+            if isinstance(tr, (list, tuple)) and len(tr) >= 6:
+                # style_runs[].font_size queda intacto: el tamano lo aporta la escala
+                # del transform (hypot(tr[0], tr[1])), igual que en onboarding.
+                pl["transform"] = [round(float(tr[i]) * factor, 6) for i in range(4)] + [
+                    round(float(tr[i]) * factor, 4) for i in (4, 5)]
         out.append(pl)
     return out
 
