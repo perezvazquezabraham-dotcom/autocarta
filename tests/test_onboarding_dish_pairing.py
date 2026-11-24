@@ -146,6 +146,10 @@ def test_paginas_reales_desayunos_mvc_puebla():
     checks = [
         ("Carta Desayunos  2027 (1-4)-MVC.tif", "Pag 4", PAG4_TITLES),
         ("Carta Desayunos 2027 (5-7)-MVC.tif", "Pag 5", PAG5_NAMES),
+        ("Carta Desayunos 2027 (8-10)-MVC.tif", "Pag 8", [
+            "Enfrijoladas", "De mole poblano", "Suizas",
+            "Atlixqueñas", "Tres salsas", "Encacahuatadas",
+        ]),
     ]
     ran = 0
     for fname, pg_name, expected_titles in checks:

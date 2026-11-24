@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.7 — 2026-11-23 · Auto-leading real de Photoshop en columnas multi-línea (Pág. 1, Pág. 2 Jugos, Comidas Pág. 17) y sin gramaje duplicado en la lista
+
+- **Auto-leading, `baseline_shift` y espacios finales en columnas de precios (`standalone_exporter.py`):** `_line_step` ahora usa `1.20 * font_size` cuando `auto_leading=True` (ignorando valores viejos de `leading=125` en TySh que expulsaban precios fuera de la caja en Desayunos Pág. 1 y Pág. 2 Jugos), `_assign_baselines` aplica `baseline_shift` por línea en capas sin calibrar, y `_visual_lines` ignora espacios finales sobrantes (arreglando Comidas Pág. 17).
+- **Sin doble gramaje en la lista de platillos (`webview_app/app.js`):** `portionBadgeHtml` normaliza barras `/`, comas y `pzas`/`pz` para no repetir `(1pza.220ml)` junto a `Gelatina (1 pza. / 220 ml)` ni `(2pz.dehuevo)` junto a `(2 pzas. de huevo)`.
+- **Regresión ampliada (`test_multiline_price_alignment.py` y `test_onboarding_dish_pairing.py`):** cubre Pág. 1, Pág. 2 Jugos, Comidas Pág. 17 y barrido de todas las páginas de Desayunos (Pág. 1–12, incluida Pág. 8).
+
+---
+
 ## 1.5.6 — 2026-11-23 · Sin degradados fantasma de formas vectoriales vacías (Pág. 10) y sombras DropShadow con color y escala reales (Pág. 12)
 
 - **Formas vectoriales vacías/abiertas (`native_compositor.py`):** cuando una capa con `gradient_fill`/`solid_color` tiene una máscara vectorial activa (`vector_mask`) cuya rasterización da área cero (p. ej. `Forma 3`/`Forma 4` en Desayunos Pág. 10), ahora retorna `None` en lugar de caer al relleno a pantalla completa que tapaba toda la fotografía.

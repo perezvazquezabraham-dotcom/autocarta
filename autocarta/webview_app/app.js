@@ -2871,7 +2871,10 @@
   // ---------- Preview Left Table (solo categoría activa, sin complementos repetidos) ----------
   function portionBadgeHtml(displayName, portion) {
     if (!portion) return "";
-    const norm = (s) => String(s || "").toLowerCase().replace(/[\s.()]+/g, "");
+    const norm = (s) => String(s || "")
+      .toLowerCase()
+      .replace(/pzas?/g, "pz")
+      .replace(/[\s.()\/,\-]+/g, "");
     if (norm(displayName).includes(norm(portion))) return "";
     return `<span class="dish-portion">(${escapeHtml(portion)})</span>`;
   }

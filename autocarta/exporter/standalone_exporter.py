@@ -611,7 +611,10 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
                   wrap: bool = True) -> list:
     """Lineas visuales (con word-wrap) y sus avances/tamanos reales."""
     out = []
-    for i, line in enumerate(lines):
+    for i, raw_line in enumerate(lines):
+        # En capas sin calibrar (wrap=True), ignorar espacios al final como Photoshop
+        # para no partir renglones con relleno de espacios ni crear renglones fantasma.
+        line = raw_line.rstrip(" \t") if wrap else raw_line
         if not line:
             continue
         ls = offsets[i]
@@ -634,9 +637,11 @@ def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> fl
     run = _run_at(sr, probe)
     lead = float(run.get("leading") or 0.0)
     size = float(run["font_size"]) * size_ratio * scale
-    lead_px = lead * size_ratio * scale
+    # En Photoshop, auto_leading=True ignora el campo leading residual de TySh
+    # (p. ej. 125 pt viejo en capas con texto de 62.5 pt) y usa 120% del font_size.
     if run.get("auto_leading") or lead <= 0:
-        return max(lead_px, 1.15 * size)
+        return 1.20 * size
+    lead_px = lead * size_ratio * scale
     return max(lead_px, 1.05 * size)
 
 
@@ -646,10 +651,17 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
     baselines = []
     acc = y0
     use_deltas = bool(deltas) and len(deltas) == len(vlines) - 1
-    had_gaps = any(vlines[k + 1].get("line", k + 1) > vlines[k].get("line", k) + 1
-                   for k in range(len(vlines) - 1))
+    bsh0 = 0.0
+    if not use_deltas and vlines:
+        r0 = _run_at(sr, vlines[0]["ls"] + max(0, len(vlines[0]["text"]) - 1))
+        bsh0 = float(r0.get("baseline_shift") or 0.0) * size_ratio * scale
     for idx, vline in enumerate(vlines):
-        baselines.append(acc)
+        if use_deltas:
+            baselines.append(acc)
+        else:
+            r_cur = _run_at(sr, vline["ls"] + max(0, len(vline["text"]) - 1))
+            bsh = float(r_cur.get("baseline_shift") or 0.0) * size_ratio * scale
+            baselines.append(acc - (bsh - bsh0))
         if idx + 1 >= len(vlines):
             continue
         if use_deltas:
@@ -662,7 +674,7 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
                 acc += _line_step({"text": "", "ls": offsets[k], "line": k},
                                   sr, scale, size_ratio)
         acc += _line_step(vlines[idx + 1], sr, scale, size_ratio)
-    if not use_deltas and had_gaps and bbox and len(vlines) >= 2:
+    if not use_deltas and bbox and len(vlines) >= 2:
         bb_bottom = bbox.get("bottom")
         bb_top = bbox.get("top")
         last_size = float(vlines[-1].get("max_size") or 0.0)
