@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.6 — 2026-11-23 · Sin degradados fantasma de formas vectoriales vacías (Pág. 10) y sombras DropShadow con color y escala reales (Pág. 12)
+
+- **Formas vectoriales vacías/abiertas (`native_compositor.py`):** cuando una capa con `gradient_fill`/`solid_color` tiene una máscara vectorial activa (`vector_mask`) cuya rasterización da área cero (p. ej. `Forma 3`/`Forma 4` en Desayunos Pág. 10), ahora retorna `None` en lugar de caer al relleno a pantalla completa que tapaba toda la fotografía.
+- **Color y escala real de DropShadow (`standalone_exporter.py`):** `_shadow_params` ahora lee `params["color"]` (`CMYK`/`RGB`/`GRAY` del inspector) en lugar de caer al gris claro por defecto `[59, 60, 83, 0]`, y escala `blur`/`spread_px`/`sigma_px` proporcionalmente a la escala de vista previa (eliminando el halo blanco gigante sobre fondo negro en Pág. 12).
+
+---
+
 ## 1.5.5 — 2026-11-23 · Alineación vertical Y exacta en columnas de precios y emparejamiento limpio de títulos de platillos (Pág. 4, 5 y 6)
 
 - **Alineación vertical Y en columnas multi-línea (`standalone_exporter.py`):** `_assign_baselines` ahora avanza por cada renglón vacío (`\r`) intermedio usando su propio `leading`/`font_size` de `EngineData` y ajusta la altura total al `bbox` real de Photoshop cuando la capa no está calibrada (corrigiendo precios apelotonados arriba y precios faltantes al final en Pág. 4 y Pág. 6).

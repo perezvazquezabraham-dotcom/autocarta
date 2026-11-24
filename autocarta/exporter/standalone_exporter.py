@@ -515,20 +515,51 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
     p = dr.get("params") or {}
     sc = cal.get("drop_shadow") or {}
     blur = float((p.get("blur") or {}).get("value", 0.0))
-    md = p.get("Md")
+    # Escalar blur/spread del 300 DPI original a la resolucion actual de la capa (p. ej. vista previa)
+    tr = layer.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    try:
+        layer_scale = (float(tr[0]) ** 2 + float(tr[1]) ** 2) ** 0.5
+    except (TypeError, ValueError, IndexError):
+        layer_scale = 1.0
+    blur_scale = layer_scale if (0.05 <= layer_scale < 0.999) else 1.0
+    blur_eff = blur * blur_scale
+    md = p.get("Md") or p.get("blend_mode")
     if isinstance(md, dict):
         md = md.get("value")
     clr = (p.get("Clr") or {}).get("Values")
+    p_color = p.get("color") if isinstance(p.get("color"), dict) else None
     color = sc.get("color_cmyk")
     if color is None:
         if clr:
             color = _fill_color_to_cmyk(p.get("Clr")).tolist()
-        else:
+        elif p_color:
+            sp = str(p_color.get("space") or "").upper()
+            if sp == "CMYK":
+                color = [
+                    round(float(p_color.get("C", 0.0)) * 2.55, 2),
+                    round(float(p_color.get("M", 0.0)) * 2.55, 2),
+                    round(float(p_color.get("Y", 0.0)) * 2.55, 2),
+                    round(float(p_color.get("K", 0.0)) * 2.55, 2),
+                ]
+            elif sp == "RGB":
+                color = _fill_color_to_cmyk({
+                    "Type": 1,
+                    "Values": [
+                        1.0,
+                        float(p_color.get("R", 0.0)) / 255.0,
+                        float(p_color.get("G", 0.0)) / 255.0,
+                        float(p_color.get("B", 0.0)) / 255.0,
+                    ],
+                }).tolist()
+            elif sp == "GRAY":
+                k_val = float(p_color.get("K", p_color.get("G", 100.0)))
+                color = [0.0, 0.0, 0.0, round(k_val * 2.55, 2)]
+        if color is None:
             color = [59, 60, 83, 0]
     return {
         "opacity": float(sc.get("opacity", float((p.get("Opct") or {}).get("value", 75.0)) / 100.0)),
-        "spread_px": float(sc.get("spread_px", blur * 0.52)),
-        "sigma_px": float(sc.get("sigma_px", max(1.0, blur * 0.19))),
+        "spread_px": float(sc.get("spread_px", blur_eff * 0.52)),
+        "sigma_px": float(sc.get("sigma_px", max(1.0, blur_eff * 0.19))),
         "color_cmyk": np.array(color, dtype=np.float64),
         "blend": sc.get("blend") or ("multiply" if md in ("Mltp", "Multiply") else "normal"),
     }

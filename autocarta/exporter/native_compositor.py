@@ -1883,6 +1883,8 @@ def _build_layer_pixels(
 
         if vm and not vm.get("disable") and not has_real_m:
             va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
+            if va.size == 0:
+                return None
             if va.size > 0:
                 vh, vw = vb - vt, vr - vl
                 orig_vt, orig_vl, orig_vb, orig_vr = vt, vl, vb, vr

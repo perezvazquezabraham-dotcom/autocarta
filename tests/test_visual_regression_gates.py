@@ -325,3 +325,50 @@ def test_vector_stroke_respects_user_raster_mask():
     _col, alpha, top, left = built
     full = _alpha_canvas(alpha, top, left, 200)
     assert float(full[:, 105:].max()) <= 1e-4, "relleno/trazo atraveso la mascara negra"
+
+
+def test_empty_vector_mask_never_falls_back_to_fullscreen_gradient():
+    """Una forma con vector_mask de area cero nunca debe tapar la pagina con degradado."""
+    from types import SimpleNamespace
+    doc = SimpleNamespace(width=200, height=200, n_color_channels=4, color_mode="CMYK")
+    rec = {
+        "index": 95,
+        "name": "Forma 4",
+        "bbox": {"top": 0, "left": 0, "bottom": 0, "right": 0},
+        "channel_offsets": {},
+        "solid_color": None,
+        "gradient_fill": {"Angl": {"value": 90.0}, "Grad": {}},
+        "vector_mask": {"disable": False, "invert": False, "subpaths": []},
+        "vector_stroke": {"fillEnabled": True, "strokeEnabled": False},
+        "mask": None,
+    }
+    assert NC._build_layer_pixels(None, doc, rec, scale=0.5) is None
+
+
+def test_drop_shadow_uses_real_color_and_preview_scale():
+    """DropShadow lee params['color'] (no cae a gris claro K=0) y escala blur en vista previa."""
+    from autocarta.exporter import standalone_exporter as SE
+
+    layer = {
+        "transform": [0.34, 0.0, 0.0, 0.34, 100.0, 100.0],
+        "effects": {
+            "masterFXSwitch": True,
+            "effects": [{
+                "key": "DrSh",
+                "enabled": True,
+                "params": {
+                    "Opct": {"value": 38.0, "unit": "#Prc"},
+                    "blur": {"value": 58.0, "unit": "#Pxl"},
+                    "color": {"space": "CMYK", "C": 75.94, "M": 66.11, "Y": 60.61, "K": 81.96},
+                    "blend_mode": "Nrml",
+                },
+            }],
+        },
+    }
+    sc = SE._shadow_params(layer, {})
+    assert sc is not None
+    # Negro CMYK real (K > 180), jamas gris claro K=0
+    assert float(sc["color_cmyk"][3]) > 180.0, sc["color_cmyk"]
+    # Escalado a preview (~0.34x): blur_eff ~ 19.7 -> spread ~ 10.2 (no ~30.2!)
+    assert sc["spread_px"] < 14.0, sc["spread_px"]
+    assert sc["sigma_px"] < 5.0, sc["sigma_px"]
