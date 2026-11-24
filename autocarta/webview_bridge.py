@@ -1965,62 +1965,137 @@ class AutoCartaBridge:
         return manifest, page
 
     @staticmethod
-    def _link_slot_info(conn, slot_ids):
-        if not slot_ids:
-            return {}
-        marks = ",".join("?" for _ in slot_ids)
-        rows = conn.execute(
-            "SELECT bs.id, bs.product_id, bs.line_index, bs.bbox_json,"
-            " p.display_name FROM blueprint_slots bs"
-            " LEFT JOIN products p ON p.id=bs.product_id"
-            " WHERE bs.id IN (%s)" % marks, list(slot_ids)).fetchall()
-        return {int(row["id"]): {"product_id": row["product_id"],
-                                 "display_name": row["display_name"],
-                                 "line_index": row["line_index"],
-                                 "bbox_json": row["bbox_json"]}
-                for row in rows}
+    def _link_slot_info(conn, slot_ids, template_id=None, page_name=None):
+        info = {}
+        if slot_ids:
+            marks = ",".join("?" for _ in slot_ids)
+            if template_id is not None:
+                rows = conn.execute(
+                    "SELECT bs.id, bs.product_id, bs.layer_index, bs.line_index, bs.bbox_json,"
+                    " p.display_name FROM blueprint_slots bs"
+                    " LEFT JOIN products p ON p.id=bs.product_id"
+                    " WHERE bs.template_id=? AND bs.id IN (%s)" % marks,
+                    [int(template_id)] + list(slot_ids)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT bs.id, bs.product_id, bs.layer_index, bs.line_index, bs.bbox_json,"
+                    " p.display_name FROM blueprint_slots bs"
+                    " LEFT JOIN products p ON p.id=bs.product_id"
+                    " WHERE bs.id IN (%s)" % marks, list(slot_ids)).fetchall()
+            for row in rows:
+                info[int(row["id"])] = {
+                    "product_id": row["product_id"],
+                    "display_name": row["display_name"],
+                    "line_index": row["line_index"],
+                    "bbox_json": row["bbox_json"],
+                }
+        # Respaldo determinista por (template_id, page_name, layer_index, line_index)
+        # cuando los slots del manifest tienen id=None (cartas recien importadas).
+        if template_id is not None and page_name:
+            rows2 = conn.execute(
+                "SELECT bs.id, bs.product_id, bs.layer_index, bs.line_index, bs.bbox_json,"
+                " p.display_name FROM blueprint_slots bs"
+                " LEFT JOIN products p ON p.id=bs.product_id"
+                " WHERE bs.template_id=? AND bs.page_name=?",
+                (int(template_id), str(page_name))).fetchall()
+            by_pos = {}
+            for row in rows2:
+                if row["layer_index"] is None or row["line_index"] is None:
+                    continue
+                by_pos[(int(row["layer_index"]), int(row["line_index"]))] = {
+                    "slot_db_id": int(row["id"]),
+                    "product_id": row["product_id"],
+                    "display_name": row["display_name"],
+                    "line_index": row["line_index"],
+                    "bbox_json": row["bbox_json"],
+                }
+            if by_pos:
+                info["_by_pos"] = by_pos
+        return info
 
     @staticmethod
-    def _enrich_link_group(group, slot_info):
+    def _enrich_link_group(group, slot_info, manifest=None, page=None):
         """Da geometria por linea a una liga recien construida del manifest."""
+        bg_info = (page or {}).get("background_info") or {}
+        try:
+            pscale = float(bg_info.get("preview_scale") or 1.0)
+        except (TypeError, ValueError):
+            pscale = 1.0
+        if pscale <= 0.0:
+            pscale = 1.0
+
+        # Geometria real en el espacio de coordenadas del manifest (evita mezclar
+        # coordenadas 300 DPI de blueprint_slots con manifests compilados a 1400 px).
+        geom_by_layer = {}
+        if manifest is not None and page is not None:
+            try:
+                base_ratio = preview_engine._page_base_ratio(manifest, page)
+                for pl in page.get("price_layers") or []:
+                    li = pl.get("layer_index")
+                    if li is None:
+                        continue
+                    g = preview_engine.price_layer_geometry(pl, base_ratio)
+                    if g:
+                        geom_by_layer[int(li)] = g
+            except Exception:
+                pass
+
+        by_pos = slot_info.get("_by_pos") or {}
         ys = []
         for pair in group.pairs:
-            record = slot_info.get(int(pair.slot_id)) or {}
-            bj = _bbox_json(record)
-            layer = bj.get("layer_bbox") or pair.price_bbox or {}
-            line_y = bj.get("line_y")
+            record = (slot_info.get(int(pair.slot_id))
+                      or by_pos.get((int(pair.price_layer_index), int(pair.line_index)))
+                      or {})
+            geom = geom_by_layer.get(int(pair.price_layer_index)) or {}
+            line_y = (geom.get("baselines") or {}).get(int(pair.line_index))
             if line_y is None:
-                line_y = bj.get("line_top")
-            if line_y is None and layer.get("top") is not None:
-                line_y = float(layer["top"]) + float(pair.line_index) * 75.0
-            if line_y is None:
-                line_y = float(pair.line_index) * 75.0
+                bj = _bbox_json(record)
+                layer = pair.price_bbox or bj.get("layer_bbox") or {}
+                raw_y = bj.get("line_y")
+                if raw_y is None:
+                    raw_y = bj.get("line_top")
+                if raw_y is not None:
+                    line_y = float(raw_y) * (pscale if pscale < 0.999 else 1.0)
+                elif layer.get("top") is not None:
+                    line_y = float(layer["top"]) + float(pair.line_index) * (75.0 * pscale)
+                else:
+                    line_y = float(pair.line_index) * (75.0 * pscale)
             try:
                 ys.append(float(line_y))
             except (TypeError, ValueError):
-                ys.append(float(pair.line_index) * 75.0)
+                ys.append(float(pair.line_index) * (75.0 * pscale))
         ordered_ys = sorted(ys)
         diffs = [ordered_ys[i] - ordered_ys[i - 1]
                  for i in range(1, len(ordered_ys)) if ordered_ys[i] > ordered_ys[i - 1]]
-        half = (_median(diffs) if diffs else 75.0) / 2.0
+        half = (_median(diffs) if diffs else (75.0 * pscale)) / 2.0
 
         pairs = []
         for pair, line_y in zip(group.pairs, ys):
-            record = slot_info.get(int(pair.slot_id)) or {}
-            layer = _bbox_json(record).get("layer_bbox") or pair.price_bbox or {}
+            record = (slot_info.get(int(pair.slot_id))
+                      or by_pos.get((int(pair.price_layer_index), int(pair.line_index)))
+                      or {})
+            layer = pair.price_bbox or {}
+            if not layer:
+                lb = _bbox_json(record).get("layer_bbox") or {}
+                if lb and pscale < 0.999:
+                    layer = {k: float(v) * pscale for k, v in lb.items() if v is not None}
+                else:
+                    layer = lb
             try:
                 left = float(layer.get("left") or 0.0)
                 right = float(layer.get("right") if layer.get("right") is not None
-                              else left + 100.0)
+                              else left + 100.0 * pscale)
             except (TypeError, ValueError):
-                left, right = 0.0, 100.0
+                left, right = 0.0, 100.0 * pscale
             price_bbox = {"top": round(line_y - half, 2),
                           "bottom": round(line_y + half, 2),
-                          "left": left, "right": right}
-            dish_left = max(0.0, left - max(600.0, (right - left) * 8.0))
+                          "left": round(left, 2), "right": round(right, 2)}
+            dish_left = max(0.0, left - max(600.0 * pscale, (right - left) * 8.0))
             dish_bbox = {"top": price_bbox["top"], "bottom": price_bbox["bottom"],
-                         "left": dish_left, "right": left}
-            pairs.append(replace(pair, dish_bbox=dish_bbox, price_bbox=price_bbox))
+                         "left": round(dish_left, 2), "right": round(left, 2)}
+            fresh_label = str(record.get("display_name") or pair.dish_label or "")
+            pairs.append(replace(pair, dish_label=fresh_label,
+                                 dish_bbox=dish_bbox, price_bbox=price_bbox))
 
         price_base = [float(d) for d in (group.price_baseline_deltas or [])]
         dish_base = [float(d) for d in (group.dish_baseline_deltas or [])]
@@ -2041,12 +2116,15 @@ class AutoCartaBridge:
         slot_ids = [pair.slot_id for group in built for pair in group.pairs]
         repo = self._repo()
         try:
-            slot_info = self._link_slot_info(repo.conn, slot_ids)
+            slot_info = self._link_slot_info(
+                repo.conn, slot_ids, template_id=tid, page_name=page.get("name"),
+            )
             saved = {group.group_id: group
                      for group in links_model.load_link_groups(repo.conn, tid, slug)}
         finally:
             repo.close()
-        groups = [saved.get(group.group_id) or self._enrich_link_group(group, slot_info)
+        groups = [saved.get(group.group_id)
+                  or self._enrich_link_group(group, slot_info, manifest=manifest, page=page)
                   for group in built]
         return manifest, page, groups, slot_info
 

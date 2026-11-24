@@ -372,3 +372,96 @@ def test_drop_shadow_uses_real_color_and_preview_scale():
     # Escalado a preview (~0.34x): blur_eff ~ 19.7 -> spread ~ 10.2 (no ~30.2!)
     assert sc["spread_px"] < 14.0, sc["spread_px"]
     assert sc["sigma_px"] < 5.0, sc["sigma_px"]
+
+
+# --------------------------------------------------------------------------- #
+# Gate 4: subpaths vectoriales abiertos y aislamiento determinista de Ligas   #
+# --------------------------------------------------------------------------- #
+
+def test_open_vector_subpath_does_not_close_and_renders_2pt_lines():
+    """Regresion Pag 9/10: subpaths abiertos (closed=False) nunca se cierran ni desaparecen."""
+    doc = _FakeLayeredDoc()
+    # 1) Bracket abierto de 5 puntos (como Pag 10 / Forma 3)
+    pts5 = [(0.15, 0.30), (0.15, 0.70), (0.75, 0.70), (0.75, 0.20), (0.85, 0.20)]
+    knots5 = [(p, p, p) for p in pts5]
+    rec5 = {
+        "bbox": {"top": 0, "left": 0, "bottom": 0, "right": 0},
+        "solid_color": {"space": "CMYK", "C": 0.0, "M": 0.0, "Y": 0.0, "K": 0.0},
+        "gradient_fill": None,
+        "vector_mask": {"disable": False, "invert": False, "initial_fill_all": False,
+                        "subpaths": [{"closed": False, "op": 1, "knots": knots5}]},
+        "vector_stroke": {
+            "strokeEnabled": True,
+            "fillEnabled": False,
+            "strokeStyleLineWidth": {"unit": "#Pxl", "value": 6.0},
+            "strokeStyleOpacity": {"unit": "#Prc", "value": 100.0},
+            "strokeStyleContent": {"Clr ": {"Rd  ": 255.0, "Grn ": 255.0, "Bl  ": 255.0}},
+        },
+        "channel_offsets": {},
+        "mask": None,
+    }
+    res5 = NC._build_layer_pixels(None, doc, rec5, scale=1.0)
+    assert res5 is not None
+    _c5, a5, t5, l5 = res5
+    # Segmento real inferior (y=140, x=90) debe tener trazo visible
+    assert float(a5[140 - t5, 90 - l5]) > 0.7
+    # Punto medio de la falsa diagonal de cierre entre (170,40) y (30,60) -> (100,50) debe ser 0!
+    assert float(a5[50 - t5, 100 - l5]) < 0.05
+
+    # 2) Linea abierta de 2 puntos (como Pag 9 Forma 1/2 y Pag 10 Forma 4)
+    pts2 = [(0.20, 0.50), (0.80, 0.50)]
+    knots2 = [(p, p, p) for p in pts2]
+    rec2 = dict(rec5,
+                vector_mask={"disable": False, "invert": False, "initial_fill_all": False,
+                             "subpaths": [{"closed": False, "op": 1, "knots": knots2}]},
+                vector_stroke=dict(rec5["vector_stroke"], fillEnabled=True))
+    for sc in (1.0, 0.5):
+        res2 = NC._build_layer_pixels(None, doc, rec2, scale=sc)
+        assert res2 is not None, f"linea de 2 puntos quedo invisible a scale={sc}"
+        _c2, a2, _t2, _l2 = res2
+        assert float(a2.max()) > 0.5
+
+
+def test_link_slot_info_isolated_by_template_and_move_preserves_descriptions(tmp_path):
+    """Regresion Pag 11: _link_slot_info nunca roba slots de otra plantilla y mover 1 fila no borra descripciones."""
+    from autocarta.webview_bridge import AutoCartaBridge
+
+    db = tmp_path / "links_iso.sqlite"
+    BlueprintStore(str(db)).close()
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "INSERT INTO products (id, brand_id, menu_type, section, canonical_name,"
+        " display_name, created_at, updated_at) VALUES (1, 1, 'bebidas', '',"
+        " 'Bebida TPL1', 'Bebida TPL1', '2026-01-01', '2026-01-01')")
+    conn.execute(
+        "INSERT INTO blueprint_slots (id, template_id, page_name, layer_index, layer_path,"
+        " layer_name, line_index, token_start, token_end, amount_start, amount_end,"
+        " original_token, original_amount, product_id, slot_key, bbox_json, updated_at) VALUES"
+        " (1, 1, 'Pag 13', 10, 'Pag 13 / $50', '$50', 0, 0, 3, 1, 3, '$50', '50', 1, 'k1',"
+        " '{\"layer_bbox\":{\"top\":487,\"left\":1752}}', '2026-01-01')")
+    conn.commit()
+    # Consultar con slot_id=1 para template_id=22 NO debe devolver el slot de template_id=1
+    leaked = AutoCartaBridge._link_slot_info(conn, [0, 1], template_id=22, page_name="Pag 11")
+    conn.close()
+    assert 1 not in leaked, leaked
+
+    # _move_dish_with_price: desplazamiento cero no modifica ni un pixel; mover fila 1 no borra descripcion entre fila 0 y 1
+    bg = np.full((220, 300, 4), 10, dtype=np.uint8)
+    bg[30:42, 40:180] = 220   # titulo fila 0
+    bg[55:75, 40:200] = 200   # descripcion debajo de fila 0 (NO debe borrarse!)
+    bg[110:122, 40:180] = 220  # titulo fila 1
+    layout = {"rows": [(28, 44), (108, 124)], "block": (28, 124), "x0": 35, "x1": 205}
+
+    arr0 = bg.copy()
+    assert preview_engine._move_dish_with_price(arr0, bg, layout, [0.0, 0.0], [0.0, 0.0]) is None
+    assert np.array_equal(arr0, bg)
+
+    arr1 = bg.copy()
+    rect = preview_engine._move_dish_with_price(arr1, bg, layout, [0.0, 30.0], [0.0, 0.0])
+    assert rect is not None
+    # Descripcion intermedia (y=55..75) y titulo quieto (y=30..42) 100% intactos
+    assert np.array_equal(arr1[30:42, 40:180], bg[30:42, 40:180])
+    assert np.array_equal(arr1[55:75, 40:200], bg[55:75, 40:200])
+    # Fila 1 movida +30 px aparece en y=140..152
+    assert int(arr1[140:152, 40:180].mean()) > 180

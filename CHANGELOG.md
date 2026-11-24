@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.8 — 2026-11-24 · Aislamiento determinista de Ligas (Pág. 11) y trazos vectoriales abiertos sin cierre falso (Pág. 9 y Pág. 10)
+
+- **Ligas aisladas por plantilla y espacio de coordenadas (`webview_bridge.py`):** `_link_slot_info` ahora filtra siempre por `template_id` (evitando que índices locales `0..3` de un manifest recién importado roben coordenadas 300 DPI de la plantilla 1) y `_enrich_link_group` usa la geometría real en el espacio del manifest.
+- **Movimiento seguro de platillos (`preview_engine.py`):** `_move_dish_with_price` sale sin tocar el fondo cuando no hay desplazamiento y solo borra las franjas de filas que realmente se movieron, conservando intactos los platillos quietos y las descripciones intermedias.
+- **Trazos vectoriales abiertos y líneas de 2 puntos (`native_compositor.py`):** nueva `rasterize_vector_stroke_paths` con polilíneas anti-aliased `2×` que respeta `closed=False` (elimina la diagonal dentada que cerraba `Forma 3` en Pág. 10 y hace visibles las líneas de 2 puntos `Forma 1`, `Forma 2` y `Forma 4` en Pág. 9 y 10).
+
+---
+
 ## 1.5.7 — 2026-11-23 · Auto-leading real de Photoshop en columnas multi-línea (Pág. 1, Pág. 2 Jugos, Comidas Pág. 17) y sin gramaje duplicado en la lista
 
 - **Auto-leading, `baseline_shift` y espacios finales en columnas de precios (`standalone_exporter.py`):** `_line_step` ahora usa `1.20 * font_size` cuando `auto_leading=True` (ignorando valores viejos de `leading=125` en TySh que expulsaban precios fuera de la caja en Desayunos Pág. 1 y Pág. 2 Jugos), `_assign_baselines` aplica `baseline_shift` por línea en capas sin calibrar, y `_visual_lines` ignora espacios finales sobrantes (arreglando Comidas Pág. 17).

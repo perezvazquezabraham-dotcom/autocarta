@@ -691,6 +691,63 @@ def rasterize_vector_mask(vmask: dict, doc_w: int, doc_h: int) -> tuple[np.ndarr
     return mask.astype(np.float32) / 255.0, (top, left, bottom, right)
 
 
+def rasterize_vector_stroke_paths(
+    vmask: dict, doc_w: int, doc_h: int, sw_px: float, scale: float = 1.0,
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Rasteriza el trazo vectorial directo de subpaths abiertos o cerrados (incluye lineas de 2 puntos).
+
+    Usa polilineas anti-aliased con supersampling 2x para respetar ``closed=False``
+    sin cerrar artificialmente lineas abiertas ni producir bordes dentados.
+    """
+    if not vmask or vmask.get("disable") or sw_px <= 0.05:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+    subpaths = vmask.get("subpaths") or []
+    if not subpaths:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+
+    out_w = max(1, int(round(doc_w * scale))) if scale < 0.9999 else doc_w
+    out_h = max(1, int(round(doc_h * scale))) if scale < 0.9999 else doc_h
+    pad = int(math.ceil(sw_px)) + 3
+
+    polylines = []
+    min_x, min_y = out_w, out_h
+    max_x, max_y = 0, 0
+    for sp in subpaths:
+        closed = bool(sp.get("closed", True))
+        poly = _sample_bezier_subpath(sp["knots"], closed, doc_w, doc_h)
+        if poly.shape[0] < 2:
+            continue
+        if scale < 0.9999:
+            poly = poly * np.float32(scale)
+        polylines.append((closed, poly))
+        min_x = min(min_x, int(math.floor(poly[:, 0].min())) - pad)
+        min_y = min(min_y, int(math.floor(poly[:, 1].min())) - pad)
+        max_x = max(max_x, int(math.ceil(poly[:, 0].max())) + pad)
+        max_y = max(max_y, int(math.ceil(poly[:, 1].max())) + pad)
+
+    if not polylines:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+
+    left = max(0, min_x)
+    top = max(0, min_y)
+    right = min(out_w, max_x)
+    bottom = min(out_h, max_y)
+    if bottom <= top or right <= left:
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+
+    rh, rw = bottom - top, right - left
+    ss = 2
+    hi = np.zeros((rh * ss, rw * ss), dtype=np.uint8)
+    shift = np.array([[left, top]], dtype=np.float32)
+    thick = max(1, int(round(sw_px * ss)))
+    for closed, poly in polylines:
+        pts_i = np.round((poly - shift) * float(ss * 16)).astype(np.int32)
+        cv2.polylines(hi, [pts_i], isClosed=closed, color=255,
+                      thickness=thick, lineType=cv2.LINE_AA, shift=4)
+    lo = cv2.resize(hi, (rw, rh), interpolation=cv2.INTER_AREA)
+    return lo.astype(np.float32) / 255.0, (top, left, bottom, right)
+
+
 # ---------------------------------------------------------------------------
 # Modos de fusion Photoshop (vectorizados en NumPy [0..1])
 # ---------------------------------------------------------------------------
@@ -1882,6 +1939,43 @@ def _build_layer_pixels(
         fill_enabled = vstk.get("fillEnabled", True)
 
         if vm and not vm.get("disable") and not has_real_m:
+            subpaths = vm.get("subpaths") or []
+            has_open_sp = any(not sp.get("closed", True) for sp in subpaths)
+            # Trazos vectoriales sobre subpaths abiertos (incluye lineas de 2 puntos):
+            # se dibujan como polilineas abiertas sin cerrar falsamente el contorno.
+            if has_open_sp and vstk.get("strokeEnabled"):
+                sw_px = _extract_unit_float(vstk.get("strokeStyleLineWidth"), 1.0)
+                if scale < 0.9999:
+                    sw_px = max(0.5, sw_px * scale)
+                s_op = _extract_unit_float(vstk.get("strokeStyleOpacity"), 100.0) / 100.0
+                s_clr_desc = INSP._color_from_desc(vstk.get("strokeStyleContent") or {})
+                if sw_px > 0.1 and s_clr_desc:
+                    st_a, (st_t, st_l, st_b, st_r) = rasterize_vector_stroke_paths(
+                        vm, doc.width, doc.height, sw_px, scale=scale,
+                    )
+                    if st_a.size == 0:
+                        return None
+                    s_clr = _descriptor_color_to_doc(s_clr_desc, n_ch)
+                    sh_st, sw_st = st_b - st_t, st_r - st_l
+                    out_c = np.broadcast_to(s_clr[None, None, :], (sh_st, sw_st, n_ch)).copy()
+                    out_a = (st_a * s_op).astype(np.float32)
+                    if has_user_m:
+                        ot = int(round(st_t / scale)) if scale < 0.9999 else st_t
+                        ol = int(round(st_l / scale)) if scale < 0.9999 else st_l
+                        ob = int(round(st_b / scale)) if scale < 0.9999 else st_b
+                        or_ = int(round(st_r / scale)) if scale < 0.9999 else st_r
+                        m_full = _apply_raster_mask_to_alpha(
+                            f, doc, rec,
+                            np.ones((max(1, ob - ot), max(1, or_ - ol)), dtype=np.float32),
+                            ot, ol,
+                        )
+                        if m_full.shape != out_a.shape:
+                            m_full = cv2.resize(
+                                m_full, (out_a.shape[1], out_a.shape[0]),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                        out_a *= m_full
+                    return out_c, out_a, st_t, st_l
             va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, doc.width, doc.height)
             if va.size == 0:
                 return None

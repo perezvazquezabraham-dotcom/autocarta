@@ -1038,6 +1038,10 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
                         for k in range(len(layout["rows"])))
     else:
         int_dxs = (int(round(dx_view)),) * len(layout["rows"])
+    moved_indices = [k for k in range(len(layout["rows"]))
+                     if (k < len(int_shifts) and int_shifts[k] != 0) or int_dxs[k] != 0]
+    if not moved_indices:
+        return None
     rows_key = tuple(layout["rows"])
     move_key = (block0, block1, x0, x1, rows_key, int_shifts, int_dxs)
     if bg_entry is not None:
@@ -1049,42 +1053,42 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
             return (r_y0, r_y1, r_x0, r_x1)
 
     strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
-    erased_block = None
-    erase_key = (block0, block1, x0, x1)
-    if bg_entry is not None:
-        with _CACHE._lock:
-            erased_block = bg_entry.get("_dish_erased", {}).get(erase_key)
+    sample = 3
+    paper_samples = []
+    for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
+        ya, yb = max(0, ya), min(h, yb)
+        if yb > ya:
+            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
+    for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
+        xa, xb = max(0, xa), min(w, xb)
+        if xb > xa:
+            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
+    paper_color = (np.median(np.concatenate(paper_samples), axis=0)
+                   if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
+    ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
 
-    if erased_block is not None:
-        arr[block0:block1, x0:x1] = erased_block
-    else:
-        sample = 3
-        paper_samples = []
-        for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
-            ya, yb = max(0, ya), min(h, yb)
-            if yb > ya:
-                paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
-        for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
-            xa, xb = max(0, xa), min(w, xb)
-            if xb > xa:
-                paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
-        paper_color = (np.median(np.concatenate(paper_samples), axis=0)
-                       if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
-        ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
-        for y in range(block0, block1):
-            left = arr[y, max(0, x0 - sample):x0]
-            right = arr[y, x1:min(w, x1 + sample)]
+    # Borrar SOLO las bandas de filas que realmente se movieron, conservando
+    # intactos los platillos quietos y las descripciones intermedias.
+    dy0, dy1, dx0, dx1 = h, 0, x0, x1
+    for k in moved_indices:
+        ry0, ry1 = layout["rows"][k]
+        ry0_c, ry1_c = max(0, ry0), min(h, ry1)
+        for y in range(ry0_c, ry1_c):
+            left = bg_cmyk[y, max(0, x0 - sample):x0]
+            right = bg_cmyk[y, x1:min(w, x1 + sample)]
             lcolor = np.median(left, axis=0) if left.size else paper_color
             rcolor = np.median(right, axis=0) if right.size else paper_color
             arr[y, x0:x1] = np.clip(
                 lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
                 0, 255).astype(np.uint8)
-        if bg_entry is not None:
-            with _CACHE._lock:
-                bg_entry.setdefault("_dish_erased", {})[erase_key] = arr[block0:block1, x0:x1].copy()
+        dy0 = min(dy0, ry0_c)
+        dy1 = max(dy1, ry1_c)
 
-    dy0, dy1, dx0, dx1 = block0, block1, x0, x1
-    for strip, (y0, _y1), sh, idx_dx in zip(strips, layout["rows"], int_shifts, int_dxs):
+    for k in moved_indices:
+        strip = strips[k]
+        y0, _y1 = layout["rows"][k]
+        sh = int_shifts[k] if k < len(int_shifts) else 0
+        idx_dx = int_dxs[k]
         ty0 = y0 + sh
         tx0 = x0 + idx_dx
         ty0 = max(0, min(h - strip.shape[0], ty0))
