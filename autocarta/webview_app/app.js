@@ -2018,7 +2018,11 @@
     empty.hidden = true;
     loader.hidden = true;
     const loaderTimer = setTimeout(() => {
-      if (seq === proofSeq) loader.hidden = false;
+      if (seq === proofSeq) {
+        loader.title = "Cargando vista real de la página…";
+        loader.setAttribute("aria-label", "Cargando vista real de la página…");
+        loader.hidden = false;
+      }
     }, 120);
 
     const args = [
@@ -2104,7 +2108,7 @@
     }
     const res = await api("compile_template_backgrounds", state.activeTemplate.id);
     if (res && res.ok) {
-      toast("Vistas previas compiladas");
+      toast(res.warning || "Vistas previas compiladas");
       await loadTemplatePages();
       await renderLiveProof();
       return;

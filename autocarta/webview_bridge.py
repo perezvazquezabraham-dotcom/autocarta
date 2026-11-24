@@ -276,6 +276,9 @@ class AutoCartaBridge:
         self._session_dirty = False
         self._analysis_lock = threading.Lock()
         self._analysis_jobs = {}
+        self._bg_compile_guard = threading.Lock()
+        self._bg_compile_locks = {}
+        self._bg_compile_inflight = set()
         self._import_progress = {"active": False, "current": 0, "total": 0, "file": "", "message": ""}
         self._thumb_cache = {}
         self._session_checkpoint_path = None
@@ -724,6 +727,127 @@ class AutoCartaBridge:
             if (entry["manifest"].get("template") or {}).get("id") == tid:
                 return entry["path"], entry["manifest"]
         return None, None
+
+    def _manifest_needs_page_compile(self, manifest: dict, page_slug: str) -> bool:
+        """True si el paquete es multipagina y la pagina aun usa un fondo compartido."""
+        pages = manifest.get("pages") or []
+        if len(pages) <= 1:
+            return False
+        wanted = _norm(page_slug)
+        digits = "".join(ch for ch in wanted if ch.isdigit())
+        target = None
+        for page in pages:
+            if any(_norm(page.get(key)) == wanted for key in ("slug", "name")
+                   if page.get(key)):
+                target = page
+                break
+        if target is None and digits:
+            for page in pages:
+                name_digits = "".join(ch for ch in str(page.get("name") or "")
+                                      if ch.isdigit())
+                if name_digits == digits:
+                    target = page
+                    break
+        if target is None:
+            return False
+        if target.get("shared_background") is True:
+            return True
+        if manifest.get("generated_by") != "autocarta.onboarding":
+            return False
+        bg = os.path.basename(str(target.get("background") or ""))
+        if not bg:
+            return False
+        shared = sum(1 for page in pages
+                     if os.path.basename(str(page.get("background") or "")) == bg)
+        return shared >= 2
+
+    def _invalidate_preview_cache(self, manifest_path: str) -> None:
+        try:
+            path = os.path.abspath(str(manifest_path))
+            cache = preview_engine._CACHE
+            with cache._lock:
+                cache._manifests = {k: v for k, v in cache._manifests.items() if k[0] != path}
+                cache._applied_pages = {
+                    k: v for k, v in cache._applied_pages.items() if k[0][0] != path}
+        except Exception:
+            pass
+
+    def _get_template_lock(self, tid: int) -> threading.Lock:
+        tid = int(tid)
+        with self._bg_compile_guard:
+            lock = self._bg_compile_locks.get(tid)
+            if lock is None:
+                lock = threading.Lock()
+                self._bg_compile_locks[tid] = lock
+            return lock
+
+    def _precompile_remaining_pages_async(self, tid: int, master_path: str,
+                                          out_dir: str, skip_slug: str | None = None):
+        tid = int(tid)
+        with self._bg_compile_guard:
+            if tid in self._bg_compile_inflight:
+                return None
+            self._bg_compile_inflight.add(tid)
+
+        def _worker():
+            try:
+                from autocarta.exporter import photoshop_exporter as PE
+                from autocarta.exporter import template_compiler as TC
+                blueprint = PE.load_blueprint_readonly(self.db_path, tid)
+                skip = {str(skip_slug)} if skip_slug else None
+                TC.compile_template_preview_native_fast(
+                    master_path, blueprint, out_dir, max_dim=1400, skip_slugs=skip)
+                mpath, _manifest = self._find_manifest(tid)
+                if mpath:
+                    self._invalidate_preview_cache(mpath)
+            except Exception:
+                logger.warning("precompilado de fondos en segundo plano fallo (plantilla %s)",
+                               tid, exc_info=True)
+            finally:
+                with self._bg_compile_guard:
+                    self._bg_compile_inflight.discard(tid)
+
+        thread = threading.Thread(target=_worker,
+                                  name="autocarta-bgcompile-%s" % tid, daemon=True)
+        thread.start()
+        return thread
+
+    def _ensure_page_preview_background(self, tid: int, page_slug: str) -> bool:
+        """Prepara el fondo real de una pagina antes de la vista previa (sin bloquear mucho)."""
+        try:
+            manifest_path, manifest = self._find_manifest(tid)
+            if not manifest_path or not self._manifest_needs_page_compile(manifest, page_slug):
+                return False
+            from autocarta.exporter import photoshop_exporter as PE
+            repo = self._repo()
+            try:
+                trow = self._template_row(repo, tid)
+                master = workspace.resolve_template_path(
+                    trow, self._settings().get("masters_root"))
+            finally:
+                repo.close()
+            if not master.get("exists"):
+                return False
+            master_path = str(master.get("path") or "")
+            if os.path.splitext(master_path)[1].lower() not in (".tif", ".tiff", ".psd", ".psb"):
+                return False
+            out_dir = os.path.dirname(os.path.abspath(manifest_path))
+            with self._get_template_lock(tid):
+                _mpath, current = self._find_manifest(tid)
+                if not current or not self._manifest_needs_page_compile(current, page_slug):
+                    return False
+                from autocarta.exporter import template_compiler as TC
+                blueprint = PE.load_blueprint_readonly(self.db_path, int(tid))
+                TC.compile_single_page_preview_native(
+                    master_path, blueprint, out_dir, str(page_slug), max_dim=1400)
+                self._invalidate_preview_cache(manifest_path)
+            self._precompile_remaining_pages_async(
+                int(tid), master_path, out_dir, skip_slug=str(page_slug))
+            return True
+        except Exception:
+            logger.warning("no se pudo preparar el fondo real de la pagina %s (plantilla %s)",
+                           page_slug, tid, exc_info=True)
+            return False
 
     def _page_map(self, repo, brand_id, menu=None):
         """product_id -> pagina + posicion visual real (arriba -> abajo).
@@ -1801,6 +1925,7 @@ class AutoCartaBridge:
             variant_id = variant["id"]
         finally:
             repo.close()
+        self._ensure_page_preview_background(int(template_id), str(page_slug))
         return preview_engine.render_page_preview(
             path, self.db_path, variant_id, page_slug,
             highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
@@ -2281,7 +2406,18 @@ class AutoCartaBridge:
         st = self._resolve_render_engine(None if eng == "auto" else eng)
         used_engine = st["effective_engine"]
         warning = None
-        if used_engine == "photoshop":
+        use_native_fast = bool(
+            eng == "auto" and (
+                st["photoshop_running"]
+                or (st["render_engine"] == "auto" and not st["photoshop_available"])
+            ))
+        if use_native_fast:
+            used_engine = "native_fast"
+            warning = ("Photoshop estaba abierto: se prepararon las vistas reales con el "
+                       "motor rápido interno." if st["photoshop_running"] else
+                       "Photoshop no está instalado: se prepararon las vistas reales con el "
+                       "motor rápido interno.")
+        elif used_engine == "photoshop":
             if not st["photoshop_available"]:
                 return {"ok": False,
                         "error": ("Photoshop no está instalado ni configurado. Si tienes "
@@ -2292,9 +2428,6 @@ class AutoCartaBridge:
                                   "compilar con Photoshop abierto interrumpe tu trabajo y "
                                   "arriesga la fidelidad de imprenta. También puedes cambiar "
                                   "el motor a 'Sin Photoshop' en Ajustes.")}
-        elif st["render_engine"] == "auto" and not st["photoshop_available"]:
-            warning = ("Photoshop no está instalado: los fondos se compilaron con el motor "
-                       "nativo 0% Photoshop.")
 
         tid = int(template_id)
         repo = self._repo()
@@ -2313,7 +2446,10 @@ class AutoCartaBridge:
         blueprint = PE.load_blueprint_readonly(self.db_path, tid)
         out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
 
-        if used_engine == "photoshop":
+        if use_native_fast:
+            result = TC.compile_template_preview_native_fast(
+                master_path, blueprint, out_dir, max_dim=1400)
+        elif used_engine == "photoshop":
             from autocarta.engines import photoshop_bridge as _pb
             _pb.set_configured_photoshop_exe(st["photoshop_exe"])
             result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
@@ -2352,7 +2488,8 @@ class AutoCartaBridge:
             repo.conn.commit()
         finally:
             repo.close()
-        pages = (result.get("manifest") or {}).get("pages") or []
+        pages = ((result.get("manifest") or {}).get("pages")
+                 or result.get("compiled_pages") or result.get("pages") or [])
         logger.info(
             "compile_template_backgrounds: engine=%s photoshop_exe=%s template_id=%s pages=%d",
             used_engine, st.get("photoshop_exe") if used_engine == "photoshop" else "",

@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.1 — 2026-11-23 · Vista previa multipágina real automática y ultrarrápida (7x–8x más rápida)
+
+- **Motor nativo turbo (`native_compositor.py`):** fast paths en `float32` puro para `composite_over` (fuente opaca, lienzo opaco in-place y lienzo vacío), decodificación/escalado `uint8` previo a `float32`, recorte PackBits para capas gigantes, trazos vectoriales a escala de preview y nueva compilación paralela por hilos (`render_pages_preview_parallel`). En pruebas reales sobre 5 páginas (`max_dim=1400`): MVC 462 MB baja de **12.81 s → 1.52–1.85 s** (1 pág en **0.57 s**) y MVP 1 GB baja de **14.05 s → 2.22 s** (1 pág en **0.81 s**).
+- **Fondos reales por página en automático (`template_compiler.py`, `onboarding.py`, `webview_bridge.py`, `webview_app/app.js`):** al abrir Vista Previa de una carta multipágina con fondo compartido, AutoCarta compila al instante el fondo real de la página que estás viendo y prepara el resto de hojas en paralelo en segundo plano (funciona incluso con Photoshop abierto y queda guardado en disco para futuras sesiones).
+
+---
+
 ## 1.5.0 — 2026-11-23 · Eliminar platillos desde AutoCarta en listas MVC y bloques MVP con reacomodo automático de columna en Photoshop
 
 - **Motor de eliminación de platillos (`dish_removal.py`):** detecta automáticamente platillos en listas corridas (**MVC**, emparejando cada platillo con su renglón en la columna de precios) y en bloques independientes (**MVP**, ocultando la capa de forma no destructiva y calculando el desplazamiento vertical `dy_px` exacto para subir el resto de la columna sin tocar columnas vecinas, encabezados ni textos legales).

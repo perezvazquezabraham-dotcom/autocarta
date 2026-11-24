@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 
 from autocarta.engines import photoshop_bridge as PB
 from autocarta.inspector.tiff_psd_inspector import inspect_file
@@ -730,4 +731,314 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
         "compiled_pages": compiled_pages,
         "manifest": manifest,
         "manifest_path": manifest_path,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Compilacion rapida bajo demanda (una pagina) y paralela (multipagina)        #
+# --------------------------------------------------------------------------- #
+
+def _write_manifest_atomic(manifest: dict, out_compiled_dir: str) -> str:
+    os.makedirs(out_compiled_dir, exist_ok=True)
+    path = os.path.join(out_compiled_dir, "manifest.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    return path
+
+
+def _manifest_page_by_slug(manifest: dict, slug_target: str):
+    for page in manifest.get("pages") or []:
+        if page.get("slug") == slug_target:
+            return page
+        if page_slug(page.get("name") or "") == slug_target:
+            return page
+    return None
+
+
+def _preview_scale_for(doc, max_dim: int) -> float:
+    long_side = max(int(doc.width or 0), int(doc.height or 0))
+    if int(max_dim or 0) > 0 and long_side > int(max_dim):
+        return float(int(max_dim)) / float(long_side)
+    return 1.0
+
+
+def _page_roots(manifest: dict, inspect_result: dict | None) -> set:
+    roots = manifest.get("all_page_roots")
+    if roots:
+        return {str(r) for r in roots}
+    roots = {str(p.get("page_root") or p.get("name"))
+             for p in manifest.get("pages") or [] if p.get("page_root") or p.get("name")}
+    if not roots and inspect_result:
+        roots = set(identify_pages(inspect_result))
+    return roots
+
+
+def _page_hide_indices(page: dict, inspect_result, blueprint, page_name: str) -> set:
+    idx = {int(pl["layer_index"]) for pl in page.get("price_layers") or []
+           if pl.get("layer_index") is not None}
+    if inspect_result and blueprint:
+        try:
+            idx.update(int(s["layer_index"])
+                       for s in price_layer_specs(inspect_result, blueprint, page_name)
+                       if s.get("layer_index") is not None)
+        except Exception:
+            pass
+    return idx
+
+
+def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float) -> list:
+    old = float(old_scale or 1.0) or 1.0
+    if abs(old - float(new_scale)) < 1e-9:
+        return price_layers
+    factor = float(new_scale) / old
+    out = []
+    for pl in price_layers or []:
+        pl = dict(pl)
+        bb = pl.get("bbox")
+        if isinstance(bb, dict):
+            pl["bbox"] = {k: (None if bb.get(k) is None
+                              else int(round(float(bb[k]) * factor)))
+                          for k in ("top", "left", "bottom", "right")}
+        tr = pl.get("transform")
+        if isinstance(tr, (list, tuple)) and len(tr) >= 6:
+            # style_runs[].font_size queda intacto: el tamano lo aporta la escala
+            # del transform (hypot(tr[0], tr[1])), igual que en onboarding.
+            pl["transform"] = [round(float(tr[i]) * factor, 6) for i in range(4)] + [
+                round(float(tr[i]) * factor, 4) for i in (4, 5)]
+        out.append(pl)
+    return out
+
+
+def _aligned_price_layers(page: dict, inspect_result, blueprint, manifest: dict,
+                          new_scale: float) -> list:
+    """price_layers con bbox/transform alineados al nuevo ``preview_scale``."""
+    name = page.get("name") or ""
+    if inspect_result and blueprint:
+        try:
+            from autocarta.onboarding import _build_price_layers_for_page
+            layers_by_index = {int(l["index"]): l
+                               for l in inspect_result.get("layers") or []
+                               if l.get("index") is not None}
+            p_slots = [s for s in blueprint.get("slots") or []
+                       if s.get("page_name") == name]
+            return _build_price_layers_for_page(
+                p_slots, layers_by_index, float(new_scale), clean_background=True)
+        except Exception:
+            pass
+    old_scale = float((page.get("background_info") or {}).get("preview_scale")
+                      or manifest.get("preview_scale") or 1.0)
+    return _rescale_price_layers(page.get("price_layers") or [], old_scale, new_scale)
+
+
+def _updated_page(page: dict, bg_name: str, bg_arr, doc, new_scale: float,
+                  preview_dpi: float, manifest: dict, icc_name: str) -> None:
+    old_info = page.get("background_info") or {}
+    page["background"] = bg_name
+    page["background_exists"] = True
+    page["shared_background"] = False
+    page["background_info"] = {
+        "width": int(bg_arr.shape[1]),
+        "height": int(bg_arr.shape[0]),
+        "dpi": preview_dpi,
+        "color_mode": doc.color_mode,
+        "icc_profile_name": icc_name,
+        "source_dpi": float(old_info.get("source_dpi") or doc.dpi
+                            or manifest.get("source_dpi") or 300.0),
+        "preview_scale": round(float(new_scale), 6),
+    }
+
+
+def _save_page_bg(NC, bg_arr, out_compiled_dir: str, slug: str, doc,
+                  preview_dpi: float) -> str:
+    bg_name = slug + "_bg_cmyk.tif"
+    bg_path = os.path.join(out_compiled_dir, bg_name)
+    NC.save_cmyk_tiff(bg_arr, bg_path, color_mode=doc.color_mode,
+                      dpi=preview_dpi, icc_profile=doc.icc_profile)
+    return bg_path
+
+
+def _maybe_finish_preview(manifest: dict) -> bool:
+    pages = manifest.get("pages") or []
+    if pages and all(p.get("shared_background") is False for p in pages):
+        if len({p.get("background") for p in pages}) == len(pages):
+            manifest.pop("preview_note", None)
+            manifest["generated_by"] = "autocarta.exporter.native_compositor"
+            return True
+    return False
+
+
+def compile_single_page_preview_native(source_file: str, blueprint: dict,
+                                       out_compiled_dir: str, page_slug_target: str,
+                                       inspect_result: dict | None = None,
+                                       max_dim: int = 1400) -> dict:
+    """Compila SOLO el fondo de una pagina a resolucion de pantalla (rapida).
+
+    Reutiliza el ``manifest.json`` ya escrito por la importacion (fondos
+    compartidos o individuales) y recompone unicamente la pagina pedida,
+    ocultando sus capas de precio activas. Guarda ``<slug>_bg_cmyk.tif`` y
+    actualiza esa pagina en el manifest (escritura atomica).
+    """
+    from autocarta.exporter import native_compositor as NC
+
+    t0 = time.perf_counter()
+    out_compiled_dir = os.path.abspath(out_compiled_dir)
+    manifest_path = os.path.join(out_compiled_dir, "manifest.json")
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError("manifest.json no existe en %s" % out_compiled_dir)
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    page = _manifest_page_by_slug(manifest, page_slug_target)
+    if page is None:
+        raise KeyError("pagina '%s' no esta en el manifest" % page_slug_target)
+
+    slug = page.get("slug") or page_slug_target
+    page_name = page.get("name") or slug
+    page_root = str(page.get("page_root") or page_name)
+    all_roots = _page_roots(manifest, inspect_result)
+    hide_idx = _page_hide_indices(page, inspect_result, blueprint, page_name)
+
+    doc = NC.open_layered_document(source_file)
+    new_scale = _preview_scale_for(doc, max_dim)
+    preview_dpi = round(float(doc.dpi or 300.0) * new_scale, 2)
+    bg_arr, _orig = NC.render_page_bg_and_orig_native(
+        doc,
+        page_name=page_root,
+        all_page_names=all_roots,
+        hide_layer_indices=hide_idx,
+        also_render_orig=False,
+        max_dim=max_dim,
+    )
+    bg_path = _save_page_bg(NC, bg_arr, out_compiled_dir, slug, doc, preview_dpi)
+
+    icc_name = ((page.get("background_info") or {}).get("icc_profile_name")
+                or manifest.get("icc_profile_name")
+                or (inspect_result or {}).get("icc_profile_name") or "")
+    page["price_layers"] = _aligned_price_layers(
+        page, inspect_result, blueprint, manifest, new_scale)
+    _updated_page(page, slug + "_bg_cmyk.tif", bg_arr, doc, new_scale,
+                  preview_dpi, manifest, icc_name)
+    del bg_arr
+
+    all_pages_compiled = _maybe_finish_preview(manifest)
+    manifest_path = _write_manifest_atomic(manifest, out_compiled_dir)
+    return {
+        "ok": True,
+        "slug": slug,
+        "background": bg_path,
+        "manifest_path": manifest_path,
+        "all_pages_compiled": bool(all_pages_compiled),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
+def _render_pages_parallel(NC, source_file: str, jobs: list, roots: set,
+                           max_dim: int, doc):
+    """Render paralelo multipagina; si el motor aun no lo trae, cae a secuencial."""
+    fn = getattr(NC, "render_pages_preview_parallel", None)
+    if callable(fn):
+        try:
+            return fn(source_file, jobs, roots, max_dim=max_dim, doc=doc)
+        except Exception:
+            pass
+    out = {}
+    for job in jobs:
+        arr, _orig = NC.render_page_bg_and_orig_native(
+            doc,
+            page_name=job["page_name"],
+            all_page_names=roots,
+            hide_layer_indices=job["hide_layer_indices"],
+            also_render_orig=False,
+            max_dim=max_dim,
+        )
+        out[job["page_name"]] = arr
+    return doc, out
+
+
+def compile_template_preview_native_fast(source_file: str, blueprint: dict,
+                                         out_compiled_dir: str,
+                                         inspect_result: dict | None = None,
+                                         max_dim: int = 1400,
+                                         skip_slugs: set[str] | None = None) -> dict:
+    """Compila en paralelo los fondos de TODAS las paginas pendientes.
+
+    Salta las paginas de ``skip_slugs`` y las que ya tengan fondo individual no
+    compartido. Deja el manifest listo para el motor rapido (sin ``preview_note``)
+    y escribe cada TIFF y el JSON de forma atomica.
+    """
+    from autocarta.exporter import native_compositor as NC
+
+    t0 = time.perf_counter()
+    out_compiled_dir = os.path.abspath(out_compiled_dir)
+    manifest_path = os.path.join(out_compiled_dir, "manifest.json")
+    if not os.path.exists(manifest_path):
+        raise FileNotFoundError("manifest.json no existe en %s" % out_compiled_dir)
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    skip = set(skip_slugs or ())
+    roots = _page_roots(manifest, inspect_result)
+    todo = []
+    for page in manifest.get("pages") or []:
+        slug = page.get("slug") or page_slug(page.get("name") or "")
+        if slug in skip:
+            continue
+        bg = page.get("background")
+        if (page.get("shared_background") is False and bg
+                and os.path.exists(os.path.join(out_compiled_dir, bg))):
+            continue
+        name = page.get("name") or slug
+        todo.append({
+            "page_name": str(page.get("page_root") or name),
+            "slug": slug,
+            "name": name,
+            "hide_layer_indices": _page_hide_indices(page, inspect_result,
+                                                     blueprint, name),
+            "page": page,
+        })
+
+    compiled = 0
+    if todo:
+        doc = NC.open_layered_document(source_file)
+        new_scale = _preview_scale_for(doc, max_dim)
+        preview_dpi = round(float(doc.dpi or 300.0) * new_scale, 2)
+        jobs = [{"page_name": j["page_name"],
+                 "hide_layer_indices": j["hide_layer_indices"]} for j in todo]
+        doc, bg_map = _render_pages_parallel(NC, source_file, jobs, roots, max_dim, doc)
+        bg_map = bg_map or {}
+        for j in todo:
+            page = j["page"]
+            bg_arr = bg_map.get(j["page_name"])
+            if bg_arr is None:
+                bg_arr = bg_map.get(j["slug"])
+            if bg_arr is None:
+                bg_arr = bg_map.get(j["name"])
+            if bg_arr is None:
+                bg_arr, _orig = NC.render_page_bg_and_orig_native(
+                    doc, page_name=j["page_name"], all_page_names=roots,
+                    hide_layer_indices=j["hide_layer_indices"],
+                    also_render_orig=False, max_dim=max_dim)
+            _save_page_bg(NC, bg_arr, out_compiled_dir, j["slug"], doc, preview_dpi)
+            icc_name = ((page.get("background_info") or {}).get("icc_profile_name")
+                        or manifest.get("icc_profile_name")
+                        or (inspect_result or {}).get("icc_profile_name") or "")
+            page["price_layers"] = _aligned_price_layers(
+                page, inspect_result, blueprint, manifest, new_scale)
+            _updated_page(page, j["slug"] + "_bg_cmyk.tif", bg_arr, doc,
+                          new_scale, preview_dpi, manifest, icc_name)
+            del bg_arr
+            compiled += 1
+
+    _maybe_finish_preview(manifest)
+    manifest["generated_by"] = "autocarta.exporter.native_compositor"
+    manifest["preview_only"] = True
+    manifest.pop("preview_note", None)
+    manifest_path = _write_manifest_atomic(manifest, out_compiled_dir)
+    return {
+        "ok": True,
+        "pages_compiled": int(compiled),
+        "manifest_path": manifest_path,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
     }

@@ -1684,9 +1684,11 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 used_slugs.add(slug)
                 manifest_pages.append({
                     "name": page_name,
+                    "page_root": str(_page_root or page_name),
                     "slug": slug,
                     "background": os.path.basename(info["path"]),
                     "background_exists": True,
+                    "shared_background": True,
                     "background_info": {
                         "width": info["width"], "height": info["height"],
                         "dpi": info["dpi"], "color_mode": "CMYK",
@@ -1709,6 +1711,9 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 "width": info["width"], "height": info["height"], "dpi": info["dpi"],
                 "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
                 **_preview_scale_meta(info),
+                "all_page_roots": sorted({str(pr or pn) for pn, _, pr in grouped_pages}),
+                "source_width": int((inspected or {}).get("width") or info["width"]),
+                "source_height": int((inspected or {}).get("height") or info["height"]),
                 "pages": manifest_pages,
                 "preview_note": (
                     "Vista rápida: %d páginas comparten el fondo visible."
