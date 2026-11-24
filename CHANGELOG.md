@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.2 — 2026-11-23 · Elimina el popup falso de fondo compartido al abrir páginas recién compiladas
+
+- **Sin aviso falso ni popup intrusivo (`preview_engine.py`, `webview_app/app.js`):** cuando la página activa ya tiene su fondo individual compilado (`shared_background=False`), no hereda la nota `preview_note` del manifest mientras las demás páginas terminan en segundo plano, pinta los precios sobre el fondo limpio al instante y deja de abrir automáticamente el popup *«¿Por qué varias páginas muestran el mismo fondo?»*.
+
+---
+
 ## 1.5.1 — 2026-11-23 · Vista previa multipágina real automática y ultrarrápida (7x–8x más rápida)
 
 - **Motor nativo turbo (`native_compositor.py`):** fast paths en `float32` puro para `composite_over` (fuente opaca, lienzo opaco in-place y lienzo vacío), decodificación/escalado `uint8` previo a `float32`, recorte PackBits para capas gigantes, trazos vectoriales a escala de preview y nueva compilación paralela por hilos (`render_pages_preview_parallel`). En pruebas reales sobre 5 páginas (`max_dim=1400`): MVC 462 MB baja de **12.81 s → 1.52–1.85 s** (1 pág en **0.57 s**) y MVP 1 GB baja de **14.05 s → 2.22 s** (1 pág en **0.81 s**).

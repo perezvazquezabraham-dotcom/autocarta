@@ -2052,7 +2052,6 @@
       // vive en su propio popup orientado a consecuencias.
       const fwarns = rawFwarns.filter((w) => !isMultipageBgNote(w) && (!previewNote || w !== previewNote));
       if ($("btnQuickPreviewInfo")) $("btnQuickPreviewInfo").hidden = !multiNote;
-      if (multiNote) maybeShowQuickPreviewInfo();
       if (fontWarnEl) {
         const canCompile = !!(
           fwarns.some((w) => /ocultas|maximizar compatibilidad|composite|fondo individual/i.test(w))

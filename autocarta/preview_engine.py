@@ -1311,10 +1311,11 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
 
         regions = []
         font_warnings: list[str] = []
+        page_has_own_bg = (page.get("shared_background") is False)
         preview_warning = (page.get("preview_warning")
                            or manifest.get("preview_warning")
                            or page.get("preview_note")
-                           or manifest.get("preview_note"))
+                           or (None if page_has_own_bg else manifest.get("preview_note")))
         if preview_warning and preview_warning not in font_warnings:
             font_warnings.append(preview_warning)
         if not page_layers:
@@ -1371,7 +1372,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                     update = ready[pl["layer_index"]]
                     is_composite = bool(
                         pl.get("composite_inpaint")
-                        or manifest.get("generated_by") == "autocarta.onboarding"
+                        or (manifest.get("generated_by") == "autocarta.onboarding"
+                            and not page_has_own_bg)
                     )
                     has_font_ov = bool(
                         font_overrides and any(
