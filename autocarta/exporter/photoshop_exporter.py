@@ -422,6 +422,8 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
         layers_checked.append({"layer_index": li, "layer_path": upd["layer_path"],
                                "saved_path": new_layer.get("path"),
                                "runs_before": len(raw_old), "runs_after": len(raw_new),
+                               "is_text_fix": upd.get("is_text_fix") is True
+                               or upd.get("slot_ids") == [],
                                "text_ok": _norm_cr(new_text) == _norm_cr(upd["new_text"])})
     problems.extend("fuente: %r" % v for v in font_violations)
     problems.extend("fallback MyriadPro-Regular: %r" % v for v in myriad_fallbacks)
@@ -517,7 +519,8 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
 def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir: str,
                         compiled_dir: str | None = None, variant_id: int | None = None,
                         actions: dict | None = None, editable_name: str | None = None,
-                        timeout_s: float = 900.0, inspect_result: dict | None = None) -> dict:
+                        timeout_s: float = 900.0, inspect_result: dict | None = None,
+                        text_fixes: list[dict] | None = None) -> dict:
     """Corrida combinada real: compila + edita + reviews + TIFF editable + certifica."""
     source_tif = os.path.abspath(source_tif)
     out_dir = os.path.abspath(out_dir)
@@ -532,6 +535,9 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         inspect_result = inspect_file(source_tif)
     db_prices = load_db_prices(db_path, variant_id)
     plan = plan_updates(blueprint, db_prices, inspect_result)
+    if text_fixes:
+        from autocarta.card_audit import merge_text_fixes_into_plan
+        plan = merge_text_fixes_into_plan(plan, inspect_result, text_fixes)
 
     if compiled_dir is None:
         compiled_dir = os.path.join(out_dir, "compiled")
@@ -561,6 +567,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         "variant_id": variant_id,
         "job_layers": len(job["layers"]),
         "ready_updates": len(plan["ready_updates"]),
+        "text_fixes_applied": int(plan.get("text_fixes_applied", 0)),
+        "text_fixes_skipped": list(plan.get("text_fixes_skipped") or []),
         "blocked": plan["blocked"],
         "unconfirmed": plan["unconfirmed"],
         "stages": res.get("stages"),

@@ -120,6 +120,11 @@
         </div>
 
         <div class="io-group">
+          <button type="button" id="btnOpenAuditSheet" class="secondary-btn" title="Revisa tu hoja contra las cartas antes de exportar">
+            <svg viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.2" stroke="currentColor" stroke-width="1.4"/><path d="M10.2 10.2L13.6 13.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M5 7.2L6.4 8.6L9.2 5.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Revisar carta</span>
+            <span id="auditBadge" class="audit-badge" hidden>0</span>
+          </button>
           <button type="button" id="btnOpenImportSheet" class="secondary-btn">
             <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>Importar</span>
@@ -424,6 +429,7 @@
 
       <div class="modal-body">
         <div id="exportPreflightBar" class="preflight-bar" hidden></div>
+        <div id="exportTextFixesNote" class="preflight-bar" hidden></div>
 
         <div id="exportFontFallbackBox" class="spell-warn-box font-fallback-box" hidden>
           <p id="exportFontFallbackMsg"></p>
@@ -546,6 +552,45 @@
       <div class="modal-foot">
         <button type="button" class="secondary-btn" data-close-modal="exportModal">Cancelar</button>
         <button type="button" id="btnRunExport" class="primary-btn">Exportar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: REVISAR CARTA (revisor previo a exportar)
+       ================================================================ -->
+  <div id="auditModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide audit-card" role="dialog" aria-modal="true" aria-labelledby="auditModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="auditModalTitle" class="modal-title">Revisor de carta</h2>
+          <p class="modal-sub">Detecta errores de dedo, textos pegados y diferencias entre tu Excel y las cartas antes de exportar.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="auditModal" aria-label="Cerrar">×</button>
+      </div>
+
+      <div class="audit-tabs" id="auditTabs">
+        <button type="button" class="audit-tab is-active" data-audit-tab="text">
+          <span>Textos y ortografía</span><span class="audit-tab-badge" id="auditTabBadgeText">0</span>
+        </button>
+        <button type="button" class="audit-tab" data-audit-tab="diff">
+          <span>Faltan / Sobran</span><span class="audit-tab-badge" id="auditTabBadgeDiff">0</span>
+        </button>
+        <button type="button" class="audit-tab" data-audit-tab="price">
+          <span>Precios por revisar</span><span class="audit-tab-badge" id="auditTabBadgePrice">0</span>
+        </button>
+      </div>
+
+      <div class="modal-body audit-body" id="auditBody">
+        <div class="audit-empty">Preparando la revisión…</div>
+      </div>
+
+      <div class="modal-foot audit-foot">
+        <span class="audit-count" id="auditFixCount">0 correcciones de texto seleccionadas para Photoshop</span>
+        <div class="audit-foot-actions">
+          <button type="button" class="secondary-btn" id="btnAuditRefresh">Volver a revisar</button>
+          <button type="button" class="primary-btn" id="btnAuditSave">Guardar correcciones para exportar</button>
+        </div>
       </div>
     </div>
   </div>

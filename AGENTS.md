@@ -193,6 +193,39 @@ Un commit no es un respaldo: vive en el mismo disco.
 
 ---
 
+# Perfil del dueño y cómo trabajar juntos
+
+- **Quién es y meta:** auxiliar de diseño en esta empresa. Está construyendo AutoCarta para
+  hacer su trabajo más fácil automatizando cambios repetitivos y, al mismo tiempo, tener una
+  forma extra de generar ingresos.
+- **Nivel técnico:** no programa ni conoce lenguajes, pero le gusta la tecnología, sabe de
+  hardware/software y entiende cómo funcionan las PCs "por superficie".
+- **Comunicación (obligatoria):**
+  - Español **coloquial, claro y resumido**. Evita textos largos o llenos de jerga.
+  - **Sáltate los datos técnicos** que no cambian ninguna decisión suya.
+  - Cuando algo técnico **sí sea importante**, explícalo en 3 ideas: **por qué importa**,
+    **qué conviene aprender de esta situación** y **cómo mejora el resultado**.
+- **Estándar profesional:** piensa y propone siempre **como lo haría un profesional** (y di
+  brevemente por qué), para que él pueda aprender y tomar buenas decisiones sin saber código.
+- **Honestidad ante todo y causa raíz:** dilo siempre directo (incluso si falta trabajo o si
+  una idea no conviene). Prefiere arreglar la **estructura de raíz** antes que poner parches
+  uno por uno.
+- **Entorno y dolor real:** él y su equipo de marketing trabajan en PCs **con Photoshop**
+  (el modo sin Photoshop es secundario). Lo que más tiempo le quita es cruzar Excels con
+  errores humanos contra las cartas (productos que faltan/sobran, errores de dedo, espacios
+  o puntos de más) y mantener un orden limpio de carpetas y versiones vigentes.
+- **Material más crudo primero:** antes de ejecutar una tarea de producción o diseño, pide
+  siempre el **insumo más crudo y original** posible (archivos maestros reales, Excel fuente,
+  textos aprobados) para entregar la mejor calidad posible en lugar de parchar con copias.
+- **Guía de aprendizaje en IA:** sigue lanzamientos, workflows y skills de IA, pero le cuesta
+  filtrar qué vale la pena aprender. Cuando en el proyecto aparezca algo que sí valga la pena
+  que aprenda por su cuenta, señálaselo directo (sin humo).
+- **Pendiente de producto (para cuando volvamos a la app):** reporte previo a exportar que
+  muestre qué platillos del Excel faltan en la carta, cuáles sobran y posibles errores de dedo
+  (espacios, puntos de más, ortografía).
+
+---
+
 # Anexo A · Mapa del código
 
 No explores para descubrir dónde vive algo: búscalo aquí primero.

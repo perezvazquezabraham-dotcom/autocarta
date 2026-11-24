@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.4.0 — 2026-11-23 · Revisor de carta previo a exportar, corrección quirúrgica de textos en Photoshop y actualizador local sin zips
+
+- **Revisor de carta (`card_audit.py`, `webview_bridge.py`, `webview_app/`):** nuevo botón **Revisar carta** con 3 pestañas claras antes de exportar: (1) **Textos y ortografía** (unidades pegadas como `100g` → `100 g`, dobles espacios, espacio antes de puntuación, errores de dedo como `d ela` / `acompañdos` / `Omellete`, faltas de punto final y alerta de `Lorem Ipsum`), (2) **Faltan / Sobran** cruzando todas las plantillas de la marca (resuelve categorías desordenadas como Postres en Bebidas vs Comidas y tolera errores de dedo del Excel del chef marcando coincidencias probables), y (3) **Precios por revisar** (baja confianza o saltos > 50 % entre carta y catálogo).
+- **Corrección de textos en Photoshop sin romper estilos (`photoshop_exporter.py`):** las correcciones aprobadas en el Revisor se fusionan de forma segura con las ediciones de precios en el mismo lote Action Manager (`textKey`), protegiendo contra solapamientos, capas ocultas y textos modificados.
+- **Actualizador directo para carpeta fija (`scripts/update_local_app.py`):** actualiza `01_AUTOCARTA_APP` en segundos compilando `.pyc` con el runtime embebido local sin generar ni descomprimir `.zip` y preservando `data/`, `compiled/`, `config.json` y `logs/`.
+
+---
+
 ## 1.3.5 — 2026-11-23 · Vista previa con gestión de color real para maestros RGB (como Carta Bebidas con Adobe RGB 1998)
 
 - **Conversión RGB → CMYK coherente en vista previa (`icc_profiles.py`, `preview_engine.py`):** al abrir fondos compilados cuyo maestro es RGB (p. ej. `Adobe RGB (1998)`), ahora se convierten primero con LittleCMS2 (`RGB → Coated FOGRA39` con compensación de punto negro) asignando el perfil CMYK correspondiente, en lugar de convertir píxeles con Pillow manteniendo el perfil RGB original (lo que causaba `PyCMSError: cannot build transform`).

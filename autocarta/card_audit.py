@@ -1,0 +1,736 @@
+"""Auditoría previa a exportar: textos de las cartas vs catálogo del Excel.
+
+Tres piezas independientes y deterministas (0% IA, 100% stdlib + módulos del
+propio paquete):
+
+* ``audit_template_texts``: hallazgos quirúrgicos de texto (unidad pegada,
+  doble espacio, espacio antes de puntuación, errores de dedo, texto lorem
+  ipsum y descripciones sin punto final). Cada hallazgo trae ``start/end``
+  exactos sobre el texto crudo (``\\r`` como ``EngineData``) para que
+  Photoshop lo reemplace con ``textKey`` sin romper runs.
+* ``audit_catalog_vs_cards``: cruza el catálogo del Excel contra TODAS las
+  plantillas de la marca juntas (cross-channel). Reporta platillos que faltan,
+  coincidencias probables (tolera errores de dedo del chef), textos que sólo
+  existen en la carta y riesgos de precio.
+* ``merge_text_fixes_into_plan``: inyecta los arreglos de texto en un plan de
+  edición existente sin mutarlo, rechazando con seguridad los que ya no
+  aplican (``stale_text``) o que se solapan con un precio (``overlap``).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sqlite3
+from difflib import SequenceMatcher
+
+from .blueprint.matcher import core_tokens, name_similarity, normalize_name
+from .blueprint.visibility import is_layer_active_in_page
+
+# --------------------------------------------------------------------------- #
+# Texto crudo de una capa                                                      #
+# --------------------------------------------------------------------------- #
+_UNIT_GLUED_RE = re.compile(
+    r"\b(\d+(?:[.,]\d+)?)(g|gr|ml|lt|kg|oz|pz|pza|pzas)\b", re.IGNORECASE)
+_DOUBLE_SPACE_RE = re.compile(r" {2,}")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r" +([,.;:])")
+_LOREM_RE = re.compile(r"lorem\s+ipsum", re.IGNORECASE)
+_PUNCT_END = ".):?!,;…"
+_TRAILING_STOPWORDS = {
+    "de", "con", "y", "o", "en", "a", "para", "del", "al", "la", "el",
+    "las", "los", "su", "sus",
+}
+
+# Errores de dedo reales del español gastronómico (alta precisión).
+_TYPOS = {
+    "revuelvas": "revueltas",
+    "acompañdos": "acompañados",
+    "d ela": "de la",
+    "omellete": "omelette",
+    "omellet": "omelette",
+    "omellets": "omelettes",
+    "enchildas": "enchiladas",
+    "chilaqueles": "chilaquiles",
+    "lasagana": "lasagna",
+    "strudell": "strudel",
+    "sinfoniq": "sinfonía",
+    "obeja": "oveja",
+    "jicotepec": "jocotepec",
+    "sándwitch": "sándwich",
+    "sandwitch": "sándwich",
+    "salchica": "salchicha",
+    "arracgera": "arrachera",
+    "pobana": "poblana",
+    "meztiza": "mestiza",
+    "laguer": "lager",
+    "saludale": "saludable",
+    "nuetro": "nuestro",
+}
+_TYPO_RE = re.compile(
+    r"(?<!\w)(" + "|".join(
+        re.escape(k) for k in sorted(_TYPOS, key=len, reverse=True)) + r")(?!\w)",
+    re.IGNORECASE)
+
+_MESSAGES = {
+    "unit_glued": "Número pegado a la unidad; debe llevar un espacio (100g -> 100 g).",
+    "double_space": "Doble espacio dentro de la prosa.",
+    "space_before_punct": "Espacio antes de signo de puntuación.",
+    "typo": "Posible error de dedo.",
+    "placeholder_text": "Texto de relleno (lorem ipsum) en la carta.",
+    "missing_period": "Descripción sin punto final.",
+}
+
+
+def _raw_text(layer: dict) -> str:
+    text = layer.get("text")
+    if isinstance(text, dict):
+        text = text.get("text") or ""
+    raw = text or ""
+    return raw.replace("\r\n", "\r").replace("\n", "\r")
+
+
+def _page_name(layer: dict) -> str:
+    page = layer.get("page")
+    if page:
+        return str(page)
+    path = layer.get("path") or ""
+    return path.split(" / ")[0].strip()
+
+
+def _excerpt(raw: str, start: int, end: int) -> str:
+    lo = max(0, start - 20)
+    hi = min(len(raw), end + 20)
+    return raw[lo:hi].replace("\r", " ").strip()
+
+
+def _finding(kind: str, severity: str, layer: dict, raw: str, start: int,
+             end: int, old: str, new: str, auto_fixable: bool,
+             template_id, template_name: str, message: str | None = None) -> dict:
+    idx = layer.get("index")
+    return {
+        "id": f"{kind}:{idx}:{start}:{end}",
+        "kind": kind,
+        "severity": severity,
+        "template_id": template_id,
+        "template_name": template_name,
+        "page": _page_name(layer),
+        "layer_index": idx,
+        "layer_path": layer.get("path") or "",
+        "layer_name": layer.get("name") or "",
+        "excerpt": _excerpt(raw, start, end),
+        "message": message or _MESSAGES[kind],
+        "start": start,
+        "end": end,
+        "old": old,
+        "new": new,
+        "auto_fixable": auto_fixable,
+    }
+
+
+def _match_case(source: str, replacement: str) -> str:
+    if source.isupper() and len(source) > 1:
+        return replacement.upper()
+    if source[:1].isupper():
+        return replacement[:1].upper() + replacement[1:]
+    return replacement
+
+
+def _line_spans(raw: str) -> list:
+    """[(inicio, texto)] por línea, separadas por ``\\r`` (offsets reales)."""
+    spans, pos = [], 0
+    for line in raw.split("\r"):
+        spans.append((pos, line))
+        pos += len(line) + 1
+    return spans
+
+
+def _is_block_end(lines: list, i: int) -> bool:
+    """True si la línea ``i`` cierra un bloque/descripción."""
+    for j in range(i + 1, len(lines)):
+        nxt = lines[j].strip()
+        if not nxt:
+            return True
+        return nxt[:1].isupper()
+    return True
+
+
+def _missing_period_candidates(lines: list) -> list:
+    out = []
+    for i, (offset, line) in enumerate(lines):
+        text = line.strip()
+        if len(text) < 35 or " " not in text:
+            continue
+        if text.isupper() or "$" in text:
+            continue
+        if not _is_block_end([l for _, l in lines], i):
+            continue
+        if text[-1] in _PUNCT_END:
+            continue
+        last_word = normalize_name(text.split()[-1])
+        if last_word in _TRAILING_STOPWORDS:
+            continue
+        idx = offset + len(line.rstrip()) - 1
+        out.append((idx, line.rstrip()[-1]))
+    return out
+
+
+def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str) -> list:
+    found = []
+
+    for m in _UNIT_GLUED_RE.finditer(raw):
+        found.append(_finding(
+            "unit_glued", "warning", layer, raw, m.start(), m.end(),
+            m.group(0), f"{m.group(1)} {m.group(2)}", True,
+            template_id, template_name))
+
+    for offset, line in _line_spans(raw):
+        if "$" in line or line.lstrip().startswith("..."):
+            continue
+        for m in _DOUBLE_SPACE_RE.finditer(line):
+            if line[m.end():m.end() + 1] == "\t":
+                continue
+            found.append(_finding(
+                "double_space", "warning", layer, raw,
+                offset + m.start(), offset + m.end(), m.group(0), " ", True,
+                template_id, template_name))
+
+    for m in _SPACE_BEFORE_PUNCT_RE.finditer(raw):
+        punct = m.group(1)
+        if punct == "." and raw[m.end():m.end() + 2] == "..":
+            continue
+        found.append(_finding(
+            "space_before_punct", "warning", layer, raw,
+            m.start(), m.end(), m.group(0), punct, True,
+            template_id, template_name))
+
+    for m in _TYPO_RE.finditer(raw):
+        src = m.group(0)
+        repl = _TYPOS.get(src.lower())
+        if not repl:
+            continue
+        found.append(_finding(
+            "typo", "warning", layer, raw, m.start(), m.end(),
+            src, _match_case(src, repl), True, template_id, template_name,
+            f"Posible error de dedo: '{src}' -> '{_match_case(src, repl)}'."))
+
+    m = _LOREM_RE.search(raw)
+    if m:
+        found.append(_finding(
+            "placeholder_text", "error", layer, raw,
+            m.start(), m.end(), m.group(0), "", False,
+            template_id, template_name))
+
+    for idx, ch in _missing_period_candidates(_line_spans(raw)):
+        found.append(_finding(
+            "missing_period", "warning", layer, raw,
+            idx, idx + 1, ch, ch + ".", True,
+            template_id, template_name))
+
+    return found
+
+
+def audit_template_texts(inspect_result: dict, template_id: int | None = None,
+                         template_name: str = "") -> list:
+    """Hallazgos de texto en capas de texto activas de una inspección."""
+    inspect_result = inspect_result or {}
+    groups = inspect_result.get("groups")
+    findings = []
+    for layer in inspect_result.get("layers") or []:
+        if not isinstance(layer, dict):
+            continue
+        if not is_layer_active_in_page(layer, groups):
+            continue
+        raw = _raw_text(layer)
+        if not raw:
+            continue
+        findings.extend(_scan_layer_texts(layer, raw, template_id, template_name))
+    findings.sort(key=lambda f: (f.get("layer_index") or 0, f["start"], f["kind"]))
+    return findings
+
+
+# --------------------------------------------------------------------------- #
+# Cruzar catálogo (Excel) contra las cartas                                    #
+# --------------------------------------------------------------------------- #
+PROBABLE_THRESHOLD = 0.80
+_CONFIDENCE_MIN = 0.85
+_PRICE_DIFF_MAX = 0.50
+
+_EQUIV_PHRASES = (
+    ("cerveza regular", "cerveza"),
+    ("cerveza premium", "cerveza"),
+    ("cerveza artesanal", "cerveza"),
+    ("cordon blue", "cordon bleu"),
+    ("enchildas", "enchiladas"),
+    ("lasagana", "lasagna"),
+    ("paso de obeja", "paso de oveja"),
+    ("sandwitch", "sandwich"),
+    ("meztiza", "mestiza"),
+)
+
+
+def _equiv(norm: str) -> str:
+    norm = f" {norm} "
+    for old, new in _EQUIV_PHRASES:
+        norm = norm.replace(f" {old} ", f" {new} ")
+    return norm.strip()
+
+
+def _anchor(a_norm: str, b_norm: str) -> bool:
+    for a in core_tokens(a_norm):
+        if len(a) < 3:
+            continue
+        for b in core_tokens(b_norm):
+            if a == b or SequenceMatcher(None, a, b).ratio() >= 0.8:
+                return True
+    return False
+
+
+def _similarity(card_text: str, product_norm: str) -> float:
+    card = _equiv(normalize_name(card_text))
+    prod = _equiv(product_norm)
+    if not card or not prod:
+        return 0.0
+    if not _anchor(card, prod):
+        return 0.0
+    return name_similarity(card, prod)
+
+
+def _split_lines(raw: str) -> list:
+    return [ln.strip() for ln in raw.replace("\r\n", "\r").replace("\n", "\r").split("\r")
+            if ln.strip()]
+
+
+def _raw_from_layer(layer: dict) -> str:
+    text = layer.get("text")
+    if isinstance(text, dict):
+        text = text.get("text") or ""
+    return text or ""
+
+
+def _to_float(value):
+    if value is None:
+        return None
+    try:
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _parse_amount(text) -> float | None:
+    if text is None:
+        return None
+    m = _NUMBER_RE.search(str(text))
+    return _to_float(m.group(0)) if m else None
+
+
+def _readonly_rows(conn, sql: str, params=()):
+    try:
+        cur = conn.execute(sql, params)
+    except sqlite3.OperationalError:
+        return []
+    return [dict(r) for r in cur.fetchall()]
+
+
+def _catalog_snapshot(db_path: str, brand_id: int, variant_id: int,
+                      template_ids: list | None):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        products = _readonly_rows(
+            conn,
+            "SELECT id, menu_type, section, canonical_name, display_name, "
+            "is_active FROM products WHERE brand_id=? ORDER BY id", (brand_id,))
+        prices = _readonly_rows(
+            conn,
+            "SELECT product_id, price_label, current_price, final_price "
+            "FROM product_prices WHERE variant_id=? ORDER BY product_id, price_label",
+            (variant_id,))
+        templates = _readonly_rows(
+            conn,
+            "SELECT id, name, menu_type FROM templates WHERE brand_id=? ORDER BY id",
+            (brand_id,))
+        if template_ids:
+            wanted = set(template_ids)
+            templates = [t for t in templates if t["id"] in wanted]
+        ids = [t["id"] for t in templates]
+        slots = []
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            slots = _readonly_rows(
+                conn,
+                f"SELECT * FROM blueprint_slots WHERE template_id IN ({marks}) "
+                "ORDER BY template_id, id", tuple(ids))
+    finally:
+        conn.close()
+    return products, prices, templates, slots
+
+
+def _catalog_prices(prices: list) -> dict:
+    out = {}
+    for row in prices:
+        pid = row.get("product_id")
+        val = _to_float(row.get("final_price"))
+        if val is None:
+            val = _to_float(row.get("current_price"))
+        if pid not in out and val is not None:
+            out[pid] = val
+    return out
+
+
+class _CardUnits:
+    """Líneas de carta indexadas por token para no comparar todo contra todo."""
+
+    def __init__(self):
+        self.units = []
+        self._by_token = {}
+        self._seen = set()
+
+    def add(self, template_id, template_name, page, layer_path, raw: str):
+        if not raw:
+            return
+        for line in _split_lines(raw) or [raw]:
+            key = (template_id, layer_path, line)
+            if key in self._seen:
+                continue
+            self._seen.add(key)
+            unit = {"template_id": template_id, "template_name": template_name,
+                    "page": page, "layer_path": layer_path, "text": line,
+                    "norm": _equiv(normalize_name(line))}
+            idx = len(self.units)
+            self.units.append(unit)
+            for tok in core_tokens(unit["norm"]):
+                if len(tok) >= 3:
+                    self._by_token.setdefault(tok, set()).add(idx)
+
+    def candidates(self, norm: str) -> list:
+        picked = set()
+        for tok in core_tokens(norm):
+            picked.update(self._by_token.get(tok, ()))
+        if not picked:
+            picked = set(range(len(self.units)))
+        return sorted(picked)
+
+    def best(self, product_norm: str):
+        best, best_unit = 0.0, None
+        for idx in self.candidates(product_norm):
+            unit = self.units[idx]
+            score = _similarity(unit["text"], product_norm)
+            if score > best:
+                best, best_unit = score, unit
+        if best_unit is None or best < PROBABLE_THRESHOLD:
+            return None, 0.0
+        return best_unit, round(best, 4)
+
+
+def _gather_texts(inspect_by_template, compiled_root, templates, slots,
+                  template_ids):
+    """Devuelve (unidades de carta, hallazgos de texto)."""
+    units = _CardUnits()
+    issues = []
+    names = {t["id"]: t.get("name") or "" for t in templates}
+    wanted = set(template_ids or [])
+
+    source = {}
+    if inspect_by_template:
+        for tid, inspect in inspect_by_template.items():
+            if wanted and tid not in wanted:
+                continue
+            source[tid] = inspect
+    elif compiled_root and os.path.isdir(compiled_root):
+        for entry in sorted(os.listdir(compiled_root)):
+            manifest_path = os.path.join(compiled_root, entry, "manifest.json")
+            if not os.path.isfile(manifest_path):
+                continue
+            try:
+                with open(manifest_path, encoding="utf-8") as fh:
+                    manifest = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            tid = (manifest.get("template") or {}).get("id")
+            if wanted and tid not in wanted:
+                continue
+            source[tid] = manifest
+
+    for tid, data in source.items():
+        if not isinstance(data, dict):
+            continue
+        name = names.get(tid) or (data.get("template") or {}).get("name") or ""
+        if "layers" in data:
+            layers = data.get("layers") or []
+            issues.extend(audit_template_texts(data, tid, name))
+        else:
+            layers = []
+            for page in data.get("pages") or []:
+                key = "layers" if page.get("layers") is not None else "price_layers"
+                for layer in page.get(key) or []:
+                    adapted = dict(layer)
+                    adapted.setdefault("page", page.get("name") or "")
+                    layers.append(adapted)
+            issues.extend(audit_template_texts(
+                {"layers": layers, "groups": []}, tid, name))
+        for layer in layers:
+            if not is_layer_active_in_page(layer, data.get("groups")):
+                continue
+            raw = _raw_from_layer(layer)
+            units.add(tid, name, _page_name(layer), layer.get("path") or "", raw)
+
+    for slot in slots:
+        tid = slot.get("template_id")
+        if wanted and tid not in wanted:
+            continue
+        if not slot.get("layer_visible", 1):
+            continue
+        raw = (slot.get("matched_dish_text") or slot.get("layer_name")
+               or slot.get("expected_line_context") or "")
+        units.add(tid, names.get(tid, ""), slot.get("page_name") or "",
+                  slot.get("layer_path") or "", raw)
+    return units, issues
+
+
+def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
+                           template_ids: list | None = None,
+                           compiled_root: str | None = None,
+                           inspect_by_template: dict | None = None) -> dict:
+    """Cruza catálogo vs cartas de TODAS las plantillas de la marca."""
+    products, prices, templates, slots = _catalog_snapshot(
+        db_path, brand_id, variant_id, template_ids)
+    catalog_price = _catalog_prices(prices)
+    template_names = {t["id"]: t.get("name") or "" for t in templates}
+    units, text_issues = _gather_texts(
+        inspect_by_template, compiled_root, templates, slots, template_ids)
+
+    active = [p for p in products if p.get("is_active", 1)]
+    bound_ids = {s.get("product_id") for s in slots
+                 if s.get("product_id") is not None}
+
+    missing = []
+    for p in active:
+        pid = p["id"]
+        if pid in bound_ids:
+            continue
+        prod_norm = normalize_name(p.get("display_name") or p.get("canonical_name") or "")
+        unit, score = units.best(prod_norm)
+        entry = {
+            "product_id": pid,
+            "name": p.get("display_name") or p.get("canonical_name") or "",
+            "menu": p.get("menu_type") or "",
+            "section": p.get("section") or "",
+            "price": catalog_price.get(pid),
+            "status": "probable_match" if unit else "missing",
+            "suggested_template": unit["template_name"] if unit else None,
+            "suggested_page": unit["page"] if unit else None,
+            "suggested_text": unit["text"] if unit else None,
+            "score": score if unit else 0.0,
+        }
+        missing.append(entry)
+
+    product_norms = {
+        p["id"]: normalize_name(p.get("display_name") or p.get("canonical_name") or "")
+        for p in active}
+
+    extra, price_risks = [], []
+    for slot in slots:
+        if not slot.get("layer_visible", 1):
+            continue
+        tid = slot.get("template_id")
+        tname = template_names.get(tid, "")
+        if not slot.get("product_id"):
+            raw = (slot.get("matched_dish_text") or slot.get("layer_name")
+                   or slot.get("expected_line_context") or "")
+            best_pid, best_score = None, 0.0
+            for pid, prod_norm in product_norms.items():
+                score = _similarity(raw, prod_norm) if raw else 0.0
+                if score > best_score:
+                    best_pid, best_score = pid, score
+            probable = best_pid is not None and best_score >= PROBABLE_THRESHOLD
+            extra.append({
+                "slot_id": slot.get("id"),
+                "template_id": tid,
+                "template_name": tname,
+                "page": slot.get("page_name") or "",
+                "layer_path": slot.get("layer_path") or "",
+                "raw_text": raw,
+                "card_price": _parse_amount(slot.get("original_amount")
+                                            or slot.get("original_token")),
+                "status": "probable_match" if probable else "only_in_card",
+                "suggested_product": None,
+                "suggested_product_id": best_pid if probable else None,
+                "score": round(best_score, 4) if probable else 0.0,
+            })
+            if probable:
+                extra[-1]["suggested_product"] = next(
+                    (p.get("display_name") or p.get("canonical_name")
+                     for p in active if p["id"] == best_pid), "")
+            continue
+
+        pid = slot.get("product_id")
+        confidence = _to_float(slot.get("confidence")) or 0.0
+        needs_review = bool(slot.get("needs_review"))
+        card_price = _parse_amount(slot.get("original_amount")
+                                   or slot.get("original_token"))
+        cat_price = catalog_price.get(pid)
+        reasons = []
+        if confidence < _CONFIDENCE_MIN:
+            reasons.append(f"confianza {confidence:.2f} < {_CONFIDENCE_MIN:.2f}")
+        if needs_review:
+            reasons.append("marcado needs_review")
+        if card_price is not None and cat_price and cat_price > 0:
+            diff = abs(card_price - cat_price) / cat_price
+            if diff > _PRICE_DIFF_MAX:
+                reasons.append(
+                    f"precio carta {card_price:g} vs catálogo {cat_price:g} "
+                    f"({diff * 100:.0f}% de diferencia)")
+        if reasons:
+            price_risks.append({
+                "slot_id": slot.get("id"),
+                "template_id": tid,
+                "template_name": tname,
+                "page": slot.get("page_name") or "",
+                "product_id": pid,
+                "product_name": next(
+                    (p.get("display_name") or p.get("canonical_name")
+                     for p in active if p["id"] == pid), ""),
+                "card_price": card_price,
+                "catalog_price": cat_price,
+                "confidence": round(confidence, 4),
+                "reason": "; ".join(reasons),
+            })
+
+    text_issues.sort(key=lambda t: (
+        t.get("template_id") or 0, t.get("layer_index") or 0, t["start"], t["kind"]))
+    returned_extra = [e for e in extra if e["status"] == "probable_match"] + \
+        [e for e in extra if e["status"] != "probable_match"]
+    counts = {
+        "missing_in_cards": sum(1 for m in missing if m["status"] == "missing"),
+        "probable_matches": sum(
+            1 for m in missing if m["status"] == "probable_match"),
+        "extra_in_cards": sum(1 for e in extra if e["status"] == "only_in_card"),
+        "price_risks": len(price_risks),
+        "text_issues": len(text_issues),
+        "auto_fixable_text": sum(1 for t in text_issues if t["auto_fixable"]),
+    }
+    return {
+        "ok": True,
+        "counts": counts,
+        "missing_in_cards": missing,
+        "extra_in_cards": returned_extra,
+        "price_risks": price_risks,
+        "text_issues": text_issues,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Inyectar arreglos de texto en un plan de edición                              #
+# --------------------------------------------------------------------------- #
+def _apply_reps(text: str, reps: list) -> str | None:
+    out = text
+    for rep in sorted(reps, key=lambda r: r["start"], reverse=True):
+        s, e = rep["start"], rep["end"]
+        if not (0 <= s <= e <= len(text)) or out[s:e] != rep["old"]:
+            return None
+        out = out[:s] + rep["new"] + out[e:]
+    return out
+
+
+def _find_layer(inspect_result: dict, layer_index, layer_path):
+    layers = inspect_result.get("layers") or []
+    if layer_index is not None:
+        for layer in layers:
+            if layer.get("index") == layer_index:
+                return layer
+    if layer_path:
+        for layer in layers:
+            if layer.get("path") == layer_path:
+                return layer
+    return None
+
+
+def _overlaps(a_start: int, a_end: int, reps: list) -> bool:
+    return any(not (a_end <= r["start"] or a_start >= r["end"]) for r in reps)
+
+
+def merge_text_fixes_into_plan(plan: dict, inspect_result: dict,
+                               text_fixes: list | None) -> dict:
+    """Copia del plan con los arreglos de texto ya aplicados y validados."""
+    merged = copy.deepcopy(plan or {})
+    ready = merged.get("ready_updates") or []
+    groups = (inspect_result or {}).get("groups")
+    by_index = {entry.get("layer_index"): entry for entry in ready}
+    by_path = {entry.get("layer_path"): entry for entry in ready
+               if entry.get("layer_path")}
+    applied, skipped = 0, []
+
+    for fix in text_fixes or []:
+        fix = fix or {}
+        layer = _find_layer(inspect_result or {}, fix.get("layer_index"),
+                            fix.get("layer_path"))
+        if layer is None:
+            skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                            "reason": "layer_not_found"})
+            continue
+        if not is_layer_active_in_page(layer, groups):
+            skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                            "reason": "hidden_layer"})
+            continue
+        start, end = fix.get("start"), fix.get("end")
+        old = fix.get("old")
+        if not isinstance(start, int) or not isinstance(end, int) or old is None:
+            skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                            "reason": "invalid_fix"})
+            continue
+        raw = _raw_text(layer)
+        if not (0 <= start < end <= len(raw)) or raw[start:end] != old:
+            skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                            "reason": "stale_text"})
+            continue
+
+        entry = by_index.get(layer.get("index")) or by_path.get(layer.get("path")
+                                                              or "")
+        rep = {"start": start, "end": end, "old": old, "new": fix.get("new", "")}
+        if fix.get("id"):
+            rep["text_fix_id"] = fix["id"]
+        if fix.get("kind"):
+            rep["kind"] = fix["kind"]
+
+        if entry is None:
+            new_text = _apply_reps(raw, [rep])
+            if new_text is None:
+                skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                                "reason": "stale_text"})
+                continue
+            entry = {"layer_index": layer.get("index"),
+                     "layer_path": layer.get("path") or "",
+                     "layer_name": layer.get("name") or "",
+                     "match_text": raw, "new_text": new_text,
+                     "replacements": [rep], "slot_ids": [],
+                     "is_text_fix": True}
+            ready.append(entry)
+            by_index[entry["layer_index"]] = entry
+            by_path[entry["layer_path"]] = entry
+            applied += 1
+            continue
+
+        reps = list(entry.get("replacements") or [])
+        if _overlaps(start, end, reps):
+            skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                            "reason": "overlap"})
+            continue
+        candidate = sorted(reps + [rep], key=lambda r: r["start"])
+        new_text = _apply_reps(entry.get("match_text") or "", candidate)
+        if new_text is None:
+            skipped.append({"id": fix.get("id"), "kind": fix.get("kind"),
+                            "reason": "stale_text"})
+            continue
+        entry["replacements"] = candidate
+        entry["new_text"] = new_text
+        applied += 1
+
+    merged["ready_updates"] = ready
+    merged["text_fixes_applied"] = applied
+    merged["text_fixes_skipped"] = skipped
+    return merged

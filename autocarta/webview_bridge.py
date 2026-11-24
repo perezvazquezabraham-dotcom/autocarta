@@ -2490,6 +2490,9 @@ class AutoCartaBridge:
 
         eng_st = self._resolve_render_engine()
         formats = dict(formats or {})
+        raw_text_fixes = formats.get("text_fixes") or []
+        if not isinstance(raw_text_fixes, list):
+            raw_text_fixes = []
         organize_by_menu = bool(formats.get("organize_by_menu", False))
         odd_even_mode = str(formats.get("odd_even_mode") or "default").strip().lower()
         if odd_even_mode not in ("default", "separate", "interleave"):
@@ -2763,9 +2766,13 @@ class AutoCartaBridge:
             except Exception as texc:
                 errors.append("%s: %s" % (trow["name"], texc))
 
+        text_fixes_applied_total: list[dict] = []
         try:
             for trow in tpl_rows:
                 tid = int(trow["id"])
+                tpl_fixes = [f for f in raw_text_fixes
+                             if isinstance(f, dict)
+                             and f.get("template_id") in (None, tid, str(tid))]
                 base_out = (os.path.join(staging, _menu_folder_label(trow["menu_type"]))
                             if organize_by_menu else staging)
                 os.makedirs(base_out, exist_ok=True)
@@ -2797,11 +2804,14 @@ class AutoCartaBridge:
                                      "clean_legacy_groups": True,
                                      "export_review_jpg": want_jpg,
                                      "export_print_pdf": want_pdf,
-                                     "apply_edits": True,
-                                     "export_originals": False})
+                                      "apply_edits": True,
+                                      "export_originals": False},
+                            text_fixes=tpl_fixes or None)
                         reports.append(("photoshop", trow, report))
                         engines_used.append("photoshop")
                         engines_by_template[str(tid)] = "photoshop"
+                        if isinstance(report.get("text_fixes_applied"), list):
+                            text_fixes_applied_total.extend(report["text_fixes_applied"])
                         if report.get("editable_tiff"):
                             files.append({"type": "editable_tiff",
                                           "path": report["editable_tiff"]})
@@ -3236,10 +3246,95 @@ class AutoCartaBridge:
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
+                "text_fixes_applied": text_fixes_applied_total,
                 **engine_summary,
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),
                            "warnings": doc.get("warnings")}}
+
+    @_guard
+    def run_card_audit(self, brand_code: str | None = None,
+                       category_code: str | None = None,
+                       template_ids=None) -> dict:
+        """Revisa la hoja contra las cartas antes de exportar."""
+        from autocarta import card_audit
+
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code) if brand_code else None
+            if brand is None:
+                brand = repo.conn.execute(
+                    "SELECT * FROM brands ORDER BY id LIMIT 1").fetchone()
+            if brand is None:
+                return {"ok": False, "error": "Todavía no hay ninguna marca creada."}
+            variant = (self._variant(repo, brand["id"], category_code)
+                       if category_code else None)
+            if variant is None:
+                variant = repo.conn.execute(
+                    "SELECT * FROM variants WHERE brand_id=? ORDER BY id LIMIT 1",
+                    (brand["id"],)).fetchone()
+            if variant is None:
+                return {"ok": False,
+                        "error": "Esta marca todavía no tiene lista de precios."}
+            if template_ids is None:
+                tpl_rows = list(repo.conn.execute(
+                    "SELECT id, file_path FROM templates WHERE brand_id=? ORDER BY id",
+                    (brand["id"],)))
+                tids = [int(r["id"]) for r in tpl_rows]
+            elif isinstance(template_ids, (int, str)):
+                tids = [int(template_ids)]
+                tpl_rows = list(repo.conn.execute(
+                    "SELECT id, file_path FROM templates WHERE id=?",
+                    (tids[0],)))
+            else:
+                tids = [int(t) for t in template_ids]
+                if tids:
+                    marks = ",".join("?" for _ in tids)
+                    tpl_rows = list(repo.conn.execute(
+                        f"SELECT id, file_path FROM templates WHERE id IN ({marks})",
+                        tuple(tids)))
+                else:
+                    tpl_rows = []
+            brand_id = int(brand["id"])
+            variant_id = int(variant["id"])
+            brand_code_out = brand["code"]
+            category_code_out = variant["code"]
+        finally:
+            repo.close()
+
+        inspect_by_template = {}
+        cache = getattr(self, "_audit_inspect_cache", None)
+        if cache is None:
+            cache = {}
+            self._audit_inspect_cache = cache
+        from autocarta.inspector.tiff_psd_inspector import inspect_file
+        for trow in tpl_rows:
+            fp = str(trow["file_path"] or "").strip()
+            if not fp:
+                continue
+            cand = fp if os.path.isabs(fp) else os.path.join(self.workspace_dir, fp)
+            if not os.path.isfile(cand):
+                continue
+            if not cand.lower().endswith((".tif", ".tiff", ".psd", ".psb")):
+                continue
+            try:
+                mtime = os.path.getmtime(cand)
+                ckey = (os.path.abspath(cand), mtime)
+                cached = cache.get(ckey)
+                if cached is None:
+                    cached = inspect_file(cand)
+                    cache[ckey] = cached
+                inspect_by_template[int(trow["id"])] = cached
+            except Exception:
+                continue
+
+        result = dict(card_audit.audit_catalog_vs_cards(
+            self.db_path, brand_id, variant_id, template_ids=tids,
+            compiled_root=self.compiled_root,
+            inspect_by_template=inspect_by_template or None) or {})
+        result["brand_code"] = brand_code_out
+        result["category_code"] = category_code_out
+        return result
 
     @_guard
     def get_export_preflight(self, template_ids, category_code: str,

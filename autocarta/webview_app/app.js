@@ -90,6 +90,10 @@
     homeShowingAll: false,
     hasCompletedInitialBoot: false,
     lastPreflightMissingFonts: [],
+
+    // Revisor de carta antes de exportar
+    approvedTextFixes: [],
+    lastAuditReport: null,
   };
 
   // ---------- Layout persistente de la Hoja de Cálculo ----------
@@ -5244,6 +5248,278 @@
     bar.hidden = false;
   }
 
+  // ---------- Revisor de carta (antes de exportar) ----------
+  let auditTab = "text";
+  let auditSelected = new Set();
+
+  const AUDIT_TAB_KEYS = ["text", "diff", "price"];
+
+  function auditPick(obj, keys) {
+    const src = obj && typeof obj === "object" ? obj : {};
+    for (const key of keys) {
+      const val = src[key];
+      if (val !== null && val !== undefined && val !== "") return val;
+    }
+    return null;
+  }
+
+  function auditPageLabel(item) {
+    const page = auditPick(item, ["page_label", "page", "page_name", "page_title", "pagina"]);
+    if (page !== null) return `Página ${page}`;
+    const idx = auditPick(item, ["page_index", "page_no", "pagina_numero"]);
+    if (idx !== null) return `Página ${Number(idx) + 1}`;
+    return "Página sin identificar";
+  }
+
+  function auditItemName(item) {
+    return String(auditPick(item, ["name", "product_name", "dish_name", "display_name",
+      "text", "layer_name", "platillo"]) || "Sin nombre");
+  }
+
+  function auditTextMessage(item) {
+    return String(auditPick(item, ["message", "issue_label", "issue", "reason", "problem",
+      "description", "kind", "tipo"]) || "Revisa este texto");
+  }
+
+  function auditIsAutoFix(item) {
+    return Boolean(auditPick(item, ["auto_fixable", "autoFixable", "autofix", "can_fix"]));
+  }
+
+  function auditMatches(item) {
+    const raw = auditPick(item, ["probable_matches", "probable_match", "matches", "likely_in",
+      "coincidencias"]);
+    if (!raw) return [];
+    const arr = Array.isArray(raw) ? raw : [raw];
+    return arr.map((match) => {
+      if (match && typeof match === "object") {
+        const where = auditPick(match, ["section", "menu", "where", "location", "categoria"]);
+        return where ? `${auditPageLabel(match)} · ${where}` : auditPageLabel(match);
+      }
+      return String(match);
+    }).filter(Boolean);
+  }
+
+  function auditCounts() {
+    const report = state.lastAuditReport || {};
+    const counts = report.counts || {};
+    const text = Array.isArray(report.text_issues) ? report.text_issues : [];
+    const missing = Array.isArray(report.missing_in_cards) ? report.missing_in_cards : [];
+    const extra = Array.isArray(report.extra_in_cards) ? report.extra_in_cards : [];
+    const price = Array.isArray(report.price_risks) ? report.price_risks : [];
+    return {
+      text: Number(counts.text_issues) || text.length,
+      diff: (Number(counts.missing_in_cards) || missing.length)
+        + (Number(counts.extra_in_cards) || extra.length),
+      price: Number(counts.price_risks) || price.length,
+    };
+  }
+
+  function renderAuditBadges() {
+    const counts = auditCounts();
+    const map = { text: "auditTabBadgeText", diff: "auditTabBadgeDiff", price: "auditTabBadgePrice" };
+    Object.keys(map).forEach((key) => {
+      const el = $(map[key]);
+      if (el) el.textContent = String(counts[key] || 0);
+    });
+    const badge = $("auditBadge");
+    if (!badge) return;
+    const total = state.approvedTextFixes.length || (counts.text + counts.diff + counts.price);
+    badge.textContent = String(total);
+    badge.hidden = total <= 0;
+  }
+
+  function syncExportTextFixesNote() {
+    const note = $("exportTextFixesNote");
+    if (!note) return;
+    const count = state.approvedTextFixes.length;
+    if (count > 0) {
+      note.textContent = `Se aplicarán ${count} corrección(es) de texto en Photoshop al exportar.`;
+      note.hidden = false;
+    } else {
+      note.hidden = true;
+      note.textContent = "";
+    }
+  }
+
+  function syncAuditFixCount() {
+    const el = $("auditFixCount");
+    if (!el) return;
+    const count = auditSelected.size;
+    el.textContent = `${count} ${count === 1 ? "corrección de texto seleccionada" : "correcciones de texto seleccionadas"} para Photoshop`;
+  }
+
+  function renderAuditText(report) {
+    const issues = Array.isArray(report.text_issues) ? report.text_issues : [];
+    if (!issues.length) {
+      return `<div class="audit-empty">No encontramos errores de dedo ni textos pegados. ¡Todo se lee bien!</div>`;
+    }
+    const items = issues.map((item, idx) => {
+      const page = escapeHtml(auditPageLabel(item));
+      const message = escapeHtml(auditTextMessage(item));
+      const oldText = auditPick(item, ["old", "before", "original", "current", "texto_actual"]);
+      const newText = auditPick(item, ["new", "after", "suggested", "fix", "replacement", "texto_corregido"]);
+      if (!auditIsAutoFix(item)) {
+        return `
+          <div class="audit-item audit-alert">
+            <div class="audit-item-head"><span class="audit-page">${page}</span><span class="audit-tag is-alert">Revisar a mano</span></div>
+            <p class="audit-msg">${message}</p>
+            ${oldText !== null ? `<p class="audit-diff"><span class="audit-old">${escapeHtml(oldText)}</span></p>` : ""}
+          </div>`;
+      }
+      const checked = auditSelected.has(idx) ? "checked" : "";
+      return `
+        <label class="audit-item audit-fix">
+          <input type="checkbox" class="audit-check" data-audit-idx="${idx}" ${checked} />
+          <div class="audit-item-main">
+            <div class="audit-item-head"><span class="audit-page">${page}</span><span class="audit-tag">Se corrige solo</span></div>
+            <p class="audit-msg">${message}</p>
+            <p class="audit-diff"><span class="audit-old">${escapeHtml(oldText ?? "")}</span><span class="audit-arrow">→</span><span class="audit-new">${escapeHtml(newText ?? "")}</span></p>
+          </div>
+        </label>`;
+    });
+    return `<div class="audit-list">${items.join("")}</div>`;
+  }
+
+  function renderAuditDiff(report) {
+    const missing = Array.isArray(report.missing_in_cards) ? report.missing_in_cards : [];
+    const extra = Array.isArray(report.extra_in_cards) ? report.extra_in_cards : [];
+    if (!missing.length && !extra.length) {
+      return `<div class="audit-empty">La hoja y la carta coinciden: no falta ni sobra ningún platillo.</div>`;
+    }
+    const missingHtml = missing.length
+      ? missing.map((item) => {
+          const matches = auditMatches(item);
+          const probable = matches.length
+            ? `<p class="audit-probable">Puede estar aquí: ${escapeHtml(matches.join(" · "))}</p>`
+            : "";
+          return `<div class="audit-item${matches.length ? " is-probable" : ""}">
+            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span></div>
+            ${probable}
+          </div>`;
+        }).join("")
+      : `<p class="audit-hint">Nada falta en la carta.</p>`;
+    const extraHtml = extra.length
+      ? extra.map((item) => `<div class="audit-item">
+            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span><span class="audit-page">${escapeHtml(auditPageLabel(item))}</span></div>
+          </div>`).join("")
+      : `<p class="audit-hint">Nada sobra en la carta.</p>`;
+    return `
+      <div class="audit-block">
+        <h3 class="audit-block-title">En el Excel pero no en la carta</h3>
+        <div class="audit-list">${missingHtml}</div>
+      </div>
+      <div class="audit-block">
+        <h3 class="audit-block-title">En la carta pero no en el Excel</h3>
+        <div class="audit-list">${extraHtml}</div>
+      </div>`;
+  }
+
+  function renderAuditPrices(report) {
+    const risks = Array.isArray(report.price_risks) ? report.price_risks : [];
+    if (!risks.length) {
+      return `<div class="audit-empty">Ningún precio necesita revisión. Todo cuadra con tu hoja.</div>`;
+    }
+    const rows = risks.map((item) => {
+      const current = auditPick(item, ["current_price", "card_price", "in_card_price",
+        "price_in_card", "old_price"]);
+      const next = auditPick(item, ["new_price", "sheet_price", "excel_price",
+        "spreadsheet_price", "price"]);
+      const reason = auditPick(item, ["reason", "message", "issue", "note", "motivo"]);
+      return `<div class="audit-item">
+        <div class="audit-item-head">
+          <span class="audit-name">${escapeHtml(auditItemName(item))}</span>
+          <span class="audit-page">${escapeHtml(auditPageLabel(item))}</span>
+        </div>
+        <div class="audit-price-row">
+          <span>En la carta: <strong>${escapeHtml(formatMoney(current))}</strong></span>
+          <span class="audit-arrow">→</span>
+          <span>En tu Excel: <strong>${escapeHtml(formatMoney(next))}</strong></span>
+        </div>
+        ${reason ? `<p class="audit-msg">${escapeHtml(reason)}</p>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="audit-list">${rows}</div>`;
+  }
+
+  function renderAudit() {
+    const body = $("auditBody");
+    if (!body) return;
+    document.querySelectorAll("[data-audit-tab]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.auditTab === auditTab);
+    });
+    const report = state.lastAuditReport;
+    if (!report) {
+      body.innerHTML = `<div class="audit-empty">Todavía no hay una revisión. Pulsa "Volver a revisar".</div>`;
+    } else if (report.ok === false) {
+      body.innerHTML = `<div class="audit-empty">${escapeHtml(report.error || "No se pudo revisar la carta.")}</div>`;
+    } else if (auditTab === "diff") {
+      body.innerHTML = renderAuditDiff(report);
+    } else if (auditTab === "price") {
+      body.innerHTML = renderAuditPrices(report);
+    } else {
+      body.innerHTML = renderAuditText(report);
+    }
+    syncAuditFixCount();
+    renderAuditBadges();
+  }
+
+  async function runAudit() {
+    auditSelected = new Set();
+    state.lastAuditReport = null;
+    const body = $("auditBody");
+    if (body) body.innerHTML = `<div class="audit-empty">Revisando la carta… esto puede tardar unos segundos.</div>`;
+    renderAuditBadges();
+    const brandCode = state.activeBrand ? state.activeBrand.code : null;
+    const categoryCode = state.activeCategory ? state.activeCategory.code : null;
+    if (!brandCode) {
+      state.lastAuditReport = { ok: false, error: "Primero abre una marca para poder revisarla." };
+      renderAudit();
+      return;
+    }
+    const res = await api("run_card_audit", brandCode, categoryCode, null);
+    state.lastAuditReport = res || { ok: false, error: "No se pudo revisar la carta." };
+    const issues = Array.isArray(state.lastAuditReport.text_issues)
+      ? state.lastAuditReport.text_issues : [];
+    issues.forEach((item, idx) => { if (auditIsAutoFix(item)) auditSelected.add(idx); });
+    renderAudit();
+  }
+
+  function openAuditModal() {
+    auditTab = "text";
+    openModal("auditModal");
+    runAudit();
+  }
+
+  function selectAuditTab(tab) {
+    auditTab = AUDIT_TAB_KEYS.includes(tab) ? tab : "text";
+    renderAudit();
+  }
+
+  function onAuditBodyChange(e) {
+    const check = e.target.closest("[data-audit-idx]");
+    if (!check) return;
+    const idx = Number(check.dataset.auditIdx);
+    if (check.checked) auditSelected.add(idx);
+    else auditSelected.delete(idx);
+    syncAuditFixCount();
+  }
+
+  function saveAuditFixes() {
+    const report = state.lastAuditReport;
+    const issues = report && Array.isArray(report.text_issues) ? report.text_issues : [];
+    const picked = [];
+    issues.forEach((item, idx) => {
+      if (auditIsAutoFix(item) && auditSelected.has(idx)) picked.push({ ...item });
+    });
+    state.approvedTextFixes = picked;
+    syncExportTextFixesNote();
+    renderAuditBadges();
+    closeModal("auditModal");
+    toast(picked.length
+      ? `${picked.length} corrección(es) de texto guardada(s) para la próxima exportación`
+      : "No hay correcciones de texto seleccionadas");
+  }
+
   async function runExport() {
     const wantJpg = $("expFmtJpg").checked;
     const wantPdf = $("expFmtPdf").checked;
@@ -5321,25 +5597,30 @@
       $("exportProgressFill").style.width = "45%";
       $("exportProgressText").textContent = "Exportando archivos con paridad visual verificada…";
 
+      const formatsPayload = {
+        jpg: wantJpg,
+        pdf_cmyk: wantPdf,
+        tif_editable: wantTif,
+        include_changes_xlsx: includeXlsx,
+        allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
+        organize_by_menu: organizeByMenu,
+        odd_even_mode: oddEvenMode,
+        page_slugs: pageSlugs,
+        output_dir: chosenOutputDir,
+        output_file: chosenOutputFile,
+        custom_filename: customFilename,
+        flat_output: true,
+        open_folder: openFolder,
+      };
+      if (state.approvedTextFixes.length) {
+        formatsPayload.text_fixes = state.approvedTextFixes.map((fix) => ({ ...fix }));
+      }
+
       const res = await api(
         "export_formats",
         templateIds,
         catCode,
-        {
-          jpg: wantJpg,
-          pdf_cmyk: wantPdf,
-          tif_editable: wantTif,
-          include_changes_xlsx: includeXlsx,
-          allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
-          organize_by_menu: organizeByMenu,
-          odd_even_mode: oddEvenMode,
-          page_slugs: pageSlugs,
-          output_dir: chosenOutputDir,
-          output_file: chosenOutputFile,
-          custom_filename: customFilename,
-          flat_output: true,
-          open_folder: openFolder,
-        },
+        formatsPayload,
         icc
       );
 
@@ -5359,6 +5640,9 @@
           openBtn.addEventListener("click", () => api("open_folder", res.out_dir));
         }
         toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
+        state.approvedTextFixes = [];
+        syncExportTextFixesNote();
+        renderAuditBadges();
       } else {
         $("exportProgressText").textContent = "Error al exportar";
         box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml((res && res.error) || "Fallo desconocido")}`;
@@ -7219,6 +7503,7 @@
       resetExportOptions();
       openModal("exportModal");
       updateExportSpellingGate();
+      syncExportTextFixesNote();
       refreshExportPreflight();
     };
     $("btnOpenExportPreview").addEventListener("click", openExportGuarded);
@@ -7311,6 +7596,16 @@
     if ($("btnResetFontOverrides")) $("btnResetFontOverrides").addEventListener("click", resetFontOverrides);
 
     // Importación: asistente de 3 pasos / actualización rápida de precios
+    if ($("btnOpenAuditSheet")) $("btnOpenAuditSheet").addEventListener("click", openAuditModal);
+    if ($("auditTabs")) {
+      $("auditTabs").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-audit-tab]");
+        if (btn) selectAuditTab(btn.dataset.auditTab);
+      });
+    }
+    if ($("auditBody")) $("auditBody").addEventListener("change", onAuditBodyChange);
+    if ($("btnAuditRefresh")) $("btnAuditRefresh").addEventListener("click", runAudit);
+    if ($("btnAuditSave")) $("btnAuditSave").addEventListener("click", saveAuditFixes);
     if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));
     if ($("btnOpenImportSheet")) $("btnOpenImportSheet").addEventListener("click", () => openImportQuick("xlsx"));
     if ($("btnEmptyImport")) $("btnEmptyImport").addEventListener("click", openImportWizard);
