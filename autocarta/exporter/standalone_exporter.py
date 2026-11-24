@@ -610,15 +610,39 @@ def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> fl
 
 
 def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
-                      size_ratio: float, deltas=None) -> list:
+                      size_ratio: float, deltas=None, lines=None,
+                      offsets=None, bbox=None) -> list:
     baselines = []
     acc = y0
     use_deltas = bool(deltas) and len(deltas) == len(vlines) - 1
+    had_gaps = any(vlines[k + 1].get("line", k + 1) > vlines[k].get("line", k) + 1
+                   for k in range(len(vlines) - 1))
     for idx, vline in enumerate(vlines):
         baselines.append(acc)
-        if idx + 1 < len(vlines):
-            acc += (float(deltas[idx]) if use_deltas else
-                    _line_step(vlines[idx + 1], sr, scale, size_ratio))
+        if idx + 1 >= len(vlines):
+            continue
+        if use_deltas:
+            acc += float(deltas[idx])
+            continue
+        li_a = vline.get("line", idx)
+        li_b = vlines[idx + 1].get("line", idx + 1)
+        if lines is not None and offsets is not None and li_b > li_a + 1:
+            for k in range(li_a + 1, li_b):
+                acc += _line_step({"text": "", "ls": offsets[k], "line": k},
+                                  sr, scale, size_ratio)
+        acc += _line_step(vlines[idx + 1], sr, scale, size_ratio)
+    if not use_deltas and had_gaps and bbox and len(vlines) >= 2:
+        bb_bottom = bbox.get("bottom")
+        bb_top = bbox.get("top")
+        last_size = float(vlines[-1].get("max_size") or 0.0)
+        if (bb_bottom is not None and bb_top is not None and last_size > 0
+                and float(bb_bottom) > float(bb_top)):
+            sim_span = baselines[-1] - baselines[0]
+            target_span = (float(bb_bottom) - 0.05 * last_size) - baselines[0]
+            if sim_span > 1.0 and target_span > 1.0:
+                k_fit = target_span / sim_span
+                if 0.70 <= k_fit <= 1.45:
+                    baselines = [y0 + (b - y0) * k_fit for b in baselines]
     return baselines
 
 
@@ -729,7 +753,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                                       [offsets[first["line"]]], 0, sr, pr,
                                       scale, size_ratio, first_size, ty, bb)
     y0 = ty + float(first_dy)
-    baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
+    baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
+                                  lines=lines, offsets=offsets, bbox=bb)
     line_dx = cal.get("line_dx_offsets") or {}
     line_dy = cal.get("line_dy_offsets") or {}
     if line_dy:
@@ -1564,7 +1589,8 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                                           [offsets[first["line"]]], 0, sr, pr,
                                           scale, size_ratio, font_px, ty, bb)
         y0 = ty + float(first_dy)
-        ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas)
+        ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
+                               lines=lines, offsets=offsets, bbox=bb)
         line_dy = cal.get("line_dy_offsets") or {}
         if line_dy:
             ys = [

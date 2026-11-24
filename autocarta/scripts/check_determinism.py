@@ -694,15 +694,20 @@ def check_codebase_hygiene(run_pytest=True, **_):
 # --------------------------------------------------------------------------- #
 
 def check_visual_regression_gates(run_pytest=True, **_):
-    """Corre los 3 gates permanentes de regresion visual (mascara, precios, paridad)."""
-    target = os.path.join(ROOT, "tests", "test_visual_regression_gates.py")
-    if not os.path.isfile(target):
+    """Corre los gates permanentes de regresion visual y emparejamiento."""
+    gate_files = [
+        "tests/test_visual_regression_gates.py",
+        "tests/test_multiline_price_alignment.py",
+        "tests/test_onboarding_dish_pairing.py",
+    ]
+    missing = [gf for gf in gate_files if not os.path.isfile(os.path.join(ROOT, gf))]
+    if missing:
         return _result("visual_regression_gates", [
-            "VISUAL: falta %s. Arreglo: restaura los checks de regresion visual." % target])
+            "VISUAL: faltan %s. Arreglo: restaura los checks de regresion visual." % ", ".join(missing)])
     if not run_pytest:
         return _result("visual_regression_gates", [], ["pytest omitido (--skip-pytest)"])
     proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "tests/test_visual_regression_gates.py",
+        [sys.executable, "-m", "pytest", "-q", *gate_files,
          "-p", "no:cacheprovider"],
         cwd=ROOT, capture_output=True, text=True, timeout=1800,
     )

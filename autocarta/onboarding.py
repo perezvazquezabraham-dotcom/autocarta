@@ -2826,8 +2826,15 @@ def _decorative_heading(layer: dict, recs: list) -> bool:
     return max(float(r.get("size") or 0) for r in nonempty) >= 100.0
 
 
+_BOLD_FONT_RE = re.compile(r"bold|black|heavy|semibold|demi|extrabold", re.IGNORECASE)
+
+
 def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
-    """Renglones de nombre real de una capa de texto multi-linea."""
+    """Renglones de nombre real de una capa de texto multi-linea.
+
+    Cuando la capa trae jerarquia tipografica (titulo negrita/grande vs
+    descripcion regular/pequena) se queda solo con el renglon de titulo.
+    """
     try:
         recs = _matcher.line_records(layer)
     except Exception:
@@ -2837,18 +2844,84 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
         return []
     sizes = sorted(float(r.get("size") or 0) for r in nonempty if (r.get("size") or 0) > 0)
     med = sizes[len(sizes) // 2] if sizes else 0.0
+    max_size = sizes[-1] if sizes else 0.0
+    min_size = sizes[0] if sizes else 0.0
+    has_size_hierarchy = bool(min_size > 0 and max_size >= min_size * 1.15)
+    fonts = [str(r.get("font") or "") for r in nonempty]
+    any_bold = any(_BOLD_FONT_RE.search(f) for f in fonts)
+    any_regular = any(not _BOLD_FONT_RE.search(f) for f in fonts)
+    has_weight_hierarchy = any_bold and any_regular
     out = []
     for r in nonempty:
         line = _clean(r["text"])
         if not line or extract_price_tokens(line):
             continue
-        if med and float(r.get("size") or 0) < med * 0.7:
+        size = float(r.get("size") or 0)
+        font = str(r.get("font") or "")
+        bold = bool(_BOLD_FONT_RE.search(font)) or bool(r.get("bold"))
+        clear_title = False
+        if has_size_hierarchy or has_weight_hierarchy:
+            title_by_size = has_size_hierarchy and max_size > 0 and size >= max_size * 0.88
+            title_by_weight = has_weight_hierarchy and bold
+            if not (title_by_size or title_by_weight):
+                continue
+            clear_title = True
+        elif med and size < med * 0.7:
+            continue
+        if line[0].islower():
             continue
         cleaned = _strip_price_labels(_RESUME_DOTS_RE.sub(" ", line))
         if not cleaned or _is_junk_text(cleaned):
             continue
+        if not clear_title:
+            has_portion = bool(re.search(r"\(\s*\d", line))
+            if _looks_like_description_line(cleaned, font):
+                continue
+            if cleaned.endswith(".") and not has_portion:
+                continue
         out.append((int(r["i"]), cleaned, float(r.get("y") or 0.0)))
     return out
+
+
+def _best_name_layer_for_price(player: dict, price_lines: list, name_layers: list):
+    """Capa de nombres vecina (misma banda vertical y al costado) del precio."""
+    p_box = player.get("bbox") or {}
+    p_left = float(p_box.get("left") or 0.0)
+    p_right = float(p_box.get("right") or p_left)
+    p_top = float(p_box.get("top") or 0.0)
+    p_bottom = float(p_box.get("bottom") or p_top)
+    p_parent = _matcher.parent_group(player.get("path") or "")
+    best = None
+    for nlayer, names in name_layers:
+        if nlayer.get("index") == player.get("index"):
+            continue
+        if len(names) < len(price_lines):
+            continue
+        n_parent = _matcher.parent_group(nlayer.get("path") or "")
+        if p_parent and n_parent and p_parent != n_parent:
+            continue
+        n_box = nlayer.get("bbox") or {}
+        n_left = float(n_box.get("left") or 0.0)
+        n_right = float(n_box.get("right") or n_left)
+        n_top = float(n_box.get("top") or 0.0)
+        n_bottom = float(n_box.get("bottom") or n_top)
+        if max(p_top, n_top) >= min(p_bottom, n_bottom):
+            continue
+        if n_right <= p_left:
+            gap = p_left - n_right
+        elif n_left >= p_right:
+            gap = n_left - p_right
+        else:
+            continue
+        if gap > 500.0:
+            continue
+        first_dy = abs(float(price_lines[0].get("y") or 0.0) - names[0][2])
+        score = (gap, first_dy)
+        if best is None or score < best[0]:
+            best = (score, names, nlayer)
+    if best is None:
+        return None
+    return best[1], best[2]
 
 
 def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tuple[str, str]]:
@@ -2882,48 +2955,48 @@ def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tupl
             name_layers.append((layer, names))
 
     pairs: dict[tuple[int, int], tuple[str, str]] = {}
+    single_groups: dict = {}
     for player, price_lines in price_layers:
-        p_box = player.get("bbox") or {}
-        p_left = float(p_box.get("left") or 0.0)
-        p_right = float(p_box.get("right") or p_left)
-        p_top = float(p_box.get("top") or 0.0)
-        p_bottom = float(p_box.get("bottom") or p_top)
-        p_parent = _matcher.parent_group(player.get("path") or "")
-        best = None
-        for nlayer, names in name_layers:
-            if nlayer.get("index") == player.get("index"):
-                continue
-            if len(names) < len(price_lines):
-                continue
-            n_parent = _matcher.parent_group(nlayer.get("path") or "")
-            if p_parent and n_parent and p_parent != n_parent:
-                continue
-            n_box = nlayer.get("bbox") or {}
-            n_left = float(n_box.get("left") or 0.0)
-            n_right = float(n_box.get("right") or n_left)
-            n_top = float(n_box.get("top") or 0.0)
-            n_bottom = float(n_box.get("bottom") or n_top)
-            if max(p_top, n_top) >= min(p_bottom, n_bottom):
-                continue
-            if n_right <= p_left:
-                gap = p_left - n_right
-            elif n_left >= p_right:
-                gap = n_left - p_right
-            else:
-                continue
-            if gap > 500.0:
-                continue
-            first_dy = abs(float(price_lines[0].get("y") or 0.0) - names[0][2])
-            score = (gap, first_dy)
-            if best is None or score < best[0]:
-                best = (score, names, nlayer)
+        best = _best_name_layer_for_price(player, price_lines, name_layers)
         if best is None:
             continue
-        names, nlayer = best[1], best[2]
-        for pline, (_nidx, ntext, _ny) in zip(price_lines, names):
-            pairs[(player.get("index"), int(pline["i"]))] = (
-                ntext, nlayer.get("path") or ""
-            )
+        names, nlayer = best
+        if len(price_lines) >= 2:
+            for pline, (_nidx, ntext, _ny) in zip(price_lines, names):
+                pairs[(player.get("index"), int(pline["i"]))] = (
+                    ntext, nlayer.get("path") or ""
+                )
+            continue
+        key = nlayer.get("index")
+        group = single_groups.setdefault(
+            key, {"nlayer": nlayer, "names": names, "players": []})
+        group["players"].append((player, price_lines))
+
+    # Varias capas de 1 precio contra una misma capa multi-linea de nombres:
+    # emparejar por orden vertical (no repetir el primer nombre en todas).
+    for group in single_groups.values():
+        players = group["players"]
+        names = sorted(group["names"], key=lambda n: (n[2], n[0]))
+        if len(players) < 2 or len(names) < len(players):
+            continue
+        players.sort(key=lambda item: float(
+            (item[0].get("bbox") or {}).get("top") or 0.0))
+        npath = group["nlayer"].get("path") or ""
+        if len(names) == len(players):
+            selected = names
+        else:
+            free = list(names)
+            selected = []
+            for player, _p in players:
+                box = player.get("bbox") or {}
+                cy = 0.5 * (float(box.get("top") or 0.0)
+                            + float(box.get("bottom") or 0.0))
+                name = min(free, key=lambda n: abs(n[2] - cy))
+                free.remove(name)
+                selected.append(name)
+        for (player, price_lines), name in zip(players, selected):
+            for pline in price_lines:
+                pairs[(player.get("index"), int(pline["i"]))] = (name[1], npath)
     return pairs
 
 

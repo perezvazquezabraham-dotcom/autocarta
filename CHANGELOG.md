@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.5 — 2026-11-23 · Alineación vertical Y exacta en columnas de precios y emparejamiento limpio de títulos de platillos (Pág. 4, 5 y 6)
+
+- **Alineación vertical Y en columnas multi-línea (`standalone_exporter.py`):** `_assign_baselines` ahora avanza por cada renglón vacío (`\r`) intermedio usando su propio `leading`/`font_size` de `EngineData` y ajusta la altura total al `bbox` real de Photoshop cuando la capa no está calibrada (corrigiendo precios apelotonados arriba y precios faltantes al final en Pág. 4 y Pág. 6).
+- **Títulos de platillos limpios y emparejamiento 1 a 1 (`onboarding.py`):** `_name_like_lines` distingue títulos en negrita/tamaño mayor frente a descripciones regulares (elimina descripciones como `"o roja. Acompañados..."` en Pág. 4), y `_parallel_price_name_pairs` agrupa capas sueltas de 1 precio en orden vertical contra su lista de nombres vecina (corrige los 6 *Omelettes* en Pág. 5 que antes se llamaban todos *Capricho del chef*).
+- **Checks deterministas agregados a `check_determinism.py`:** `test_multiline_price_alignment.py` y `test_onboarding_dish_pairing.py` quedan fijados junto a `test_visual_regression_gates.py`.
+
+---
+
 ## 1.5.4 — 2026-11-23 · Pinta todos los precios (incluso sin cambios o sin emparejar) sobre fondos limpios compilados
 
 - **Precios siempre visibles en Vista Previa (`preview_engine.py`):** cuando una página tiene su fondo limpio compilado (capas de precio ocultas), las capas de precio que aún no tienen cambios ni están en `ready_updates` ahora se dibujan con su texto original en lugar de quedar invisibles.
