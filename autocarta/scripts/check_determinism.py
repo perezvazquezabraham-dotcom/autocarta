@@ -690,6 +690,33 @@ def check_codebase_hygiene(run_pytest=True, **_):
 
 
 # --------------------------------------------------------------------------- #
+# 7c) visual_regression_gates                                                  #
+# --------------------------------------------------------------------------- #
+
+def check_visual_regression_gates(run_pytest=True, **_):
+    """Corre los 3 gates permanentes de regresion visual (mascara, precios, paridad)."""
+    target = os.path.join(ROOT, "tests", "test_visual_regression_gates.py")
+    if not os.path.isfile(target):
+        return _result("visual_regression_gates", [
+            "VISUAL: falta %s. Arreglo: restaura los checks de regresion visual." % target])
+    if not run_pytest:
+        return _result("visual_regression_gates", [], ["pytest omitido (--skip-pytest)"])
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "tests/test_visual_regression_gates.py",
+         "-p", "no:cacheprovider"],
+        cwd=ROOT, capture_output=True, text=True, timeout=1800,
+    )
+    tail = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    details = ["pytest rc=%d: %s" % (proc.returncode,
+                                     tail.splitlines()[-1] if tail else "")]
+    if proc.returncode != 0:
+        return _result("visual_regression_gates", [
+            "VISUAL: fallaron los gates de regresion visual (rc=%d).\n%s"
+            % (proc.returncode, "\n".join(tail.splitlines()[-12:]))], details)
+    return _result("visual_regression_gates", [], details)
+
+
+# --------------------------------------------------------------------------- #
 # CLI                                                                          #
 # --------------------------------------------------------------------------- #
 
@@ -709,6 +736,7 @@ def run_scope(scope, delivery_dir, portable_dir, run_pytest):
         checks.append(check_portable_no_pyinstaller_no_ports(portable_dir=portable_dir))
     if scope in ("codebase", "all"):
         checks.append(check_codebase_hygiene(run_pytest=run_pytest))
+        checks.append(check_visual_regression_gates(run_pytest=run_pytest))
     return checks
 
 
