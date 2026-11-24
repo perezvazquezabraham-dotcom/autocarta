@@ -1303,15 +1303,24 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             plan = _plan(manifest_path, manifest, page, db_path, variant_id,
                          price_overrides, db_sig=db_sig, page_only=True)
             ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
-        page_layers = [pl for pl in page.get("price_layers") or []
-                       if pl.get("visible") is not False
-                       and pl.get("layer_index") in ready]
-        changed = sum(len(ready[pl["layer_index"]].get("replacements") or [])
+        page_has_own_bg = (page.get("shared_background") is False)
+        is_clean_bg_page = (
+            manifest.get("generated_by") != "autocarta.onboarding"
+            or page_has_own_bg
+        )
+        page_layers = [
+            pl for pl in page.get("price_layers") or []
+            if pl.get("visible") is not False
+            and (
+                pl.get("layer_index") in ready
+                or (is_clean_bg_page and not pl.get("composite_inpaint"))
+            )
+        ]
+        changed = sum(len((ready.get(pl["layer_index"]) or {}).get("replacements") or [])
                       for pl in page_layers)
 
         regions = []
         font_warnings: list[str] = []
-        page_has_own_bg = (page.get("shared_background") is False)
         preview_warning = (page.get("preview_warning")
                            or manifest.get("preview_warning")
                            or page.get("preview_note")
@@ -1369,7 +1378,11 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                 )
                                 if drect is not None:
                                     dirty_rects.append(drect)
-                    update = ready[pl["layer_index"]]
+                    update = ready.get(pl["layer_index"]) or {
+                        "layer_index": pl.get("layer_index"),
+                        "new_text": pl.get("text") or "",
+                        "replacements": [],
+                    }
                     is_composite = bool(
                         pl.get("composite_inpaint")
                         or (manifest.get("generated_by") == "autocarta.onboarding"

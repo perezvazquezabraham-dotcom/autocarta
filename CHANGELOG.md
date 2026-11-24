@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.5.4 — 2026-11-23 · Pinta todos los precios (incluso sin cambios o sin emparejar) sobre fondos limpios compilados
+
+- **Precios siempre visibles en Vista Previa (`preview_engine.py`):** cuando una página tiene su fondo limpio compilado (capas de precio ocultas), las capas de precio que aún no tienen cambios ni están en `ready_updates` ahora se dibujan con su texto original en lugar de quedar invisibles.
+
+---
+
 ## 1.5.3 — 2026-11-23 · Máscara de capa respetada en formas vectoriales con trazo y precios visibles en fondos recién compilados
 
 - **Máscara de capa sobre trazos vectoriales (`native_compositor.py`):** cuando una forma vectorial tiene solo trazo (`fillEnabled=False`, `strokeEnabled=True`, como el marco `Rectángulo 3` de Desayunos Pág. 5) y además lleva una máscara de capa de Photoshop (`-2`), ahora la máscara recorta el trazo final igual que en Photoshop (sin atravesar el vaso ni los recuadros).
