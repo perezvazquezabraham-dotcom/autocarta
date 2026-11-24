@@ -1236,6 +1236,10 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                          price_overrides, db_sig=db_sig, page_only=True)
             ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
         page_has_own_bg = (page.get("shared_background") is False)
+        is_native_clean_bg = (
+            manifest.get("generated_by") == "autocarta.exporter.native_compositor"
+            and page_has_own_bg
+        )
         is_clean_bg_page = (
             manifest.get("generated_by") != "autocarta.onboarding"
             or page_has_own_bg
@@ -1245,6 +1249,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             if pl.get("visible") is not False
             and (
                 pl.get("layer_index") in ready
+                or is_native_clean_bg
                 or (is_clean_bg_page and not pl.get("composite_inpaint"))
             )
         ]
@@ -1315,10 +1320,12 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         "new_text": pl.get("text") or "",
                         "replacements": [],
                     }
-                    is_composite = bool(
-                        pl.get("composite_inpaint")
-                        or (manifest.get("generated_by") == "autocarta.onboarding"
-                            and not page_has_own_bg)
+                    is_composite = (
+                        False if is_native_clean_bg else bool(
+                            pl.get("composite_inpaint")
+                            or (manifest.get("generated_by") == "autocarta.onboarding"
+                                and not page_has_own_bg)
+                        )
                     )
                     has_font_ov = bool(
                         font_overrides and any(

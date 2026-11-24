@@ -962,12 +962,14 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
                                          out_compiled_dir: str,
                                          inspect_result: dict | None = None,
                                          max_dim: int = 1400,
-                                         skip_slugs: set[str] | None = None) -> dict:
+                                         skip_slugs: set[str] | None = None,
+                                         force: bool = False) -> dict:
     """Compila en paralelo los fondos de TODAS las paginas pendientes.
 
-    Salta las paginas de ``skip_slugs`` y las que ya tengan fondo individual no
-    compartido. Deja el manifest listo para el motor rapido (sin ``preview_note``)
-    y escribe cada TIFF y el JSON de forma atomica.
+    Salta las paginas de ``skip_slugs`` y (salvo ``force=True``) las que ya
+    tengan fondo individual no compartido. Deja el manifest listo para el
+    motor rapido (sin ``preview_note``) y escribe cada TIFF y el JSON de forma
+    atomica.
     """
     from autocarta.exporter import native_compositor as NC
 
@@ -987,8 +989,12 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
         if slug in skip:
             continue
         bg = page.get("background")
-        if (page.get("shared_background") is False and bg
+        if (not force and page.get("shared_background") is False and bg
                 and os.path.exists(os.path.join(out_compiled_dir, bg))):
+            # Sanear composite_inpaint obsoleto de versiones anteriores en fondos limpios.
+            for pl in page.get("price_layers") or []:
+                if pl.get("composite_inpaint"):
+                    pl["composite_inpaint"] = False
             continue
         name = page.get("name") or slug
         todo.append({

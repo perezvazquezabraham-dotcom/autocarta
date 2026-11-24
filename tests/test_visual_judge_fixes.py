@@ -261,3 +261,65 @@ def test_paragraph_space_before_after_and_overflow_clipping():
     cutoff = bb["bottom"] + 0.35 * 50.0
     kept = [i for i, b in enumerate(bs) if b <= cutoff]
     assert kept == list(range(8)), (kept, bs)
+
+
+def test_native_clean_bg_renders_prices_even_with_stale_composite_inpaint(tmp_path):
+    """Un manifest compilado por native_compositor siempre pinta precios aunque quede composite_inpaint=True."""
+    import json, sqlite3
+    from PIL import Image
+    from autocarta import preview_engine as PE
+    from autocarta.db.schema import init_db
+
+    db_path = str(tmp_path / "test.sqlite")
+    conn = sqlite3.connect(db_path)
+    init_db(conn)
+    conn.commit()
+    conn.close()
+
+    from autocarta.exporter import icc_profiles as IP
+    icc_bytes, _ = IP.load_icc_bytes(IP.list_available_profiles()[0]["id"])
+    bg_path = tmp_path / "pag1_bg_cmyk.tif"
+    Image.new("CMYK", (200, 120), (0, 0, 0, 0)).save(bg_path, icc_profile=icc_bytes)
+    manifest = {
+        "generated_by": "autocarta.exporter.native_compositor",
+        "width": 200,
+        "height": 120,
+        "dpi": 300.0,
+        "preview_scale": 1.0,
+        "template": {"id": 1, "brand_id": 1, "variant_id": 1, "name": "test.tif"},
+        "pages": [{
+            "name": "Pag 1",
+            "slug": "pag1",
+            "background": "pag1_bg_cmyk.tif",
+            "background_exists": True,
+            "shared_background": False,
+            "price_layers": [{
+                "layer_index": 10,
+                "layer_name": "$99",
+                "layer_path": "Pag 1 / $99",
+                "visible": True,
+                "effective_visible": True,
+                "composite_inpaint": True,  # bandera obsoleta heredada
+                "bbox": {"top": 20, "left": 40, "bottom": 60, "right": 140},
+                "transform": [1.0, 0.0, 0.0, 1.0, 40.0, 20.0],
+                "text": "$99",
+                "style_runs": [{
+                    "start": 0, "end": 3, "font_name": "Arial", "font_size": 28.0,
+                    "fill_color": {"space": "CMYK", "Values": [1.0, 0.0, 0.0, 0.0, 1.0]},
+                    "leading": 34.0, "auto_leading": True,
+                }],
+                "paragraph_runs": [{"start": 0, "end": 3, "justification": "left"}],
+                "slots": [],
+            }],
+        }],
+    }
+    mf_path = tmp_path / "manifest.json"
+    mf_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    res = PE.render_page_preview(str(mf_path), db_path, 1, "pag1", max_height=200, prewarm=False)
+    assert res["ok"], res
+    import base64, io
+    img = Image.open(io.BytesIO(base64.b64decode(res["image_data_uri"].split(",", 1)[1])))
+    arr = np.asarray(img)
+    # Con precio negro pintado sobre fondo blanco, debe haber tinta oscura visible.
+    assert int((arr.mean(axis=2) < 120).sum()) > 40

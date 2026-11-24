@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.2 — 2026-11-24 · Precios siempre visibles en fondos nativos limpios + recompilación con máscaras de capa en Comidas y Desayunos
+
+- **Blindaje de precios en fondos compilados (`preview_engine.py`, `template_compiler.py`):** en cualquier página compilada por `native_compositor` (`shared_background=False`), `render_page_preview` ahora pinta siempre las capas de precio aunque el `manifest.json` arrastrara una bandera `composite_inpaint=True` de una versión anterior; `compile_template_preview_native_fast` añade `force=True` y sanea `composite_inpaint=False` en páginas ya compiladas.
+- **Recompilación limpia de Puebla (`01_AUTOCARTA_APP\compiled`):** se recompilaron las 25 páginas de Comidas (1-5, 6-10, 11-12) y Desayunos (1-4, 5-7, 8-10, 11-12) con el compositor actual, restaurando las máscaras de capa en `Rectángulo 3` (Comidas Pág. 1 y Pág. 2) y los precios alineados en todas las hojas.
+
+---
+
 ## 1.6.1 — 2026-11-24 · Cero crashes de sombras/RGB, 100% de precios visibles en 17 cartas (Bebidas Pág. 15 + MVP) y alineación `\r` inicial
 
 - **Render determinista sin crashes (`standalone_exporter.py`, `tiff_psd_inspector.py`):** `_fx_num()` elimina los 28 crashes de `DropShadow` con `blur`/`Opct` numérico; `_adapt_color_for_arr()` soporta lienzos RGB de 3 canales (elimina los 9 crashes de `Bebidas Zacatlán-MVP`); `_fallback_first_dy` ancla correctamente capas con `\r` inicial (corrige el desfase vertical de `-39 px` en las 3 capas `$86` de Desayunos Pág. 2 Jugos); `_assign_baselines` ahora respeta `SpaceBefore` y `SpaceAfter` de `ParagraphRun` de Photoshop (alineación sub-píxel en 26 capas reales de Puebla, incluyendo los 8 precios de Bebidas Pág. 15 y el `$76` de *Tisana paso de oveja*); `_line_layout` respeta `font_caps == 2` y `horizontal_scale`, y `_wrap_piece_offsets` evita cortar el último renglón en 54 de 56 bloques multi-línea `Carlingford`.
