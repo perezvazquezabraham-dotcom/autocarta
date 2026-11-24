@@ -692,7 +692,7 @@ def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> fl
 
 def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
                       size_ratio: float, deltas=None, lines=None,
-                      offsets=None, bbox=None) -> list:
+                      offsets=None, bbox=None, pr=None) -> list:
     baselines = []
     acc = y0
     use_deltas = bool(deltas) and len(deltas) == len(vlines) - 1
@@ -714,6 +714,14 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
             continue
         li_a = vline.get("line", idx)
         li_b = vlines[idx + 1].get("line", idx + 1)
+        if pr and offsets is not None and li_b > li_a:
+            for p_idx in range(li_a, li_b):
+                if p_idx + 1 < len(offsets):
+                    rp_prev = _run_at(pr, offsets[p_idx])
+                    rp_next = _run_at(pr, offsets[p_idx + 1])
+                    sa = float(rp_prev.get("space_after") or 0.0) * size_ratio * scale
+                    sb = float(rp_next.get("space_before") or 0.0) * size_ratio * scale
+                    acc += sa + sb
         if lines is not None and offsets is not None and li_b > li_a + 1:
             for k in range(li_a + 1, li_b):
                 acc += _line_step({"text": "", "ls": offsets[k], "line": k},
@@ -843,7 +851,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                                       leading_empty=first["line"] > 0)
     y0 = ty + float(first_dy)
     baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
-                                  lines=lines, offsets=offsets, bbox=bb)
+                                  lines=lines, offsets=offsets, bbox=bb, pr=pr)
     line_dx = cal.get("line_dx_offsets") or {}
     line_dy = cal.get("line_dy_offsets") or {}
     if line_dy:
@@ -1685,7 +1693,7 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                                           leading_empty=first["line"] > 0)
         y0 = ty + float(first_dy)
         ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
-                               lines=lines, offsets=offsets, bbox=bb)
+                               lines=lines, offsets=offsets, bbox=bb, pr=pr)
         line_dy = cal.get("line_dy_offsets") or {}
         if line_dy:
             ys = [

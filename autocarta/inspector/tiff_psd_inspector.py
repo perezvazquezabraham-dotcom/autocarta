@@ -406,19 +406,28 @@ def parse_engine_data(raw: bytes) -> dict:
         start, end = pos, pos + length
         pos = end
         just = None
+        space_before = None
+        space_after = None
         if isinstance(run, dict):
             sheet = run.get("ParagraphSheet", {})
             if isinstance(sheet, dict):
                 props = sheet.get("Properties", {})
                 if isinstance(props, dict):
                     just = props.get("Justification")
-        result["paragraph_runs"].append({
+                    space_before = props.get("SpaceBefore")
+                    space_after = props.get("SpaceAfter")
+        pr_entry = {
             "index": k,
             "start": start,
             "end": end,
             "justification": JUSTIFICATION.get(just, just),
             "justification_code": just,
-        })
+        }
+        if isinstance(space_before, (int, float)) and space_before != 0:
+            pr_entry["space_before"] = float(space_before)
+        if isinstance(space_after, (int, float)) and space_after != 0:
+            pr_entry["space_after"] = float(space_after)
+        result["paragraph_runs"].append(pr_entry)
 
     result["price_tokens"] = find_price_tokens(text)
     return result

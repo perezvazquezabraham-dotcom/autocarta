@@ -208,3 +208,56 @@ def test_wrapped_multiline_block_keeps_last_line_inside_bbox():
     # La ultima linea (palabra "Palabra") realmente se pinto cerca del fondo.
     assert ink_rows.max() >= bottom - 1.2 * size
     assert ink_rows.max() <= limit + 2
+
+
+def test_paragraph_space_before_after_and_overflow_clipping():
+    """SpaceBefore/SpaceAfter de ParagraphRun alinea sub-pixel y preserva el 8vo precio."""
+    # Modelo sintetico equivalente a Bebidas Pag 15 (8 visibles + 3 overflow)
+    text = "$59\r\r$52\r\r$52\r\r$103\r\r$107\r\r$78\r\r$78\r\r$76\r\r\r$76\r\r$78\r\r$78\r\r"
+    sr = [
+        {"from": 0, "to": 4, "font_size": 50.0, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 4, "to": 5, "font_size": 41.66667, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 5, "to": 9, "font_size": 50.0, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 9, "to": 10, "font_size": 41.66667, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 10, "to": 14, "font_size": 50.0, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 14, "to": 15, "font_size": 41.66667, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 15, "to": 20, "font_size": 50.0, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 20, "to": 21, "font_size": 41.66667, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 21, "to": 26, "font_size": 50.0, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 26, "to": 27, "font_size": 50.0, "auto_leading": True, "baseline_shift": 0.0},
+        {"from": 27, "to": 32, "font_size": 50.0, "auto_leading": True, "baseline_shift": 12.5},
+        {"from": 32, "to": 36, "font_size": 50.0, "auto_leading": True, "baseline_shift": -25.0},
+        {"from": 36, "to": 37, "font_size": 50.0, "auto_leading": True, "baseline_shift": 25.0},
+        {"from": 37, "to": 42, "font_size": 50.0, "auto_leading": True, "baseline_shift": -16.66667},
+        {"from": 42, "to": 58, "font_size": 50.0, "auto_leading": True, "baseline_shift": -6.25},
+    ]
+    pr = [
+        {"from": 0, "to": 21, "justification": "left"},
+        {"from": 21, "to": 26, "justification": "left", "space_before": 50.0},
+        {"from": 26, "to": 27, "justification": "left"},
+        {"from": 27, "to": 31, "justification": "left", "space_before": -47.91667},
+        {"from": 31, "to": 32, "justification": "left"},
+        {"from": 32, "to": 36, "justification": "left", "space_before": -47.91667},
+        {"from": 36, "to": 37, "justification": "left"},
+        {"from": 37, "to": 41, "justification": "left", "space_before": -2.08333},
+        {"from": 41, "to": 58, "justification": "left"},
+    ]
+    lines = text.split("\r")
+    offsets, pos = [], 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln) + 1
+    vlines = [{"text": ln, "ls": offsets[i], "line": i, "adv": 80.0, "max_size": 50.0}
+              for i, ln in enumerate(lines) if ln]
+    bb = {"top": 507, "left": 2021, "bottom": 1326, "right": 2156}
+    bs = SE._assign_baselines(vlines, sr, 550.0, 1.0, 1.0, None,
+                               lines=lines, offsets=offsets, bbox=bb, pr=pr)
+    # Deltas esperados respecto a Photoshop real: [110, 110, 110, 160, 60, 109, 110]
+    deltas = [round(bs[i] - bs[i - 1], 1) for i in range(1, 8)]
+    expected = [110.0, 110.0, 110.0, 160.0, 59.6, 109.6, 109.6]
+    for got, exp in zip(deltas, expected):
+        assert abs(got - exp) < 0.6, (deltas, expected)
+    # El 8vo precio ($76) entra en bbox.bottom + 0.35*50; los 3 overflow quedan fuera.
+    cutoff = bb["bottom"] + 0.35 * 50.0
+    kept = [i for i, b in enumerate(bs) if b <= cutoff]
+    assert kept == list(range(8)), (kept, bs)
