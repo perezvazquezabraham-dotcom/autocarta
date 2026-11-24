@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.3 — 2026-11-24 · Soporte completo validado para Mi Viejo Pueblito (Point/Area Text, precios `$ NNN`, contorno `Stroke/FrFX` y alineación derecha desde alfa)
+
+- **Cero precios partidos (`$ 103`, `$ 77`, `$ 229`) ni saltos falsos (`tiff_psd_inspector.py`, `standalone_exporter.py`, `onboarding.py`, `template_compiler.py`, `preview_engine.py`):** ahora se extraen `shape_type` (Point vs Area Text) y `box_bounds` reales de Photoshop; Point Text nunca hace word-wrap (corrige `+$25 HAZ TU CAFÉ LECHERO` en Desayunos Pág. 4 y Bebidas Pág. 12), Area Text usa el ancho real de caja y los tokens `$ NNN` son atómicos (corrige MVP Bebidas Pág. 11–14 al 100%).
+- **Efecto Contorno (`Stroke / FrFX`) en texto + interlineado manual apretado (`standalone_exporter.py`):** renderiza contornos habilitados (ej. letras azules con borde blanco en MVP Desayunos Pág. 4 *Chilacos*) y respeta `leading` manual menor al cuerpo cuando `auto_leading=False`.
+- **Alineación derecha real desde Photoshop + tokens sin cruzar saltos de línea (`template_compiler.py`, `preview_engine.py`, `tokens.py`):** `_infer_raster_anchor` detecta columnas alineadas a la derecha o centradas directamente del canal alfa de Photoshop (corrige MVP Desayunos Pág. 2 *En Pan Piensa*), `_scale_calibration` conserva `anchor`, y `tokens.py` usa `[ \t]` en lugar de `\s` para que `$37` nunca se trague `\r\r\rIND` de la línea siguiente.
+
+---
+
 ## 1.6.2 — 2026-11-24 · Precios siempre visibles en fondos nativos limpios + recompilación con máscaras de capa en Comidas y Desayunos
 
 - **Blindaje de precios en fondos compilados (`preview_engine.py`, `template_compiler.py`):** en cualquier página compilada por `native_compositor` (`shared_background=False`), `render_page_preview` ahora pinta siempre las capas de precio aunque el `manifest.json` arrastrara una bandera `composite_inpaint=True` de una versión anterior; `compile_template_preview_native_fast` añade `force=True` y sanea `composite_inpaint=False` en páginas ya compiladas.

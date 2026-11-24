@@ -1327,7 +1327,11 @@ def _build_price_layers_for_page(
             or [{"start": 0, "end": len(raw_text), "justification": "left", "justification_code": 0}]
         )
         font_set = list(eng.get("font_set") or [])
-        price_layers.append({
+        # shape_type/box_bounds: box_bounds va en coords locales pre-transform,
+        # por eso NO se escala (igual que font_size); lo escala el transform.
+        shape_type = eng.get("shape_type")
+        box_bounds = eng.get("box_bounds")
+        pl_entry = {
             "layer_index": int(li),
             "layer_path": layer.get("path"),
             "layer_name": layer.get("name"),
@@ -1342,7 +1346,12 @@ def _build_price_layers_for_page(
             "font_set": font_set,
             "effects": layer.get("effects"),
             "slots": [_slot_manifest_dict(s) for s in l_slots],
-        })
+        }
+        if shape_type is not None:
+            pl_entry["shape_type"] = shape_type
+        if box_bounds is not None:
+            pl_entry["box_bounds"] = box_bounds
+        price_layers.append(pl_entry)
     return price_layers
 
 

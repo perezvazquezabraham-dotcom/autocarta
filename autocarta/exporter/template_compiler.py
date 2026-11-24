@@ -559,7 +559,7 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
                 continue
             text = layer.get("text") or {}
             eng = text.get("engine") or {}
-            price_layers.append({
+            entry = {
                 "layer_path": layer["path"],
                 "layer_name": layer.get("name"),
                 "layer_index": layer.get("index"),
@@ -575,7 +575,12 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
                 "effects_legacy": layer.get("effects_legacy"),
                 "ancestor_group_effects": layer.get("ancestor_group_effects"),
                 "slots": [_slot_manifest_entry(s) for s in slots_by_index.get(layer["index"], [])],
-            })
+            }
+            if eng.get("shape_type") is not None:
+                entry["shape_type"] = eng["shape_type"]
+            if eng.get("box_bounds") is not None:
+                entry["box_bounds"] = eng["box_bounds"]
+            price_layers.append(entry)
         if os.path.exists(orig_path) and os.path.exists(bg_path):
             calibration = calibrate_layer_baselines(orig_path, bg_path, price_layers)
             for pl in price_layers:
@@ -791,6 +796,8 @@ def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float
     out = []
     for pl in price_layers or []:
         pl = dict(pl)
+        # shape_type/box_bounds pasan intactos: box_bounds va en coords locales
+        # pre-transform (el factor ya vive en `transform`), igual que font_size.
         # El fondo recien compilado tiene las capas de precio ocultas (fondo limpio),
         # por lo que SIEMPRE se deben pintar los precios encima sin inpainting.
         pl["composite_inpaint"] = False
@@ -808,6 +815,111 @@ def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float
                     round(float(tr[i]) * factor, 4) for i in (4, 5)]
         out.append(pl)
     return out
+
+
+def _detect_anchor_from_alpha(alpha) -> str | None:
+    """Deduce la alineacion horizontal real a partir de la tinta rasterizada.
+
+    Photoshop a veces guarda ``Justification=0`` (left) pero rasteriza todas las
+    lineas pegadas al borde derecho. Se comparan los bordes de cada banda de
+    tinta: si el borde derecho no varia pero el izquierdo si, es ``right``.
+    Devuelve ``"right"``, ``"center"`` o ``None`` (izquierda/ambiguo).
+    """
+    import numpy as np
+
+    a = np.asarray(alpha)
+    if a.ndim != 2 or a.size == 0:
+        return None
+    rows = (a > 20).any(axis=1)
+    bands: list[list[int]] = []
+    for y in np.nonzero(rows)[0].tolist():
+        # fusiona huecos de 1-2 px entre lineas de una misma banda
+        if bands and y - bands[-1][1] <= 3:
+            bands[-1][1] = y
+        else:
+            bands.append([y, y])
+    bands = [b for b in bands if b[1] - b[0] + 1 >= 4]
+    if len(bands) < 2:
+        return None
+    ls, rs, cs, ws = [], [], [], []
+    for y0, y1 in bands:
+        cols = np.nonzero((a[y0:y1 + 1] > 20).any(axis=0))[0]
+        if cols.size == 0:
+            continue
+        xl, xr = int(cols.min()), int(cols.max())
+        ls.append(xl)
+        rs.append(xr)
+        cs.append((xl + xr) / 2.0)
+        ws.append(xr - xl + 1)
+    if len(ls) < 2:
+        return None
+    if max(ws) - min(ws) < 20:
+        return None  # todas las lineas miden casi lo mismo: ambiguo
+    l_spread = max(ls) - min(ls)
+    r_spread = max(rs) - min(rs)
+    c_spread = max(cs) - min(cs)
+    tol = max(6.0, 0.03 * max(ws))
+    if r_spread <= tol and l_spread >= max(20.0, 3.0 * r_spread):
+        return "right"
+    if (c_spread <= tol
+            and l_spread >= max(15.0, 2.5 * c_spread)
+            and r_spread >= max(15.0, 2.5 * c_spread)):
+        return "center"
+    return None
+
+
+def _infer_raster_anchor(doc, f, layer_index: int) -> str | None:
+    """Ancla real de una capa leyendo su canal alfa (``-1``) del documento."""
+    try:
+        rec = doc.records[layer_index]
+        if rec.get("index") != layer_index:
+            rec = next(r for r in doc.records if r.get("index") == layer_index)
+        bb = rec.get("bbox") or {}
+        h = int(bb.get("bottom", 0)) - int(bb.get("top", 0))
+        w = int(bb.get("right", 0)) - int(bb.get("left", 0))
+        if h <= 0 or w <= 0:
+            return None
+        alpha = doc.read_channel(f, rec, -1, h, w)
+        if alpha is None:
+            return None
+        return _detect_anchor_from_alpha(alpha)
+    except Exception:
+        return None
+
+
+def _refresh_engine_fields(page: dict, inspect_result: dict) -> None:
+    """Re-sincroniza paragraph_runs/shape_type/box_bounds con el inspector."""
+    layers = {int(l["index"]): l for l in inspect_result.get("layers") or []
+              if l.get("index") is not None}
+    for pl in page.get("price_layers") or []:
+        li = pl.get("layer_index")
+        layer = layers.get(int(li)) if li is not None else None
+        if layer is None:
+            continue
+        eng = (layer.get("text") or {}).get("engine") or {}
+        for key in ("paragraph_runs", "shape_type", "box_bounds"):
+            if eng.get(key) is not None:
+                pl[key] = eng[key]
+
+
+def _apply_raster_anchors(page: dict, doc, rf) -> None:
+    """Fija ``calibration.anchor`` con la alineacion real del raster."""
+    if doc is None:
+        return
+    for pl in page.get("price_layers") or []:
+        li = pl.get("layer_index")
+        cal = pl.get("calibration")
+        if li is None or (isinstance(cal, dict) and cal.get("anchor")):
+            continue
+        justs = {str((r or {}).get("justification") or "").lower()
+                 for r in pl.get("paragraph_runs") or []}
+        if justs & {"right", "center"}:
+            continue
+        detected = _infer_raster_anchor(doc, rf, int(li))
+        if detected in ("right", "center"):
+            if not isinstance(cal, dict):
+                cal = pl["calibration"] = {}
+            cal["anchor"] = detected
 
 
 def _aligned_price_layers(page: dict, inspect_result, blueprint, manifest: dict,
@@ -919,6 +1031,10 @@ def compile_single_page_preview_native(source_file: str, blueprint: dict,
                 or (inspect_result or {}).get("icc_profile_name") or "")
     page["price_layers"] = _aligned_price_layers(
         page, inspect_result, blueprint, manifest, new_scale)
+    if inspect_result and not blueprint:
+        _refresh_engine_fields(page, inspect_result)
+    with open(source_file, "rb") as _rf:
+        _apply_raster_anchors(page, doc, _rf)
     _updated_page(page, slug + "_bg_cmyk.tif", bg_arr, doc, new_scale,
                   preview_dpi, manifest, icc_name)
     del bg_arr
@@ -1033,10 +1149,15 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
                         or (inspect_result or {}).get("icc_profile_name") or "")
             page["price_layers"] = _aligned_price_layers(
                 page, inspect_result, blueprint, manifest, new_scale)
+            if inspect_result and not blueprint:
+                _refresh_engine_fields(page, inspect_result)
             _updated_page(page, j["slug"] + "_bg_cmyk.tif", bg_arr, doc,
                           new_scale, preview_dpi, manifest, icc_name)
             del bg_arr
             compiled += 1
+        with open(source_file, "rb") as _rf:
+            for j in todo:
+                _apply_raster_anchors(j["page"], doc, _rf)
 
     _maybe_finish_preview(manifest)
     manifest["generated_by"] = "autocarta.exporter.native_compositor"

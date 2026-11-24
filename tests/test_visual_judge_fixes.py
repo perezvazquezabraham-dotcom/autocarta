@@ -323,3 +323,100 @@ def test_native_clean_bg_renders_prices_even_with_stale_composite_inpaint(tmp_pa
     arr = np.asarray(img)
     # Con precio negro pintado sobre fondo blanco, debe haber tinta oscura visible.
     assert int((arr.mean(axis=2) < 120).sum()) > 40
+
+
+# --------------------------------------------------------------------------- #
+# 5. Shape type, caja de Photoshop, precios atomicos, leading y contorno       #
+# --------------------------------------------------------------------------- #
+
+def _stroke_fx(size: float = 6.0, opacity: float = 100.0,
+               rgb: tuple = (255, 255, 255)) -> dict:
+    return {
+        "masterFXSwitch": True,
+        "effects": [{
+            "key": "FrFX", "enabled": True,
+            "params": {"Sz": size, "Opct": opacity,
+                       "color": {"space": "RGB", "R": rgb[0], "G": rgb[1],
+                                 "B": rgb[2]}},
+        }],
+    }
+
+
+def _spy_visual_lines(monkeypatch) -> dict:
+    """Captura el ``box_w`` y ``wrap`` que recibe ``_visual_lines``."""
+    seen: dict = {}
+    real = SE._visual_lines
+
+    def spy(lines, offsets, sr, pr, scale, size_ratio, box_w=0.0, wrap=True):
+        seen["box_w"] = box_w
+        seen["wrap"] = wrap
+        return real(lines, offsets, sr, pr, scale, size_ratio, box_w, wrap)
+
+    monkeypatch.setattr(SE, "_visual_lines", spy)
+    return seen
+
+
+def test_point_text_never_wraps_phrase_or_price(monkeypatch):
+    seen = _spy_visual_lines(monkeypatch)
+    text = "+$25 HAZ TU CAFÉ LECHERO\r$ 229"
+    bbox = {"top": 10, "left": 10, "bottom": 200, "right": 50}  # caja angosta
+    layer = _layer(text, bbox, [1.0, 0.0, 0.0, 1.0, 10.0, 10.0])
+    layer["shape_type"] = 0  # Point Text: nunca hace word-wrap
+    arr = np.full((400, 320, 4), 255, dtype=np.uint8)
+    SE.render_layer(arr, layer, 1.0)
+    assert seen["wrap"] is False
+
+
+def test_area_text_uses_photoshop_box_width(monkeypatch):
+    seen = _spy_visual_lines(monkeypatch)
+    text = "$ 48\r$ 103"
+    bbox = {"top": 10, "left": 10, "bottom": 200, "right": 60}  # 50 px apretados
+    layer = _layer(text, bbox, [1.0, 0.0, 0.0, 1.0, 10.0, 10.0])
+    layer["shape_type"] = 1
+    layer["box_bounds"] = [0, 0, 140, 525]
+    arr = np.full((300, 300, 4), 255, dtype=np.uint8)
+    SE.render_layer(arr, layer, 1.0)
+    assert seen["box_w"] == pytest.approx(140.0)
+    assert seen["wrap"] is True
+
+
+def test_atomic_price_line_never_splits_symbol_from_number():
+    run = {"from": 0, "to": 4, **_run("$ 77")}
+    pr = [{"from": 0, "to": 4, "justification": "left"}]
+    vlines = SE._visual_lines(["$ 77"], [0], [run], pr, 1.0, 1.0,
+                              box_w=8.0, wrap=True)
+    assert [v["text"] for v in vlines] == ["$ 77"]
+    # Un texto normal con caja minima sigue partiendo (el wrap no esta muerto).
+    run2 = {"from": 0, "to": 9, **_run("AAAA BBBB")}
+    pr2 = [{"from": 0, "to": 9, "justification": "left"}]
+    vlines2 = SE._visual_lines(["AAAA BBBB"], [0], [run2], pr2, 1.0, 1.0,
+                               box_w=1.0, wrap=True)
+    assert len(vlines2) > 1
+
+
+def test_line_step_honors_tight_manual_leading():
+    text = "X"
+    run = {"from": 0, "to": 1,
+           **_run(text, size=50.6, leading=37.9, auto_leading=False)}
+    nxt = {"text": text, "ls": 0, "line": 1}
+    step = SE._line_step(nxt, [run], 1.0, 1.0)
+    assert step == pytest.approx(37.9)
+    assert step < 1.05 * 50.6
+    # auto_leading=None (sin decision explicita) conserva el piso historico.
+    run_none = {"from": 0, "to": 1,
+                **_run(text, size=50.6, leading=37.9, auto_leading=None)}
+    assert SE._line_step(nxt, [run_none], 1.0, 1.0) == pytest.approx(1.05 * 50.6)
+
+
+def test_stroke_fx_draws_white_contour_around_blue_ink():
+    arr = np.full((220, 320, 3), 20, dtype=np.uint8)  # fondo oscuro
+    bbox = {"top": 60, "left": 40, "bottom": 160, "right": 280}
+    blue = {"Type": 2, "Values": [1.0, 1.0, 0.0, 0.0, 0.0]}  # cian/azul
+    layer = _layer("$8", bbox, [1.0, 0.0, 0.0, 1.0, 40.0, 60.0],
+                   runs=[_run("$8", size=60.0, fill_color=blue)],
+                   effects=_stroke_fx(size=6.0))
+    SE.render_layer(arr, layer, 1.0)
+    white = (arr[..., 0] > 180) & (arr[..., 1] > 180) & (arr[..., 2] > 180)
+    ink = (arr[..., 2] > 180) & (arr[..., 0] < 80)
+    assert int(white.sum()) > 10
+    assert int(ink.sum()) > 10

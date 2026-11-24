@@ -69,6 +69,9 @@ _LINE_MASKS_MAX = 1024
 _SEG_BBOX_CACHE: dict[int, tuple[int, int, int, int] | None] = {}
 _RENDER_DIRTY_TLS = threading.local()
 
+# Un precio (`$ 103`, `+ $ 229`) es atomico: nunca partir el simbolo del numero.
+_ATOMIC_PRICE_LINE_RE = re.compile(r"^[ \t]*[+-]?[ \t]*[$€][ \t]*\d+(?:[.,]\d+)?[ \t]*$")
+
 _RENDERED_PAGE_CACHE: dict[tuple, dict] = {}
 _RENDERED_PAGE_MAX = 16
 _FONT_OVERRIDES_CACHE: dict[tuple, dict] = {}
@@ -285,6 +288,11 @@ def _norm_layer(layer: dict) -> dict:
     out["transform"] = layer.get("transform") or (layer.get("text") or {}).get("transform") \
         or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     out["original_text"] = layer.get("match_text") or (layer.get("text") or {}).get("text") or ""
+    # Point Text (0) nunca hace word-wrap; Area Text (1) usa el ancho real de la caja.
+    st = layer.get("shape_type")
+    out["shape_type"] = st if st is not None else eng.get("shape_type")
+    bnd = layer.get("box_bounds")
+    out["box_bounds"] = bnd if bnd is not None else eng.get("box_bounds")
     return out
 
 
@@ -610,6 +618,52 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
     }
 
 
+def _stroke_params(layer: dict, scale_px: float) -> dict | None:
+    """Parametros del contorno de capa (``FrFX`` / ``Stroke``), o None."""
+    fx = layer.get("effects") or {}
+    if fx.get("masterFXSwitch") is False:
+        return None
+    st = next((e for e in fx.get("effects", [])
+               if e.get("enabled")
+               and (e.get("key") == "FrFX" or e.get("name") == "Stroke")), None)
+    if st is None:
+        return None
+    p = st.get("params") or {}
+    p_color = p.get("color") if isinstance(p.get("color"), dict) else None
+    color = None
+    if p_color:
+        sp = str(p_color.get("space") or "").upper()
+        if sp == "CMYK":
+            color = [
+                round(float(p_color.get("C", 0.0)) * 2.55, 2),
+                round(float(p_color.get("M", 0.0)) * 2.55, 2),
+                round(float(p_color.get("Y", 0.0)) * 2.55, 2),
+                round(float(p_color.get("K", 0.0)) * 2.55, 2),
+            ]
+        elif sp == "RGB":
+            color = _fill_color_to_cmyk({
+                "Type": 1,
+                "Values": [
+                    1.0,
+                    float(p_color.get("R", 0.0)) / 255.0,
+                    float(p_color.get("G", 0.0)) / 255.0,
+                    float(p_color.get("B", 0.0)) / 255.0,
+                ],
+            }).tolist()
+        elif sp == "GRAY":
+            k_val = float(p_color.get("K", p_color.get("G", 100.0)))
+            color = [0.0, 0.0, 0.0, round(k_val * 2.55, 2)]
+    if color is None:
+        color = [0.0, 0.0, 0.0, 0.0]  # blanco (contorno tipico sobre foto oscura)
+    # Mismo factor que _shadow_params: solo re-escala en previews reducidas.
+    s = scale_px if (0.05 <= scale_px < 0.999) else 1.0
+    return {
+        "opacity": _fx_num(p.get("Opct"), 100.0) / 100.0,
+        "size_px": _fx_num(p.get("Sz"), 0.0) * s,
+        "color_cmyk": np.array(color, dtype=np.float64),
+    }
+
+
 def _line_advance(piece: str, ls: int, sr: list, pr: list,
                   scale: float, size_ratio: float) -> tuple[float, float]:
     """Avance y tamano maximo de un fragmento, sin construir mascaras."""
@@ -665,7 +719,8 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
         ls = offsets[i]
         adv, max_size = _line_advance(line, ls, sr, pr, scale, size_ratio)
         pieces = [(0, len(line))]
-        if (wrap and box_w > 0 and adv > box_w * 1.03 and " " in line):
+        if (wrap and box_w > 0 and adv > box_w * 1.03 and " " in line
+                and not _ATOMIC_PRICE_LINE_RE.match(line)):
             pieces = _wrap_piece_offsets(line, ls, sr, pr, scale, size_ratio, box_w)
         for start, end in pieces:
             piece = line[start:end]
@@ -687,6 +742,10 @@ def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> fl
     if run.get("auto_leading") or lead <= 0:
         return 1.20 * size
     lead_px = lead * size_ratio * scale
+    # `auto_leading=False` respeta el leading manual aunque sea < font_size
+    # (p.ej. 0.75 * size en bloques con \r\r\r); solo None hereda 1.05 * size.
+    if run.get("auto_leading") is False:
+        return max(lead_px, 0.60 * size)
     return max(lead_px, 1.05 * size)
 
 
@@ -834,8 +893,14 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     deltas = cal.get("baseline_deltas")
     box_w = float(bb["right"]) - float(bb["left"]) if bb.get("right") is not None \
         and bb.get("left") is not None else 0.0
+    shape_type = layer.get("shape_type")
+    box_bounds = layer.get("box_bounds")
+    allow_wrap = shape_type != 0  # Point Text jamas hace word-wrap en Photoshop
+    if (shape_type == 1 and isinstance(box_bounds, (list, tuple))
+            and len(box_bounds) >= 4):
+        box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0])) * scale)
     vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
-                           wrap=not deltas)
+                           wrap=(not deltas) and allow_wrap)
     if rendered_lines:
         vlines = vlines[:int(rendered_lines)]
     if not vlines:
@@ -922,8 +987,11 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         if getattr(_RENDER_DIRTY_TLS, "target_arr", None) is arr else None
 
     sc = _shadow_params(layer, cal)
-    if sc is not None:
+    st = _stroke_params(layer, scale)
+    if sc is not None or st is not None:
         m = _shadow_layer_margin(layer)
+        if st is not None:
+            m = max(m, int(np.ceil(st["size_px"])) + 4)
         t0, t1 = max(0, bb["top"] - m), min(arr.shape[0], bb["bottom"] + m)
         l0, l1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
         if t1 > t0 and l1 > l0:
@@ -938,19 +1006,31 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                     alpha[sy0:sy1, sx0:sx1] = np.maximum(
                         alpha[sy0:sy1, sx0:sx1],
                         r["mask"][sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0])
-            k = max(1, int(round(sc["spread_px"])))
-            kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
-            spread = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
-            a = sc["opacity"] * cv2.GaussianBlur(spread, (0, 0), sc["sigma_px"])
             region = arr[t0:t1, l0:l1]
-            reg = region.astype(np.float64)
-            shadow_color = _adapt_color_for_arr(sc["color_cmyk"], region.shape[2])
-            if sc["blend"] == "multiply":
-                blended = reg * (shadow_color / 255.0)
-            else:
-                blended = np.broadcast_to(shadow_color, reg.shape)
-            region[:] = np.clip(reg * (1 - a[..., None]) + blended * a[..., None],
-                                0, 255).astype(np.uint8)
+            if sc is not None:
+                k = max(1, int(round(sc["spread_px"])))
+                kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+                spread = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
+                a = sc["opacity"] * cv2.GaussianBlur(spread, (0, 0), sc["sigma_px"])
+                reg = region.astype(np.float64)
+                shadow_color = _adapt_color_for_arr(sc["color_cmyk"], region.shape[2])
+                if sc["blend"] == "multiply":
+                    blended = reg * (shadow_color / 255.0)
+                else:
+                    blended = np.broadcast_to(shadow_color, reg.shape)
+                region[:] = np.clip(reg * (1 - a[..., None]) + blended * a[..., None],
+                                    0, 255).astype(np.uint8)
+            if st is not None:
+                k = max(1, int(round(st["size_px"])))
+                kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+                stroke = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
+                stroke = cv2.GaussianBlur(stroke, (0, 0), 0.4)
+                reg = region.astype(np.float64)
+                stroke_color = _adapt_color_for_arr(st["color_cmyk"], region.shape[2])
+                sa = st["opacity"] * stroke
+                region[:] = np.clip(reg * (1 - sa[..., None])
+                                    + stroke_color * sa[..., None],
+                                    0, 255).astype(np.uint8)
             for r in rendered:
                 x0 = int(round(r["x_pen"])) - r["pad_x"] - l0
                 y0 = int(round(r["y"])) - r["baseline_y"] - t0
@@ -1670,6 +1750,12 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         deltas = cal.get("baseline_deltas")
         box_w = float(bb["right"]) - float(bb["left"]) if bb.get("right") is not None \
             and bb.get("left") is not None else 0.0
+        shape_type = layer.get("shape_type")
+        box_bounds = layer.get("box_bounds")
+        allow_wrap = shape_type != 0
+        if (shape_type == 1 and isinstance(box_bounds, (list, tuple))
+                and len(box_bounds) >= 4):
+            box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0])) * scale)
         sr = adjust_ranges(
             [{"from": r["start"], "to": r["end"], **r}
              for r in layer.get("style_runs") or []], [])
@@ -1677,7 +1763,7 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
             [{"from": r["start"], "to": r["end"], **r}
              for r in layer.get("paragraph_runs") or []], [])
         vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
-                               wrap=not deltas)
+                               wrap=(not deltas) and allow_wrap)
         if rendered_lines:
             vlines = vlines[:int(rendered_lines)]
         if not vlines:

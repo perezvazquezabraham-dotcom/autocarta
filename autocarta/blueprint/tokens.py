@@ -17,7 +17,7 @@ import re
 
 # Unidades de volumen/gramaje/piezas que descartan un numero como precio.
 _UNIT_RE = re.compile(
-    r"^\s*(?:ml|mls|l|lt|lts|litros?|g|gr|grs|gramos?|kg|kgs|kilos?|"
+    r"^[ \t]*(?:ml|mls|l|lt|lts|litros?|g|gr|grs|gramos?|kg|kgs|kilos?|"
     r"pz|pza|pzas|piezas?|onz|oz|cc)\b\.?",
     re.IGNORECASE,
 )
@@ -26,20 +26,20 @@ _AMOUNT = (
     r"\d{1,3}(?:,\d{3})+(?:\s*\.\s*\d(?:\s*\d)?)?"
     r"|\d+(?:\s*\.\s*\d(?:\s*\d)?|,\d{1,2}(?!\d)|\.\d{1,2}(?!\d))?"
 )
-_PREFIX = r"(?:IND\s+)?(?:\+\s*[$€]|[$€])"
+_PREFIX = r"(?:IND[ \t]+)?(?:\+[ \t]*[$€]|[$€])"
 _PREFIX_PRICE_RE = (
-    r"(?P<prefix>" + _PREFIX + r")\s*(?P<amount>" + _AMOUNT + r")(?P<suffix>\s*IND\b)?"
+    r"(?P<prefix>" + _PREFIX + r")[ \t]*(?P<amount>" + _AMOUNT + r")(?P<suffix>[ \t]*IND\b)?"
 )
 _SUFFIX_PRICE_RE = (
-    r"(?<![\w$€.,-])(?P<s_amount>" + _AMOUNT + r")\s*(?P<s_suffix>[$€](?:\s*IND\b)?)"
+    r"(?<![\w$€.,-])(?P<s_amount>" + _AMOUNT + r")[ \t]*(?P<s_suffix>[$€](?:[ \t]*IND\b)?)"
 )
 _PRICE_RE = re.compile(
     _PREFIX_PRICE_RE + r"|" + _SUFFIX_PRICE_RE,
     re.IGNORECASE,
 )
-_BARE_RE = re.compile(r"(?P<amount>" + _AMOUNT + r")(?P<suffix>\s*IND\b)?", re.IGNORECASE)
+_BARE_RE = re.compile(r"(?P<amount>" + _AMOUNT + r")(?P<suffix>[ \t]*IND\b)?", re.IGNORECASE)
 _PRICE_LINE_RE = re.compile(
-    r"^\s*(?:(?:" + _PREFIX + r")?\s*(?:" + _AMOUNT + r")|(?:" + _AMOUNT + r")\s*[$€])(?:\s*IND)?\s*$",
+    r"^[ \t]*(?:(?:" + _PREFIX + r")?[ \t]*(?:" + _AMOUNT + r")|(?:" + _AMOUNT + r")[ \t]*[$€])(?:[ \t]*IND)?[ \t]*$",
     re.IGNORECASE,
 )
 

@@ -329,6 +329,23 @@ def parse_engine_data(raw: bytes) -> dict:
     result["text"] = text
     result["engine_ok"] = True
 
+    # Geometria del contenedor de texto (Point Text = 0, Area/Box Text = 1).
+    rendered = ed.get("Rendered", {}) if isinstance(ed, dict) else {}
+    shapes = rendered.get("Shapes", {}) if isinstance(rendered, dict) else {}
+    children = shapes.get("Children", []) if isinstance(shapes, dict) else []
+    sh0 = (children[0] if isinstance(children, (list, tuple)) and children
+           and isinstance(children[0], dict) else {})
+    shape_type = sh0.get("ShapeType")
+    if isinstance(shape_type, int) and not isinstance(shape_type, bool):
+        result["shape_type"] = shape_type
+    cookie = sh0.get("Cookie", {})
+    photo = cookie.get("Photoshop", {}) if isinstance(cookie, dict) else {}
+    box_bounds = photo.get("BoxBounds") if isinstance(photo, dict) else None
+    if (isinstance(box_bounds, (list, tuple)) and len(box_bounds) == 4
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                    for v in box_bounds)):
+        result["box_bounds"] = [float(v) for v in box_bounds]
+
     # FontSet (ResourceDict o DocumentResources)
     font_set = []
     for holder in (doc.get("ResourceDict", {}), doc.get("DocumentResources", {}), ed):

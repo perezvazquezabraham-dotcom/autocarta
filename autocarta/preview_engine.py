@@ -532,7 +532,7 @@ def _scale_calibration(cal: dict, f: float) -> dict:
                 if shadow.get(k) is not None:
                     shadow[k] = float(shadow[k]) * f
             out[key] = shadow
-        elif key == "rendered_lines":
+        elif key in ("rendered_lines", "anchor"):
             out[key] = value
     return out
 
@@ -542,7 +542,7 @@ def _scale_layer(pl: dict, update: dict, f: float, font_ratio: float) -> dict:
     transform = list(pl.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
     transform[4] = float(transform[4]) * f
     transform[5] = float(transform[5]) * f
-    return {
+    out = {
         "id": pl.get("layer_path"),
         "index": pl.get("layer_index"),
         "layer_path": pl.get("layer_path"),
@@ -559,6 +559,12 @@ def _scale_layer(pl: dict, update: dict, f: float, font_ratio: float) -> dict:
         "calibration": _scale_calibration(pl.get("calibration") or {}, f),
         "size_ratio": float(font_ratio) * f,
     }
+    # box_bounds va en coords locales pre-transform: no se escala (igual que
+    # font_size), lo escala el transform; shape_type es solo el tipo de caja.
+    for key in ("shape_type", "box_bounds"):
+        if pl.get(key) is not None:
+            out[key] = pl[key]
+    return out
 
 
 def _apply_overrides_from_snap(base_prices: dict, overrides: dict | None,
