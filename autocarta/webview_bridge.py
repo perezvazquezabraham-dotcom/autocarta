@@ -722,6 +722,32 @@ class AutoCartaBridge:
 
     def _find_manifest(self, template_id):
         tid = int(template_id)
+        repo = self._repo()
+        try:
+            row = self._template_row(repo, tid)
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            raw = meta.get("compiled_manifest") if isinstance(meta, dict) else None
+        except Exception:
+            raw = None
+        finally:
+            repo.close()
+        if raw:
+            candidates = [str(raw)] if os.path.isabs(str(raw)) else [
+                os.path.join(self.compiled_root, str(raw)),
+                os.path.join(self.workspace_dir, str(raw)),
+            ]
+            resolved = next((os.path.abspath(p) for p in candidates if os.path.isfile(p)), None)
+            if resolved:
+                try:
+                    with open(resolved, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    if (data.get("template") or {}).get("id") == tid:
+                        return resolved, data
+                except (OSError, ValueError):
+                    pass
         entries = self._manifests()
         for entry in entries:
             if (entry["manifest"].get("template") or {}).get("id") == tid:
@@ -793,13 +819,14 @@ class AutoCartaBridge:
             try:
                 from autocarta.exporter import photoshop_exporter as PE
                 from autocarta.exporter import template_compiler as TC
-                blueprint = PE.load_blueprint_readonly(self.db_path, tid)
-                skip = {str(skip_slug)} if skip_slug else None
-                TC.compile_template_preview_native_fast(
-                    master_path, blueprint, out_dir, max_dim=1400, skip_slugs=skip)
-                mpath, _manifest = self._find_manifest(tid)
-                if mpath:
-                    self._invalidate_preview_cache(mpath)
+                with self._get_template_lock(tid):
+                    blueprint = PE.load_blueprint_readonly(self.db_path, tid)
+                    skip = {str(skip_slug)} if skip_slug else None
+                    TC.compile_template_preview_native_fast(
+                        master_path, blueprint, out_dir, max_dim=1400, skip_slugs=skip)
+                    mpath, _manifest = self._find_manifest(tid)
+                    if mpath:
+                        self._invalidate_preview_cache(mpath)
             except Exception:
                 logger.warning("precompilado de fondos en segundo plano fallo (plantilla %s)",
                                tid, exc_info=True)
@@ -2481,14 +2508,15 @@ class AutoCartaBridge:
         from autocarta.exporter import template_compiler as TC
 
         eng = str(engine or "auto").strip().lower()
-        st = self._resolve_render_engine(None if eng == "auto" else eng)
-        used_engine = st["effective_engine"]
+        st = self._resolve_render_engine(None if eng in ("auto", "native_fast") else eng)
+        used_engine = "native_fast" if eng == "native_fast" else st["effective_engine"]
         warning = None
         use_native_fast = bool(
-            eng == "auto" and (
-                st["photoshop_running"]
-                or (st["render_engine"] == "auto" and not st["photoshop_available"])
-            ))
+            eng == "native_fast" or (
+                eng == "auto" and (
+                    st["photoshop_running"]
+                    or (st["render_engine"] == "auto" and not st["photoshop_available"])
+                )))
         if use_native_fast:
             used_engine = "native_fast"
             warning = ("Photoshop estaba abierto: se prepararon las vistas reales con el "
@@ -2521,51 +2549,52 @@ class AutoCartaBridge:
         if os.path.splitext(master_path)[1].lower() not in (".tif", ".tiff", ".psd", ".psb"):
             return {"ok": False, "error": "El maestro debe ser .tif, .tiff, .psd o .psb"}
 
-        blueprint = PE.load_blueprint_readonly(self.db_path, tid)
-        out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
+        with self._get_template_lock(tid):
+            blueprint = PE.load_blueprint_readonly(self.db_path, tid)
+            out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
 
-        if use_native_fast:
-            result = TC.compile_template_preview_native_fast(
-                master_path, blueprint, out_dir, max_dim=1400)
-        elif used_engine == "photoshop":
-            from autocarta.engines import photoshop_bridge as _pb
-            _pb.set_configured_photoshop_exe(st["photoshop_exe"])
-            result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
-        else:
-            result = TC.compile_template_native(master_path, blueprint, out_dir)
+            if use_native_fast:
+                result = TC.compile_template_preview_native_fast(
+                    master_path, blueprint, out_dir, max_dim=1400)
+            elif used_engine == "photoshop":
+                from autocarta.engines import photoshop_bridge as _pb
+                _pb.set_configured_photoshop_exe(st["photoshop_exe"])
+                result = TC.compile_template_with_photoshop(master_path, blueprint, out_dir)
+            else:
+                result = TC.compile_template_native(master_path, blueprint, out_dir)
 
-        manifest_path = result.get("manifest_path")
-        if manifest_path and os.path.isfile(manifest_path):
+            manifest_path = result.get("manifest_path")
+            if manifest_path and os.path.isfile(manifest_path):
+                try:
+                    with open(manifest_path, encoding="utf-8") as fh:
+                        mdata = json.load(fh)
+                    if isinstance(mdata, dict):
+                        mdata["compiled_with"] = used_engine
+                        tmp_manifest = manifest_path + ".tmp"
+                        with open(tmp_manifest, "w", encoding="utf-8") as fh:
+                            json.dump(mdata, fh, ensure_ascii=False, indent=2)
+                        os.replace(tmp_manifest, manifest_path)
+                except (OSError, ValueError):
+                    pass
+
+            rel = os.path.relpath(result["manifest_path"], self.compiled_root).replace(os.sep, "/")
+
+            repo = self._repo()
             try:
-                with open(manifest_path, encoding="utf-8") as fh:
-                    mdata = json.load(fh)
-                if isinstance(mdata, dict):
-                    mdata["compiled_with"] = used_engine
-                    tmp_manifest = manifest_path + ".tmp"
-                    with open(tmp_manifest, "w", encoding="utf-8") as fh:
-                        json.dump(mdata, fh, ensure_ascii=False, indent=2)
-                    os.replace(tmp_manifest, manifest_path)
-            except (OSError, ValueError):
-                pass
-
-        rel = os.path.relpath(result["manifest_path"], self.compiled_root).replace(os.sep, "/")
-
-        repo = self._repo()
-        try:
-            meta_row = self._template_row(repo, tid)
-            try:
-                meta = json.loads(meta_row["metadata_json"] or "{}")
-            except ValueError:
-                meta = {}
-            if not isinstance(meta, dict):
-                meta = {}
-            meta["compiled_manifest"] = rel
-            repo.conn.execute(
-                "UPDATE templates SET metadata_json=? WHERE id=?",
-                (json.dumps(meta, ensure_ascii=False), tid))
-            repo.conn.commit()
-        finally:
-            repo.close()
+                meta_row = self._template_row(repo, tid)
+                try:
+                    meta = json.loads(meta_row["metadata_json"] or "{}")
+                except ValueError:
+                    meta = {}
+                if not isinstance(meta, dict):
+                    meta = {}
+                meta["compiled_manifest"] = rel
+                repo.conn.execute(
+                    "UPDATE templates SET metadata_json=? WHERE id=?",
+                    (json.dumps(meta, ensure_ascii=False), tid))
+                repo.conn.commit()
+            finally:
+                repo.close()
         pages = ((result.get("manifest") or {}).get("pages")
                  or result.get("compiled_pages") or result.get("pages") or [])
         logger.info(
@@ -3078,7 +3107,7 @@ class AutoCartaBridge:
                         from autocarta.exporter import native_editable_writer as _new
                         from autocarta.inspector import tiff_psd_inspector as _insp
                         bp = PE.load_blueprint_readonly(self.db_path, tid)
-                        prices_map = PE.load_active_prices(
+                        prices_map = PE.load_db_prices(
                             self.db_path, tpl_variants[tid]["id"]
                         )
                         insp_m = _insp.inspect_file(master["path"])
@@ -3105,7 +3134,7 @@ class AutoCartaBridge:
                             stem, ext = os.path.splitext(dst_editable)
                             dst_editable = stem + "_EDITABLE" + ext
                         nres = _new.export_editable_native(
-                            master["path"], dst_editable, planned.get("updates") or [], verify=True
+                            master["path"], dst_editable, planned.get("ready_updates") or [], verify=True
                         )
                         reports.append(("native_editable", trow, nres))
                         engines_used.append("native_editable")
@@ -3286,6 +3315,13 @@ class AutoCartaBridge:
             trow = entry[1]
             report = entry[2]
             mdata = entry[3] if len(entry) > 3 else {}
+            report_ok = (report.get("ok") if isinstance(report, dict)
+                         else getattr(report, "ok", True))
+            if not report_ok:
+                qa_ok = False
+                detail = (report.get("error") if isinstance(report, dict)
+                          else getattr(report, "error", None))
+                qa_errors.append("%s: %s" % (trow["name"], detail or "verificacion fallida"))
             if _engine != "standalone":
                 continue
             jpgs = [f["path"] for f in report.files if f["type"] == "review_jpg"]

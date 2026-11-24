@@ -2105,7 +2105,7 @@
       btn.disabled = true;
       btn.textContent = "Compilando…";
     }
-    const res = await api("compile_template_backgrounds", state.activeTemplate.id);
+    const res = await api("compile_template_backgrounds", state.activeTemplate.id, "native_fast");
     if (res && res.ok) {
       toast(res.warning || "Vistas previas compiladas");
       await loadTemplatePages();

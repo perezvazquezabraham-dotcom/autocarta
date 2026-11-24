@@ -26,7 +26,7 @@ from .links_model import ensure_links_table
 
 FORMAT = "autocarta_project_v1"
 EXTENSION = ".autocarta"
-DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+DRIVE_PATH_RE = re.compile(r"(?:^|[\\/])[A-Za-z]:")
 _PATH_TOKEN_RE = re.compile(
     r"[A-Za-z]:[\\/](?:[^\\/:*?\"<>|\r\n]+[\\/])*[^\\/:*?\"<>|\r\n]*")
 _IMAGE_EXTS = (".tif", ".tiff", ".jpg", ".jpeg", ".png")
@@ -507,28 +507,27 @@ def import_project_archive(db_path: str, compiled_root: str, archive_path: str,
             old_code, old_name = str(brand_in["code"]), str(brand_in.get("name") or "")
             existing = _one(conn, "SELECT * FROM brands WHERE LOWER(code)=LOWER(?)",
                             (old_code,))
-            if existing and overwrite:
-                conn.execute("DELETE FROM price_history WHERE product_price_id IN "
-                             "(SELECT pp.id FROM product_prices pp "
-                             "JOIN products p ON p.id=pp.product_id WHERE p.brand_id=?)",
-                             (existing["id"],))
-                conn.execute("DELETE FROM %s WHERE template_id IN "
-                             "(SELECT id FROM templates WHERE brand_id=?)"
-                             % _LINKS_TABLE, (existing["id"],))
-                conn.execute("DELETE FROM brands WHERE id=?", (existing["id"],))
-                existing = None
-            new_code, new_name = old_code, old_name
-            if existing:
-                n = 2
-                while _one(conn, "SELECT 1 AS x FROM brands WHERE LOWER(code)=LOWER(?)",
-                           ("%s_%d" % (old_code, n),)):
-                    n += 1
-                new_code = "%s_%d" % (old_code, n)
-                new_name = "%s (copia)" % old_name
-
             cache: dict[str, list[str]] = {}
             conn.execute("BEGIN IMMEDIATE")
             try:
+                if existing and overwrite:
+                    conn.execute("DELETE FROM price_history WHERE product_price_id IN "
+                                 "(SELECT pp.id FROM product_prices pp "
+                                 "JOIN products p ON p.id=pp.product_id WHERE p.brand_id=?)",
+                                 (existing["id"],))
+                    conn.execute("DELETE FROM %s WHERE template_id IN "
+                                 "(SELECT id FROM templates WHERE brand_id=?)"
+                                 % _LINKS_TABLE, (existing["id"],))
+                    conn.execute("DELETE FROM brands WHERE id=?", (existing["id"],))
+                    existing = None
+                new_code, new_name = old_code, old_name
+                if existing:
+                    n = 2
+                    while _one(conn, "SELECT 1 AS x FROM brands WHERE LOWER(code)=LOWER(?)",
+                               ("%s_%d" % (old_code, n),)):
+                        n += 1
+                    new_code = "%s_%d" % (old_code, n)
+                    new_name = "%s (copia)" % old_name
                 brand_id = _copy_row(conn, "brands", brand_in, cache,
                                      code=new_code, name=new_name)
                 variant_map = {}

@@ -21,6 +21,7 @@ import math
 import os
 import struct
 import zlib
+from functools import lru_cache
 from typing import Any
 
 import cv2
@@ -1243,6 +1244,63 @@ def composite_layer_with_effects(
 # Capas de ajuste (brit, levl, curv, hue2, nvrt, vibr, thrs, post, expA)
 # ---------------------------------------------------------------------------
 
+_MODERN_BC_KNEE = 126.0 / 255.0
+_MODERN_BC_SIZE = 256
+_MODERN_BC_X = np.linspace(0.0, 1.0, _MODERN_BC_SIZE, dtype=np.float32)
+
+
+def _modern_brightness_raised(x: np.ndarray, brightness: float) -> np.ndarray:
+    b = abs(float(brightness))
+    s = 1.375 ** (b / 50.0)
+    e = 1.0 / (1.0 + 0.084 * b)
+    x0 = min(_MODERN_BC_KNEE / s, 1.0)
+    secant = (1.0 - _MODERN_BC_KNEE) / max(1e-6, 1.0 - x0)
+    alpha, beta = s / secant, e / secant
+    hermite = alpha * alpha + beta * beta <= 9.0
+    x = np.clip(x, 0.0, 1.0)
+    out = np.minimum(_MODERN_BC_KNEE, s * x)
+    mask = x > x0
+    if mask.any():
+        h = max(1e-6, 1.0 - x0)
+        t = np.clip((x[mask] - x0) / h, 0.0, 1.0)
+        if hermite:
+            t2, t3 = t * t, t * t * t
+            y = ((2.0 * t3 - 3.0 * t2 + 1.0) * _MODERN_BC_KNEE
+                 + (t3 - 2.0 * t2 + t) * h * s
+                 + (-2.0 * t3 + 3.0 * t2)
+                 + (t3 - t2) * h * e)
+        else:
+            y = 1.0 - (1.0 - _MODERN_BC_KNEE) * (1.0 - t) ** alpha
+        out[mask] = y
+    return np.clip(out, 0.0, 1.0)
+
+
+def _modern_contrast_curve(v: np.ndarray, contrast: float) -> np.ndarray:
+    k = float(contrast) / 128.0
+    end, mid = 1.0 - k, 1.0 + k
+    v = np.clip(v, 0.0, 1.0)
+    t = np.minimum(v, 1.0 - v) * 2.0
+    half = (end * 0.5 * (t ** 3 - 2.0 * t ** 2 + t)
+            + (-2.0 * t ** 3 + 3.0 * t ** 2) * 0.5
+            + mid * 0.5 * (t ** 3 - t ** 2))
+    return np.where(v <= 0.5, half, 1.0 - half)
+
+
+@lru_cache(maxsize=32)
+def _modern_brightness_contrast_lut(brightness: float, contrast: float) -> np.ndarray:
+    """Curva moderna de Photoshop: brillo y contraste sobre el valor almacenado."""
+    x = _MODERN_BC_X.astype(np.float64, copy=False)
+    if brightness > 0.0:
+        bright = _modern_brightness_raised(x, brightness)
+    elif brightness < 0.0:
+        fine_x = np.linspace(0.0, 1.0, _MODERN_BC_SIZE * 4, dtype=np.float64)
+        fine_y = _modern_brightness_raised(fine_x, -brightness)
+        bright = np.interp(x, fine_y, fine_x)
+    else:
+        bright = x
+    return _modern_contrast_curve(bright, contrast).astype(np.float32)
+
+
 def apply_adjustment_to_canvas(
     canvas_c: np.ndarray,
     canvas_a: np.ndarray,
@@ -1271,17 +1329,11 @@ def apply_adjustment_to_canvas(
             slope = (1.0 + c_val) / max(1e-4, 1.0 - c_val) if c_val >= 0 else (1.0 + c_val)
             src = np.clip((src + b_shift - 0.5) * slope + 0.5, 0.0, 1.0)
         else:
-            # Formula moderna Photoshop (CS3+): curva suave en medios tonos
-            if abs(br) > 1e-3:
-                b_f = br / 150.0
-                if b_f > 0:
-                    src = src + b_f * (1.0 - src) * (0.4 + 0.6 * src)
-                else:
-                    src = src + b_f * src * (0.4 + 0.6 * (1.0 - src))
-            if abs(ct) > 1e-3:
-                c_f = (ct / 100.0) * 0.45
-                src = src + c_f * (src - 0.5) * (1.0 - 2.0 * np.abs(src - 0.5))
-            src = np.clip(src, 0.0, 1.0)
+            table = _modern_brightness_contrast_lut(float(br), float(ct))
+            # El maestro es de 8 bits: cuantizar una vez evita np.interp por pixel.
+            for channel in range(src.shape[-1]):
+                index = np.clip(np.rint(src[..., channel] * 255.0), 0, 255).astype(np.uint8)
+                src[..., channel] = table[index]
 
     elif atype == "levl":
         recs = adj.get("records") or []
@@ -2548,7 +2600,7 @@ def render_page_bg_and_orig_native(
     if page_name:
         nodes, matched = _find_page_nodes(doc.tree, page_name, set(all_page_names or {page_name}))
         if not matched:
-            nodes = doc.tree["children"]
+            raise ValueError("pagina no encontrada: %s" % page_name)
     else:
         nodes = doc.tree["children"]
 
@@ -2570,24 +2622,10 @@ def render_page_bg_and_orig_native(
         bg_out = _to_out(canvas_c)
         orig_out = None
         if also_render_orig and skip:
-            # Compone in-place las capas de precio omitidas sobre canvas_c (sin duplicar RAM)
-            for idx_p in sorted(skip):
-                rec = rec_by_index.get(idx_p)
-                if not rec or not rec.get("visible", True):
-                    continue
-                op = float(rec.get("opacity", 255)) / 255.0
-                if op <= 1e-5:
-                    continue
-                built = _build_layer_pixels(f, doc, rec, scale=scale)
-                if built is None:
-                    continue
-                col, alpha, top, left = built
-                composite_layer_with_effects(
-                    canvas_c, canvas_a, col, alpha, top, left,
-                    rec["blend_mode"], op, float(rec.get("fill_opacity", 255)) / 255.0,
-                    _scale_effects(rec.get("effects"), scale),
-                )
-                del col, alpha
+            # Recorrer de nuevo el arbol conserva grupos, clipping y orden real de capas.
+            canvas_c = np.ones((ch, cw, n_ch), dtype=np.float32)
+            canvas_a = np.ones((ch, cw), dtype=np.float32)
+            _render_children(f, doc, nodes, canvas_c, canvas_a, set(), rec_by_index, scale=scale)
             orig_out = _to_out(canvas_c)
     del canvas_c, canvas_a
     if collect_garbage:

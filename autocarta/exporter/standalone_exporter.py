@@ -1287,13 +1287,14 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         layers = [_norm_layer(L) for L in page.get("layers") or []]
         ratio = float(page.get("size_ratio") or manifest.get("size_ratio") or opts.size_ratio)
 
+        page_dpi = float(page.get("dpi") or 300.0)
         if in_mem_arr is not None and in_mem_icc is not None:
-            bg_id = ("mem", id(in_mem_arr), len(in_mem_icc))
+            bg_id = ("mem", id(in_mem_arr), icc_profiles._profile_digest(in_mem_icc), page_dpi)
         elif bg_key:
-            bg_id = ("key", str(bg_key))
+            bg_id = ("key", str(bg_key), page_dpi)
         else:
             st_bg = os.stat(bg_path)
-            bg_id = ("file", os.path.abspath(bg_path), st_bg.st_mtime_ns, st_bg.st_size)
+            bg_id = ("file", os.path.abspath(bg_path), st_bg.st_mtime_ns, st_bg.st_size, page_dpi)
 
         page_cache_key = (
             bg_id,

@@ -49,6 +49,21 @@ def test_preexisting_photoshop_pid_is_never_killed(tmp_path, monkeypatch):
     assert (tmp_path / "ps" / "ps_result.json").is_file()
 
 
+def test_photoshop_started_by_user_during_job_is_not_killed(tmp_path, monkeypatch):
+    killed = []
+    pids = iter([[], [999], [999], [999]])
+    monkeypatch.setattr(PB, "ps_pids", lambda: next(pids, [999]))
+    monkeypatch.setattr(PB, "_kill_tree", lambda pid: killed.append(pid))
+    monkeypatch.setattr(PB, "dismiss_safe_dialogs", lambda *a, **k: [])
+    monkeypatch.setattr(PB.subprocess, "Popen", lambda *a, **k: _FakeProc())
+
+    result = PB.run_photoshop_job({}, str(tmp_path), timeout_s=0.0,
+                                  exit_grace_s=0.0)
+    assert result["runner"]["status"] == "timeout"
+    assert 999 not in killed
+    assert set(killed) == {_FakeProc.pid}
+
+
 def test_jsx_paths_with_accents_are_serialized_safely(tmp_path):
     ps_dir = tmp_path / "Zacatlán" / "ps"
     ps_dir.mkdir(parents=True)

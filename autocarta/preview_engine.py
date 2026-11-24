@@ -366,7 +366,6 @@ def _do_prewarm(manifest_path: str, page_slug: str, icc_profile: str | None,
         if cur_page is None:
             return {"ok": False, "warmed_pages": [], "warmed_iccs": []}
         cur_idx = next((i for i, p in enumerate(pages) if p is cur_page), -1)
-        db_sig = _db_signature(db_path) if db_path and os.path.isfile(db_path) else None
 
         # 1. Pre-calentar paginas adyacentes (page + 1, page - 1)
         adj_indices = []
@@ -380,17 +379,6 @@ def _do_prewarm(manifest_path: str, page_slug: str, icc_profile: str | None,
             adj_slug = str(adj_page.get("slug") or adj_page.get("name") or idx)
             bg_path = _bg_path(manifest_path, manifest, adj_page)
             if os.path.isfile(bg_path):
-                if db_sig is not None and variant_id is not None:
-                    try:
-                        render_page_preview(
-                            manifest_path, db_path, int(variant_id), adj_slug,
-                            icc_profile=icc_profile, max_height=max_height,
-                            use_dirty_rects=True, prewarm=False,
-                        )
-                        warmed_pages.append(adj_slug)
-                        continue
-                    except Exception:
-                        pass
                 bg_entry = _CACHE.background(bg_path, max_height)
                 if target_icc is not None:
                     _CACHE.background_srgb_array(bg_entry, target_icc)
@@ -802,84 +790,24 @@ def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
         tuple(sorted((int(k), float(v)) for k, v in
                      (cal.get("line_dy_offsets") or {}).items())),
         cal.get("rendered_lines"),
+        json.dumps(pl.get("style_runs") or [], sort_keys=True, ensure_ascii=False),
+        json.dumps(pl.get("paragraph_runs") or [], sort_keys=True, ensure_ascii=False),
     )
 
 
 def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
-    """Baselines exactas (px pagina) y tamano de fuente de una capa de precio.
-
-    Reproduce el calculo de ``standalone_exporter.render_layer`` para que el
-    overlay y el preview coincidan con la tinta realmente renderizada.
-    """
+    """Geometria compartida con el exportador para que Ligas y preview no diverjan."""
     try:
         gkey = _geom_cache_key(pl, base_ratio)
         with _CACHE._lock:
             cached = _CACHE._geometries.get(gkey)
         if cached is not None:
             return cached
-
-        cal = pl.get("calibration") or {}
-        font_ratio = float(cal.get("size_ratio") or base_ratio)
-        layer = SE._norm_layer(_scale_layer(pl, {}, 1.0, font_ratio))
-        tr = layer["transform"]
-        scale = float(np.hypot(tr[0], tr[1])) or 1.0
-        ty = float(tr[5])
-        bb = layer["bbox"]
-        cal = layer.get("calibration") or {}
-        lines = (layer.get("new_text") or "").split("\r")
-        offsets, ls = [], 0
-        for ln in lines:
-            offsets.append(ls)
-            ls += len(ln) + 1
-        non_empty = [i for i, ln in enumerate(lines) if ln != ""]
-        rendered_lines = cal.get("rendered_lines")
-        if rendered_lines:
-            non_empty = non_empty[:int(rendered_lines)]
-        if not non_empty:
-            return None
-        sr = adjust_ranges(
-            [{"from": r["start"], "to": r["end"], **r}
-             for r in layer.get("style_runs") or []], [])
-        pr = adjust_ranges(
-            [{"from": r["start"], "to": r["end"], **r}
-             for r in layer.get("paragraph_runs") or []], [])
-        first_run = SE._run_at(sr, offsets[non_empty[0]])
-        font_px = float(first_run["font_size"]) * float(layer["size_ratio"]) * scale
-        first_dy = cal.get("first_baseline_dy")
-        if first_dy is None:
-            first_dy = SE._fallback_first_dy(lines, offsets, non_empty[0], sr, pr,
-                                              scale, float(layer["size_ratio"]),
-                                              font_px, ty, bb)
-        y0 = ty + float(first_dy)
-        deltas = cal.get("baseline_deltas")
-        baselines = {}
-        if deltas and len(non_empty) == len(deltas) + 1:
-            acc = y0
-            for k, i in enumerate(non_empty):
-                baselines[i] = acc
-                if k < len(deltas):
-                    acc += float(deltas[k])
-        else:
-            y = y0
-            for i, ln in enumerate(lines):
-                baselines[i] = y
-                probe = offsets[i] + max(0, len(ln) - 1)
-                run = SE._run_at(sr, probe)
-                lead = float(run.get("leading") or 0.0)
-                if run.get("auto_leading") or lead <= 0:
-                    lead = 1.2 * float(run["font_size"])
-                y += lead * float(layer["size_ratio"]) * scale
-        baselines = {k: v for k, v in baselines.items() if k in non_empty}
-        line_dy = cal.get("line_dy_offsets") or {}
-        if line_dy:
-            baselines = {
-                k: v + float(line_dy.get(k, line_dy.get(str(k), 0)) or 0.0)
-                for k, v in baselines.items()
-            }
-        res = {"baselines": baselines, "font_px": font_px, "y0": y0}
-        with _CACHE._lock:
-            _CACHE._geometries[gkey] = res
-            _CACHE._evict(_CACHE._geometries, limit=128)
+        res = SE._price_layer_geometry(pl, base_ratio)
+        if res is not None:
+            with _CACHE._lock:
+                _CACHE._geometries[gkey] = res
+                _CACHE._evict(_CACHE._geometries, limit=128)
         return res
     except Exception:
         return None

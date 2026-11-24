@@ -610,11 +610,7 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
 
 
 def write_manifest(manifest: dict, out_compiled_dir: str) -> str:
-    os.makedirs(out_compiled_dir, exist_ok=True)
-    path = os.path.join(out_compiled_dir, "manifest.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=1)
-    return path
+    return _write_manifest_atomic(manifest, out_compiled_dir)
 
 
 def compile_template_with_photoshop(source_tif: str, blueprint: dict, out_compiled_dir: str,
@@ -827,7 +823,9 @@ def _aligned_price_layers(page: dict, inspect_result, blueprint, manifest: dict,
             p_slots = [s for s in blueprint.get("slots") or []
                        if s.get("page_name") == name]
             return _build_price_layers_for_page(
-                p_slots, layers_by_index, float(new_scale), clean_background=True)
+                p_slots, layers_by_index, float(new_scale), clean_background=True,
+                groups=(inspect_result or {}).get("groups") or [],
+            )
         except Exception:
             pass
     old_scale = float((page.get("background_info") or {}).get("preview_scale")

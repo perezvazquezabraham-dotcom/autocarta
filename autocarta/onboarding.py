@@ -1281,6 +1281,7 @@ def _build_price_layers_for_page(
     offset_x: float = 0.0,
     offset_y: float = 0.0,
     clean_background: bool = False,
+    groups: list | None = None,
 ) -> list[dict]:
     if not page_slots:
         return []
@@ -1294,7 +1295,7 @@ def _build_price_layers_for_page(
     price_layers: list[dict] = []
     for li, l_slots in slots_by_layer.items():
         layer = layers_by_index.get(li)
-        if layer is None:
+        if layer is None or not is_layer_active_in_page(layer, groups or []):
             continue
         t_obj = layer.get("text") or {}
         eng = t_obj.get("engine") or {}
@@ -1430,7 +1431,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             else:
                 p_slots = [s for s in all_slots if s.get("page_name") == p_name]
             p_layers = _build_price_layers_for_page(
-                p_slots, layers_by_index, float(info.get("scale") or 1.0)
+                p_slots, layers_by_index, float(info.get("scale") or 1.0),
+                groups=(inspected or {}).get("groups") or [],
             )
             manifest_pages.append({
                 "name": p_name,
@@ -1506,6 +1508,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 float(info.get("scale") or 1.0),
                 offset_x=float(rect.get("left", 0.0)),
                 offset_y=float(rect.get("top", 0.0)),
+                groups=(inspected or {}).get("groups") or [],
             )
             manifest_pages.append({
                 "name": ab_name,
@@ -1586,7 +1589,9 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         t_p0 = time.perf_counter()
                         p_slots = [s for s in all_slots if s.get("page_name") == page_name]
                         p_layers = _build_price_layers_for_page(
-                            p_slots, layers_by_index, preview_scale, clean_background=True)
+                            p_slots, layers_by_index, preview_scale, clean_background=True,
+                            groups=(inspected or {}).get("groups") or [],
+                        )
                         slug = _page_slug(page_name, idx)
                         base_slug, dup = slug, 2
                         while slug in used_slugs:
@@ -1674,7 +1679,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
                 p_slots = [s for s in all_slots if s.get("page_name") == page_name]
                 p_layers = _build_price_layers_for_page(
-                    p_slots, layers_by_index, float(info.get("scale") or 1.0)
+                    p_slots, layers_by_index, float(info.get("scale") or 1.0),
+                    groups=(inspected or {}).get("groups") or [],
                 )
                 slug = _page_slug(page_name, idx)
                 base_slug, dup = slug, 2
@@ -1731,7 +1737,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     info = _extract_preview_background(file_path, out_dir, inspected=inspected,
                                        status=bg_status)
     p_layers = _build_price_layers_for_page(
-        all_slots, layers_by_index, float(info.get("scale") or 1.0)
+        all_slots, layers_by_index, float(info.get("scale") or 1.0),
+        groups=(inspected or {}).get("groups") or [],
     )
     single_name = grouped_pages[0][0] if grouped_pages else "Pag 1"
     manifest = {

@@ -816,12 +816,19 @@ def export_editable_native(
         if li is None or new_text is None:
             continue
         spans = []
-        for s in upd.get("slots") or []:
-            st = s.get("token_start")
-            en = s.get("token_end")
-            nt = s.get("new_token")
+        for s in upd.get("replacements") or []:
+            st = s.get("start")
+            en = s.get("end")
+            nt = s.get("new")
             if st is not None and en is not None and nt is not None:
                 spans.append((int(st), int(en), str(nt)))
+        if not spans:
+            for s in upd.get("slots") or []:
+                st = s.get("token_start")
+                en = s.get("token_end")
+                nt = s.get("new_token")
+                if st is not None and en is not None and nt is not None:
+                    spans.append((int(st), int(en), str(nt)))
         edits_by_layer[int(li)] = {
             "new_text": str(new_text),
             "span_edits": spans or None,

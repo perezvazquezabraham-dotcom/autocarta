@@ -149,7 +149,8 @@ def register_memory_background(
     icc_b = bytes(icc_bytes)
     with _ICC_LOCK:
         entry = _MEM_BG_CACHE.get(bg_key)
-        if entry is None or entry["cmyk"].shape != cmyk_arr.shape:
+        if (entry is None or entry["cmyk"].shape != cmyk_arr.shape
+                or entry.get("icc") != icc_b or entry.get("dpi") != float(dpi)):
             entry = {
                 "key": bg_key,
                 "cmyk": cmyk_arr,

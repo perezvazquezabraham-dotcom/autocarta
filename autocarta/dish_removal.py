@@ -377,7 +377,7 @@ def _find_block(blocks: list, removal: dict):
         for block in blocks:
             if _name_match(name, block["dish_name"]):
                 return block
-    return blocks[ordinal] if 0 <= ordinal < len(blocks) else None
+    return None
 
 
 def _price_deletion(price_raw: str, ordinal: int, extra_lines: int):

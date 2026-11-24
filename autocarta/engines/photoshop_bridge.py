@@ -469,12 +469,8 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         stop.set()
         if th is not None:
             th.join(timeout=2)
-        if proc is not None:
-            own_pids = {proc.pid} | (set(ps_pids()) - pre_existing)
-            for pid in own_pids:
-                if pid == proc.pid and proc.poll() is not None:
-                    continue
-                _kill_tree(pid)
+        if proc is not None and proc.poll() is None:
+            _kill_tree(proc.pid)
         # el centinela siempre existe, incluso si el JSX fallo o hubo excepcion
         if not os.path.exists(sentinel):
             with open(sentinel, "w", encoding="utf-8") as f:
