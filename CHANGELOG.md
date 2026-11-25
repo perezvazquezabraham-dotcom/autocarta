@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.4 — 2026-11-24 · Color RGB vivo sin pasar por CMYK, contorno `FrFX` liso 2× sin dientes de sierra y caja/interlineado exactos en Comidas Pág. 1
+
+- **Color fiel en maestros RGB (`native_compositor.py`, `icc_profiles.py`, `preview_engine.py`, `standalone_exporter.py`):** los maestros RGB (`Adobe RGB (1998)` / `sRGB`, como MVP Comidas Impares U.G `.psb` y Bebidas Zacatlán) ahora se guardan en TIFF RGB nativo con su ICC y se convierten directo `RGB → sRGB` por LittleCMS2 sin aplastar saturación por CMYK (`FOGRA39`). El soft-proofing CMYK sigue funcionando bajo demanda.
+- **Contorno `Stroke / FrFX` liso tipo Photoshop (`standalone_exporter.py`):** reemplaza la dilatación pixelada (`MORPH_ELLIPSE`) por distancia euclidiana exacta con supersampling 2× (`cv2.distanceTransform`, `DIST_MASK_PRECISE`) y escala `Sz` con `size_ratio` (cero dientes de sierra en *Chilacos*).
+- **Ajuste de caja e interlineado multi-run en Comidas Pág. 1 (`standalone_exporter.py`):** corrige la escala de `box_bounds` multiplicando por `scale * size_ratio` (las descripciones ya nunca se salen sobre las barras verticales laterales) y `_line_step` ahora usa el máximo de todos los `style_runs` de cada línea visual (evita encimar líneas terminadas en gramajes como `(30 g)`).
+
+---
+
 ## 1.6.3 — 2026-11-24 · Soporte completo validado para Mi Viejo Pueblito (Point/Area Text, precios `$ NNN`, contorno `Stroke/FrFX` y alineación derecha desde alfa)
 
 - **Cero precios partidos (`$ 103`, `$ 77`, `$ 229`) ni saltos falsos (`tiff_psd_inspector.py`, `standalone_exporter.py`, `onboarding.py`, `template_compiler.py`, `preview_engine.py`):** ahora se extraen `shape_type` (Point vs Area Text) y `box_bounds` reales de Photoshop; Point Text nunca hace word-wrap (corrige `+$25 HAZ TU CAFÉ LECHERO` en Desayunos Pág. 4 y Bebidas Pág. 12), Area Text usa el ancho real de caja y los tokens `$ NNN` son atómicos (corrige MVP Bebidas Pág. 11–14 al 100%).

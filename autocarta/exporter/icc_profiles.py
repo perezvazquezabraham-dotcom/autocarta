@@ -278,6 +278,28 @@ def _get_rgb_to_cmyk_transform(
         return xform
 
 
+def _get_rgb_to_srgb_transform(
+    src_icc: bytes | None,
+    intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
+    flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
+) -> ImageCms.ImageCmsTransform:
+    """RGB->sRGB directo (sin pasar por CMYK); ``src_icc`` None equivale a sRGB."""
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    src_key = _profile_digest(src_icc) if src_icc else ("sRGB_builtin",)
+    key = ("RGB->RGB", src_key, int(intent), eff_flags)
+    with _ICC_LOCK:
+        xform = _CMS_TRANSFORM_CACHE.get(key)
+        if xform is None:
+            src_prof = _get_cms_profile(src_icc) if src_icc else _get_srgb_profile()
+            dst_prof = _get_srgb_profile()
+            xform = ImageCms.buildTransformFromOpenProfiles(
+                src_prof, dst_prof, "RGB", "RGB",
+                renderingIntent=intent, flags=eff_flags,
+            )
+            _CMS_TRANSFORM_CACHE[key] = xform
+        return xform
+
+
 def _has_traversal(ref: str) -> bool:
     return ".." in ref.replace("\\", "/").split("/")
 
@@ -649,3 +671,32 @@ def cmyk_patch_to_srgb_array(
             arr = convert_cmyk_array(arr, src_icc, target_icc)
         eff_icc = target_icc
     return cmyk_array_to_srgb_array(arr, eff_icc)
+
+
+def rgb_patch_to_srgb_array(
+    rgb_arr: np.ndarray,
+    src_icc: bytes | None,
+    target_cmyk_icc: bytes | None = None,
+) -> np.ndarray:
+    """Convierte RGB uint8 a sRGB uint8 sin round-trip por CMYK.
+
+    Sin ``target_cmyk_icc`` (vista previa "Original") convierte el perfil RGB de
+    origen a sRGB directamente. Solo con soft-proofing CMYK explicito encadena
+    RGB->CMYK->sRGB para respetar el perfil de impresion elegido.
+    """
+    arr = np.asarray(rgb_arr, dtype=np.uint8)
+    src_ok = bool(src_icc) and icc_color_space(src_icc) == "RGB"
+    if target_cmyk_icc is not None and icc_color_space(target_cmyk_icc) == "CMYK":
+        cmyk = _apply_cms_transform_array(
+            arr,
+            _get_rgb_to_cmyk_transform(src_icc if src_ok else None, target_cmyk_icc),
+            in_mode="RGB",
+        )
+        return _apply_cms_transform_array(
+            cmyk, _get_cmyk_to_srgb_transform(target_cmyk_icc), in_mode="CMYK",
+        )
+    if src_ok and not same_profile(src_icc, get_srgb_icc_bytes()):
+        return _apply_cms_transform_array(
+            arr, _get_rgb_to_srgb_transform(src_icc), in_mode="RGB",
+        )
+    return arr

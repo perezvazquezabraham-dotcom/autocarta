@@ -210,21 +210,26 @@ class PreviewCache:
                 icc = bytes(raw_icc)
             else:
                 icc, _ = IP.load_icc_bytes("Coated FOGRA39")
+            arr = np.asarray(small).copy()
+            srgb_im = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
+            srgb_arr = np.asarray(srgb_im).copy()
+            color_mode = "CMYK"
         else:
-            # Maestro RGB (p. ej. Adobe RGB 1998): convertir con LittleCMS2 RGB->CMYK
-            # para conservar un perfil CMYK coherente con los pixeles CMYK internos.
-            rgb_src_icc = bytes(raw_icc) if raw_icc and IP.icc_color_space(raw_icc) == "RGB" else None
-            small, icc = IP.rgb_to_cmyk(resized, src_icc=rgb_src_icc)
-
-        arr = np.asarray(small).copy()
-        srgb_im = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
-        srgb_arr = np.asarray(srgb_im).copy()
+            # Maestro RGB: conservar los pixeles RGB y convertir a sRGB DIRECTAMENTE
+            # (sin round-trip RGB->CMYK->sRGB, que deslavaba la saturacion).
+            arr = np.asarray(resized.convert("RGB"), dtype=np.uint8).copy()
+            icc = (bytes(raw_icc) if raw_icc and IP.icc_color_space(raw_icc) == "RGB"
+                   else IP.get_srgb_icc_bytes())
+            srgb_arr = IP.rgb_patch_to_srgb_array(arr, icc, None)
+            srgb_im = Image.fromarray(srgb_arr, mode="RGB")
+            color_mode = "RGB"
         src_digest = IP._profile_digest(icc)
         entry = {
             "key": key,
             "cmyk": arr,
             "icc": icc,
             "icc_digest": src_digest,
+            "color_mode": color_mode,
             "srgb": srgb_im,
             "srgb_arr": srgb_arr,
             "srgb_by_icc": {src_digest: srgb_arr},
@@ -257,7 +262,11 @@ class PreviewCache:
             cached = srgb_map.get(dst_digest)
         if cached is not None:
             return cached
-        converted = IP.cmyk_patch_to_srgb_array(bg_entry["cmyk"], bg_entry["icc"], target_icc)
+        converted = (
+            IP.rgb_patch_to_srgb_array(bg_entry["cmyk"], bg_entry["icc"], target_icc)
+            if bg_entry.get("color_mode") == "RGB"
+            else IP.cmyk_patch_to_srgb_array(bg_entry["cmyk"], bg_entry["icc"], target_icc)
+        )
         with self._lock:
             srgb_map[dst_digest] = converted
         return converted
@@ -421,7 +430,8 @@ def _do_prewarm(manifest_path: str, page_slug: str, icc_profile: str | None,
             for prof in IP.list_available_profiles():
                 if prof.get("exists"):
                     dst_bytes, _ = IP.load_icc_bytes(prof["id"])
-                    if IP._profile_digest(src_icc) != IP._profile_digest(dst_bytes):
+                    if (IP.icc_color_space(src_icc) == "CMYK"
+                            and IP._profile_digest(src_icc) != IP._profile_digest(dst_bytes)):
                         IP._get_cmyk_to_cmyk_transform(src_icc, dst_bytes)
                     IP._get_cmyk_to_srgb_transform(dst_bytes)
                     warmed_iccs.append(prof["id"])
@@ -988,15 +998,16 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
 
     strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
     sample = 3
+    n_ch = arr.shape[2]
     paper_samples = []
     for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
         ya, yb = max(0, ya), min(h, yb)
         if yb > ya:
-            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
+            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, n_ch))
     for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
         xa, xb = max(0, xa), min(w, xb)
         if xb > xa:
-            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
+            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, n_ch))
     paper_color = (np.median(np.concatenate(paper_samples), axis=0)
                    if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
     ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
@@ -1379,16 +1390,19 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                 _DIRTY_TLS.target_arr = None
                 _DIRTY_TLS.rects = None
 
+            patch_conv = (IP.rgb_patch_to_srgb_array
+                          if bg.get("color_mode") == "RGB"
+                          else IP.cmyk_patch_to_srgb_array)
             if use_dirty_rects:
                 bg_srgb_arr = _CACHE.background_srgb_array(bg, target_icc)
                 rgb_arr = bg_srgb_arr.copy()
                 merged = _merge_dirty_rects(dirty_rects, arr.shape[0], arr.shape[1])
                 for ry0, ry1, rx0, rx1 in merged:
-                    rgb_arr[ry0:ry1, rx0:rx1] = IP.cmyk_patch_to_srgb_array(
+                    rgb_arr[ry0:ry1, rx0:rx1] = patch_conv(
                         arr[ry0:ry1, rx0:rx1], bg["icc"], target_icc
                     )
             else:
-                rgb_arr = IP.cmyk_patch_to_srgb_array(arr, bg["icc"], target_icc)
+                rgb_arr = patch_conv(arr, bg["icc"], target_icc)
 
             if highlight_changes and regions:
                 rgb_im = Image.fromarray(rgb_arr, mode="RGB")

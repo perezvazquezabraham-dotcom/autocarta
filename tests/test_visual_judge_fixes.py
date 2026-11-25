@@ -400,7 +400,8 @@ def test_line_step_honors_tight_manual_leading():
            **_run(text, size=50.6, leading=37.9, auto_leading=False)}
     nxt = {"text": text, "ls": 0, "line": 1}
     step = SE._line_step(nxt, [run], 1.0, 1.0)
-    assert step == pytest.approx(37.9)
+    # Linea con texto visible: piso 0.78*size para no cortar las letras vecinas.
+    assert step == pytest.approx(max(37.9, 0.78 * 50.6))
     assert step < 1.05 * 50.6
     # auto_leading=None (sin decision explicita) conserva el piso historico.
     run_none = {"from": 0, "to": 1,
@@ -420,3 +421,82 @@ def test_stroke_fx_draws_white_contour_around_blue_ink():
     ink = (arr[..., 2] > 180) & (arr[..., 0] < 80)
     assert int(white.sum()) > 10
     assert int(ink.sum()) > 10
+
+# --------------------------------------------------------------------------- #
+# 6. Escala de box_bounds, interlineado multi-run, contorno suave y color RGB   #
+# --------------------------------------------------------------------------- #
+
+def test_area_text_box_bounds_scaled_by_scale_and_size_ratio(monkeypatch):
+    seen = _spy_visual_lines(monkeypatch)
+    text = "$10 Comida con pollo y arroz extra"
+    bbox = {"top": 10, "left": 10, "bottom": 400, "right": 40}
+    layer = _layer(text, bbox, [1.0, 0.0, 0.0, 1.0, 10.0, 10.0])
+    layer["shape_type"] = 1
+    layer["box_bounds"] = [0, 0, 280, 400]
+    arr = np.full((500, 500, 4), 255, dtype=np.uint8)
+    SE.render_layer(arr, layer, 0.5)
+    assert seen["box_w"] == pytest.approx(280.0 * 0.5)
+    assert seen["wrap"] is True
+
+    run = {"from": 0, "to": len(text), **_run(text)}
+    pr = [{"from": 0, "to": len(text), "justification": "left"}]
+    vlines = SE._visual_lines([text], [0], [run], pr, 1.0, 0.5,
+                              seen["box_w"], wrap=True)
+    assert len(vlines) > 1, vlines
+    for v in vlines:
+        assert v["adv"] <= seen["box_w"] * 1.03 + 1e-6, (v, seen["box_w"])
+
+
+def test_line_step_uses_max_over_style_runs_not_last_char():
+    text = "$47 (30 g)"
+    runs = [
+        {"from": 0, "to": 6, **_run(text, size=42.0)},
+        {"from": 6, "to": len(text), **_run(text, size=29.0)},
+    ]
+    step = SE._line_step({"text": text, "ls": 0, "line": 1}, runs, 1.0, 1.0)
+    assert step == pytest.approx(1.20 * 42.0)
+    assert step > 1.20 * 29.0
+
+    # Salto \r espaciador (texto vacio) conserva el piso 0.60*size.
+    lead_run = {"from": 0, "to": 9,
+                **_run(text, size=50.6, leading=20.0, auto_leading=False)}
+    empty = SE._line_step({"text": "", "ls": 0, "line": 2},
+                          [lead_run], 1.0, 1.0)
+    assert empty == pytest.approx(max(20.0, 0.60 * 50.6))
+
+
+def test_stroke_params_scales_with_size_ratio():
+    layer = {"transform": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+             "effects": _stroke_fx(size=6.0)}
+    assert SE._stroke_params(layer, 1.0)["size_px"] == pytest.approx(6.0)
+    assert SE._stroke_params(layer, 0.5)["size_px"] == pytest.approx(3.0)
+
+
+def _render_stroke_canvas(size_ratio: float) -> np.ndarray:
+    arr = np.full((220, 320, 3), 20, dtype=np.uint8)
+    bbox = {"top": 60, "left": 40, "bottom": 160, "right": 280}
+    blue = {"Type": 2, "Values": [1.0, 1.0, 0.0, 0.0, 0.0]}
+    layer = _layer("$8", bbox, [1.0, 0.0, 0.0, 1.0, 40.0, 60.0],
+                   runs=[_run("$8", size=60.0, fill_color=blue)],
+                   effects=_stroke_fx(size=3.0))
+    SE.render_layer(arr, layer, size_ratio)
+    return arr
+
+
+def test_stroke_distance_transform_is_antialiased_and_scales():
+    arr = _render_stroke_canvas(1.0)
+    r, g, b = (arr[..., i].astype(int) for i in range(3))
+    # Grises intermedios entre fondo (20) y contorno (255): borde suave, no un
+    # escalon binario puro del dilate.
+    edge = (np.abs(r - g) <= 6) & (np.abs(g - b) <= 6) & (r > 30) & (r < 225)
+    assert int(edge.sum()) > 20
+    # El contorno se encoge al reducir size_ratio (mismo texto, trazo menor).
+    assert int((_render_stroke_canvas(0.5)[..., 0].astype(int) > 180).sum()) \
+        < int((r > 180).sum())
+
+
+def test_rgb_fill_color_roundtrips_faithfully_on_three_channels():
+    fill = {"Type": 1, "Values": [1.0, 0.9, 0.2, 0.15]}
+    cmyk = SE._fill_color_to_cmyk(fill)
+    rgb = SE._adapt_color_for_arr(cmyk, 3)
+    assert np.allclose(rgb, [0.9 * 255.0, 0.2 * 255.0, 0.15 * 255.0], atol=1.0)

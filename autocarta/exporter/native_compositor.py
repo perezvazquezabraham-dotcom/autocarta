@@ -2699,17 +2699,27 @@ def _rgb_to_cmyk_u8(rgb_u8: np.ndarray, icc_bytes: bytes | None = None) -> tuple
 
 def save_cmyk_tiff(arr: np.ndarray, out_path: str, color_mode: str = "CMYK",
                    dpi: float = 300.0, icc_profile: bytes | None = None) -> str:
-    """Guarda un fondo CMYK 8-bit LZW con DPI y perfil ICC preservado (escritura atomica)."""
+    """Guarda un fondo LZW con DPI y perfil ICC preservado (escritura atomica).
+
+    Los maestros RGB se guardan como TIFF RGB con su perfil original, sin pasar
+    por CMYK: ese round-trip deslavaba azules/rojos/naranjas. Los fondos CMYK
+    conservan el flujo de conversion de siempre.
+    """
     out_path = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    if color_mode != "CMYK" or arr.shape[-1] != 4:
-        cmyk_arr, conv_icc = _rgb_to_cmyk_u8(arr, icc_bytes=icc_profile)
-        icc_to_save = conv_icc or icc_profile
+    if color_mode == "RGB" and arr.ndim == 3 and arr.shape[-1] == 3:
+        from autocarta.exporter import icc_profiles
+        im = Image.fromarray(np.asarray(arr, dtype=np.uint8), mode="RGB")
+        icc_to_save = icc_profile or icc_profiles.get_srgb_icc_bytes()
     else:
-        cmyk_arr = arr
-        icc_to_save = icc_profile
+        if color_mode != "CMYK" or arr.shape[-1] != 4:
+            cmyk_arr, conv_icc = _rgb_to_cmyk_u8(arr, icc_bytes=icc_profile)
+            icc_to_save = conv_icc or icc_profile
+        else:
+            cmyk_arr = arr
+            icc_to_save = icc_profile
+        im = Image.fromarray(cmyk_arr, mode="CMYK")
 
-    im = Image.fromarray(cmyk_arr, mode="CMYK")
     save_kw: dict[str, Any] = {
         "compression": "tiff_lzw",
         "dpi": (float(dpi or 300.0), float(dpi or 300.0)),

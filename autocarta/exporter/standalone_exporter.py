@@ -324,20 +324,18 @@ def _fill_color_to_cmyk(fill_color: dict) -> np.ndarray:
     if len(vals) == 4:
         arr = np.array([int(round(max(0.0, min(1.0, v)) * 255)) for v in vals], dtype=np.float64)
     elif len(vals) == 3:
-        r, g, b = (int(round(max(0.0, min(1.0, v)) * 255)) for v in vals)
-        try:
-            px_cmyk, _ = icc_profiles.rgb_to_cmyk(Image.new("RGB", (1, 1), (r, g, b)))
-            arr = np.asarray(px_cmyk)[0, 0].astype(np.float64)
-        except Exception:
-            rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
-            k = 1.0 - max(rf, gf, bf)
-            if k >= 0.9999:
-                c, m, y = 0.0, 0.0, 0.0
-            else:
-                c = (1.0 - rf - k) / (1.0 - k)
-                m = (1.0 - gf - k) / (1.0 - k)
-                y = (1.0 - bf - k) / (1.0 - k)
-            arr = np.array([round(v * 255) for v in (c, m, y, k)], dtype=np.float64)
+        # Conversion CMYK directa (no ICC): _adapt_color_for_arr es su inversa
+        # exacta, asi la tinta RGB conserva su color fiel en lienzos de 3 canales
+        # en vez de pasar RGB->CMYK->RGB y salir opaca.
+        rf, gf, bf = (max(0.0, min(1.0, v)) for v in vals)
+        k = 1.0 - max(rf, gf, bf)
+        if k >= 0.9999:
+            c, m, y = 0.0, 0.0, 0.0
+        else:
+            c = (1.0 - rf - k) / (1.0 - k)
+            m = (1.0 - gf - k) / (1.0 - k)
+            y = (1.0 - bf - k) / (1.0 - k)
+        arr = np.array([round(v * 255) for v in (c, m, y, k)], dtype=np.float64)
     elif len(vals) == 1:
         k = int(round((1.0 - max(0.0, min(1.0, vals[0]))) * 255))
         arr = np.array([0.0, 0.0, 0.0, float(k)], dtype=np.float64)
@@ -618,7 +616,7 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
     }
 
 
-def _stroke_params(layer: dict, scale_px: float) -> dict | None:
+def _stroke_params(layer: dict, size_ratio: float = 1.0) -> dict | None:
     """Parametros del contorno de capa (``FrFX`` / ``Stroke``), o None."""
     fx = layer.get("effects") or {}
     if fx.get("masterFXSwitch") is False:
@@ -655,8 +653,14 @@ def _stroke_params(layer: dict, scale_px: float) -> dict | None:
             color = [0.0, 0.0, 0.0, round(k_val * 2.55, 2)]
     if color is None:
         color = [0.0, 0.0, 0.0, 0.0]  # blanco (contorno tipico sobre foto oscura)
-    # Mismo factor que _shadow_params: solo re-escala en previews reducidas.
-    s = scale_px if (0.05 <= scale_px < 0.999) else 1.0
+    # Mismo factor que _shadow_params (solo re-escala en previews reducidas) mas
+    # size_ratio, que es donde vive el factor de escala real del viewport.
+    tr = layer.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    try:
+        layer_scale = (float(tr[0]) ** 2 + float(tr[1]) ** 2) ** 0.5
+    except (TypeError, ValueError, IndexError):
+        layer_scale = 1.0
+    s = (layer_scale if (0.05 <= layer_scale < 0.999) else 1.0) * size_ratio
     return {
         "opacity": _fx_num(p.get("Opct"), 100.0) / 100.0,
         "size_px": _fx_num(p.get("Sz"), 0.0) * s,
@@ -732,21 +736,36 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
 
 
 def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> float:
-    """Salto de baseline hacia ``next_line`` usando SU leading (no el anterior)."""
-    probe = next_line["ls"] + max(0, len(next_line["text"]) - 1)
-    run = _run_at(sr, probe)
-    lead = float(run.get("leading") or 0.0)
-    size = float(run["font_size"]) * size_ratio * scale
-    # En Photoshop, auto_leading=True ignora el campo leading residual de TySh
-    # (p. ej. 125 pt viejo en capas con texto de 62.5 pt) y usa 120% del font_size.
-    if run.get("auto_leading") or lead <= 0:
-        return 1.20 * size
-    lead_px = lead * size_ratio * scale
-    # `auto_leading=False` respeta el leading manual aunque sea < font_size
-    # (p.ej. 0.75 * size en bloques con \r\r\r); solo None hereda 1.05 * size.
-    if run.get("auto_leading") is False:
-        return max(lead_px, 0.60 * size)
-    return max(lead_px, 1.05 * size)
+    """Salto de baseline hacia ``next_line`` usando SU leading (no el anterior).
+
+    Con varios ``style_runs`` en la misma linea (p. ej. ``$47 (30 g)`` con el
+    ``(30 g)`` a menor tamano) Photoshop usa el paso MAYOR de todos los runs que
+    la traslapan; mirar solo el ultimo caracter colapsaba el interlineado.
+    """
+    ls = next_line["ls"]
+    text = next_line["text"]
+    if text:
+        runs = [r for r in sr if r.get("from", 0) < ls + len(text)
+                and r.get("to", 0) > ls] or [_run_at(sr, ls + len(text) - 1)]
+    else:
+        runs = [_run_at(sr, ls)]
+    has_text = bool(text.strip())
+    steps = []
+    for run in runs:
+        lead = float(run.get("leading") or 0.0)
+        size = float(run["font_size"]) * size_ratio * scale
+        # En Photoshop, auto_leading=True ignora el campo leading residual de TySh
+        # (p. ej. 125 pt viejo en capas con texto de 62.5 pt) y usa 120% del font_size.
+        if run.get("auto_leading") or lead <= 0:
+            steps.append(1.20 * size)
+        elif run.get("auto_leading") is False:
+            lead_px = lead * size_ratio * scale
+            # Lineas con texto visible: piso mayor para no cortar la mitad de las
+            # letras del renglon siguiente; saltos \r espaciadores conservan 0.60.
+            steps.append(max(lead_px, (0.78 if has_text else 0.60) * size))
+        else:
+            steps.append(max(lead * size_ratio * scale, 1.05 * size))
+    return max(steps) if steps else 0.0
 
 
 def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
@@ -898,7 +917,8 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     allow_wrap = shape_type != 0  # Point Text jamas hace word-wrap en Photoshop
     if (shape_type == 1 and isinstance(box_bounds, (list, tuple))
             and len(box_bounds) >= 4):
-        box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0])) * scale)
+        box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0]))
+                    * scale * size_ratio)
     vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
                            wrap=(not deltas) and allow_wrap)
     if rendered_lines:
@@ -987,7 +1007,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         if getattr(_RENDER_DIRTY_TLS, "target_arr", None) is arr else None
 
     sc = _shadow_params(layer, cal)
-    st = _stroke_params(layer, scale)
+    st = _stroke_params(layer, size_ratio)
     if sc is not None or st is not None:
         m = _shadow_layer_margin(layer)
         if st is not None:
@@ -1021,10 +1041,18 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 region[:] = np.clip(reg * (1 - a[..., None]) + blended * a[..., None],
                                     0, 255).astype(np.uint8)
             if st is not None:
-                k = max(1, int(round(st["size_px"])))
-                kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
-                stroke = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
-                stroke = cv2.GaussianBlur(stroke, (0, 0), 0.4)
+                # Distancia euclidiana exacta con supersampling 2x: borde circular
+                # liso y antialiased, sin dientes de sierra del dilate MORPH_ELLIPSE.
+                ah, aw = alpha.shape
+                a2 = cv2.resize(alpha.astype(np.float32), (aw * 2, ah * 2),
+                                interpolation=cv2.INTER_LINEAR)
+                fg2 = (a2 >= 0.45).astype(np.uint8)
+                dist2 = cv2.distanceTransform(1 - fg2, cv2.DIST_L2,
+                                              cv2.DIST_MASK_PRECISE)
+                r2 = max(0.5, float(st["size_px"]) * 2.0)
+                stroke2 = np.maximum(np.clip(r2 + 0.5 - dist2, 0.0, 1.0), a2)
+                stroke = cv2.resize(stroke2, (aw, ah),
+                                    interpolation=cv2.INTER_AREA).astype(np.float64)
                 reg = region.astype(np.float64)
                 stroke_color = _adapt_color_for_arr(st["color_cmyk"], region.shape[2])
                 sa = st["opacity"] * stroke
@@ -1755,7 +1783,8 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         allow_wrap = shape_type != 0
         if (shape_type == 1 and isinstance(box_bounds, (list, tuple))
                 and len(box_bounds) >= 4):
-            box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0])) * scale)
+            box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0]))
+                        * scale * size_ratio)
         sr = adjust_ranges(
             [{"from": r["start"], "to": r["end"], **r}
              for r in layer.get("style_runs") or []], [])
