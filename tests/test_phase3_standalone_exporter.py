@@ -31,8 +31,25 @@ Image.MAX_IMAGE_PIXELS = None
 
 OUT = os.path.join(ROOT, "out", "phase3", "standalone")
 UNIT = os.path.join(OUT, "unit")
-MASTER_DESAYUNOS = r"F:\Descargas\Documentos\03-Auto-Carta\Desayunos\Carta Desayunos 2027 (5-7)-MVC.tif"
-MASTER_COMIDAS = r"F:\Descargas\Documentos\03-Auto-Carta\Comidas\Cartas Comidas 2027-MVC (1-5).tif"
+_WORKSPACE = os.path.dirname(ROOT)
+
+
+def _find_master(*candidates: str) -> str:
+    for rel in candidates:
+        cand = os.path.join(_WORKSPACE, rel)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(_WORKSPACE, candidates[0])
+
+
+MASTER_DESAYUNOS = _find_master(
+    os.path.join("02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla", "Desayunos", "Carta Desayunos 2027 (5-7)-MVC.tif"),
+    os.path.join("Desayunos", "Carta Desayunos 2027 (5-7)-MVC.tif"),
+)
+MASTER_COMIDAS = _find_master(
+    os.path.join("02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla", "Comidas", "Cartas Comidas 2027-MVC (1-5).tif"),
+    os.path.join("Comidas", "Cartas Comidas 2027-MVC (1-5).tif"),
+)
 BG_PAG3 = os.path.join(ROOT, "out", "poc", "compiled", "pag3_bg_cmyk.tif")
 DB_PHASE2 = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
 INVENTORY = os.path.join(ROOT, "out", "phase0_inventory.json")

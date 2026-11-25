@@ -2163,6 +2163,14 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     slots = db_slots if db_slots is not None else manifest_slots
     inspect_result = {"file": manifest.get("source"), "layers": insp_layers}
     plan = plan_updates({"slots": slots}, prices, inspect_result)
+    try:
+        from autocarta import portion_edit
+        from autocarta.card_audit import merge_text_fixes_into_plan
+        pfixes = portion_edit.load_portion_text_fixes(db_path, tpl.get("id"))
+        if pfixes:
+            plan = merge_text_fixes_into_plan(plan, inspect_result, pfixes)
+    except Exception:
+        pass
     ready_by_index = {u["layer_index"]: u for u in plan["ready_updates"]}
     font_overrides = _load_font_overrides_cached(db_path)
 

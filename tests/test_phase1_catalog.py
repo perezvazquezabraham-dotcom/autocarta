@@ -21,7 +21,14 @@ from autocarta.excel.importer import (apply_import, preview_import, parse_workbo
                                       canonical_name, clean_text)
 from autocarta import cli_catalog
 
-REAL_XLSX = r"F:\Descargas\Documentos\03-Auto-Carta\Precios Carta 2027-MVC (12 %).xlsx"
+_WS_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REAL_XLSX = next(
+    (p for p in (
+        os.path.join(_WS_ROOT, "02_CARTAS", "02_EXCEL_PRECIOS", "Precios Carta 2027-MVC (12 %).xlsx"),
+        os.path.join(_WS_ROOT, "Precios Carta 2027-MVC (12 %).xlsx"),
+    ) if os.path.isfile(p)),
+    os.path.join(_WS_ROOT, "02_CARTAS", "02_EXCEL_PRECIOS", "Precios Carta 2027-MVC (12 %).xlsx"),
+)
 
 EXPECTED_SHEET_COUNTS = {
     "desayunos": 66, "comidas": 44, "bebidas": 50,

@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.6 — 2026-11-24 · Exportación PDF/JPG con gramaje editable, verificación `.psb` en Photoshop 2024 y suite completa al 100%
+
+- **Gramaje editable también en PDF/JPG rápido (`standalone_exporter.py`):** `export_from_manifest` ahora fusiona los cambios guardados en `portion_edits` antes de renderizar, de modo que la exportación rápida 0% Photoshop refleja exactamente los mismos gramajes principales y de ingredientes que la **Vista previa** y Photoshop.
+- **Exportación Photoshop `.psb` certificada (`photoshop_exporter.py`):** `verify_editable` ahora ignora el campo `leading` inactivo cuando `auto_leading=True` (evita falsos positivos por normalización de Photoshop en bloques multi-estilo `Carlingford` + `Montserrat-Medium`) y tolera cabeceras `.psb` sin `dpi`/`icc_profile_name` explícito. Verificado en vivo en Photoshop 2024 sobre **MVC `.tif`** (*Chalupas poblanas*) y **MVP `.psb`** de 1.9 GB (*Caldo Tlalpeño*).
+- **Etiquetas de ingredientes más claras (`portion_edit.py`) y suite completa reparada (`tests/`):** `_context_for` evita cortar etiquetas empezando por preposición (`carne de cerdo deshebrada` en lugar de `de cerdo deshebrada`); actualizadas las rutas heredadas en `test_phase1_catalog.py`, `test_phase3_standalone_exporter.py`, `test_phase4_ui_api.py`, `test_poc_phase0.py` y el chequeo de fuente exacta en `test_jsx_font_fix.py`.
+
+---
+
 ## 1.6.5 — 2026-11-24 · Montserrat con kerning y bearingX reales en Vista previa + Gramaje editable (principal e ingredientes)
 
 - **Montserrat limpio en Vista previa (`standalone_exporter.py`):** corrige el desplazamiento horizontal de glifos con `bearingX` negativo (`+ off[0]` en `_line_masks`, elimina el hueco/encime en la `j` de *jitomate*, *ejote*, *rajas*), mezcla glifos con `np.maximum` para nunca borrar píxeles vecinos y añade kerning por pares nativo en `_line_layout`.

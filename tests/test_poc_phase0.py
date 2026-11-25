@@ -20,7 +20,14 @@ from autocarta.engines.text_edit import (apply_replacements, adjust_ranges,
 ROOT = SR.ROOT
 POC = SR.POC_DIR
 METRICS_PATH = os.path.join(POC, "poc_metrics.json")
-FOGRA_SRC = r"F:\Descargas\Documentos\03-Auto-Carta\Desayunos\Carta Desayunos 2027 (5-7)-MVC.tif"
+_WS_ROOT = os.path.dirname(ROOT)
+FOGRA_SRC = next(
+    (p for p in (
+        os.path.join(_WS_ROOT, "02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla", "Desayunos", "Carta Desayunos 2027 (5-7)-MVC.tif"),
+        os.path.join(_WS_ROOT, "Desayunos", "Carta Desayunos 2027 (5-7)-MVC.tif"),
+    ) if os.path.isfile(p)),
+    os.path.join(_WS_ROOT, "02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla", "Desayunos", "Carta Desayunos 2027 (5-7)-MVC.tif"),
+)
 
 
 class TestTextEdit(unittest.TestCase):

@@ -92,7 +92,10 @@ def _context_for(text: str, starts: list[int], pos: int) -> str:
     words = re.findall(r"[^\W\d_]+", segment, re.UNICODE)
     while words and words[0].casefold() in _STOPWORDS:
         words.pop(0)
-    return " ".join(words[-3:])
+    tail = words[-4:] if len(words) >= 4 and words[-3].casefold() in _STOPWORDS else words[-3:]
+    while tail and tail[0].casefold() in _STOPWORDS:
+        tail.pop(0)
+    return " ".join(tail)
 
 
 def _make_token(text: str, start: int, end: int, inner: str,
@@ -602,9 +605,15 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
             got = False
             if price_layer is not None:
                 layer_text = price_layer.get("text") or ""
+                db_layer_slots = [
+                    s for s in page_slots
+                    if s.get("product_id") is not None
+                    and s.get("layer_index") is not None
+                    and int(s["layer_index"]) == layer_index
+                ]
                 pl_slots = [s for s in (price_layer.get("slots") or [])
                             if s.get("product_id") is not None]
-                slots = pl_slots or page_slots
+                slots = db_layer_slots or pl_slots or page_slots
                 start, end = slice_dish_text(layer_text, slots, pid)
                 tokens = find_portion_tokens(layer_text[start:end], base_offset=start)
                 if tokens:

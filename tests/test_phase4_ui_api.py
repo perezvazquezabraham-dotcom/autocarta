@@ -28,7 +28,13 @@ WORKSPACE_ROOT = os.path.dirname(PROJECT_ROOT)
 # mutable que se contamina al probar la app en dev) construyendo una BD limpia
 # en TemporaryDirectory durante setUp.
 ORIG_DB_PATH = os.path.join(PROJECT_ROOT, "out", "phase2", "mvc_bound.sqlite")
-ORIG_EXCEL_PATH = os.path.join(WORKSPACE_ROOT, "Precios Carta 2027-MVC (12 %).xlsx")
+ORIG_EXCEL_PATH = next(
+    (p for p in (
+        os.path.join(WORKSPACE_ROOT, "02_CARTAS", "02_EXCEL_PRECIOS", "Precios Carta 2027-MVC (12 %).xlsx"),
+        os.path.join(WORKSPACE_ROOT, "Precios Carta 2027-MVC (12 %).xlsx"),
+    ) if os.path.isfile(p)),
+    os.path.join(WORKSPACE_ROOT, "02_CARTAS", "02_EXCEL_PRECIOS", "Precios Carta 2027-MVC (12 %).xlsx"),
+)
 CATALOG_DB_PATH = os.path.join(PROJECT_ROOT, "out", "phase1", "mvc_catalog.sqlite")
 
 

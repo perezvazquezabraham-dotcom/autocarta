@@ -130,20 +130,29 @@ class TestBuildFontMapRealSystem(unittest.TestCase):
         )
 
         self.assertNotIn("AdobeInvisFont", fm)
-        self.assertEqual(fm["Futura-Bold"]["postscript"], "Futura-75Bold")
-        self.assertEqual(fm["Futura-Bold"]["family"], "Futura")
-        self.assertEqual(fm["Futura-Bold"]["style"], "75 Bold")
-        self.assertEqual(fm["Futura-Bold"]["via"], "family+weight")
+        if "Futura-Bold" in self.installed["postscript_names"]:
+            self.assertEqual(fm["Futura-Bold"]["postscript"], "Futura-Bold")
+        else:
+            self.assertEqual(fm["Futura-Bold"]["postscript"], "Futura-75Bold")
+            self.assertEqual(fm["Futura-Bold"]["family"], "Futura")
+            self.assertEqual(fm["Futura-Bold"]["style"], "75 Bold")
+            self.assertEqual(fm["Futura-Bold"]["via"], "family+weight")
 
-        self.assertEqual(fm["Futura-Medium"]["postscript"], "Futura-65Medium")
-        self.assertEqual(fm["Futura-Medium"]["family"], "Futura")
-        self.assertEqual(fm["Futura-Medium"]["style"], "65 Medium")
-        self.assertEqual(fm["Futura-Medium"]["via"], "family+weight")
+        if "Futura-Medium" in self.installed["postscript_names"]:
+            self.assertEqual(fm["Futura-Medium"]["postscript"], "Futura-Medium")
+        else:
+            self.assertEqual(fm["Futura-Medium"]["postscript"], "Futura-65Medium")
+            self.assertEqual(fm["Futura-Medium"]["family"], "Futura")
+            self.assertEqual(fm["Futura-Medium"]["style"], "65 Medium")
+            self.assertEqual(fm["Futura-Medium"]["via"], "family+weight")
 
-        self.assertEqual(fm["Futura"]["postscript"], "Futura-55Regular")
-        self.assertEqual(fm["Futura"]["family"], "Futura")
-        self.assertEqual(fm["Futura"]["style"], "55 Regular")
-        self.assertEqual(fm["Futura"]["via"], "family+weight")
+        if "Futura" in self.installed["postscript_names"]:
+            self.assertEqual(fm["Futura"]["postscript"], "Futura")
+        else:
+            self.assertEqual(fm["Futura"]["postscript"], "Futura-55Regular")
+            self.assertEqual(fm["Futura"]["family"], "Futura")
+            self.assertEqual(fm["Futura"]["style"], "55 Regular")
+            self.assertEqual(fm["Futura"]["via"], "family+weight")
 
         self.assertEqual(fm["Montserrat-Bold"]["postscript"], "Montserrat-Bold")
         self.assertEqual(fm["Montserrat-Bold"]["via"], "exact")

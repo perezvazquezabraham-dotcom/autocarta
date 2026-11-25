@@ -173,13 +173,23 @@ def _occurrence_rank(layers: list, path: str, layer_index):
 _RUN_POS = {"index", "start", "end", "substring"}
 
 
+def _norm_run_sig(run: dict, *, include_font: bool = True) -> dict:
+    skip = _RUN_POS if include_font else (_RUN_POS | {"font_name", "font_index"})
+    sig = {k: v for k, v in run.items() if k not in skip}
+    # Con auto_leading=True Photoshop ignora el campo numerico `leading` y al
+    # guardar puede arrastrar el leading del run previo sin cambiar el layout.
+    if sig.get("auto_leading"):
+        sig.pop("leading", None)
+    return sig
+
+
 def _merge_style_runs(runs: list) -> list:
     """Fusiona runs adyacentes con estilo identico. PS re-segmenta los espacios
     al editar texto (p. ej. 17->19 runs) sin cambiar el formato real; conservar
     font_name permite seguir validando fuentes sobre los runs fusionados."""
     merged = []
     for r in runs:
-        sig = {k: v for k, v in r.items() if k not in _RUN_POS}
+        sig = _norm_run_sig(r, include_font=True)
         if merged and merged[-1][0] == sig:
             merged[-1][1]["end"] = r.get("end")
             continue
@@ -189,8 +199,7 @@ def _merge_style_runs(runs: list) -> list:
 
 def _fmt_sig(run: dict) -> dict:
     """Firma de formato sin identidad de fuente (la fuente se valida aparte)."""
-    return {k: v for k, v in run.items()
-            if k not in _RUN_POS and k not in ("font_name", "font_index")}
+    return _norm_run_sig(run, include_font=False)
 
 
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
@@ -372,9 +381,14 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
         "height": new.get("height"),
     }
     for key in ("color_mode", "dpi", "icc_profile_name", "width", "height"):
-        if integrity[key] != source_inspect.get(key):
+        src_val = source_inspect.get(key)
+        # Los maestros .psb pueden no exponer dpi/icc_profile_name en la
+        # cabecera binaria aunque el TIFF exportado si los conserve embebidos.
+        if src_val is None and key in ("dpi", "icc_profile_name"):
+            continue
+        if integrity[key] != src_val:
             problems.append("integridad %s: %r != fuente %r"
-                            % (key, integrity[key], source_inspect.get(key)))
+                            % (key, integrity[key], src_val))
     if not integrity["icc_profile_bytes"]:
         problems.append("ICC embebido perdido")
 

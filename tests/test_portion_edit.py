@@ -327,7 +327,7 @@ def _make_preview_project(tmp_path):
         "manifest_version": 1,
         "generated_by": "autocarta.exporter.template_compiler",
         "width": 360, "height": 400, "dpi": 300.0, "color_mode": "CMYK",
-        "template": {"id": 1, "name": "Carta Comidas MVP"},
+        "template": {"id": 1, "variant_id": variant_id, "name": "Carta Comidas MVP"},
         "pages": [{
             "name": "Pag 1", "slug": "pag1",
             "background": "pag1_bg.tif", "background_exists": True,
@@ -459,3 +459,90 @@ def test_list_dish_portions_mvc_separate_dish_layer_dict_text(tmp_path, monkeypa
         ("(5 pzas.)", "principal", False, 14),
         ("(40 g)", "ingrediente", False, 14),
     ]
+    assert result["items"][1]["context"] == "carne de cerdo deshebrada"
+
+
+def test_standalone_export_applies_portion_edits(tmp_path):
+    from autocarta.exporter import standalone_exporter as SE
+
+    man_path, db_path, product_id, variant_id, text = _make_preview_project(tmp_path)
+    out_before = tmp_path / "out_before"
+    out_after = tmp_path / "out_after"
+    opts = SE.ExportOptions(
+        export_review_jpg=True, export_print_pdf=False, export_flat_tiff=False,
+        ascii_arrow=True,
+    )
+    def _jpg_of(rep):
+        for entry in rep.files:
+            path = entry.get("path") if isinstance(entry, dict) else str(entry)
+            if str(path).lower().endswith(".jpg"):
+                return str(path)
+        raise AssertionError(f"sin JPG en {rep.files}")
+
+    rep_before = SE.export_from_manifest(man_path, db_path, str(out_before), opts)
+    arr_before = np.asarray(Image.open(_jpg_of(rep_before)).convert("RGB"))
+
+    tokens = pe.find_portion_tokens(text)
+    principal = next(t for t in tokens if t["kind"] == "principal")
+    pe.save_portion_edit(db_path, _payload(principal, product_id, "350 ml"))
+
+    rep_after = SE.export_from_manifest(man_path, db_path, str(out_after), opts)
+    arr_after = np.asarray(Image.open(_jpg_of(rep_after)).convert("RGB"))
+    assert np.count_nonzero(arr_before != arr_after) > 0
+
+
+def test_photoshop_merge_style_runs_ignores_unused_auto_leading():
+    from autocarta.exporter import photoshop_exporter as PE
+
+    src_runs = [
+        {"index": 0, "start": 0, "end": 8, "font_name": "Montserrat-Medium",
+         "font_size": 29.17, "auto_leading": True, "leading": 23.1},
+        {"index": 1, "start": 8, "end": 16, "font_name": "Montserrat-Medium",
+         "font_size": 29.17, "auto_leading": True, "leading": 58.33},
+    ]
+    out_runs = [
+        {"index": 0, "start": 0, "end": 16, "font_name": "Montserrat-Medium",
+         "font_size": 29.17, "auto_leading": True, "leading": 58.33},
+    ]
+    m_src = PE._merge_style_runs(src_runs)
+    m_out = PE._merge_style_runs(out_runs)
+    assert len(m_src) == 1 and len(m_out) == 1
+    assert [PE._fmt_sig(r) for r in m_src] == [PE._fmt_sig(r) for r in m_out]
+
+
+def test_list_dish_portions_prefers_db_slots_over_stale_manifest_slots(tmp_path):
+    db_path, first_product, variant_id = _make_db(tmp_path)
+    text = ("CALDO TLALPE\u00d1O\r$1\r(250 ml)\rCaldillo de pollo (30 g)\r\r"
+            "POZOLE ROJO\r$2\r(300 ml)\rCerdo (40 g)")
+    repo = CatalogRepository(db_path)
+    try:
+        second, _ = repo.get_or_create_product(1, "comidas", "Sopas", "pozole", "Pozole")
+        repo.conn.commit()
+        ids = [first_product, int(second["id"])]
+    finally:
+        repo.close()
+
+    slots = [_slot(ids[0], text, "CALDO TLALPE\u00d1O (250 ml)"),
+             _slot(ids[1], text, "POZOLE ROJO (300 ml)")]
+    store = BlueprintStore(db_path)
+    try:
+        tid = store.save_blueprint(
+            {"file_path": "sint.tif", "brand_id": 1, "variant_id": variant_id,
+             "menu_type": "comidas", "name": "Carta sint"}, slots)
+    finally:
+        store.close()
+
+    # Stale manifest with completely different product_ids (e.g. 991, 992)
+    stale_layer = {"layer_index": 8, "layer_path": "Pag 1 / Sopas", "name": "Sopas",
+                   "text": text,
+                   "slots": [{"product_id": 991, "token_start": slots[0]["token_start"],
+                              "token_end": slots[0]["token_end"],
+                              "matched_dish_text": slots[0]["matched_dish_text"]},
+                             {"product_id": 992, "token_start": slots[1]["token_start"],
+                              "token_end": slots[1]["token_end"],
+                              "matched_dish_text": slots[1]["matched_dish_text"]}]}
+    manifest = {"template": {"id": tid}, "pages": [{
+        "name": "Pag 1", "slug": "pag1", "price_layers": [stale_layer]}]}
+    res = pe.list_dish_portions(db_path, lambda _t: (None, manifest), ids[0])
+    assert res["ok"] is True
+    assert [it["original_text"] for it in res["items"]] == ["(250 ml)", "(30 g)"]
