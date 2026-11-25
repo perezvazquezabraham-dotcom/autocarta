@@ -116,7 +116,7 @@ def resolve_template_path(template_row, masters_root=None) -> dict:
     Orden: ``masters_root + rel_path`` -> busqueda recursiva de ``file_name``
     bajo ``masters_root`` (case-insensitive) -> ``file_path`` heredado (solo si
     existe). Devuelve ``{"path", "exists", "status": "linked"|"missing"}``.
-    Una unidad inexistente (p. ej. ``Z:\\`` o ``F:\\`` sin disco) jamas lanza.
+    Una unidad inexistente (p. ej. una unidad desmontada sin disco) jamas lanza.
     """
     rel = str(_row_get(template_row, "rel_path") or "").strip()
     file_path = str(_row_get(template_row, "file_path") or "").strip()

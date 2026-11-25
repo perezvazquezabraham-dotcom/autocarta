@@ -4,7 +4,7 @@ Motivo: Trend Micro 14.3 en la PC de oficina DISENO2 pone en cuarentena el
 ``AutoCarta.exe`` de PyInstaller (Troj.Win32.TRX.XXPE50FFF111, falso positivo)
 y no se permiten permisos de administrador ni exclusiones.
 
-Arquitectura del paquete ``AutoCarta_Portable_PSF/``:
+Arquitectura del paquete portable:
   runtime/   Python 3.12 Embeddable OFICIAL firmado por Python Software
              Foundation (pythonw.exe + python312.dll, Authenticode Valid)
              + wheels binarios oficiales de PyPI (Pillow, numpy,
@@ -18,9 +18,10 @@ Arquitectura del paquete ``AutoCarta_Portable_PSF/``:
    AutoCarta.cmd (unico lanzador; doble clic para abrir)
    LEEME_OFICINA.txt
 
-Ademas genera ``AutoCarta_Canario_DISENO2.zip``: runtime PSF + pywebview +
-ventana WebView2 de estado ("AutoCarta Canario OK — Trend Micro + WebView2 +
-Doctor") para validar Trend Micro / WebView2 en DISENO2 de inmediato.
+Ademas genera ``02_CARTAS/03_ENTREGAS/AutoCarta_v<VERSION>_<fecha>.zip``
+con el paquete completo, entradas ordenadas, fechas y permisos normalizados,
+y su verificacion SHA-256. El stage se construye en ``out/build_portable_psf.tmp``
+y solo sustituye al paquete anterior despues de pasar todas las verificaciones.
 
 El build FALLA si: la firma Authenticode no es Valid/PSF, algun wheel no
 instala, ``check_determinism.py --scope portable`` no pasa, o el smoke test
@@ -30,9 +31,19 @@ locales en artefactos. Rebuild idempotente: el zip embeddable se cachea en
 """
 from __future__ import annotations
 
+import argparse
+import compileall
+from datetime import date
+import hashlib
+import importlib.util
+import json
 import os
+from pathlib import PurePosixPath, PureWindowsPath
+import py_compile
+import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import urllib.request
@@ -49,8 +60,11 @@ from autocarta import doctor, workspace  # noqa: E402
 PY_VERSION = "3.12.10"
 EMBED_URL = "https://www.python.org/ftp/python/%s/python-%s-embed-amd64.zip" % (
     PY_VERSION, PY_VERSION)
-TARGET_DIR = os.path.join(PARENT, "AutoCarta_Portable_PSF")
+EMBED_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+TARGET_DIR = os.path.join(REPO, "out", "build_portable_psf")
+DEFAULT_OUTPUT_DIR = os.path.join(PARENT, "02_CARTAS", "03_ENTREGAS")
 CANARIO_ZIP = os.path.join(PARENT, "entregas", "AutoCarta_Canario_DISENO2.zip")
+ZIP_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
 CACHE = os.path.join(REPO, "out", "runtime_cache")
 WHEELS = os.path.join(CACHE, "wheels")
 SRC_DB = os.path.join(REPO, "out", "phase2", "mvc_bound.sqlite")
@@ -64,12 +78,6 @@ PACKAGES = [
     "openpyxl==3.1.5",
     "pypdf==7.1.1",
     "pymupdf==1.27.2.3",
-    "pywebview==6.2.1",
-    "pythonnet==3.2.1",
-    "clr_loader==0.3.1",
-    "bottle==0.13.4",
-]
-CANARIO_PACKAGES = [
     "pywebview==6.2.1",
     "pythonnet==3.2.1",
     "clr_loader==0.3.1",
@@ -108,15 +116,20 @@ LEEME_TEXT = """================================================================
      puertos TCP / localhost: la ventana usa Edge WebView2 (NavigateToString),
      no un servidor web.
 
- 2. COMO ABRIRLA (DOBLE CLIC, SIN INSTALAR NADA)
+  2. COMO ABRIRLA (SIN INSTALAR PYTHON)
     - AutoCarta.cmd ............ es el UNICO archivo .cmd del paquete: haz
       doble clic para abrir el estudio completo de escritorio WebView2 con el
       runtime firmado (pythonw.exe -m autocarta.desktop_main): hoja de precios
       tipo Excel, vista previa CMYK en tiempo real (5 perfiles ICC), Ligas
       interactivas, corrector ortografico, importacion PSD/TIF/AI/Excel y
       exportacion directa a JPG + PDF CMYK 300 DPI.
-    - No hay otros lanzadores: todo se abre desde AutoCarta.cmd. El programa
-      crea su propio log en logs\\autocarta.log desde el primer segundo.
+     - No hay otros lanzadores: todo se abre desde AutoCarta.cmd. El programa
+       crea su propio log en logs\\autocarta.log desde el primer segundo.
+     - "Sin instalar nada" solo es cierto si Windows ya tiene Edge WebView2
+       Runtime y la PC tiene instaladas las fuentes licenciadas de cada carta.
+       Este paquete NO incluye WebView2 ni fuentes. Si falta una fuente, la
+       exportacion se bloquea y muestra su nombre exacto para evitar precios
+       cortados o con otra letra.
 
  3. PRIMERA VEZ EN LA OFICINA (30 SEGUNDOS)
     - Copia la carpeta completa a Documentos o al Escritorio (tambien sirve
@@ -141,18 +154,6 @@ LEEME_TEXT = """================================================================
       del runtime: todo binario de este paquete es oficial y firmado
       (PSF / Microsoft / PyPI).
 ================================================================================
-"""
-
-CANARIO_LEEME = """AUTOCARTA CANARIO — DISENO2
-===========================
-Prueba rapida de Trend Micro 14.3 + Edge WebView2 + runtime PSF firmado.
-1. Descomprime TODO el zip en una carpeta (Documentos o Escritorio).
-2. Doble clic en AutoCarta_Canario.cmd: debe abrir una ventana WebView2
-   con el estado "AutoCarta Canario OK — Trend Micro + WebView2 + Doctor".
-3. Si la ventana no abre, ejecuta runtime\\python.exe canario.py --check
-   desde una terminal y envia la salida JSON a Sistemas.
-Cero PyInstaller, cero puertos, cero admin. pythonw.exe esta firmado por
-la Python Software Foundation (Get-AuthenticodeSignature = Valid).
 """
 
 # Script generado (artefacto de build, no fuente del repo): ventana WebView2
@@ -344,17 +345,133 @@ except Exception as exc:
     backend = "ERROR: %r" % exc
 from autocarta import doctor
 rep = doctor.run_doctor(sys.argv[1])
+try:
+    webview2_ok = doctor._check_webview2().get("status") == "ok"
+except Exception:
+    webview2_ok = False
 print(json.dumps({"imports": mods, "edgechromium_backend": backend,
-                  "doctor_ok": rep["ok"], "doctor_errors": rep["errors"],
-                  "doctor_warnings": rep["warnings"]}, ensure_ascii=False, indent=1))
-sys.exit(1 if failed else 0)
+                   "doctor_ok": rep["ok"], "doctor_errors": rep["errors"],
+                   "doctor_warnings": rep["warnings"],
+                   "webview2_ok": webview2_ok}, ensure_ascii=False, indent=1))
+sys.exit(1 if failed or backend != "ok" or not rep["ok"] or not webview2_ok else 0)
 '''
+
+
+def _read_version(repo=REPO) -> str:
+    with open(os.path.join(repo, "VERSION"), encoding="utf-8") as fh:
+        version = fh.read().strip()
+    if not version:
+        raise RuntimeError("VERSION vacio en %s" % repo)
+    return version
+
+
+def _build_date(value=None) -> str:
+    if value is None:
+        return date.today().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return date.fromisoformat(str(value)).isoformat()
+
+
+def _package_stem(version: str, build_date: str) -> str:
+    return "AutoCarta_v%s_%s" % (version, build_date)
+
+
+def _sha256_file(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_sha256(path, expected=None) -> bool:
+    if expected is None:
+        with open(str(path) + ".sha256", encoding="ascii") as fh:
+            expected = fh.read().split()[0]
+    return _sha256_file(path).lower() == str(expected).strip().lower()
+
+
+def _remove_path(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+
+def _atomic_replace_file(tmp_path, path):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    os.replace(tmp_path, path)
+
+
+def _atomic_swap_directory(staging, target):
+    staging = os.path.abspath(str(staging))
+    target = os.path.abspath(str(target))
+    if not os.path.isdir(staging):
+        raise RuntimeError("Stage de build inexistente: %s" % staging)
+    backup = target + ".previous"
+    _remove_path(backup)
+    had_target = os.path.lexists(target)
+    if had_target:
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except Exception:
+        if had_target and os.path.lexists(backup):
+            os.replace(backup, target)
+        raise
+    if had_target:
+        try:
+            _remove_path(backup)
+        except OSError:
+            pass
+
+
+def _validate_zip_members(zf):
+    for info in zf.infolist():
+        name = info.filename
+        portable = name.replace("\\", "/")
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if (PurePosixPath(portable).is_absolute() or PureWindowsPath(name).is_absolute()
+                or ".." in portable.split("/") or stat.S_ISLNK(mode)):
+            raise RuntimeError("Entrada ZIP insegura: %r" % name)
+
+
+def write_version_file(target_dir, version: str, build_date: str) -> str:
+    stem = _package_stem(version, build_date)
+    path = os.path.join(target_dir, "VERSION.txt")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(stem + "\n")
+    os.replace(tmp, path)
+    return stem
+
+
+def write_clean_config(target_dir) -> str:
+    path = os.path.join(target_dir, "config.json")
+    tmp = path + ".tmp"
+    config = {
+        "brand": "MVC",
+        "variant": "Puebla",
+        "exports_dir": "exports",
+        "icc_profile": "Coated FOGRA39",
+        "masters_root": "",
+        "photoshop_exe": "",
+        "photoshop_name": "",
+        "rounding_rule": "psychological_mvc",
+    }
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(config, fh, ensure_ascii=False, indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+    return path
 
 
 def _run(cmd, cwd=REPO, capture=False):
     print("+ %s" % subprocess.list2cmdline([str(c) for c in cmd]), flush=True)
     proc = subprocess.run([str(c) for c in cmd], cwd=cwd,
                           capture_output=capture, text=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                           env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     if capture:
         if proc.stdout:
@@ -367,27 +484,39 @@ def _run(cmd, cwd=REPO, capture=False):
     return proc
 
 
-def download_embed() -> str:
-    os.makedirs(CACHE, exist_ok=True)
-    zip_path = os.path.join(CACHE, "python-%s-embed-amd64.zip" % PY_VERSION)
+def download_embed(skip_download=False, cache_dir=None) -> str:
+    cache_dir = os.path.abspath(str(cache_dir or CACHE))
+    os.makedirs(cache_dir, exist_ok=True)
+    zip_path = os.path.join(cache_dir, "python-%s-embed-amd64.zip" % PY_VERSION)
     if os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0:
-        print("Embeddable en cache: %s" % zip_path, flush=True)
+        if _sha256_file(zip_path).lower() != EMBED_SHA256:
+            raise RuntimeError("SHA-256 invalido del Embeddable en cache: %s" % zip_path)
+        print("Embeddable verificado en cache: %s" % zip_path, flush=True)
         return zip_path
+    if skip_download:
+        raise RuntimeError("Falta el Embeddable en cache y --skip-download esta activo: %s"
+                           % zip_path)
     print("Descargando %s ..." % EMBED_URL, flush=True)
     tmp = zip_path + ".tmp"
     req = urllib.request.Request(EMBED_URL, headers={"User-Agent": "AutoCarta-PSF-Build"})
     with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as fh:
         shutil.copyfileobj(resp, fh)
+    if _sha256_file(tmp).lower() != EMBED_SHA256:
+        os.remove(tmp)
+        raise RuntimeError("SHA-256 invalido del Embeddable descargado; build abortado")
     os.replace(tmp, zip_path)
-    print("Descargado: %s (%.1f MB)" % (zip_path, os.path.getsize(zip_path) / 1e6), flush=True)
+    print("Descargado y verificado: %s (%.1f MB)"
+          % (zip_path, os.path.getsize(zip_path) / 1e6), flush=True)
     return zip_path
 
 
-def extract_runtime(zip_path, runtime_dir):
-    if os.path.exists(runtime_dir):
-        shutil.rmtree(runtime_dir)
+def extract_runtime(zip_path, runtime_dir, expected_sha256=EMBED_SHA256):
+    if expected_sha256 and _sha256_file(zip_path).lower() != str(expected_sha256).lower():
+        raise RuntimeError("SHA-256 invalido del Embeddable: %s" % zip_path)
+    _remove_path(runtime_dir)
     os.makedirs(runtime_dir)
     with zipfile.ZipFile(zip_path) as zf:
+        _validate_zip_members(zf)
         zf.extractall(runtime_dir)
 
 
@@ -431,8 +560,12 @@ def verify_signatures(runtime_dir) -> list:
     return report
 
 
-def download_wheels():
+def download_wheels(skip_download=False):
     os.makedirs(WHEELS, exist_ok=True)
+    if skip_download:
+        if not any(fn.endswith(".whl") for fn in os.listdir(WHEELS)):
+            raise RuntimeError("No hay wheels en cache y --skip-download esta activo")
+        return
     # proxy_tools (pure Python dep of pywebview 5/6) only publishes sdist on PyPI
     if not any(fn.startswith("proxy_tools-") and fn.endswith(".whl")
                for fn in os.listdir(WHEELS)):
@@ -469,6 +602,60 @@ def verify_no_bloat_packages(runtime_dir) -> None:
         )
 
 
+_COMPILE_BYTECODE_PY = '''
+import compileall
+import importlib.util
+import os
+import py_compile
+import sys
+root = sys.argv[1]
+ok = compileall.compile_dir(root, quiet=1, force=True, stripdir=root,
+                            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+if not ok:
+    raise SystemExit(2)
+removed = 0
+for base, dirs, files in os.walk(root, topdown=False):
+    for fn in files:
+        if not fn.endswith(".py"):
+            continue
+        source = os.path.join(base, fn)
+        cached = importlib.util.cache_from_source(source)
+        if os.path.isfile(cached):
+            os.replace(cached, source + "c")
+            os.remove(source)
+            removed += 1
+    if os.path.basename(base) == "__pycache__" and not os.listdir(base):
+        os.rmdir(base)
+print(removed)
+'''
+
+
+def _compile_bytecode_only(package_dir, py_exe=None) -> int:
+    if py_exe and os.path.isfile(py_exe):
+        proc = _run([py_exe, "-c", _COMPILE_BYTECODE_PY, package_dir],
+                    cwd=os.path.dirname(package_dir), capture=True)
+        return int(proc.stdout.strip().splitlines()[-1])
+    ok = compileall.compile_dir(
+        package_dir, quiet=1, force=True, stripdir=package_dir,
+        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+    if not ok:
+        raise RuntimeError("Falló la compilación de bytecode en %s" % package_dir)
+    removed = 0
+    for base, _dirs, files in os.walk(package_dir, topdown=False):
+        for fn in files:
+            if not fn.endswith(".py"):
+                continue
+            source = os.path.join(base, fn)
+            cached = importlib.util.cache_from_source(source)
+            if os.path.isfile(cached):
+                os.replace(cached, source + "c")
+                os.remove(source)
+                removed += 1
+        if os.path.basename(base) == "__pycache__" and not os.listdir(base):
+            os.rmdir(base)
+    return removed
+
+
 def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=True):
     dst = os.path.join(target_dir, "app", "autocarta")
     if os.path.exists(dst):
@@ -476,7 +663,9 @@ def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=T
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copytree(
         os.path.join(REPO, "autocarta"), dst,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "ui", "keygen_private.py"),
+        ignore=shutil.ignore_patterns(
+            "__pycache__", "*.pyc", "ui", "keygen_private.py", "build_portable.py",
+            "generate_mvc_2027_delivery.py"),
     )
     with open(os.path.join(target_dir, "app", "webview_boot.py"), "w",
               encoding="utf-8") as fh:
@@ -487,17 +676,13 @@ def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=T
             fh.write("1\n")
     elif os.path.exists(sentinel):
         os.remove(sentinel)
-    if bytecode_only and runtime_dir:
-        py_exe = os.path.join(runtime_dir, "python.exe")
-        _run([py_exe, "-m", "compileall", "-b", "-q", dst], cwd=target_dir)
-        removed = 0
-        for base, _dirs, files in os.walk(dst):
-            for fn in files:
-                if fn.endswith(".py"):
-                    pyc = os.path.join(base, fn + "c")
-                    if os.path.isfile(pyc):
-                        os.remove(os.path.join(base, fn))
-                        removed += 1
+    if bytecode_only:
+        py_exe = None
+        if runtime_dir:
+            py_exe = os.path.join(runtime_dir, "python.exe")
+            if not os.path.isfile(py_exe):
+                raise RuntimeError("No existe el Python del runtime para compilar: %s" % py_exe)
+        removed = _compile_bytecode_only(dst, py_exe=py_exe)
         print("Bytecode-only aplicado: %d archivos .py compilados a .pyc y retirados" % removed,
               flush=True)
 
@@ -523,6 +708,7 @@ def run_determinism_gate(target_dir):
 
 
 def smoke_test(target_dir):
+    os.makedirs(CACHE, exist_ok=True)
     smoke_path = os.path.join(CACHE, "smoke_psf.py")
     with open(smoke_path, "w", encoding="utf-8") as fh:
         fh.write(SMOKE_PY)
@@ -531,37 +717,97 @@ def smoke_test(target_dir):
     return proc.stdout
 
 
-def build_canario(embed_zip) -> str:
-    staging = os.path.join(CACHE, "canario_stage")
-    if os.path.exists(staging):
-        shutil.rmtree(staging)
-    os.makedirs(staging)
-    runtime = os.path.join(staging, "runtime")
-    extract_runtime(embed_zip, runtime)
-    write_runtime_clr_config(runtime)
-    write_pth(runtime, with_app=False)
-    install_wheels(runtime, CANARIO_PACKAGES)
-    verify_signatures(runtime)
-    with open(os.path.join(staging, "canario.py"), "w", encoding="utf-8") as fh:
-        fh.write(WEBVIEW_BOOT_PY)
-    with open(os.path.join(staging, "AutoCarta_Canario.cmd"), "w",
-              encoding="utf-8", newline="") as fh:
-        fh.write('@echo off\r\nstart "" "%~dp0runtime\\pythonw.exe" "%~dp0canario.py"\r\n')
-    with open(os.path.join(staging, "LEEME_CANARIO.txt"), "w", encoding="utf-8") as fh:
-        fh.write(CANARIO_LEEME)
-    _run([os.path.join(runtime, "python.exe"), os.path.join(staging, "canario.py"),
-          "--check"], cwd=staging, capture=True)
-    tmp_zip = CANARIO_ZIP + ".tmp"
-    os.makedirs(os.path.dirname(CANARIO_ZIP), exist_ok=True)
-    with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for base, _dirs, files in os.walk(staging):
-            for fn in sorted(files):
-                full = os.path.join(base, fn)
-                zf.write(full, os.path.relpath(full, staging))
-    os.replace(tmp_zip, CANARIO_ZIP)
-    print("Canario: %s (%.1f MB)" % (CANARIO_ZIP, os.path.getsize(CANARIO_ZIP) / 1e6),
-          flush=True)
-    return CANARIO_ZIP
+def _zip_info(name, is_dir):
+    info = zipfile.ZipInfo(name, date_time=ZIP_TIMESTAMP)
+    info.create_system = 3
+    info.compress_type = zipfile.ZIP_STORED if is_dir else zipfile.ZIP_DEFLATED
+    permissions = stat.S_IFDIR | 0o755 if is_dir else stat.S_IFREG | 0o644
+    info.external_attr = permissions << 16
+    if is_dir:
+        info.external_attr |= 0x10
+    return info
+
+
+def create_deterministic_zip(source_dir, zip_path, expected_stem=None) -> str:
+    source_dir = os.path.abspath(str(source_dir))
+    zip_path = os.path.abspath(str(zip_path))
+    if not os.path.isdir(source_dir):
+        raise RuntimeError("Paquete fuente inexistente: %s" % source_dir)
+    expected_stem = expected_stem or os.path.splitext(os.path.basename(zip_path))[0]
+    entries = []
+    for base, dirs, files in os.walk(source_dir):
+        dirs.sort()
+        files.sort()
+        for name in dirs + files:
+            full = os.path.join(base, name)
+            rel = os.path.relpath(full, source_dir).replace(os.sep, "/")
+            entries.append((rel, full, os.path.isdir(full)))
+    entries.sort(key=lambda item: item[0] + "/" if item[2] else item[0])
+    tmp_zip = zip_path + ".tmp"
+    _remove_path(tmp_zip)
+    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
+    with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel, full, is_dir in entries:
+            info = _zip_info(rel + "/" if is_dir else rel, is_dir)
+            if is_dir:
+                zf.writestr(info, b"")
+            else:
+                with open(full, "rb") as src, zf.open(info, "w") as dst:
+                    shutil.copyfileobj(src, dst)
+    try:
+        with zipfile.ZipFile(tmp_zip) as zf:
+            try:
+                packaged_version = zf.read("VERSION.txt").decode("utf-8-sig").strip()
+            except KeyError as exc:
+                raise RuntimeError("El ZIP no contiene VERSION.txt") from exc
+        if packaged_version != expected_stem:
+            raise RuntimeError("VERSION.txt (%s) no coincide con el stem del ZIP (%s)"
+                               % (packaged_version, expected_stem))
+        _atomic_replace_file(tmp_zip, zip_path)
+    except Exception:
+        _remove_path(tmp_zip)
+        raise
+    digest = _sha256_file(zip_path)
+    sidecar = zip_path + ".sha256"
+    tmp_sidecar = sidecar + ".tmp"
+    with open(tmp_sidecar, "w", encoding="ascii", newline="\n") as fh:
+        fh.write("%s  %s\n" % (digest, os.path.basename(zip_path)))
+    try:
+        _atomic_replace_file(tmp_sidecar, sidecar)
+    except Exception:
+        _remove_path(tmp_sidecar)
+        raise
+    print("ZIP determinista: %s (SHA-256 %s)" % (zip_path, digest), flush=True)
+    return zip_path
+
+
+_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._ -]+|(?<![A-Za-z0-9])/(?:Users|home)/")
+
+
+def _scrub_sqlite_local_paths(db_path) -> int:
+    conn = sqlite3.connect(db_path)
+    scrubbed = 0
+    try:
+        tables = [row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        for table in tables:
+            quoted = '"%s"' % table.replace('"', '""')
+            cols = [row[1] for row in conn.execute("PRAGMA table_info(%s)" % quoted)]
+            for row in conn.execute("SELECT rowid, * FROM %s" % quoted).fetchall():
+                rowid = row[0]
+                for col, val in zip(cols, row[1:]):
+                    if isinstance(val, str) and _LOCAL_PATH_RE.search(val):
+                        col_quoted = '"%s"' % col.replace('"', '""')
+                        conn.execute("UPDATE %s SET %s='' WHERE rowid=?"
+                                     % (quoted, col_quoted), (rowid,))
+                        scrubbed += 1
+        conn.commit()
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+    return scrubbed
 
 
 def build_clean_db(dst_db) -> dict:
@@ -582,8 +828,9 @@ def build_clean_db(dst_db) -> dict:
         conn.commit()
     finally:
         conn.close()
+    scrubbed = _scrub_sqlite_local_paths(dst_db)
     return {"dst_db": dst_db, "schema_version": 2, "templates_cleared": 0,
-            "values_scrubbed": 0, "clean_day0": True}
+            "values_scrubbed": scrubbed, "clean_day0": True}
 
 
 def clean_dist_artifacts(target_dir) -> None:
@@ -603,73 +850,120 @@ def clean_dist_artifacts(target_dir) -> None:
         if (low.endswith("-wal") or low.endswith("-shm")
                 or low.endswith(".bak.sqlite") or low == "license.json"):
             os.remove(os.path.join(data_dir, fn))
-    logs_dir = os.path.join(target_dir, "logs")
-    if os.path.isdir(logs_dir):
-        for fn in os.listdir(logs_dir):
-            path = os.path.join(logs_dir, fn)
-            if os.path.isfile(path):
-                os.remove(path)
+    for folder in ("logs", "exports", "backups"):
+        path = os.path.join(target_dir, folder)
+        if os.path.isdir(path):
+            for name in os.listdir(path):
+                _remove_path(os.path.join(path, name))
     remaining = sorted(os.listdir(data_dir))
     if remaining != ["autocarta.sqlite"]:
         raise RuntimeError("Basura en data/ del paquete: %s" % remaining)
 
 
-def main() -> int:
+def _write_distribution_data(target_dir, clean_day0) -> dict:
+    db_dst = os.path.join(target_dir, "data", "autocarta.sqlite")
+    if clean_day0:
+        report = build_clean_db(db_dst)
+    else:
+        report = workspace.sanitize_db_for_distribution(SRC_DB, db_dst)
+    report["values_scrubbed"] += _scrub_sqlite_local_paths(db_dst)
+    write_clean_config(target_dir)
+    return report
+
+
+def build_portable(target_dir=TARGET_DIR, output_dir=DEFAULT_OUTPUT_DIR,
+                   build_date=None, skip_download=False, clean_day0=None) -> dict:
     print("=== AutoCarta Portable PSF build (Python %s embeddable, 0 PyInstaller) ==="
           % PY_VERSION, flush=True)
-    clean_day0 = "--clean-day0" in sys.argv or not os.path.isfile(SRC_DB)
+    version = _read_version()
+    build_date = _build_date(build_date)
+    target_dir = os.path.abspath(str(target_dir))
+    output_dir = os.path.abspath(str(output_dir))
+    clean_day0 = (not os.path.isfile(SRC_DB)) if clean_day0 is None else bool(clean_day0)
     print("Modo: %s" % ("clean-day0 (BD vacía)" if clean_day0 else "datos de out/"),
           flush=True)
-    embed_zip = download_embed()
-    if os.path.exists(TARGET_DIR):
-        shutil.rmtree(TARGET_DIR)
-    os.makedirs(TARGET_DIR)
-    runtime = os.path.join(TARGET_DIR, "runtime")
-    extract_runtime(embed_zip, runtime)
-    write_runtime_clr_config(runtime)
-    sig_report = verify_signatures(runtime)
-    write_pth(runtime, with_app=True)
-    download_wheels()
-    install_wheels(runtime, PACKAGES)
-    verify_no_bloat_packages(runtime)
-    copy_app(TARGET_DIR, runtime_dir=runtime, require_license=True, bytecode_only=True)
-    db_dst = os.path.join(TARGET_DIR, "data", "autocarta.sqlite")
-    if clean_day0:
-        db_report = build_clean_db(db_dst)
-    else:
-        db_report = workspace.sanitize_db_for_distribution(SRC_DB, db_dst)
-    print("BD sanitizada: %s" % db_report, flush=True)
-    if not clean_day0 and os.path.isdir(SRC_COMPILED):
-        comp_report = workspace.sanitize_compiled_dir_for_distribution(
-            SRC_COMPILED, os.path.join(TARGET_DIR, "compiled"))
-    else:
-        os.makedirs(os.path.join(TARGET_DIR, "compiled"), exist_ok=True)
-        comp_report = {"dst_compiled_dir": os.path.join(TARGET_DIR, "compiled"),
-                       "packages": [], "manifests_rewritten": 0}
-    print("Compilados sanitizados: %s" % comp_report, flush=True)
-    os.makedirs(os.path.join(TARGET_DIR, "assets", "icc"), exist_ok=True)
-    for fn in os.listdir(SRC_ICC):
-        if fn.lower().endswith((".icc", ".icm")):
-            shutil.copy2(os.path.join(SRC_ICC, fn),
-                         os.path.join(TARGET_DIR, "assets", "icc", fn))
-    src_brand_logo = os.path.join(REPO, "autocarta", "assets", "branding", "logo.png")
-    if os.path.isfile(src_brand_logo):
-        os.makedirs(os.path.join(TARGET_DIR, "branding"), exist_ok=True)
-        shutil.copy2(src_brand_logo, os.path.join(TARGET_DIR, "branding", "logo.png"))
-    for sub in ("exports", "backups", "logs"):
-        os.makedirs(os.path.join(TARGET_DIR, sub), exist_ok=True)
-    write_launchers(TARGET_DIR)
-    gate_out = run_determinism_gate(TARGET_DIR)
-    smoke_out = smoke_test(TARGET_DIR)
-    clean_dist_artifacts(TARGET_DIR)
-    canario = build_canario(embed_zip)
+    staging = target_dir + ".tmp"
+    _remove_path(staging)
+    os.makedirs(os.path.dirname(target_dir), exist_ok=True)
+    os.makedirs(staging)
+    try:
+        embed_zip = download_embed(skip_download=skip_download)
+        runtime = os.path.join(staging, "runtime")
+        extract_runtime(embed_zip, runtime)
+        write_runtime_clr_config(runtime)
+        sig_report = verify_signatures(runtime)
+        write_pth(runtime, with_app=True)
+        download_wheels(skip_download=skip_download)
+        install_wheels(runtime, PACKAGES)
+        verify_no_bloat_packages(runtime)
+        copy_app(staging, runtime_dir=runtime, require_license=True, bytecode_only=True)
+        db_report = _write_distribution_data(staging, clean_day0)
+        print("BD sanitizada: %s" % db_report, flush=True)
+        if not clean_day0 and os.path.isdir(SRC_COMPILED):
+            comp_report = workspace.sanitize_compiled_dir_for_distribution(
+                SRC_COMPILED, os.path.join(staging, "compiled"))
+        else:
+            os.makedirs(os.path.join(staging, "compiled"), exist_ok=True)
+            comp_report = {"dst_compiled_dir": os.path.join(staging, "compiled"),
+                           "packages": [], "manifests_rewritten": 0}
+        print("Compilados sanitizados: %s" % comp_report, flush=True)
+        os.makedirs(os.path.join(staging, "assets", "icc"), exist_ok=True)
+        for fn in sorted(os.listdir(SRC_ICC)):
+            if fn.lower().endswith((".icc", ".icm")):
+                shutil.copy2(os.path.join(SRC_ICC, fn),
+                             os.path.join(staging, "assets", "icc", fn))
+        src_brand_logo = os.path.join(REPO, "autocarta", "assets", "branding", "logo.png")
+        if os.path.isfile(src_brand_logo):
+            os.makedirs(os.path.join(staging, "branding"), exist_ok=True)
+            shutil.copy2(src_brand_logo, os.path.join(staging, "branding", "logo.png"))
+        for sub in ("exports", "backups", "logs"):
+            os.makedirs(os.path.join(staging, sub), exist_ok=True)
+        stem = write_version_file(staging, version, build_date)
+        write_launchers(staging)
+        smoke_out = smoke_test(staging)
+        _write_distribution_data(staging, clean_day0)
+        clean_dist_artifacts(staging)
+        gate_out = run_determinism_gate(staging)
+        zip_path = os.path.join(output_dir, stem + ".zip")
+        create_deterministic_zip(staging, zip_path, expected_stem=stem)
+        _atomic_swap_directory(staging, target_dir)
+    except Exception:
+        _remove_path(staging)
+        raise
+    summary = {
+        "ok": True,
+        "package": target_dir,
+        "zip": zip_path,
+        "sha256": _sha256_file(zip_path),
+        "version": stem,
+        "signatures": sig_report,
+    }
     print("\n=== BUILD OK ===", flush=True)
-    print("Paquete: %s" % TARGET_DIR, flush=True)
-    print("Canario: %s" % canario, flush=True)
+    print("Paquete: %s" % target_dir, flush=True)
+    print("ZIP: %s" % zip_path, flush=True)
     for line in sig_report:
         print("Firma: %s" % line, flush=True)
     print("check_determinism --scope portable:\n%s" % gate_out, flush=True)
     print("Smoke runtime/python.exe:\n%s" % smoke_out, flush=True)
+    return summary
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Build portable PSF determinista de AutoCarta")
+    parser.add_argument("--target-dir", default=TARGET_DIR)
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--date", dest="build_date", default=None,
+                        help="fecha de entrega YYYY-MM-DD; por defecto hoy")
+    parser.add_argument("--skip-download", action="store_true",
+                        help="usar solo el runtime y los wheels ya cacheados")
+    parser.add_argument("--clean-day0", action="store_true",
+                        help="crear una BD vacía con el esquema actual")
+    args = parser.parse_args(argv)
+    summary = build_portable(
+        target_dir=args.target_dir, output_dir=args.output_dir,
+        build_date=args.build_date, skip_download=args.skip_download,
+        clean_day0=True if args.clean_day0 else None)
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
     return 0
 
 

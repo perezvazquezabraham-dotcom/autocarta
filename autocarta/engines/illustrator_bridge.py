@@ -303,12 +303,14 @@ def _inspect_pdf_pymupdf(raw: bytes) -> dict:
                         continue
                     non_ws = [s for s in spans if (s.get("text") or "").strip()] or spans
                     dom_span = max(non_ws, key=lambda s: (float(s.get("size") or 0.0), len((s.get("text") or "").strip())))
-                    font_name = str(dom_span.get("font") or "ArialMT")
-                    size_pt = round(max(float(s.get("size") or 0.0) for s in non_ws) or 10.0, 3)
+                    font_name = str(dom_span.get("font") or "").strip()
+                    size_pt = round(max(float(s.get("size") or 0.0) for s in non_ws), 3)
+                    lb = ln.get("bbox")
+                    if not font_name or size_pt <= 0 or not lb or len(lb) < 4:
+                        continue
                     size_px = round(size_pt * _PT_TO_PX_300, 3)
                     color_int = int(dom_span.get("color") or 0)
                     cmyk = _rgb_int_to_cmyk(color_int)
-                    lb = ln.get("bbox") or (0.0, 0.0, 0.0, 0.0)
                     bbox_pt = [round(float(x), 3) for x in lb[:4]]
                     bbox_px = {
                         "left": _px300(lb[0]),
@@ -374,34 +376,18 @@ def inspect_ai_pdf_fallback(ai_path: str) -> dict:
             backend = "zlib-scan"
             pages = _inspect_pdf_zlib(raw)["pages"]
 
-    if not text_frames:
-        idx_counter = 0
-        for page in pages:
-            for snip in page.get("text_snippets") or []:
-                text_frames.append({
-                    "index": idx_counter,
-                    "page_index": page["index"],
-                    "artboard_index": page["index"],
-                    "name": snip[:60],
-                    "layer_path": f"Pag {page['index'] + 1} / {snip[:60]}",
-                    "text": snip,
-                    "contents": snip,
-                    "bbox": {"left": 100, "top": 100 + idx_counter * 75, "right": 900, "bottom": 160 + idx_counter * 75},
-                    "font_name": "ArialMT",
-                    "font": "ArialMT",
-                    "font_size": 50.0,
-                    "font_size_pt": 12.0,
-                    "size_pt": 12.0,
-                    "color": 0,
-                    "cmyk": [0.0, 0.0, 0.0, 1.0],
-                    "price_tokens": extract_price_tokens(snip),
-                })
-                idx_counter += 1
+    metrics_error = None
+    if not text_frames and any(page.get("text_snippets") for page in pages):
+        metrics_error = (
+            "Este archivo .ai requiere Adobe Illustrator o métricas PDF reales "
+            "(PyMuPDF) para leer cajas y tipografías sin inventarlas."
+        )
 
     first = pages[0] if pages else _page_record(0, 0.0, 0.0, "")
     full_text = "\r".join(page["text"] for page in pages)
     return {
-        "ok": True,
+        "ok": metrics_error is None,
+        "requires_illustrator": metrics_error is not None,
         "mode": "pdf_fallback",
         "backend": backend,
         "source": ai_path,
@@ -419,6 +405,7 @@ def inspect_ai_pdf_fallback(ai_path: str) -> dict:
             for page in pages
         ],
         "text_frames": text_frames,
+        "layers": [],
         "width_pt": first["width_pt"], "height_pt": first["height_pt"],
         "width_px": first["width_px"], "height_px": first["height_px"],
         "width_cm": first["width_cm"], "height_cm": first["height_cm"],
@@ -426,7 +413,7 @@ def inspect_ai_pdf_fallback(ai_path: str) -> dict:
         "text_chars": len(full_text),
         "text_snippets": [s for page in pages for s in page["text_snippets"]][:200],
         "price_tokens": [t for page in pages for t in page["price_tokens"]],
-        "error": None,
+        "error": metrics_error,
     }
 
 

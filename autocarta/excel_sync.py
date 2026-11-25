@@ -19,9 +19,12 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from openpyxl import load_workbook
 
+from .bilingual_glossary import bilingual_similarity
+from .blueprint.matcher import normalize_name, section_prefix_score
 from .blueprint.tokens import is_pure_price_column
 from .card_audit import _similarity
 from .dish_removal import (
@@ -49,6 +52,9 @@ _MENU_KEYWORDS = (("desayuno", "desayunos"), ("comida", "comidas"),
 _NAME_HEADERS = ("producto", "platillo", "nombre", "item", "dish")
 _PRICE_HEADERS = ("precio", "price", "pvp", "nuevo", "final")
 _SIM_THRESHOLD = 0.80
+_MATCH_MARGIN = 0.05
+_CROSS_CHANNEL_THRESHOLD = 0.90
+_BILINGUAL_THRESHOLD = 0.85
 
 
 # --------------------------------------------------------------------------- #
@@ -310,11 +316,14 @@ def inspect_excel_sheets(xlsx_path: str, brand_code: str = "",
 # --------------------------------------------------------------------------- #
 # 2. Diferencia Excel contra catalogo                                         #
 # --------------------------------------------------------------------------- #
-def _catalog_rows(conn, brand_id):
+def _catalog_rows(conn, brand_id, variant_id):
     rows = conn.execute(
-        "SELECT id, menu_type, section, canonical_name, display_name, portion"
-        " FROM products WHERE brand_id=? AND is_active=1 ORDER BY id",
-        (brand_id,)).fetchall()
+        "SELECT p.id, p.menu_type, p.section, p.canonical_name, p.display_name,"
+        " p.portion FROM products p"
+        " WHERE p.brand_id=? AND p.is_active=1 AND EXISTS ("
+        " SELECT 1 FROM product_prices pp WHERE pp.product_id=p.id"
+        " AND pp.variant_id=? AND pp.active_in_variant=1) ORDER BY p.id",
+        (brand_id, variant_id)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -334,10 +343,11 @@ def _price_map(conn, variant_id):
     return out
 
 
-def _template_rows(conn, brand_id):
+def _template_rows(conn, brand_id, variant_id):
     rows = conn.execute(
         "SELECT id, name, menu_type, file_path FROM templates"
-        " WHERE brand_id=? ORDER BY id", (brand_id,)).fetchall()
+        " WHERE brand_id=? AND (variant_id=? OR variant_id IS NULL) ORDER BY id",
+        (brand_id, variant_id)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -442,21 +452,125 @@ def _parse_selected(xlsx_path, selected, inspection):
     return out
 
 
+def _match_score(row, product):
+    if row["canonical_name"] == product["canonical_name"]:
+        return 1.1
+    card_norm = normalize_name(row["display_name"])
+    product_norm = normalize_name(product["canonical_name"])
+    score = _similarity(row["display_name"], product["canonical_name"])
+    for section in (row.get("section"), product.get("section")):
+        score = max(score, section_prefix_score(
+            card_norm, product_norm, normalize_name(section)))
+    return score
+
+
+def _candidate(row, product, score, method):
+    other_channel = bool(row["menu_type"] and
+                         row["menu_type"] != product["menu_type"])
+    return {
+        "row_id": row["row_id"],
+        "product_id": product["id"],
+        "score": score,
+        "method": method,
+        "row": row,
+        "product": product,
+        "matched_other_channel": other_channel,
+        "other_channel": product["menu_type"] if other_channel else "",
+    }
+
+
+def _resolve_matches(candidates, used_rows, used_products,
+                     auto_threshold, review_threshold=None):
+    review_threshold = auto_threshold if review_threshold is None else review_threshold
+    candidates = [c for c in candidates if c["score"] >= review_threshold]
+    by_row, by_product = {}, {}
+    for candidate in candidates:
+        by_row.setdefault(candidate["row_id"], []).append(candidate)
+        by_product.setdefault(candidate["product_id"], []).append(candidate)
+
+    def top(group):
+        best = max(c["score"] for c in group)
+        return [c for c in group if abs(c["score"] - best) <= 1e-9]
+
+    def clear(group):
+        scores = sorted((c["score"] for c in group), reverse=True)
+        return len(scores) == 1 or scores[0] - scores[1] + 1e-9 >= _MATCH_MARGIN
+
+    ambiguous, review_products = {}, set()
+
+    def flag(candidate):
+        row_id, product_id = candidate["row_id"], candidate["product_id"]
+        ambiguous.setdefault(row_id, {})[product_id] = candidate
+        review_products.add(product_id)
+
+    for group in by_row.values():
+        best = top(group)
+        if not clear(group) or any(c["product_id"] in used_products for c in best):
+            for candidate in best:
+                flag(candidate)
+    for group in by_product.values():
+        best = top(group)
+        if not clear(group) or any(c["row_id"] in used_rows for c in best):
+            for candidate in best:
+                flag(candidate)
+    for group in by_row.values():
+        best = top(group)
+        if any(c["product_id"] in review_products for c in best):
+            for candidate in best:
+                flag(candidate)
+
+    row_best = {row_id: max(c["score"] for c in group)
+                for row_id, group in by_row.items()}
+    product_best = {product_id: max(c["score"] for c in group)
+                    for product_id, group in by_product.items()}
+    qualified = []
+    for candidate in candidates:
+        row_id, product_id = candidate["row_id"], candidate["product_id"]
+        if abs(candidate["score"] - row_best[row_id]) > 1e-9 or \
+                abs(candidate["score"] - product_best[product_id]) > 1e-9:
+            continue
+        if candidate["score"] < auto_threshold:
+            continue
+        if row_id in ambiguous or product_id in review_products:
+            continue
+        if row_id in used_rows or product_id in used_products:
+            continue
+        qualified.append(candidate)
+    qualified.sort(key=lambda c: (-c["score"], c["row_id"], c["product_id"]))
+    assignments = []
+    for candidate in qualified:
+        if candidate["row_id"] in used_rows or candidate["product_id"] in used_products:
+            continue
+        used_rows.add(candidate["row_id"])
+        used_products.add(candidate["product_id"])
+        assignments.append(candidate)
+    return assignments, ambiguous, review_products
+
+
 def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                           variant_id: int,
                           selected_sheets: list | None = None) -> dict:
     """Cruza las hojas elegidas contra el catálogo activo de la variante."""
-    conn = sqlite3.connect(db_path)
+    db_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(db_uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA query_only=ON")
         brand = conn.execute("SELECT code FROM brands WHERE id=?",
                              (brand_id,)).fetchone()
-        variant = conn.execute("SELECT name FROM variants WHERE id=?",
-                               (variant_id,)).fetchone()
+        variant = conn.execute(
+            "SELECT code, name FROM variants WHERE id=? AND brand_id=?",
+            (variant_id, brand_id)).fetchone()
+        if brand is None or variant is None:
+            return {"ok": False,
+                    "error": f"Marca o variante no encontrada: {brand_id}/{variant_id}"}
+        english_variant = (
+            "ingles" in canonical_name(variant["name"]) or
+            "english" in canonical_name(variant["code"]))
         inspection = inspect_excel_sheets(
             xlsx_path,
-            brand_code=brand["code"] if brand else "",
-            active_variant=variant["name"] if variant else "")
+            brand_code=brand["code"],
+            active_variant=variant["name"])
         if not inspection.get("ok"):
             return {"ok": False, "error": inspection.get("error", "")}
 
@@ -468,9 +582,9 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
             selected = list(selected_sheets)
 
         excel_rows = _parse_selected(xlsx_path, selected, inspection)
-        catalog = _catalog_rows(conn, brand_id)
+        catalog = _catalog_rows(conn, brand_id, variant_id)
         prices = _price_map(conn, variant_id)
-        templates = _template_rows(conn, brand_id)
+        templates = _template_rows(conn, brand_id, variant_id)
         slots = _slot_pages(conn, [t["id"] for t in templates])
     finally:
         conn.close()
@@ -478,38 +592,80 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
     available_pages, removable_pairs = _available_pages(templates, slots)
 
     matched_products, matched_rows = set(), set()
-    matched = []
+    assignments, ambiguous, review_products = [], {}, set()
+
+    def resolve_stage(candidates, auto_threshold, review_threshold=None):
+        found, stage_ambiguous, stage_review = _resolve_matches(
+            candidates, matched_rows, matched_products,
+            auto_threshold, review_threshold)
+        assignments.extend(found)
+        review_products.update(stage_review)
+        for row_id, group in stage_ambiguous.items():
+            ambiguous.setdefault(row_id, {}).update(group)
+
+    direct = []
     for row in excel_rows:
-        best, best_score = None, 0.0
         for product in catalog:
             if row["menu_type"] and product["menu_type"] != row["menu_type"]:
                 continue
-            if product["id"] in matched_products:
-                continue
-            if row["canonical_name"] == product["canonical_name"]:
-                score = 1.1
-            else:
-                score = _similarity(row["display_name"], product["canonical_name"])
-            if score < _SIM_THRESHOLD:
-                continue
-            if score > best_score:
-                best, best_score = product, score
-        if best is None:
+            score = _match_score(row, product)
+            if score >= _SIM_THRESHOLD:
+                direct.append(_candidate(row, product, score, "name"))
+    resolve_stage(direct, _SIM_THRESHOLD)
+
+    cross_channel = []
+    for row in excel_rows:
+        if not row["menu_type"] or row["row_id"] in ambiguous:
             continue
-        matched_products.add(best["id"])
-        matched_rows.add(row["row_id"])
-        old_price = prices.get(best["id"])
+        for product in catalog:
+            if product["menu_type"] == row["menu_type"] or \
+                    product["id"] in review_products:
+                continue
+            score = _match_score(row, product)
+            if score >= _SIM_THRESHOLD:
+                cross_channel.append(_candidate(
+                    row, product, score, "other_channel"))
+    resolve_stage(cross_channel, _CROSS_CHANNEL_THRESHOLD, _SIM_THRESHOLD)
+
+    if english_variant:
+        bilingual = []
+        for row in excel_rows:
+            if row["row_id"] in ambiguous:
+                continue
+            for product in catalog:
+                if row["menu_type"] and product["menu_type"] != row["menu_type"]:
+                    continue
+                if product["id"] in review_products:
+                    continue
+                score = bilingual_similarity(
+                    row["display_name"], product["display_name"])
+                if score >= _BILINGUAL_THRESHOLD:
+                    bilingual.append(_candidate(row, product, score, "bilingual"))
+        resolve_stage(bilingual, _BILINGUAL_THRESHOLD)
+
+    matched = []
+    for candidate in assignments:
+        row, product = candidate["row"], candidate["product"]
+        old_price = prices.get(product["id"])
         new_price = row["excel_price"]
-        matched.append({
-            "product_id": best["id"],
-            "display_name": best["display_name"],
+        item = {
+            "product_id": product["id"],
+            "display_name": product["display_name"],
             "excel_name": row["display_name"],
-            "menu_type": best["menu_type"],
+            "menu_type": product["menu_type"],
             "current_price": old_price,
             "excel_price": new_price,
             "price_differs": (old_price is not None and new_price is not None
                               and abs(old_price - new_price) > 1e-9),
-        })
+            "row_id": row["row_id"],
+            "sheet_name": row["sheet_name"],
+            "match_score": round(candidate["score"], 4),
+            "match_method": candidate["method"],
+        }
+        if candidate["matched_other_channel"]:
+            item["matched_other_channel"] = True
+            item["other_channel"] = candidate["other_channel"]
+        matched.append(item)
     matched.sort(key=lambda m: m["product_id"])
 
     covered = {row["menu_type"] for row in excel_rows if row["menu_type"]}
@@ -517,7 +673,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
     for product in catalog:
         if product["menu_type"] not in covered:
             continue
-        if product["id"] in matched_products:
+        if product["id"] in matched_products or product["id"] in review_products:
             continue
         rem = _best_removable(product, removable_pairs)
         cur_price = prices.get(product["id"])
@@ -543,7 +699,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
 
     to_add = []
     for row in excel_rows:
-        if row["row_id"] in matched_rows:
+        if row["row_id"] in matched_rows or row["row_id"] in ambiguous:
             continue
         candidates = [p for p in available_pages
                       if not row["menu_type"] or p["menu_type"] == row["menu_type"]]
@@ -565,6 +721,34 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         })
     to_add.sort(key=lambda c: (c["sheet_name"], c["id"]))
 
+    ambiguous_matches = []
+    for row in excel_rows:
+        group = ambiguous.get(row["row_id"])
+        if not group:
+            continue
+        if row["row_id"] in matched_rows and all(
+                product_id in matched_products for product_id in group):
+            continue
+        options = sorted(group.values(), key=lambda c: (
+            -c["score"], c["product_id"]))
+        ambiguous_matches.append({
+            "row_id": row["row_id"],
+            "sheet_name": row["sheet_name"],
+            "excel_name": row["display_name"],
+            "menu_type": row["menu_type"],
+            "reason": "ambiguous_match",
+            "candidates": [{
+                "product_id": c["product_id"],
+                "display_name": c["product"]["display_name"],
+                "menu_type": c["product"]["menu_type"],
+                "score": round(c["score"], 4),
+                "match_method": c["method"],
+                "matched_other_channel": c["matched_other_channel"],
+                "other_channel": c["other_channel"],
+            } for c in options],
+        })
+    ambiguous_matches.sort(key=lambda item: (item["sheet_name"], item["row_id"]))
+
     return {
         "ok": True,
         "file_path": str(xlsx_path),
@@ -574,6 +758,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         "to_remove_candidates": to_remove,
         "to_add_candidates": to_add,
         "matched": matched,
+        "ambiguous_matches": ambiguous_matches,
         "summary": {
             "excel_count": len(excel_rows),
             "catalog_count": len(catalog),

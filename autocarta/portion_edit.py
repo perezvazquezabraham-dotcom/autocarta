@@ -14,15 +14,31 @@ import re
 import sqlite3
 from functools import lru_cache
 
-_NUM = r"(?:\d+/\d+|\d+(?:[.,]\d+)?)"
-_UNIT = (r"(?:gramos?|grs?|gr|kg|kilos?|g|mls?|ml|litros?|lts?|lt|l|onz|oz|cc|"
-         r"piezas?|pzas?|pza|pz|pax|porci[oó]n(?:es)?)")
+from autocarta.blueprint.visibility import is_layer_active_in_page
+
+_NUM = (r"(?:\d+\s+\d+\s*/\s*\d+|\d+\s*/\s*\d+|[\u00bc\u00bd\u00be]|"
+        r"\d+(?:[.,]\d+)?)")
+_UNIT = (r"(?:gramos?|grs?|gr|kg|kilos?|g|mls?|ml|litros?|lts?|lt|l|"
+         r"onz(?:as?)?|fl\.?\s*oz|personas?|raciones?|orden(?:es)?|\u00f3rdenes?|"
+         r"platos?|vasos?|tazas?|rebanadas?|rodajas?|unidades?|docenas?|libras?|"
+         r"lbs?|pieces?|pcs?|guests?|servings?|oz|cc|piezas?|pzas?|pza|pz|pax|"
+         r"porci[oó]n(?:es)?)")
 _MOD = r"(?:c/u|aprox\.?)"
-_PIECE = rf"(?:para\s+)?{_NUM}\s*{_UNIT}(?:\s*{_MOD})?"
+_RANGE = rf"{_NUM}\s*(?:-|\u2013|\ba\b|\bto\b)\s*{_NUM}\s*{_UNIT}"
+_PIECE = (rf"(?:(?:para|for)\s+)?(?:{_RANGE}|{_NUM}\s*{_UNIT})"
+          rf"(?:\s*{_MOD})?")
 _DELIM_INNER_RE = re.compile(
     rf"^\s*{_PIECE}(?:\s*[-\u2013]\s*{_PIECE})*\s*\.?\s*$", re.IGNORECASE)
 _UNDELIM_RE = re.compile(
     rf"(?<![A-Za-z0-9$.,])(?P<piece>{_PIECE})(?![A-Za-z0-9])", re.IGNORECASE)
+_AMBIGUOUS_CONTEXT_RE = re.compile(r"\b(?:para|for|pax|personas?)\b|/", re.IGNORECASE)
+_ORDER_PRICE_RE = re.compile(
+    r"^\s*(?P<open>[\[(])?\s*(?:[$€£]\s*)?(?P<amount>\d+(?:[.,]\d+)?)\s*"
+    r"(?:orden(?:es)?|órdenes?)\s*\.?\s*(?P<close>[\])])?\s*$", re.IGNORECASE)
+_ORDER_AMOUNT_RE = re.compile(
+    rf"^\s*(?P<amount>{_NUM})\s*(?:orden(?:es)?|órdenes?)\b", re.IGNORECASE)
+_PRICE_TOKEN_RE = re.compile(
+    r"^\s*[$€£]?\s*\d+(?:[.,]\d+)?(?:\s*IND)?\s*$", re.IGNORECASE)
 
 _STOPWORDS = {
     "a", "al", "con", "de", "del", "e", "el", "en", "la", "las", "los", "mas",
@@ -85,6 +101,13 @@ def _line_index(starts: list[int], pos: int) -> int:
     return max(0, bisect.bisect_right(starts, pos) - 1)
 
 
+def _raw_line_for(text: str, starts: list[int], pos: int) -> str:
+    idx = _line_index(starts, max(0, min(pos, len(text))))
+    line_start = starts[idx]
+    line_end = starts[idx + 1] if idx + 1 < len(starts) else len(text)
+    return text[line_start:line_end].rstrip("\r\n")
+
+
 def _context_for(text: str, starts: list[int], pos: int) -> str:
     idx = _line_index(starts, pos)
     line_start = starts[idx]
@@ -98,6 +121,34 @@ def _context_for(text: str, starts: list[int], pos: int) -> str:
     return " ".join(tail)
 
 
+def _ambiguous_context(context: str, raw_line: str, kind: str) -> bool:
+    if _AMBIGUOUS_CONTEXT_RE.search(raw_line):
+        return True
+    value = str(context or "").strip().casefold()
+    return kind == "ingrediente" and (not value or value in _STOPWORDS)
+
+
+def _looks_like_price(text: str, starts: list[int], pos: int, piece: str) -> bool:
+    idx = _line_index(starts, pos)
+    line_start = starts[idx]
+    if re.search(r"[$€£]\s*$", text[line_start:pos]):
+        return True
+    if not re.search(r"\b(?:orden(?:es)?|órdenes?)\b", piece, re.IGNORECASE):
+        return False
+    amount = _ORDER_AMOUNT_RE.match(piece)
+    if amount is not None and len(re.sub(r"\D", "", amount.group("amount"))) >= 3:
+        return True
+    order = _ORDER_PRICE_RE.fullmatch(_raw_line_for(text, starts, pos))
+    if order is None:
+        return False
+    if order.group("open") is None:
+        return True
+    try:
+        return float(order.group("amount").replace(",", ".")) >= 100
+    except ValueError:
+        return True
+
+
 def _make_token(text: str, start: int, end: int, inner: str,
                 open_delim: str, close_delim: str, base_offset: int) -> dict:
     return {
@@ -109,58 +160,74 @@ def _make_token(text: str, start: int, end: int, inner: str,
         "close_delim": close_delim,
         "kind": "",
         "context": "",
+        "raw_line": "",
+        "ambiguous_context": False,
     }
 
 
-def find_portion_tokens(text: str, base_offset: int = 0) -> list[dict]:
+def find_portion_tokens(text: str, base_offset: int = 0,
+                        principal_offset: int | None = None) -> list[dict]:
     """Detecta gramajes/piezas en ``text`` sin confundirlos con precios ni horas."""
     if not text:
         return []
     tokens: list[dict] = []
     delim_spans: list[tuple[int, int]] = []
+    starts = _line_starts(text)
+    stack: list[tuple[int, str]] = []
 
-    i, size = 0, len(text)
-    while i < size:
-        ch = text[i]
+    for pos, ch in enumerate(text):
         if ch in "([":
-            close = ")" if ch == "(" else "]"
-            j = text.find(close, i + 1)
-            if j != -1:
-                inner = text[i + 1:j]
-                delim_spans.append((i, j + 1))
-                if "\r" not in inner and "\n" not in inner \
-                        and _DELIM_INNER_RE.match(inner):
-                    tokens.append(_make_token(text, i, j + 1, inner, ch, close,
-                                              base_offset))
-                    i = j + 1
-                    continue
-        i += 1
+            stack.append((pos, ch))
+            continue
+        if ch not in ")]" or not stack:
+            continue
+        start, open_delim = stack.pop()
+        close_delim = ")" if open_delim == "(" else "]"
+        if ch != close_delim:
+            continue
+        inner = text[start + 1:pos]
+        if "\r" in inner or "\n" in inner or not _DELIM_INNER_RE.fullmatch(inner):
+            continue
+        if _looks_like_price(text, starts, start, inner):
+            continue
+        delim_spans.append((start, pos + 1))
+        tokens.append(_make_token(text, start, pos + 1, inner, open_delim,
+                                  close_delim, base_offset))
 
     for match in _UNDELIM_RE.finditer(text):
         start, end = match.start(), match.end()
         if any(start < de and end > ds for ds, de in delim_spans):
             continue
         piece = match.group("piece")
+        if _looks_like_price(text, starts, start, piece):
+            continue
         tokens.append(_make_token(text, start, end, piece, "", "", base_offset))
 
     tokens.sort(key=lambda tok: tok["start"])
-    starts = _line_starts(text)
     non_empty = [idx for idx, start in enumerate(starts)
                  if text[start:(starts[idx + 1] if idx + 1 < len(starts) else len(text))].strip()]
     first_two = set(non_empty[:2])
     principal_idx = None
+    if principal_offset is not None and tokens:
+        principal_idx = min(range(len(tokens)),
+                            key=lambda idx: abs(tokens[idx]["start"] - principal_offset))
+    else:
+        for idx, tok in enumerate(tokens):
+            if _line_index(starts, tok["start"] - base_offset) in first_two:
+                principal_idx = idx
+                break
+        if principal_idx is None and tokens:
+            principal_idx = 0
     for idx, tok in enumerate(tokens):
-        if _line_index(starts, tok["start"] - base_offset) in first_two:
-            principal_idx = idx
-            break
-    if principal_idx is None and tokens:
-        principal_idx = 0
-    for idx, tok in enumerate(tokens):
+        raw_line = _raw_line_for(text, starts, tok["start"] - base_offset)
         if idx == principal_idx:
             tok["kind"] = "principal"
         else:
             tok["kind"] = "ingrediente"
             tok["context"] = _context_for(text, starts, tok["start"] - base_offset)
+        tok["raw_line"] = raw_line
+        tok["ambiguous_context"] = _ambiguous_context(
+            tok["context"], raw_line, tok["kind"])
     return tokens
 
 
@@ -177,19 +244,34 @@ def _title_candidates(slot: dict) -> list[str]:
     return out
 
 
-def _title_pos(text: str, slot: dict, limit: int | None = None) -> int:
+def _title_pos(text: str, slot: dict, limit: int | None = None,
+               minimum: int | None = None) -> int:
     for cand in _title_candidates(slot):
         try:
-            hit = re.search(re.escape(cand), text, re.IGNORECASE)
+            hits = re.finditer(re.escape(cand), text, re.IGNORECASE)
         except re.error:
             continue
-        if hit is not None and (limit is None or hit.start() <= limit):
+        for hit in hits:
+            if limit is not None and hit.start() > limit:
+                continue
+            if minimum is not None and hit.start() < minimum:
+                continue
             return hit.start()
     return -1
 
 
 def _line_start_of(text: str, starts: list[int], pos: int) -> int:
     return starts[_line_index(starts, max(0, min(pos, len(text))))]
+
+
+def _price_at(text: str, slot: dict) -> bool:
+    try:
+        start = int(slot.get("token_start") or 0)
+        end = int(slot.get("token_end") or 0)
+    except (TypeError, ValueError):
+        return False
+    return (0 <= start < end <= len(text)
+            and bool(_PRICE_TOKEN_RE.fullmatch(text[start:end])))
 
 
 def slice_dish_text(layer_text: str, slots_in_layer: list[dict],
@@ -201,7 +283,7 @@ def slice_dish_text(layer_text: str, slots_in_layer: list[dict],
     try:
         target = int(target_product_id)
     except (TypeError, ValueError):
-        return (0, len(text))
+        return (0, 0)
 
     usable = [s for s in slots_in_layer or [] if s.get("product_id") is not None]
     groups: dict[int, list[dict]] = {}
@@ -211,54 +293,67 @@ def slice_dish_text(layer_text: str, slots_in_layer: list[dict],
         except (TypeError, ValueError):
             continue
         groups.setdefault(pid, []).append(slot)
-    if len(groups) <= 1:
-        return (0, len(text))
-
-    order = sorted(groups, key=lambda pid: min(int(s.get("token_start") or 0)
-                                               for s in groups[pid]))
     if target not in groups:
-        return (0, len(text))
+        return (0, 0)
+
     starts = _line_starts(text)
     target_slots = sorted(groups[target], key=lambda s: int(s.get("token_start") or 0))
     anchor = int(target_slots[0].get("token_start") or 0)
     last_end = max(int(s.get("token_end") or 0) for s in target_slots)
-    region = text[anchor:min(len(text), last_end + 4)] if 0 <= anchor <= len(text) else ""
-    offsets_align = bool(region and "$" in region)
+    price_valid = _price_at(text, target_slots[0])
+    title_pos = _title_pos(text, target_slots[0],
+                           limit=anchor if price_valid else None)
+    if title_pos < 0 and not price_valid:
+        return (0, 0)
+    start = _line_start_of(text, starts, title_pos if title_pos >= 0 else anchor)
 
-    start = -1
-    for slot in target_slots:
-        pos = _title_pos(text, slot, limit=anchor if offsets_align else None)
-        if pos >= 0:
-            start = _line_start_of(text, starts, pos)
-            break
-    if start < 0:
-        start = _line_start_of(text, starts, max(0, anchor - 1)) if offsets_align else 0
-
-    end = -1
-    pos_index = order.index(target)
-    if pos_index + 1 < len(order):
-        nxt = sorted(groups[order[pos_index + 1]],
-                     key=lambda s: int(s.get("token_start") or 0))
-        next_anchor = int(nxt[0].get("token_start") or 0)
-        for slot in nxt:
-            pos = _title_pos(text, slot)
-            if pos >= 0:
-                end = _line_start_of(text, starts, pos)
+    ends: list[int] = []
+    for pid, other_slots in groups.items():
+        if pid == target:
+            continue
+        next_title = -1
+        for slot in sorted(other_slots, key=lambda s: int(s.get("token_start") or 0)):
+            next_title = _title_pos(text, slot, minimum=start)
+            if next_title >= 0:
                 break
-        if end < 0:
-            if offsets_align and 0 <= next_anchor <= len(text):
-                end = _line_start_of(text, starts, max(0, next_anchor - 1))
-            else:
-                end = len(text)
-    else:
-        end = len(text)
+        if next_title >= 0:
+            ends.append(_line_start_of(text, starts, next_title))
+            continue
+        other_first = min(other_slots, key=lambda s: int(s.get("token_start") or 0))
+        other_anchor = int(other_first.get("token_start") or 0)
+        if other_anchor > anchor and _price_at(text, other_first):
+            ends.append(_line_start_of(text, starts, other_anchor))
+        elif other_anchor < anchor and _price_at(text, other_first):
+            continue
+        else:
+            return (0, 0)
 
-    if end <= last_end and offsets_align:
-        pos = min(len(text) - 1, last_end)
-        end = starts[_line_index(starts, pos) + 1] if pos + 1 < len(text) else len(text)
-    start = max(0, min(start, len(text)))
-    end = max(start, min(end, len(text)))
+    end = min(ends) if ends else len(text)
+    if end <= start:
+        return (0, 0)
+    if price_valid and not (start <= anchor and last_end <= end):
+        return (0, 0)
+    if title_pos >= 0 and not (start <= title_pos < end):
+        return (0, 0)
     return (start, end)
+
+
+def _principal_offset_for(text: str, slots: list[dict], product_id: int,
+                          start: int, end: int) -> int | None:
+    target_slots = [s for s in slots if s.get("product_id") is not None
+                    and int(s["product_id"]) == int(product_id)]
+    for slot in target_slots:
+        pos = _title_pos(text, slot, limit=end, minimum=start)
+        if pos >= 0:
+            return pos
+    for slot in target_slots:
+        try:
+            anchor = int(slot.get("token_start") or 0)
+        except (TypeError, ValueError):
+            continue
+        if start <= anchor < end:
+            return anchor
+    return None
 
 
 def _inner_from_text(text: str) -> str:
@@ -520,6 +615,8 @@ def _items_from_tokens(tokens: list[dict], *, template_id: int, product_id: int,
             "close_delim": tok["close_delim"],
             "kind": tok["kind"],
             "context": tok["context"],
+            "raw_line": tok["raw_line"],
+            "ambiguous_context": tok["ambiguous_context"],
             "live_preview_supported": bool(live_preview_supported),
             "is_edited": row is not None,
             "edit_id": int(row["id"]) if row is not None else None,
@@ -553,7 +650,7 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
                " FROM blueprint_slots bs"
                " LEFT JOIN templates t ON t.id=bs.template_id")
         params: list = []
-        where = ["bs.product_id=?"]
+        where = ["bs.product_id=?", "bs.layer_visible=1"]
         params.append(pid)
         if brand_id is not None:
             where.append("t.brand_id=?")
@@ -586,8 +683,9 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
             if page_key not in slots_by_page:
                 slots_by_page[page_key] = [dict(r) for r in conn.execute(
                     "SELECT product_id, layer_index, layer_path, dish_layer_path,"
-                    " token_start, token_end, matched_dish_text FROM blueprint_slots"
-                    " WHERE template_id=? AND page_name=? ORDER BY token_start",
+                    " token_start, token_end, matched_dish_text FROM blueprint_slots bs"
+                    " WHERE template_id=? AND page_name=? AND bs.layer_visible=1"
+                    " ORDER BY token_start",
                     (tid, page_name))]
             page_slots = slots_by_page[page_key]
 
@@ -604,7 +702,7 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
 
             got = False
             if price_layer is not None:
-                layer_text = price_layer.get("text") or ""
+                layer_text = _layer_text(price_layer)
                 db_layer_slots = [
                     s for s in page_slots
                     if s.get("product_id") is not None
@@ -615,7 +713,11 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
                             if s.get("product_id") is not None]
                 slots = db_layer_slots or pl_slots or page_slots
                 start, end = slice_dish_text(layer_text, slots, pid)
-                tokens = find_portion_tokens(layer_text[start:end], base_offset=start)
+                principal_offset = _principal_offset_for(
+                    layer_text, slots, pid, start, end)
+                tokens = find_portion_tokens(
+                    layer_text[start:end], base_offset=start,
+                    principal_offset=principal_offset)
                 if tokens:
                     items.extend(_items_from_tokens(
                         tokens, template_id=tid, product_id=pid, page_name=page_name,
@@ -634,8 +736,11 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
                 continue
             layer = next((lay for lay in inspection.get("layers") or []
                           if (lay.get("path") or "") == dish_path), None)
+            if layer is None or not is_layer_active_in_page(
+                    layer, inspection.get("groups") or []):
+                continue
             dish_text = _layer_text(layer)
-            if layer is None or not dish_text.strip():
+            if not dish_text.strip():
                 continue
             dish_slots = [s for s in page_slots
                           if (s.get("dish_layer_path") or "") == dish_path]
@@ -643,7 +748,11 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
                 dish_slots = [s for s in page_slots
                               if int(s.get("layer_index") or -1) == layer_index]
             start, end = slice_dish_text(dish_text, dish_slots, pid)
-            tokens = find_portion_tokens(dish_text[start:end], base_offset=start)
+            principal_offset = _principal_offset_for(
+                dish_text, dish_slots, pid, start, end)
+            tokens = find_portion_tokens(
+                dish_text[start:end], base_offset=start,
+                principal_offset=principal_offset)
             if tokens:
                 dish_index = layer.get("index")
                 if dish_index is None:

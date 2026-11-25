@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
+from autocarta import onboarding as ONB
 from autocarta.exporter import native_compositor as NC
 from autocarta.exporter import template_compiler as TC
 
@@ -108,6 +110,75 @@ def _read_page(compiled) -> dict:
     return manifest["pages"][0]
 
 
+def _import_single_page_psd(tmp_path, monkeypatch) -> tuple[dict, Path]:
+    doc = _make_doc(tmp_path, color_mode="RGB", with_price=True)
+    doc.tree["children"] = [
+        doc.tree["children"][0],
+        doc.tree["children"][2],
+        doc.tree["children"][1],
+    ]
+    text = "Tacos $145\r"
+    inspected = {
+        "file": doc.path,
+        "filename": "synthetic.psd",
+        "format": "PSD",
+        "width": doc.width,
+        "height": doc.height,
+        "dpi": doc.dpi,
+        "color_mode": "RGB",
+        "layers": [{
+            "index": 2,
+            "name": "Price",
+            "path": "Price",
+            "visible": True,
+            "effective_visible": True,
+            "bbox": {"top": 4, "left": 4, "bottom": 20, "right": 30},
+            "text": {
+                "transform": [1.0, 0.0, 0.0, 1.0, 4.0, 4.0],
+                "text": text,
+                "engine": {
+                    "style_runs": [{
+                        "index": 0,
+                        "start": 0,
+                        "end": len(text),
+                        "substring": text,
+                        "font_name": "Helvetica",
+                        "font_size": 12.0,
+                        "leading": 14.4,
+                        "auto_leading": True,
+                        "faux_bold": False,
+                        "faux_italic": False,
+                        "tracking": 0,
+                        "fill_color": {
+                            "Type": 1,
+                            "Values": [1.0, 0.0, 0.0, 0.0, 1.0],
+                            "space": "CMYK",
+                        },
+                    }],
+                    "paragraph_runs": [],
+                    "font_set": [{"Name": "Helvetica", "Script": 0,
+                                  "FontType": 1, "Synthetic": 0}],
+                },
+            },
+        }],
+        "text_layers": [],
+        "groups": [],
+        "artboards": [],
+        "smart_objects": [],
+        "warnings": [],
+        "errors": [],
+    }
+    monkeypatch.setattr(NC, "open_layered_document", lambda _path: doc)
+    monkeypatch.setattr(ONB, "inspect_file", lambda _path: inspected)
+    result = ONB.import_new_design_file(
+        doc.path, str(tmp_path / "catalog.sqlite"),
+        brand_name="Casa", category_name="General", menu_type="comidas",
+        compiled_root=str(tmp_path / "compiled"),
+    )
+    assert result["ok"] is True, result
+    return result, Path(result["preview_manifest"])
+
+
 @pytest.mark.parametrize("color_mode", ["RGB", "CMYK"])
 def test_fast_compiles_single_page_sections_without_page_root(
         tmp_path, monkeypatch, color_mode):
@@ -191,3 +262,45 @@ def test_explicit_missing_page_still_raises(tmp_path):
 
     with pytest.raises(ValueError, match=r"^pagina no encontrada: Pag 99$"):
         NC.render_page_bg_and_orig_native(doc, page_name="Pag 99", max_dim=80)
+
+
+def test_initial_single_page_psd_import_compiles_native_rgb_background(tmp_path, monkeypatch):
+    result, manifest_path = _import_single_page_psd(tmp_path, monkeypatch)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    page = manifest["pages"][0]
+
+    assert result["slots_created"] == 1
+    assert "native" in manifest["generated_by"]
+    assert manifest["color_mode"] == "RGB"
+    assert page["shared_background"] is False
+    assert page["background_info"]["color_mode"] == "RGB"
+    assert len(page["price_layers"]) == 1
+    assert page["price_layers"][0]["layer_index"] == 2
+    assert page["price_layers"][0]["composite_inpaint"] is False
+    assert len(page["price_layers"][0]["slots"]) == 1
+
+    with Image.open(manifest_path.parent / page["background"]) as image:
+        assert image.mode == "RGB"
+        pixels = np.asarray(image)
+    assert np.all(pixels == np.array([40, 50, 60], dtype=np.uint8))
+
+
+def test_initial_single_page_psd_import_keeps_composite_when_native_compile_fails(
+        tmp_path, monkeypatch):
+    def fail_compile(*_args, **_kwargs):
+        raise RuntimeError("native no disponible")
+
+    monkeypatch.setattr(TC, "compile_single_page_preview_native", fail_compile)
+    result, manifest_path = _import_single_page_psd(tmp_path, monkeypatch)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    page = manifest["pages"][0]
+
+    assert result["slots_created"] == 1
+    assert manifest["generated_by"] == "autocarta.onboarding"
+    assert page.get("shared_background") is not False
+    assert len(page["price_layers"]) == 1
+    assert page["price_layers"][0]["composite_inpaint"] is True
+    with Image.open(manifest_path.parent / page["background"]) as image:
+        assert image.mode == "RGB"
+        pixels = np.asarray(image)
+    assert np.all(pixels == np.array([255, 0, 0], dtype=np.uint8))

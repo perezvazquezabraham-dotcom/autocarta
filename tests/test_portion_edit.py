@@ -100,6 +100,92 @@ def test_find_portion_tokens_undelimited():
     assert tokens[0]["open_delim"] == ""
 
 
+@pytest.mark.parametrize(("source", "expected"), [
+    ("(1 pza. / 220 ml)", ["1 pza", "220 ml"]),
+    ("(200 ml / 45 ml de alcohol)", ["200 ml", "45 ml"]),
+    ("(2 pzas. de huevo)", ["2 pzas"]),
+    ("(1 pza./(180 g))", ["1 pza", "(180 g)"]),
+    ("(For 2 guests - 500 g)", ["(For 2 guests - 500 g)"]),
+])
+def test_find_portion_tokens_composite_parentheses(source, expected):
+    tokens = pe.find_portion_tokens(source)
+    assert [tok["full_text"] for tok in tokens] == expected
+    assert all(tok["raw_line"] == source for tok in tokens)
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("1/2 lt", "1/2 lt"),
+    ("1 1/2 l", "1 1/2 l"),
+    ("½ l", "½ l"),
+    ("¾ kg", "¾ kg"),
+    ("1.5 kg", "1.5 kg"),
+    ("1,5 kg", "1,5 kg"),
+    ("250ml", "250ml"),
+    ("500g", "500g"),
+    ("250-350 ml", "250-350 ml"),
+    ("250–350 ml", "250–350 ml"),
+    ("2 a 3 pzas", "2 a 3 pzas"),
+    ("2 to 4 pcs", "2 to 4 pcs"),
+    ("(250 ml - 350 ml)", "(250 ml - 350 ml)"),
+])
+def test_find_portion_tokens_fractions_attached_units_and_ranges(source, expected):
+    tokens = pe.find_portion_tokens(source)
+    assert [tok["full_text"] for tok in tokens] == [expected]
+
+
+def test_find_portion_tokens_confirmed_unit_vocabulary():
+    units = ["onzas", "fl. oz", "personas", "raciones", "orden", "órdenes",
+             "platos", "vasos", "tazas", "rebanadas", "rodajas", "unidades",
+             "docenas", "libras", "lbs", "pieces", "pcs", "guests", "servings"]
+    text = "\r".join("(2 %s)" % unit for unit in units)
+    tokens = pe.find_portion_tokens(text)
+    assert [tok["inner_text"] for tok in tokens] == ["2 " + unit for unit in units]
+    assert pe.find_portion_tokens("(3 Pcs)")[0]["full_text"] == "(3 Pcs)"
+
+
+@pytest.mark.parametrize("source", [
+    "$231 Orden", "$ 231 Orden", "231 Orden", "(231 Orden)", "Precio $231",
+    "EJECUTIVO 231 Orden", "Platillo 239 Orden",
+    "231", "2027", "Carta 2027", "Tel. 231 231 1111", "Horario 7:00 AM",
+    "Código 12345", "1/2",
+])
+def test_find_portion_tokens_rejects_prices_years_phones_and_naked_numbers(source):
+    assert pe.find_portion_tokens(source) == []
+
+
+def test_find_portion_tokens_principal_offset_overrides_first_lines():
+    text = ("Ingrediente previo (10 g)\r\r"
+            "Platillo objetivo (300 ml)\r$99\rPollo (20 g)")
+    assert pe.find_portion_tokens(text)[0]["full_text"] == "(10 g)"
+
+    anchor = text.index("$99")
+    tokens = pe.find_portion_tokens(text, principal_offset=anchor)
+    assert [tok["full_text"] for tok in tokens] == [
+        "(10 g)", "(300 ml)", "(20 g)"]
+    assert tokens[1]["kind"] == "principal"
+
+    base_offset = 40
+    shifted = pe.find_portion_tokens(
+        text, base_offset=base_offset, principal_offset=base_offset + anchor)
+    assert shifted[1]["kind"] == "principal"
+    assert shifted[1]["start"] == base_offset + text.index("(300 ml)")
+
+
+def test_find_portion_tokens_preserves_raw_line_and_flags_ambiguous_context():
+    text = ("Plato (250 ml)\rPollo (20 g)\rSin (30 g)\r"
+            "Pollo (40 g) / arroz\r(Para 2 pax - 50 g)")
+    tokens = pe.find_portion_tokens(text)
+    by_inner = {tok["inner_text"]: tok for tok in tokens}
+    assert by_inner["250 ml"]["raw_line"] == "Plato (250 ml)"
+    assert by_inner["20 g"]["context"] == "Pollo"
+    assert by_inner["20 g"]["ambiguous_context"] is False
+    assert by_inner["30 g"]["context"] == ""
+    assert by_inner["30 g"]["ambiguous_context"] is True
+    assert by_inner["40 g"]["raw_line"] == "Pollo (40 g) / arroz"
+    assert by_inner["40 g"]["ambiguous_context"] is True
+    assert by_inner["Para 2 pax - 50 g"]["ambiguous_context"] is True
+
+
 def test_slice_dish_text_does_not_mix_dishes():
     text = ("CALDO TLALPE\u00d1O\r$138\r(250 ml)\rCaldillo de pollo (30 g)\r\r"
             "POZOLE ROJO\r$145\r(300 ml)\rCerdo (40 g)\r\r"
@@ -129,6 +215,65 @@ def test_slice_dish_text_does_not_mix_dishes():
     assert end3 == len(text)
 
 
+def test_slice_dish_text_isolates_sandwich_group():
+    titles = ["Club sándwich (1 pza.)", "Montecristo (1 pza.)",
+              "Sándwich cubano del chef (1 pza.)"]
+    text = ("Club sándwich (1 pza.)\r$1\rPan (60 g), pollo (30 g)\r"
+            "Montecristo (1 pza.)\r$2\rJamón (60 g)\r"
+            "Sándwich cubano del chef (1 pza.)\r$3\rPechuga (100 g)")
+    slots = [_slot(pid, text, title) for pid, title in enumerate(titles, 1)]
+    expected = [
+        ["(1 pza.)", "(60 g)", "(30 g)"],
+        ["(1 pza.)", "(60 g)"],
+        ["(1 pza.)", "(100 g)"],
+    ]
+    for pid, title, portions in zip(range(1, 4), titles, expected):
+        start, end = pe.slice_dish_text(text, slots, pid)
+        block = text[start:end]
+        assert title in block
+        assert all(other not in block for other in titles if other != title)
+        tokens = pe.find_portion_tokens(
+            block, base_offset=start, principal_offset=start + block.index(title))
+        assert [tok["full_text"] for tok in tokens] == portions
+        assert tokens[0]["kind"] == "principal"
+
+
+def test_slice_dish_text_isolates_juice_group_with_identical_portions():
+    titles = ["Jugos naturales (400 ml)", "Paraíso (400 ml)", "Detox (400 ml)",
+              "Energy (400 ml)", "Citrux (400 ml)", "Del rey (400 ml)",
+              "Body light (400 ml)"]
+    descriptions = ["Naranja / Piña", "Fresa / Miel", "Manzana / Jengibre",
+                    "Naranja / Guayaba", "Cítricos / Kiwi", "Betabel / Zanahoria",
+                    "Piña / Toronja"]
+    text = "\r".join("%s\r$%d\r%s" % (title, pid, description)
+                     for pid, (title, description) in enumerate(
+                         zip(titles, descriptions), 1))
+    slots = [_slot(pid, text, title) for pid, title in enumerate(titles, 1)]
+    for pid, title in enumerate(titles, 1):
+        start, end = pe.slice_dish_text(text, slots, pid)
+        block = text[start:end]
+        assert title in block
+        assert all(other not in block for other in titles if other != title)
+        tokens = pe.find_portion_tokens(block, base_offset=start)
+        assert [tok["full_text"] for tok in tokens] == ["(400 ml)"]
+        assert tokens[0]["kind"] == "principal"
+
+
+def test_slice_dish_text_fails_closed_without_target_or_next_boundary():
+    text = ("Platillo A (250 ml)\r$1\rIngrediente (20 g)\r"
+            "Platillo B (300 ml)\r$2\rOtro ingrediente (40 g)")
+    slots = [_slot(1, text, "Platillo A (250 ml)"),
+             _slot(2, text, "Platillo B (300 ml)")]
+    missing_target = dict(slots[0], matched_dish_text="Título inexistente",
+                          token_start=0, token_end=0)
+    assert pe.slice_dish_text(text, [missing_target, slots[1]], 1) == (0, 0)
+
+    missing_boundary = dict(slots[1], matched_dish_text="Título inexistente",
+                            token_start=0, token_end=0)
+    assert pe.slice_dish_text(text, [slots[0], missing_boundary], 1) == (0, 0)
+    assert pe.slice_dish_text(text, slots, 99) == (0, 0)
+
+
 def _slot(product_id, text, title):
     price = "$" + str(product_id)
     start = text.index(price)
@@ -144,6 +289,49 @@ def _slot(product_id, text, title):
         "product_id": product_id, "price_label": "default", "confidence": 1.0,
         "status": "confirmed", "candidates_json": [], "bbox_json": {},
     }
+
+
+def test_list_dish_portions_does_not_borrow_neighbor_tokens(tmp_path):
+    db_path, _first_product, variant_id = _make_db(tmp_path)
+    titles = ["Club sándwich (1 pza.)", "Montecristo (1 pza.)",
+              "Sándwich cubano del chef (1 pza.)"]
+    repo = CatalogRepository(db_path)
+    try:
+        ids = []
+        for slug, title in zip(["club", "montecristo", "cubano"], titles):
+            row, _ = repo.get_or_create_product(1, "comidas", "Sándwiches", slug, title)
+            ids.append(int(row["id"]))
+        repo.conn.commit()
+    finally:
+        repo.close()
+    descriptions = ["Pan (60 g), pollo (30 g)", "Jamón (60 g)", "Pechuga (100 g)"]
+    text = "\r".join("%s\r$%d\r%s" % (title, pid, description)
+                     for pid, title, description in zip(ids, titles, descriptions))
+
+    slots = [_slot(pid, text, title) for pid, title in zip(ids, titles)]
+    store = BlueprintStore(db_path)
+    try:
+        tid = store.save_blueprint(
+            {"file_path": "sandwiches.tif", "brand_id": 1, "variant_id": variant_id,
+             "menu_type": "comidas", "name": "Sándwiches"}, slots)
+    finally:
+        store.close()
+    manifest = {"template": {"id": tid}, "pages": [{
+        "name": "Pag 1", "slug": "pag1", "price_layers": [{
+            "layer_index": 8, "layer_path": "Pag 1 / Sopas", "name": "Sopas",
+            "text": text, "slots": []}]}]}
+
+    expected = [
+        ["(1 pza.)", "(60 g)", "(30 g)"],
+        ["(1 pza.)", "(60 g)"],
+        ["(1 pza.)", "(100 g)"],
+    ]
+    for pid, title, portions in zip(ids, titles, expected):
+        result = pe.list_dish_portions(db_path, lambda _tid: (None, manifest), pid)
+        assert [item["original_text"] for item in result["items"]] == portions
+        assert result["items"][0]["kind"] == "principal"
+        assert all(other not in item["raw_line"]
+                   for item in result["items"] for other in titles if other != title)
 
 
 def test_list_dish_portions_price_layer_and_edit_state(tmp_path):
@@ -184,6 +372,10 @@ def test_list_dish_portions_price_layer_and_edit_state(tmp_path):
     assert result["ok"] is True
     assert [it["original_text"] for it in result["items"]] == ["(300 ml)", "(40 g)"]
     assert [it["kind"] for it in result["items"]] == ["principal", "ingrediente"]
+    assert result["items"][0]["raw_line"] == "(300 ml)"
+    assert result["items"][1]["raw_line"] == "Cerdo (40 g)"
+    assert result["items"][1]["context"] == "Cerdo"
+    assert result["items"][1]["ambiguous_context"] is False
     assert all(it["live_preview_supported"] is True for it in result["items"])
     assert all(it["template_id"] == tid for it in result["items"])
     assert result["edited_count"] == 0
@@ -460,6 +652,78 @@ def test_list_dish_portions_mvc_separate_dish_layer_dict_text(tmp_path, monkeypa
         ("(40 g)", "ingrediente", False, 14),
     ]
     assert result["items"][1]["context"] == "carne de cerdo deshebrada"
+
+
+def test_list_dish_portions_ignores_hidden_price_slots(tmp_path):
+    db_path, product_id, variant_id = _make_db(tmp_path)
+    text = "CALDO TLALPEÑO\r$1\r(250 ml)\rPollo (30 g)"
+    slot = _slot(product_id, text, "CALDO TLALPEÑO (250 ml)")
+    slot["layer_visible"] = False
+    store = BlueprintStore(db_path)
+    try:
+        tid = store.save_blueprint(
+            {"file_path": "oculta.tif", "brand_id": 1, "variant_id": variant_id,
+             "menu_type": "comidas", "name": "Carta oculta"}, [slot])
+    finally:
+        store.close()
+    manifest = {"template": {"id": tid}, "pages": [{
+        "name": "Pag 1", "slug": "pag1", "price_layers": [{
+            "layer_index": 8, "layer_path": "Pag 1 / Sopas", "text": text,
+            "slots": []}]}]}
+    result = pe.list_dish_portions(db_path, lambda _tid: (None, manifest), product_id)
+    assert result["ok"] is True
+    assert result["items"] == []
+
+
+@pytest.mark.parametrize(("case", "visible", "dish_path", "groups",
+                          "effective_visible", "expected_count"), [
+    ("hidden_layer", False, "Pag 1 / Platillo",
+     [{"path": "Pag 1", "visible": False}], True, 0),
+    ("hidden_subgroup", True, "Pag 1 / Oculto / Platillo",
+     [{"path": "Pag 1", "visible": False},
+      {"path": "Pag 1 / Oculto", "visible": False}], True, 0),
+    ("hidden_page_root", True, "Pag 1 / Platillo",
+     [{"path": "Pag 1", "visible": False}], False, 2),
+])
+def test_list_dish_portions_respects_rule_1_on_artwork_layers(
+        tmp_path, monkeypatch, case, visible, dish_path, groups,
+        effective_visible, expected_count):
+    db_path, product_id, variant_id = _make_db(tmp_path)
+    title = "Chalupas poblanas (5 pzas.)"
+    dish_text = title + "\rCon carne de cerdo deshebrada (40 g)"
+    slot = _slot(product_id, "$1", title)
+    slot["layer_index"] = 10
+    slot["layer_path"] = "Pag 1 / $1"
+    slot["dish_layer_path"] = dish_path
+    slot["token_start"] = 0
+    slot["token_end"] = 2
+    store = BlueprintStore(db_path)
+    try:
+        tid = store.save_blueprint(
+            {"file_path": "visibilidad.tif", "brand_id": 1, "variant_id": variant_id,
+             "menu_type": "comidas", "name": case}, [slot])
+    finally:
+        store.close()
+    manifest = {"template": {"id": tid}, "pages": [{
+        "name": "Pag 1", "slug": "pag1", "price_layers": [{
+            "layer_index": 10, "layer_path": "Pag 1 / $1", "text": "$1",
+            "slots": []}]}]}
+    fake_master = tmp_path / "visibilidad.tif"
+    fake_master.write_bytes(b"fake")
+    monkeypatch.setattr(pe, "_inspect_master", lambda _path: {
+        "layers": [{"index": 14, "path": dish_path, "visible": visible,
+                    "effective_visible": effective_visible,
+                    "text": {"text": dish_text}}],
+        "groups": groups,
+    })
+    result = pe.list_dish_portions(
+        db_path, lambda _tid: (None, manifest), product_id,
+        source_path_lookup_fn=lambda _tid: {"path": str(fake_master), "exists": True})
+    assert result["ok"] is True
+    assert len(result["items"]) == expected_count
+    if expected_count:
+        assert [item["original_text"] for item in result["items"]] == [
+            "(5 pzas.)", "(40 g)"]
 
 
 def test_standalone_export_applies_portion_edits(tmp_path):

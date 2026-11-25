@@ -270,7 +270,45 @@ def build_cmyk_pdf(path: str, cmyk: np.ndarray, dpi: float, icc: bytes) -> dict:
             "image_bytes": len(raw), "stream_bytes": len(stream)}
 
 
-def run(poc_dir: str = POC_DIR, out_dir: str | None = None) -> dict:
+def _resolve_fogra_source(poc_dir=None) -> str:
+    configured = os.environ.get("AUTOCARTA_FOGRA_SOURCE")
+    if configured:
+        return configured
+    config_dirs = [poc_dir or POC_DIR, ROOT, os.path.dirname(ROOT)]
+    master_name = "Carta Desayunos 2027 (5-7)-MVC.tif"
+    for folder in config_dirs:
+        cfg_path = os.path.join(folder, "config.json")
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        configured = cfg.get("fogra_source")
+        if configured:
+            return (configured if os.path.isabs(configured)
+                    else os.path.abspath(os.path.join(folder, configured)))
+        masters_root = cfg.get("masters_root")
+        if masters_root:
+            if not os.path.isabs(masters_root):
+                masters_root = os.path.abspath(os.path.join(folder, masters_root))
+            candidate = os.path.join(masters_root, master_name)
+            if os.path.isfile(candidate):
+                return candidate
+    candidate = os.path.join(
+        os.path.dirname(ROOT), "02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla",
+        "Desayunos", master_name)
+    if os.path.isfile(candidate):
+        return candidate
+    icc_cached = os.path.join(ROOT, "autocarta", "assets", "icc", "Coated_FOGRA39.icc")
+    if os.path.isfile(icc_cached):
+        return icc_cached
+    raise FileNotFoundError(
+        "No se encontro la fuente Coated FOGRA39. Define AUTOCARTA_FOGRA_SOURCE, "
+        "config.json/fogra_source o coloca el maestro en 02_CARTAS/01_ACTUALIZADO.")
+
+
+def run(poc_dir: str = POC_DIR, out_dir: str | None = None,
+        fogra_source: str | None = None) -> dict:
     t_total = time.perf_counter()
     stages = {}
     out_dir = out_dir or os.path.join(poc_dir, "standalone")
@@ -302,8 +340,12 @@ def run(poc_dir: str = POC_DIR, out_dir: str | None = None) -> dict:
     stages["export_tiff_s"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
-    fogra_icc = extract_icc_from_tif(
-        r"F:\Descargas\Documentos\03-Auto-Carta\Desayunos\Carta Desayunos 2027 (5-7)-MVC.tif")
+    fogra_source = fogra_source or _resolve_fogra_source(poc_dir)
+    if fogra_source.lower().endswith((".icc", ".icm")):
+        with open(fogra_source, "rb") as fh:
+            fogra_icc = fh.read()
+    else:
+        fogra_icc = extract_icc_from_tif(fogra_source)
     fogra_im = convert_cmyk_profile(im, fogra_icc)
     fogra_arr = np.asarray(fogra_im)
     changed = int(np.any(fogra_arr != arr, axis=2).sum())

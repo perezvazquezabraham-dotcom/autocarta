@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from autocarta import onboarding
 from autocarta.engines import illustrator_bridge as IB
 
 
@@ -165,15 +166,21 @@ def test_illustrator_pids_live_never_kills():
     assert all(isinstance(pid, int) and pid > 0 for pid in pids)
 
 
-def test_pdf_fallback_dimensions_text_and_price_tokens(tmp_path):
+def test_pdf_fallback_without_real_metrics_does_not_fabricate(tmp_path, monkeypatch):
     ai = tmp_path / "menu.ai"
     _minimal_pdf(ai, [
         "Carta - Menu", "Tacos al pastor", "$145",
         "Ribeye a la parrilla", "$189",
     ])
+
+    def unavailable(_raw):
+        raise ImportError("PyMuPDF no disponible")
+
+    monkeypatch.setattr(IB, "_inspect_pdf_pymupdf", unavailable)
     info = IB.inspect_ai_pdf_fallback(str(ai))
-    assert info["ok"] is True
-    assert info["backend"] == "pypdf"
+    assert info["ok"] is False
+    assert info["requires_illustrator"] is True
+    assert info["backend"] in ("pypdf", "zlib-scan")
     assert info["page_count"] == 1
     assert info["width_pt"] == pytest.approx(595.28, abs=0.01)
     assert info["height_pt"] == pytest.approx(841.89, abs=0.01)
@@ -182,6 +189,84 @@ def test_pdf_fallback_dimensions_text_and_price_tokens(tmp_path):
     assert "Tacos al pastor" in info["text"]
     tokens = {token["token"] for token in info["price_tokens"]}
     assert {"$145", "$189"} <= tokens
+    assert info["text_frames"] == []
+    assert info["layers"] == []
+    assert all(page["lines"] == [] for page in info["pages"])
+    assert "Adobe Illustrator" in info["error"]
+    assert "PyMuPDF" in info["error"]
+
+    analysis = onboarding.analyze_design_file(str(ai))
+    assert analysis["ok"] is False
+    assert analysis["_inspected"]["layers"] == []
+    assert analysis["_inspected"]["text_frames"] == []
+    assert "sin inventarlas" in analysis["error"]
+
+
+def test_inspect_file_routes_ai_case_insensitively_and_forwards_raw_options(monkeypatch):
+    calls = []
+
+    def inspect_ai(path):
+        calls.append(("ai", path))
+        return {"format": "AI"}
+
+    def inspect_raw(path, *args, **kwargs):
+        calls.append(("raw", path, args, kwargs))
+        return {"format": "PSD"}
+
+    monkeypatch.setattr(onboarding, "_inspect_ai_as_design", inspect_ai)
+    monkeypatch.setattr(onboarding, "_raw_inspect_file", inspect_raw)
+    assert onboarding.inspect_file("MENU.AI") == {"format": "AI"}
+    assert onboarding.inspect_file("menu.psd", True, flag=2) == {"format": "PSD"}
+    assert calls == [
+        ("ai", "MENU.AI"),
+        ("raw", "menu.psd", (True,), {"flag": 2}),
+    ]
+
+
+def test_two_page_ai_with_pymupdf_metrics_imports_cleanly(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    ai = tmp_path / "Menu.AI"
+    with pymupdf.open() as doc:
+        for text in ("Tacos al pastor $145", "Pozole $120"):
+            page = doc.new_page(width=300, height=400)
+            page.insert_text((30, 50), text, fontname="helv", fontsize=12)
+        doc.save(ai)
+
+    info = IB.inspect_ai_pdf_fallback(str(ai))
+    assert info["ok"] is True
+    assert info["backend"] == "pymupdf"
+    assert info["page_count"] == 2
+    assert len(info["pages"]) == 2
+    assert len(info["text_frames"]) == 2
+    assert {frame["page_index"] for frame in info["text_frames"]} == {0, 1}
+    for frame in info["text_frames"]:
+        assert "helvetica" in frame["font_name"].lower()
+        assert frame["font_name"] != "ArialMT"
+        assert frame["font_size"] > 0
+        assert frame["bbox"]["left"] != 100
+        assert frame["bbox"]["right"] > frame["bbox"]["left"]
+
+    inspected = onboarding.inspect_file(str(ai))
+    assert inspected["page_count"] == 2
+    assert len(inspected["groups"]) == 2
+    assert len(inspected["layers"]) == 2
+    analysis = onboarding.analyze_design_file(str(ai))
+    assert analysis["ok"] is True
+    assert analysis["pages_count"] == 2
+    assert analysis["prices_count"] == 2
+
+    compiled_root = tmp_path / "compiled"
+    result = onboarding.import_new_design_file(
+        str(ai), str(tmp_path / "catalog.sqlite"),
+        brand_name="Casa", category_name="General", menu_type="comidas",
+        compiled_root=str(compiled_root),
+    )
+    assert result["ok"] is True, result
+    assert result["pages_detected"] == 2
+    assert result["slots_created"] == 2
+    manifest = json.loads(Path(result["preview_manifest"]).read_text(encoding="utf-8"))
+    assert len(manifest["pages"]) == 2
+    assert all(page["price_layers"] for page in manifest["pages"])
 
 
 def test_zlib_stream_fallback_extracts_prices(tmp_path):

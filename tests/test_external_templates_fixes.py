@@ -11,8 +11,8 @@ Cubre:
      product_prices, blueprint_slots y genera manifest.json + fondo CMYK
      rasterizado con pymupdf (price_layers no vacio).
   4. Menu 3 A4 02.psd: import_new_design_file genera manifest.json con
-     price_layers poblados (composite_inpaint=True) y compiled_manifest
-     relativo (sin drive 'F:\\' ni 'C:\\').
+     price_layers poblados, fondo nativo limpio y compiled_manifest relativo
+     (sin drive 'F:\\' ni 'C:\\').
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from autocarta.engines import illustrator_bridge as IB
 from autocarta.engines.text_edit import apply_replacements
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-TEST_CARTAS_DIR = os.path.join(ROOT, "Test Cartas")
+TEST_CARTAS_DIR = os.path.join(ROOT, "99_ARCHIVO_VIEJO", "Test Cartas")
 
 
 # --------------------------------------------------------------------------- #
@@ -217,7 +217,8 @@ def test_external_psd_manifest_price_layers_and_relative_compiled_manifest(tmp_p
     assert len(manifest["pages"]) == 1
     p_layers = manifest["pages"][0]["price_layers"]
     assert len(p_layers) >= 15
-    assert all(pl.get("composite_inpaint") is True for pl in p_layers)
+    assert all(pl.get("composite_inpaint") is False for pl in p_layers)
+    assert manifest["pages"][0].get("shared_background") is False
     assert all(pl.get("slots") for pl in p_layers)
 
     conn = sqlite3.connect(db_path)

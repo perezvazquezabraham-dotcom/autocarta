@@ -94,6 +94,35 @@ def test_preflight_blocks_missing_font_with_exact_name(tmp_path):
     assert any("LemonMilkUltraMissing-Bold" in w for w in pf["warnings"])
 
 
+def test_preflight_fails_closed_when_font_scan_raises(tmp_path, monkeypatch):
+    from autocarta.engines import ps_dialogs
+    required = ["ZetaAuditMissing-Bold", "AlphaAuditMissing-Regular"]
+    bridge, tid = _make_project(tmp_path, required)
+    monkeypatch.setattr(ps_dialogs, "ps_pids", lambda: [])
+
+    def broken_check(*_args, **_kwargs):
+        raise RuntimeError("escaneo de fuentes no disponible")
+
+    monkeypatch.setattr(fonts_check, "check_fonts", broken_check)
+    pf = bridge.get_export_preflight([tid], "General")
+    assert pf["missing_fonts"] == sorted(required)
+    assert pf["blocked"] is True
+    assert pf["can_export"] is False
+    assert pf["blocking_errors"]
+    assert all(name in " ".join(pf["blocking_errors"]) for name in required)
+
+    out_dir = tmp_path / "salida_escaneo_fallido"
+    res = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": True, "pdf_cmyk": False, "tif_editable": False},
+        output_dir=str(out_dir),
+    )
+    assert res["ok"] is False
+    assert res["blocked"] is True
+    assert res["missing_fonts"] == sorted(required)
+    assert not out_dir.exists()
+
+
 def test_preflight_lists_all_missing_fonts_without_truncating(tmp_path):
     missing = [
         "MissingFontAlpha-Reg",

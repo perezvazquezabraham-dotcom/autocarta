@@ -26,7 +26,36 @@ from datetime import date
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "ui", "keygen_private.py")
+IGNORE = shutil.ignore_patterns(
+    "__pycache__", "*.pyc", "ui", "keygen_private.py", "build_portable.py",
+    "generate_mvc_2027_delivery.py")
+
+_COMPILE_BYTECODE_PY = '''
+import compileall
+import importlib.util
+import os
+import py_compile
+import sys
+root = sys.argv[1]
+ok = compileall.compile_dir(root, quiet=1, force=True, stripdir=root,
+                            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+if not ok:
+    raise SystemExit(2)
+removed = 0
+for base, dirs, files in os.walk(root, topdown=False):
+    for fn in files:
+        if not fn.endswith(".py"):
+            continue
+        source = os.path.join(base, fn)
+        cached = importlib.util.cache_from_source(source)
+        if os.path.isfile(cached):
+            os.replace(cached, source + "c")
+            os.remove(source)
+            removed += 1
+    if os.path.basename(base) == "__pycache__" and not os.listdir(base):
+        os.rmdir(base)
+print(removed)
+'''
 
 
 def _read_version(repo: str) -> str:
@@ -54,15 +83,14 @@ def validate_target(target: str) -> None:
 
 
 def _compile_bytecode_only(py_exe: str, package_dir: str, cwd: str) -> int:
-    subprocess.run([py_exe, "-m", "compileall", "-b", "-q", package_dir],
-                   cwd=cwd, check=True)
-    removed = 0
-    for base, _dirs, files in os.walk(package_dir):
-        for fn in files:
-            if fn.endswith(".py") and os.path.isfile(os.path.join(base, fn + "c")):
-                os.remove(os.path.join(base, fn))
-                removed += 1
-    return removed
+    for name in ("build_portable.py", "build_portable.pyc"):
+        stale = os.path.join(package_dir, "scripts", name)
+        if os.path.isfile(stale):
+            os.remove(stale)
+    proc = subprocess.run([py_exe, "-c", _COMPILE_BYTECODE_PY, package_dir],
+                          cwd=cwd, capture_output=True, text=True, check=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return int(proc.stdout.strip().splitlines()[-1])
 
 
 def _count_files(root: str) -> int:

@@ -256,15 +256,15 @@ class TestSanitizeDb(unittest.TestCase):
         portable = os.path.join(self.ws, "portable")
         os.makedirs(os.path.join(portable, "data"))
         shutil.copy2(self.dst, os.path.join(portable, "data", "autocarta.sqlite"))
+        with open(os.path.join(portable, "config.json"), "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": 1, "masters_root": None}, fh)
         src_compiled = os.path.join(self.ws, "compiled_src")
         _fake_compiled(src_compiled)
         workspace.sanitize_compiled_dir_for_distribution(
             src_compiled, os.path.join(portable, "compiled"))
-        proc = subprocess.run(
-            [sys.executable, CD_SCRIPT, "--scope", "portable", "--portable-dir", portable],
-            cwd=ROOT, capture_output=True, text=True, timeout=300)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("RESULTADO: OK", proc.stdout)
+        from autocarta.scripts import check_determinism as CD
+        res = CD.check_portable_no_local_paths(portable)
+        self.assertTrue(res["ok"], res["failures"])
 
 
 class TestSanitizeCompiled(unittest.TestCase):

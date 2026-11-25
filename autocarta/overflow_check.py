@@ -254,17 +254,17 @@ def _load_compiled_layers_index(compiled_root: str | None) -> dict:
     return index
 
 
-def _extract_layer_style(layer: dict | None, token_start: int = 0) -> tuple[str | None, float, bool]:
-    """Devuelve ``(font_name, effective_font_size, has_bbox)`` desde una capa de manifest."""
+def _extract_layer_style(
+    layer: dict | None, token_start: int = 0,
+) -> tuple[str | None, float, bool, float]:
+    """Devuelve fuente, tamaño efectivo, presencia de bbox y ancho real de caja."""
     if not isinstance(layer, dict):
-        return None, 48.0, False
-    bbox = layer.get("bbox")
+        return None, 48.0, False, 0.0
+    raw_text = layer.get("text")
+    eng = raw_text.get("engine") if isinstance(raw_text, dict) else {}
+    bbox = layer.get("bbox") or {}
     has_bbox = isinstance(bbox, dict) and bool(bbox)
-    runs = (
-        layer.get("style_runs")
-        or ((layer.get("text") or {}).get("engine") or {}).get("style_runs")
-        or []
-    )
+    runs = layer.get("style_runs") or eng.get("style_runs") or []
     chosen_run = None
     for r in runs:
         if not isinstance(r, dict):
@@ -280,7 +280,9 @@ def _extract_layer_style(layer: dict | None, token_start: int = 0) -> tuple[str 
     font_name = chosen_run.get("font_name") if chosen_run else None
     raw_size = float((chosen_run or {}).get("font_size") or 48.0)
 
-    tr = layer.get("transform") or ((layer.get("text") or {}).get("transform"))
+    tr = layer.get("transform") or (
+        raw_text.get("transform") if isinstance(raw_text, dict) else None
+    )
     scale = 1.0
     if isinstance(tr, (list, tuple)) and len(tr) >= 2:
         try:
@@ -289,15 +291,26 @@ def _extract_layer_style(layer: dict | None, token_start: int = 0) -> tuple[str 
                 scale = s
         except (TypeError, ValueError):
             scale = 1.0
-    size_ratio = 1.0
+    size_ratio = layer.get("size_ratio") or 1.0
     cal = layer.get("calibration")
     if isinstance(cal, dict) and cal.get("size_ratio"):
-        try:
-            size_ratio = float(cal["size_ratio"])
-        except (TypeError, ValueError):
-            size_ratio = 1.0
+        size_ratio = cal["size_ratio"]
+    try:
+        size_ratio = float(size_ratio)
+    except (TypeError, ValueError):
+        size_ratio = 1.0
 
-    return font_name, max(1.0, raw_size * scale * size_ratio), has_bbox
+    box_w = (float(bbox["right"]) - float(bbox["left"])
+             if bbox.get("right") is not None and bbox.get("left") is not None else 0.0)
+    box_bounds = (layer.get("box_bounds") if layer.get("box_bounds") is not None
+                  else eng.get("box_bounds"))
+    shape_type = (layer.get("shape_type") if layer.get("shape_type") is not None
+                  else eng.get("shape_type"))
+    if shape_type == 1 and isinstance(box_bounds, (list, tuple)) and len(box_bounds) >= 4:
+        box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0]))
+                    * scale * size_ratio)
+    return (font_name, max(1.0, raw_size * scale * size_ratio),
+            has_bbox, max(0.0, box_w))
 
 
 def detect_catalog_overflows(
@@ -313,6 +326,8 @@ def detect_catalog_overflows(
         "ok": True,
         "total_checked": 0,
         "overflow_count": 0,
+        "blocking_overflow_count": 0,
+        "blocking_items": [],
         "by_product_price_id": {},
         "items": [],
     }
@@ -433,6 +448,7 @@ def detect_catalog_overflows(
         font_name: str | None = None
         font_size: float = 48.0
         has_manifest_bbox = False
+        box_w = 0.0
         if primary_slot is not None:
             tpl_id = int(primary_slot["template_id"])
             li = int(primary_slot.get("layer_index") or 0)
@@ -444,7 +460,7 @@ def detect_catalog_overflows(
                 or compiled_index["by_layer_path"].get(lpath)
             )
             if manifest_layer is not None:
-                font_name, font_size, has_manifest_bbox = _extract_layer_style(
+                font_name, font_size, has_manifest_bbox, box_w = _extract_layer_style(
                     manifest_layer, int(primary_slot.get("token_start") or 0)
                 )
 
@@ -469,6 +485,8 @@ def detect_catalog_overflows(
 
         price_overflow = False
         price_severity = "warning"
+        price_blocking = False
+        price_fit_ratio = None
         price_metrics = {
             "old_px": 0.0,
             "new_px": 0.0,
@@ -478,41 +496,52 @@ def detect_catalog_overflows(
         }
         price_reason = ""
 
-        if old_amt_str and new_amt_str and old_amt_str != new_amt_str:
+        if new_amt_str:
             price_metrics = measure_text_width_ratio(
                 old_token, new_token, font_name=font_name, font_size=font_size
             )
-            digit_jump = price_metrics["digit_jump"]
-            char_jump = len(new_amt_str) - len(old_amt_str)
-            eff_jump = max(digit_jump, char_jump)
-            ratio = price_metrics["ratio"]
-            delta_px = price_metrics["delta_px"]
+            new_px = float(price_metrics["new_px"])
+            if box_w > 0 and new_px > box_w:
+                price_overflow = True
+                price_fit_ratio = box_w / new_px
+                price_blocking = price_fit_ratio < 0.65
+                price_severity = "error" if price_blocking else "warning"
+                price_reason = (
+                    f"{old_token} → {new_token}: {new_px:.0f} px superan "
+                    f"la caja de {box_w:.0f} px; ajuste automático "
+                    f"{price_fit_ratio * 100:.0f}%"
+                )
+                if price_blocking:
+                    price_reason += " y quedaría ilegible"
+            elif old_amt_str and old_amt_str != new_amt_str:
+                digit_jump = price_metrics["digit_jump"]
+                char_jump = len(new_amt_str) - len(old_amt_str)
+                eff_jump = max(digit_jump, char_jump)
+                ratio = price_metrics["ratio"]
+                delta_px = price_metrics["delta_px"]
 
-            price_increased = (
-                (old_dec is not None and new_dec is not None and new_dec > old_dec)
-                or eff_jump > 0
-                or delta_px > 0
-            )
-            if price_increased:
-                if eff_jump >= 1 or ratio >= 1.25:
-                    price_overflow = True
-                elif has_manifest_bbox and (delta_px >= 18.0 or ratio >= 1.28):
-                    price_overflow = True
+                price_increased = (
+                    (old_dec is not None and new_dec is not None and new_dec > old_dec)
+                    or eff_jump > 0
+                    or delta_px > 0
+                )
+                if price_increased:
+                    if eff_jump >= 1 or ratio >= 1.25:
+                        price_overflow = True
+                    elif has_manifest_bbox and (delta_px >= 18.0 or ratio >= 1.28):
+                        price_overflow = True
 
-            if price_overflow:
-                if eff_jump >= 2 or ratio >= 1.55:
-                    price_severity = "error"
-                else:
-                    price_severity = "warning"
-                jump_for_label = digit_jump if digit_jump > 0 else eff_jump
-                if jump_for_label > 0:
-                    plural = "s" if jump_for_label != 1 else ""
-                    price_reason = (
-                        f"{old_token} → {new_token} "
-                        f"(+{jump_for_label} dígito{plural}, +{delta_px:.0f} px)"
-                    )
-                else:
-                    price_reason = f"{old_token} → {new_token} (+{delta_px:.0f} px)"
+                if price_overflow:
+                    price_severity = "error" if eff_jump >= 2 or ratio >= 1.55 else "warning"
+                    jump_for_label = digit_jump if digit_jump > 0 else eff_jump
+                    if jump_for_label > 0:
+                        plural = "s" if jump_for_label != 1 else ""
+                        price_reason = (
+                            f"{old_token} → {new_token} "
+                            f"(+{jump_for_label} dígito{plural}, +{delta_px:.0f} px)"
+                        )
+                    else:
+                        price_reason = f"{old_token} → {new_token} (+{delta_px:.0f} px)"
 
         # 2. Evaluación de desborde de NOMBRE DE PLATILLO
         old_name = ""
@@ -555,7 +584,8 @@ def detect_catalog_overflows(
 
         if price_overflow and name_overflow:
             kind = "both"
-            severity = "error" if "error" in (price_severity, name_severity) else "warning"
+            severity = (price_severity if price_fit_ratio is not None else
+                        "error" if "error" in (price_severity, name_severity) else "warning")
             old_val = f"{old_token} ({old_name})"
             new_val = f"{new_token} ({display_name})"
             d_jump = price_metrics["digit_jump"]
@@ -584,9 +614,20 @@ def detect_catalog_overflows(
         entry = {
             "product_price_id": ppid,
             "product_id": pid,
+            "product_name": display_name,
             "display_name": display_name,
+            "slot_id": int(primary_slot["id"]) if primary_slot else None,
+            "slot_key": str(primary_slot.get("slot_key") or "") if primary_slot else "",
+            "layer_path": str(primary_slot.get("layer_path") or "") if primary_slot else "",
             "kind": kind,
             "severity": severity,
+            "blocking": bool(price_blocking),
+            "auto_fit_ratio": price_fit_ratio,
+            "fit_ratio": price_fit_ratio,
+            "box_w": round(float(box_w), 2),
+            "new_advance_px": float(
+                price_metrics["new_px"] if price_overflow else name_metrics["new_px"]
+            ),
             "old_value": old_val,
             "new_value": new_val,
             "digit_jump": int(d_jump),
@@ -597,7 +638,10 @@ def detect_catalog_overflows(
         by_ppid[ppid] = entry
         items.append(entry)
 
+    blocking_items = [item for item in items if item.get("blocking")]
     base_res["overflow_count"] = len(items)
+    base_res["blocking_overflow_count"] = len(blocking_items)
+    base_res["blocking_items"] = blocking_items
     base_res["by_product_price_id"] = by_ppid
     base_res["items"] = items
     return base_res

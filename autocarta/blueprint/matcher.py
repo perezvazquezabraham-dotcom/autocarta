@@ -171,6 +171,17 @@ def name_similarity(card_norm: str, cat_norm: str) -> float:
     return best
 
 
+def section_prefix_score(card_norm: str, cat_norm: str, section_norm: str) -> float:
+    if not card_norm or not cat_norm or not section_norm:
+        return 0.0
+    card_norm = _fix_typos(card_norm)
+    cat_norm = _fix_typos(cat_norm)
+    section_norm = _fix_typos(section_norm)
+    first, _, rest = section_norm.partition(" ")
+    prefixes = {section_norm, " ".join(filter(None, (singularize(first), rest)))}
+    return 1.0 if any(f"{prefix} {card_norm}" == cat_norm for prefix in prefixes) else 0.0
+
+
 # --------------------------------------------------------------------------- #
 # Catalogo                                                                     #
 # --------------------------------------------------------------------------- #

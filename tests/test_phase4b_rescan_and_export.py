@@ -50,8 +50,12 @@ Image.MAX_IMAGE_PIXELS = None
 MANIFEST = os.path.join(ROOT, "out", "phase3", "compiled", "comidas_1_5", "manifest.json")
 DB_PHASE2 = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
 CATALOG_DB = os.path.join(ROOT, "out", "phase1", "mvc_catalog.sqlite")
-MASTER_COMIDAS = r"F:\Descargas\Documentos\03-Auto-Carta\Comidas\Cartas Comidas 2027-MVC (1-5).tif"
-MASTER_DESAYUNOS = r"F:\Descargas\Documentos\03-Auto-Carta\Desayunos\Carta Desayunos 2027 (5-7)-MVC.tif"
+MASTER_COMIDAS = os.path.join(
+    os.path.dirname(ROOT), "02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla",
+    "Comidas", "Cartas Comidas 2027-MVC (1-5).tif")
+MASTER_DESAYUNOS = os.path.join(
+    os.path.dirname(ROOT), "02_CARTAS", "01_ACTUALIZADO", "MVC", "Puebla",
+    "Desayunos", "Carta Desayunos 2027 (5-7)-MVC.tif")
 SNAPSHOT = os.path.join(ROOT, "_baseline_snapshot.json")
 OUT4B = os.path.join(ROOT, "out", "phase4b")
 HAVE_REAL = all(os.path.isfile(p) for p in (MANIFEST, DB_PHASE2, MASTER_COMIDAS, SNAPSHOT))

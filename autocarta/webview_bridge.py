@@ -55,6 +55,19 @@ def _norm(text) -> str:
                    if not unicodedata.combining(ch)).casefold().strip()
 
 
+def _overflow_block_message(item: dict) -> str:
+    product = item.get("product_name") or item.get("display_name") or "platillo sin nombre"
+    slot_id = item.get("slot_id")
+    slot_key = str(item.get("slot_key") or "").strip()
+    slot = f"slot {slot_id}" if slot_id is not None else (slot_key or "sin slot")
+    ratio = float(item.get("fit_ratio") or 0.0)
+    return (
+        "Exportación bloqueada: el platillo '%s' (%s) tiene un precio que no cabe "
+        "en su caja y quedaría ilegible al reducirlo (ajuste %.0f%%). %s"
+        % (product, slot, ratio * 100.0, str(item.get("reason") or "").strip())
+    )
+
+
 def _slug(text) -> str:
     return "_".join(_norm(text).replace("-", " ").split()) or "carta"
 
@@ -2768,7 +2781,36 @@ class AutoCartaBridge:
                 missing = [m for m in missing if _nslug(m) not in bundled_fonts]
             return missing
         except Exception:
-            return []
+            logger.exception("No se pudieron verificar las fuentes requeridas para exportar")
+            missing = [fn for fn in used_price_fonts if _nslug(fn) not in bundled_fonts]
+            return sorted(set(missing), key=str.casefold)
+
+    def _collect_catalog_overflows(self, tpl_rows, category_code: str) -> dict:
+        from autocarta import overflow_check
+        grouped: dict[str, list[int]] = {}
+        repo = self._repo()
+        try:
+            for trow in tpl_rows or []:
+                row = repo.conn.execute(
+                    "SELECT code FROM brands WHERE id=?", (int(trow["brand_id"]),)
+                ).fetchone()
+                if row is not None:
+                    grouped.setdefault(str(row["code"]), []).append(int(trow["id"]))
+        finally:
+            repo.close()
+        result = {"ok": True, "items": [], "blocking_items": []}
+        for brand_code, tids in grouped.items():
+            report = overflow_check.detect_catalog_overflows(
+                self.db_path, brand_code, category_code,
+                template_ids=tids, compiled_root=self.compiled_root,
+            )
+            if not report.get("ok"):
+                result["ok"] = False
+            result["items"].extend(report.get("items") or [])
+            result["blocking_items"].extend(report.get("blocking_items") or [])
+        result["overflow_count"] = len(result["items"])
+        result["blocking_overflow_count"] = len(result["blocking_items"])
+        return result
 
     def _collect_protected_masters(self, tpl_rows=None) -> list[str]:
         """Reúne todas las rutas de archivos maestros registrados para impedir sobrescritura."""
@@ -3021,6 +3063,27 @@ class AutoCartaBridge:
                 "engines_by_template": dict(engines_by_template),
                 "photoshop_exe": eng_st.get("photoshop_exe") or "",
             }
+
+        try:
+            overflow_report = self._collect_catalog_overflows(tpl_rows, category_code)
+        except Exception:
+            logger.exception("No se pudieron verificar los desbordamientos tipográficos")
+            overflow_report = {"ok": False, "overflow_count": 0, "blocking_items": []}
+        overflow_count = int(overflow_report.get("overflow_count") or 0)
+        blocking_overflow_items = list(overflow_report.get("blocking_items") or [])
+        if overflow_count:
+            warnings.append("%d posible(s) desbordamiento(s) tipográfico(s)" % overflow_count)
+        if blocking_overflow_items:
+            blocking_errors = [_overflow_block_message(item) for item in blocking_overflow_items]
+            blocked = _engine_block("; ".join(blocking_errors))
+            blocked.update({
+                "can_export": False,
+                "blocking_errors": blocking_errors,
+                "blocking_overflow_count": len(blocking_overflow_items),
+                "blocking_overflow_items": blocking_overflow_items,
+                "overflow_count": overflow_count,
+            })
+            return blocked
 
         export_parent = self.exports_root
         if chosen_output_dir is not None and str(chosen_output_dir).strip():
@@ -3913,26 +3976,14 @@ class AutoCartaBridge:
 
         overflow_count = 0
         overflow_items = []
+        blocking_overflow_items = []
         try:
-            from autocarta import overflow_check
-            repo_b = self._repo()
-            try:
-                bcode_row = repo_b.conn.execute(
-                    "SELECT code FROM brands WHERE id=?", (brand_id,)
-                ).fetchone()
-                bcode_str = bcode_row["code"] if bcode_row else None
-            finally:
-                repo_b.close()
-            if bcode_str:
-                ov = overflow_check.detect_catalog_overflows(
-                    self.db_path, bcode_str, category_code,
-                    template_ids=tids, compiled_root=self.compiled_root,
-                )
-                if ov.get("ok"):
-                    overflow_count = int(ov.get("overflow_count") or 0)
-                    overflow_items = list(ov.get("items") or [])[:20]
+            ov = self._collect_catalog_overflows(tpl_rows, category_code)
+            overflow_count = int(ov.get("overflow_count") or 0)
+            overflow_items = list(ov.get("items") or [])[:20]
+            blocking_overflow_items = list(ov.get("blocking_items") or [])
         except Exception:
-            pass
+            logger.exception("No se pudieron verificar los desbordamientos tipográficos")
 
         missing_fonts = self._collect_missing_fonts(tpl_rows, wanted or None)
         blocking_errors = [
@@ -3941,6 +3992,9 @@ class AutoCartaBridge:
             % fn
             for fn in missing_fonts
         ]
+        blocking_errors.extend(
+            _overflow_block_message(item) for item in blocking_overflow_items
+        )
 
         pf_warnings = []
         if missing_compiled:
@@ -3959,8 +4013,8 @@ class AutoCartaBridge:
 
         return {
             "ok": True,
-            "blocked": bool(missing_fonts),
-            "can_export": not bool(missing_fonts),
+            "blocked": bool(missing_fonts or blocking_overflow_items),
+            "can_export": not bool(missing_fonts or blocking_overflow_items),
             "blocking_errors": blocking_errors,
             "templates_count": len(tids),
             "compiled_templates": compiled_count,
@@ -3975,6 +4029,8 @@ class AutoCartaBridge:
             "unlinked_products_count": unlinked_products,
             "overflow_count": overflow_count,
             "overflow_items": overflow_items,
+            "blocking_overflow_count": len(blocking_overflow_items),
+            "blocking_overflow_items": blocking_overflow_items,
             "active_links_groups_count": active_links,
             "icc_profile": icc_profile or "Coated FOGRA39",
             "dpi": detected_dpi or 300,

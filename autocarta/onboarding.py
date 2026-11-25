@@ -38,7 +38,7 @@ from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
 from autocarta.engines import illustrator_bridge
 from autocarta.exporter import icc_profiles as _icc
-from autocarta.inspector.tiff_psd_inspector import inspect_file
+from autocarta.inspector.tiff_psd_inspector import inspect_file as _raw_inspect_file
 from autocarta.pricing import RULES, round_price, to_decimal
 
 _SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
@@ -277,6 +277,8 @@ def _inspect_ai_as_design(file_path: str) -> dict:
         ai_info = illustrator_bridge.inspect_ai_document(abs_path, use_illustrator=False)
     except Exception as exc:
         return {
+            "ok": False,
+            "requires_illustrator": True,
             "file": abs_path,
             "filename": fname,
             "format": "AI",
@@ -284,34 +286,46 @@ def _inspect_ai_as_design(file_path: str) -> dict:
             "height": 3508,
             "dpi": 300.0,
             "color_mode": "CMYK",
+            "page_count": 0,
+            "pages": [],
             "layers": [],
             "text_layers": [],
+            "text_frames": [],
             "groups": [{"name": "Pag 1", "path": "Pag 1", "visible": True, "effective_visible": True}],
             "artboards": [],
             "smart_objects": [],
             "warnings": [],
             "errors": [str(exc)],
+            "error": str(exc),
         }
 
+    ai_pages = ai_info.get("pages") or []
     if not ai_info.get("ok"):
+        first = ai_pages[0] if ai_pages else {}
+        error = str(ai_info.get("error") or "fallo inspeccion .ai")
         return {
+            "ok": False,
+            "requires_illustrator": bool(ai_info.get("requires_illustrator")),
             "file": abs_path,
             "filename": fname,
             "format": "AI",
-            "width": 2480,
-            "height": 3508,
+            "width": int(first.get("width_px") or 2480),
+            "height": int(first.get("height_px") or 3508),
             "dpi": 300.0,
             "color_mode": "CMYK",
+            "page_count": len(ai_pages),
+            "pages": ai_pages,
             "layers": [],
             "text_layers": [],
+            "text_frames": [],
             "groups": [{"name": "Pag 1", "path": "Pag 1", "visible": True, "effective_visible": True}],
             "artboards": [],
             "smart_objects": [],
             "warnings": [],
-            "errors": [str(ai_info.get("error") or "fallo inspeccion .ai")],
+            "errors": [error],
+            "error": error,
         }
 
-    ai_pages = ai_info.get("pages") or []
     first = ai_pages[0] if ai_pages else {}
     doc_w = int(first.get("width_px") or round(float(first.get("width_pt") or 595.28) * 300.0 / 72.0)) or 2480
     doc_h = int(first.get("height_px") or round(float(first.get("height_pt") or 841.89) * 300.0 / 72.0)) or 3508
@@ -328,29 +342,20 @@ def _inspect_ai_as_design(file_path: str) -> dict:
             "effective_visible": True,
         })
         page_lines = page.get("lines") or []
-        if not page_lines:
-            for s_idx, snip in enumerate(page.get("text_snippets") or []):
-                page_lines.append({
-                    "text": snip,
-                    "bbox": {
-                        "left": 100,
-                        "top": 100 + s_idx * 75,
-                        "right": 900,
-                        "bottom": 160 + s_idx * 75,
-                    },
-                    "font_name": "ArialMT",
-                    "font_size": 50.0,
-                    "cmyk": [0.0, 0.0, 0.0, 1.0],
-                })
         seen_paths: dict[str, int] = {}
         for ln in page_lines:
             txt_clean = _clean(ln.get("text"))
             if not txt_clean:
                 continue
+            bbox = ln.get("bbox")
+            font_name = str(ln.get("font_name") or ln.get("font") or "").strip()
+            font_size = float(ln.get("font_size") or 0.0)
+            if (not isinstance(bbox, dict)
+                    or any(bbox.get(key) is None for key in ("left", "top", "right", "bottom"))
+                    or not font_name or font_size <= 0):
+                continue
+            bbox = dict(bbox)
             raw_text = txt_clean + "\r"
-            bbox = dict(ln.get("bbox") or {"left": 100, "top": 100, "right": 500, "bottom": 160})
-            font_name = str(ln.get("font_name") or ln.get("font") or "ArialMT")
-            font_size = float(ln.get("font_size") or 50.0)
             cmyk = list(ln.get("cmyk") or [0.0, 0.0, 0.0, 1.0])
             while len(cmyk) < 4:
                 cmyk.append(0.0)
@@ -411,6 +416,8 @@ def _inspect_ai_as_design(file_path: str) -> dict:
         groups.append({"name": "Pag 1", "path": "Pag 1", "visible": True, "effective_visible": True})
 
     return {
+        "ok": True,
+        "requires_illustrator": False,
         "file": abs_path,
         "filename": fname,
         "format": "AI",
@@ -418,14 +425,23 @@ def _inspect_ai_as_design(file_path: str) -> dict:
         "height": doc_h,
         "dpi": 300.0,
         "color_mode": "CMYK",
+        "page_count": len(ai_pages),
+        "pages": ai_pages,
         "layers": layers,
         "text_layers": list(layers),
+        "text_frames": ai_info.get("text_frames") or [],
         "groups": groups,
         "artboards": [],
         "smart_objects": [],
         "warnings": [],
         "errors": [],
     }
+
+
+def inspect_file(path, *args, **kwargs):
+    if os.path.splitext(str(path))[1].lower() == ".ai":
+        return _inspect_ai_as_design(path)
+    return _raw_inspect_file(path, *args, **kwargs)
 
 
 def _is_named_page_root(name: str) -> bool:
@@ -1802,6 +1818,19 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     _write_manifest_atomic(manifest_path, manifest)
     meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
     meta["compiled_pages"] = 1
+    if ext in (".psd", ".psb") and len(manifest["pages"]) == 1:
+        try:
+            from autocarta.exporter.template_compiler import compile_single_page_preview_native
+
+            compile_single_page_preview_native(
+                file_path, {}, out_dir, manifest["pages"][0]["slug"],
+                inspect_result=inspected, max_dim=_PREVIEW_MAX_PX,
+            )
+        except Exception:
+            logging.getLogger("autocarta.onboarding").exception(
+                "Fallo compilacion nativa de una pagina para %s; se conserva el fondo compuesto",
+                file_path,
+            )
     return manifest_path
 
 
@@ -3397,10 +3426,7 @@ def analyze_design_file(file_path) -> dict:
         base_res["error"] = msg
         return base_res
 
-    if ext == ".ai":
-        inspected = _inspect_ai_as_design(file_path)
-    else:
-        inspected = inspect_file(file_path)
+    inspected = inspect_file(file_path)
     warnings = [str(w) for w in (inspected.get("warnings") or [])]
     warnings.extend("inspector: %s" % w for w in (inspected.get("errors") or []))
     warnings.extend(_smart_object_warnings(inspected, file_path))
@@ -3701,8 +3727,6 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
             inspected = inspected_cache["_inspected"]
         else:
             inspected = inspected_cache
-    elif ext == ".ai":
-        inspected = _inspect_ai_as_design(file_path)
     else:
         inspected = inspect_file(file_path)
 

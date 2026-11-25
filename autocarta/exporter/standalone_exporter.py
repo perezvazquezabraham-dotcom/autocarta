@@ -265,7 +265,8 @@ def _page_number(page: dict, fallback: int) -> int:
 
 def _norm_layer(layer: dict) -> dict:
     """Acepta formato job.json (plano) o del inspector (text.engine anidado)."""
-    eng = (layer.get("text") or {}).get("engine") or {}
+    raw_text = layer.get("text")
+    eng = raw_text.get("engine") if isinstance(raw_text, dict) else {}
     out = dict(layer)
     raw_runs = layer.get("style_runs") or eng.get("style_runs") or []
     # En PSDs externos (p.ej. BrandPacks), los runs subsecuentes pueden traer
@@ -286,9 +287,13 @@ def _norm_layer(layer: dict) -> dict:
             norm_runs.append(r)
     out["style_runs"] = norm_runs
     out["paragraph_runs"] = layer.get("paragraph_runs") or eng.get("paragraph_runs") or []
-    out["transform"] = layer.get("transform") or (layer.get("text") or {}).get("transform") \
-        or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-    out["original_text"] = layer.get("match_text") or (layer.get("text") or {}).get("text") or ""
+    out["transform"] = layer.get("transform") or (
+        raw_text.get("transform") if isinstance(raw_text, dict) else None
+    ) or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    if isinstance(raw_text, dict):
+        raw_text = raw_text.get("text")
+    out["original_text"] = (layer.get("original_text") or layer.get("match_text")
+                            or raw_text or "")
     # Point Text (0) nunca hace word-wrap; Area Text (1) usa el ancho real de la caja.
     st = layer.get("shape_type")
     out["shape_type"] = st if st is not None else eng.get("shape_type")
@@ -761,6 +766,25 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
     return out
 
 
+def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
+                            scale: float, size_ratio: float, box_w: float,
+                            wrap: bool, edited: bool, rendered_lines=None):
+    vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w, wrap)
+    if rendered_lines:
+        vlines = vlines[:int(rendered_lines)]
+    if not edited or box_w <= 0 or not vlines:
+        return 1.0, vlines
+    max_adv = max(float(v["adv"]) for v in vlines)
+    if max_adv <= box_w * 1.02:
+        return 1.0, vlines
+    fit_ratio = min(1.0, (box_w * 0.96) / max_adv)
+    fitted = _visual_lines(lines, offsets, sr, pr, scale,
+                           size_ratio * fit_ratio, box_w, wrap)
+    if rendered_lines:
+        fitted = fitted[:int(rendered_lines)]
+    return fit_ratio, fitted
+
+
 def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> float:
     """Salto de baseline hacia ``next_line`` usando SU leading (no el anterior).
 
@@ -905,6 +929,66 @@ def _validate_layer_fonts(layer: dict) -> None:
                 raise
 
 
+def _layer_text_and_ranges(layer: dict):
+    reps = layer.get("replacements") or []
+    text = (layer["new_text"] if layer.get("new_text") is not None
+            else apply_replacements(layer["original_text"], reps))
+    sr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
+                        for r in layer["style_runs"]], reps, clamp_crossings=True)
+    pr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
+                        for r in layer["paragraph_runs"]], reps, clamp_crossings=True)
+    return text, sr, pr
+
+
+def _layer_box_width(layer: dict, scale: float, size_ratio: float) -> float:
+    bb = layer.get("bbox") or {}
+    box_w = (float(bb["right"]) - float(bb["left"])
+             if bb.get("right") is not None and bb.get("left") is not None else 0.0)
+    box_bounds = layer.get("box_bounds")
+    if (layer.get("shape_type") == 1 and isinstance(box_bounds, (list, tuple))
+            and len(box_bounds) >= 4):
+        box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0]))
+                    * scale * size_ratio)
+    return max(0.0, box_w)
+
+
+def _contain_fitted_ink(rendered: list, bb: dict) -> None:
+    left, right = float(bb["left"]), float(bb["right"])
+    if right <= left:
+        return
+    for line in rendered:
+        mask = line["mask"]
+        cols = np.flatnonzero(mask.any(axis=0))
+        if cols.size:
+            origin = int(round(line["x_pen"])) - line["pad_x"]
+            ink_left, ink_right = origin + int(cols[0]), origin + int(cols[-1]) + 1
+            if ink_right - ink_left <= right - left:
+                if ink_left < left:
+                    line["x_pen"] += left - ink_left
+                elif ink_right > right:
+                    line["x_pen"] -= ink_right - right
+        origin = int(round(line["x_pen"])) - line["pad_x"]
+        width = mask.shape[1]
+        start = max(0, min(width, int(np.ceil(left)) - origin))
+        end = max(start, min(width, int(np.ceil(right)) - origin))
+        if start == 0 and end == width:
+            continue
+        clipped = []
+        for fill, seg in line["segments"]:
+            part = seg.copy()
+            part[:, :start] = 0
+            part[:, end:] = 0
+            clipped.append((fill, part))
+        line["segments"] = clipped
+        if len(clipped) == 1:
+            line["mask"] = clipped[0][1]
+        else:
+            full = mask.copy()
+            full[:, :start] = 0
+            full[:, end:] = 0
+            line["mask"] = full
+
+
 def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                   ascii_arrow: bool = False) -> list:
     """Pinta una capa de precio (columna o inline) sobre arr CMYK uint8.
@@ -918,11 +1002,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     """
     layer = _norm_layer(layer)
     reps = layer.get("replacements") or []
-    text = layer.get("new_text") or apply_replacements(layer["original_text"], reps)
-    sr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
-                        for r in layer["style_runs"]], reps, clamp_crossings=True)
-    pr = adjust_ranges([{"from": r["start"], "to": r["end"], **r}
-                        for r in layer["paragraph_runs"]], reps, clamp_crossings=True)
+    text, sr, pr = _layer_text_and_ranges(layer)
     tr = layer["transform"]
     scale = float(np.hypot(tr[0], tr[1])) or 1.0
     tx, ty = float(tr[4]), float(tr[5])
@@ -936,32 +1016,28 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         ls += len(ln) + 1
     rendered_lines = cal.get("rendered_lines")
     deltas = cal.get("baseline_deltas")
-    box_w = float(bb["right"]) - float(bb["left"]) if bb.get("right") is not None \
-        and bb.get("left") is not None else 0.0
-    shape_type = layer.get("shape_type")
-    box_bounds = layer.get("box_bounds")
-    allow_wrap = shape_type != 0  # Point Text jamas hace word-wrap en Photoshop
-    if (shape_type == 1 and isinstance(box_bounds, (list, tuple))
-            and len(box_bounds) >= 4):
-        box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0]))
-                    * scale * size_ratio)
-    vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
-                           wrap=(not deltas) and allow_wrap)
-    if rendered_lines:
-        vlines = vlines[:int(rendered_lines)]
+    box_w = _layer_box_width(layer, scale, size_ratio)
+    allow_wrap = layer.get("shape_type") != 0
+    fit_ratio, vlines = _fit_layer_visual_lines(
+        lines, offsets, sr, pr, scale, size_ratio, box_w,
+        wrap=(not deltas) and allow_wrap,
+        edited=text != layer["original_text"],
+        rendered_lines=rendered_lines,
+    )
+    effective_size_ratio = size_ratio * fit_ratio
     if not vlines:
         return []
     first = vlines[0]
     first_run = _run_at(sr, first["ls"])
-    first_size = float(first_run["font_size"]) * size_ratio * scale
+    first_size = float(first_run["font_size"]) * effective_size_ratio * scale
     first_dy = cal.get("first_baseline_dy")
     if first_dy is None:
         first_dy = _fallback_first_dy([lines[first["line"]]],
                                       [offsets[first["line"]]], 0, sr, pr,
-                                      scale, size_ratio, first_size, ty, bb,
+                                      scale, effective_size_ratio, first_size, ty, bb,
                                       leading_empty=first["line"] > 0)
     y0 = ty + float(first_dy)
-    baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
+    baselines = _assign_baselines(vlines, sr, y0, scale, effective_size_ratio, deltas,
                                   lines=lines, offsets=offsets, bbox=bb, pr=pr)
     line_dx = cal.get("line_dx_offsets") or {}
     line_dy = cal.get("line_dy_offsets") or {}
@@ -984,7 +1060,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     rendered = []
     for idx, vline in enumerate(vlines):
         chars, adv, max_size, just = _line_layout(vline["text"], vline["ls"],
-                                                  sr, pr, scale, size_ratio)
+                                                  sr, pr, scale, effective_size_ratio)
         mask, segments, adv, baseline_y, pad_x, boxes = _line_masks(chars, max_size)
         anchor = cal.get("anchor") or just
         if anchor == "center":
@@ -1002,6 +1078,9 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                          "segments": segments, "x_pen": x_pen, "y": baselines[idx],
                          "baseline_y": baseline_y, "pad_x": pad_x,
                          "boxes": boxes, "chars": chars})
+
+    if fit_ratio < 1.0:
+        _contain_fitted_ink(rendered, bb)
 
     regions = []
     for rep in reps:
@@ -1033,7 +1112,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         if getattr(_RENDER_DIRTY_TLS, "target_arr", None) is arr else None
 
     sc = _shadow_params(layer, cal)
-    st = _stroke_params(layer, size_ratio)
+    st = _stroke_params(layer, effective_size_ratio)
     if sc is not None or st is not None:
         m = _shadow_layer_margin(layer)
         if st is not None:
@@ -1058,6 +1137,11 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
                 spread = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
                 a = sc["opacity"] * cv2.GaussianBlur(spread, (0, 0), sc["sigma_px"])
+                if fit_ratio < 1.0:
+                    cx0 = max(0, int(np.ceil(bb["left"])) - l0)
+                    cx1 = max(cx0, min(a.shape[1], int(np.ceil(bb["right"])) - l0))
+                    a[:, :cx0] = 0
+                    a[:, cx1:] = 0
                 reg = region.astype(np.float64)
                 shadow_color = _adapt_color_for_arr(sc["color_cmyk"], region.shape[2])
                 if sc["blend"] == "multiply":
@@ -1079,6 +1163,11 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 stroke2 = np.maximum(np.clip(r2 + 0.5 - dist2, 0.0, 1.0), a2)
                 stroke = cv2.resize(stroke2, (aw, ah),
                                     interpolation=cv2.INTER_AREA).astype(np.float64)
+                if fit_ratio < 1.0:
+                    cx0 = max(0, int(np.ceil(bb["left"])) - l0)
+                    cx1 = max(cx0, min(stroke.shape[1], int(np.ceil(bb["right"])) - l0))
+                    stroke[:, :cx0] = 0
+                    stroke[:, cx1:] = 0
                 reg = region.astype(np.float64)
                 stroke_color = _adapt_color_for_arr(st["color_cmyk"], region.shape[2])
                 sa = st["opacity"] * stroke
@@ -1860,13 +1949,8 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
     try:
         cal = cal_override if cal_override is not None else (pl.get("calibration") or {})
         size_ratio = float(cal.get("size_ratio") or pl.get("size_ratio") or base_ratio)
-        raw_text = pl.get("text")
-        if isinstance(raw_text, dict):
-            layer = _norm_layer(pl)
-            text = layer.get("new_text") or layer.get("original_text") or ""
-        else:
-            layer = _norm_layer({k: v for k, v in pl.items() if k != "text"})
-            text = str(raw_text or pl.get("new_text") or pl.get("match_text") or "")
+        layer = _norm_layer(pl)
+        text, sr, pr = _layer_text_and_ranges(layer)
         tr = layer["transform"]
         scale = float(np.hypot(tr[0], tr[1])) or 1.0
         ty = float(tr[5])
@@ -1878,38 +1962,27 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
             ls += len(ln) + 1
         rendered_lines = cal.get("rendered_lines")
         deltas = cal.get("baseline_deltas")
-        box_w = float(bb["right"]) - float(bb["left"]) if bb.get("right") is not None \
-            and bb.get("left") is not None else 0.0
-        shape_type = layer.get("shape_type")
-        box_bounds = layer.get("box_bounds")
-        allow_wrap = shape_type != 0
-        if (shape_type == 1 and isinstance(box_bounds, (list, tuple))
-                and len(box_bounds) >= 4):
-            box_w = max(box_w, abs(float(box_bounds[2]) - float(box_bounds[0]))
-                        * scale * size_ratio)
-        sr = adjust_ranges(
-            [{"from": r["start"], "to": r["end"], **r}
-             for r in layer.get("style_runs") or []], [])
-        pr = adjust_ranges(
-            [{"from": r["start"], "to": r["end"], **r}
-             for r in layer.get("paragraph_runs") or []], [])
-        vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w,
-                               wrap=(not deltas) and allow_wrap)
-        if rendered_lines:
-            vlines = vlines[:int(rendered_lines)]
+        box_w = _layer_box_width(layer, scale, size_ratio)
+        fit_ratio, vlines = _fit_layer_visual_lines(
+            lines, offsets, sr, pr, scale, size_ratio, box_w,
+            wrap=(not deltas) and layer.get("shape_type") != 0,
+            edited=text != layer["original_text"],
+            rendered_lines=rendered_lines,
+        )
+        effective_size_ratio = size_ratio * fit_ratio
         if not vlines:
             return None
         first = vlines[0]
         first_run = _run_at(sr, first["ls"])
-        font_px = float(first_run["font_size"]) * size_ratio * scale
+        font_px = float(first_run["font_size"]) * effective_size_ratio * scale
         first_dy = cal.get("first_baseline_dy")
         if first_dy is None:
             first_dy = _fallback_first_dy([lines[first["line"]]],
                                           [offsets[first["line"]]], 0, sr, pr,
-                                          scale, size_ratio, font_px, ty, bb,
+                                          scale, effective_size_ratio, font_px, ty, bb,
                                           leading_empty=first["line"] > 0)
         y0 = ty + float(first_dy)
-        ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
+        ys = _assign_baselines(vlines, sr, y0, scale, effective_size_ratio, deltas,
                                lines=lines, offsets=offsets, bbox=bb, pr=pr)
         line_dy = cal.get("line_dy_offsets") or {}
         if line_dy:
@@ -1918,7 +1991,7 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                 for k, y in enumerate(ys)
             ]
         return {"baselines": {vlines[k]["line"]: ys[k] for k in range(len(vlines))},
-                "font_px": font_px, "y0": y0}
+                "font_px": font_px, "y0": y0, "fit_ratio": fit_ratio}
     except Exception:
         return None
 

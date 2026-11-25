@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from pathlib import Path
 
 import pymupdf as fitz
 import numpy as np
@@ -228,16 +229,19 @@ def validate_review_jpgs(paths: list, expected_pages: int) -> dict:
             "expected": expected_pages}
 
 
-def _check_originals(protected) -> dict:
+def _check_originals(protected, root: Path | None = None) -> dict:
     if isinstance(protected, str):
         with open(protected, encoding="utf-8") as f:
             protected = json.load(f)
+    base = Path(root).resolve() if root is not None else Path(__file__).resolve().parents[3]
     changed, missing = [], []
     for path, meta in protected.items():
-        if not os.path.exists(path):
+        candidate = Path(path)
+        resolved = candidate if candidate.is_absolute() else base / candidate
+        if not resolved.exists():
             missing.append(path)
             continue
-        st = os.stat(path)
+        st = resolved.stat()
         if st.st_size != meta["size"] or st.st_mtime_ns != meta["mtime_ns"]:
             changed.append(path)
     return {"files_checked": len(protected), "changed": changed, "missing": missing,

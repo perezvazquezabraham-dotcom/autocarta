@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import pytest
 
-from autocarta.blueprint.matcher import name_similarity, normalize_name
+from autocarta.blueprint.matcher import (
+    name_similarity,
+    normalize_name,
+    section_prefix_score,
+)
 from autocarta.card_audit import _similarity
 
 # (nombre corto en la carta, nombre completo en el Excel)
@@ -98,3 +102,12 @@ def test_generic_core_never_earns_prefix_boost():
 
 def test_normalize_name_still_keeps_raw_typo_for_reports():
     assert normalize_name("LASAGANA") == "lasagana"
+
+
+def test_section_prefix_requires_exact_sectioned_name():
+    assert section_prefix_score(
+        "petroleros", "chilaquiles petroleros", "chilaquiles") == 1.0
+    assert section_prefix_score(
+        "petroleros", "chilaquiles petroleros", "comidas") == 0.0
+    assert section_prefix_score(
+        "cafe", "bebida cafe", "bebidas") == 1.0

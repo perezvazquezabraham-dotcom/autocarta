@@ -18,17 +18,28 @@ import argparse
 import glob
 import hashlib
 import json
+import marshal
 import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sqlite3
 import subprocess
 import sys
+from types import CodeType
+import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 PROJECT = os.path.abspath(os.path.join(ROOT, ".."))
 BASELINE = os.path.join(ROOT, "_baseline_snapshot.json")
-DEFAULT_DELIVERY = os.path.join(PROJECT, "ENTREGA_MVC_2027_DRIVE")
-DEFAULT_PORTABLE = os.path.join(PROJECT, "AutoCarta_Portable")
+DELIVERIES_DIR = os.path.join(PROJECT, "02_CARTAS", "03_ENTREGAS")
+DEFAULT_DELIVERY = os.path.join(
+    DELIVERIES_DIR, "Entrega_MVC_2027_v1.6.0_2026-11-24")
+if not os.path.isdir(DEFAULT_DELIVERY):
+    _delivery_candidates = sorted(
+        p for p in glob.glob(os.path.join(DELIVERIES_DIR, "Entrega_MVC_*"))
+        if os.path.isdir(p))
+    DEFAULT_DELIVERY = _delivery_candidates[-1] if _delivery_candidates else DEFAULT_DELIVERY
+DEFAULT_PORTABLE = os.path.join(PROJECT, "01_AUTOCARTA_APP")
 CACHE = os.path.join(ROOT, "out", "phase5", "inspect_cache")
 
 if ROOT not in sys.path:
@@ -37,15 +48,22 @@ if ROOT not in sys.path:
 import numpy as np
 from PIL import Image
 
+from autocarta import doctor
 from autocarta.exporter import post_validator as PV
 from autocarta.inspector.tiff_psd_inspector import inspect_file
 
 Image.MAX_IMAGE_PIXELS = None
 
-DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+DRIVE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._ -]+|(?<![A-Za-z0-9])/(?:Users|home)/")
+_OS_DEFAULT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])C:[\\/](?:Windows(?:[\\/][A-Za-z0-9_.\-\\/]*)?|Program Files(?: \(x86\))?(?:[\\/][A-Za-z0-9_.\-\\/]*)?|ProgramData(?:[\\/][A-Za-z0-9_.\-\\/]*)?)",
+    re.IGNORECASE,
+)
+_SKIP_PORTABLE_TOP_DIRS = frozenset({"runtime", "logs", "_respaldos", "backups"})
 LEGACY_GROUPS = {"viejo", "antiguos", "antiguo", "old", "baja"}
 PAGE_ROOT_RE = re.compile(r"^pag\s*\d+", re.IGNORECASE)
-EDITABLE_RE = re.compile(r"_2027_(puebla|teziutlan)_editable\.tif$", re.IGNORECASE)
+EDITABLE_RE = re.compile(r"_(puebla|teziutlan)_editable\.tif$", re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------- #
@@ -224,7 +242,8 @@ def _load_master_index(delivery_dir=None):
 def _baseline_paths():
     try:
         with open(BASELINE, encoding="utf-8") as f:
-            return [p for p in json.load(f) if p.lower().endswith((".tif", ".tiff"))]
+            paths = [p for p in json.load(f) if p.lower().endswith((".tif", ".tiff"))]
+        return [p if os.path.isabs(p) else os.path.join(PROJECT, p) for p in paths]
     except Exception:
         return []
 
@@ -415,8 +434,10 @@ def check_page_visual_parity(orig_cmyk, flat_cmyk, visible_slot_bboxes,
         shadow_margin=shadow_margin)
 
 
-def _load_lum(path):
+def _load_lum(path, page_index=None):
     with Image.open(path) as im:
+        if page_index is not None and hasattr(im, "seek"):
+            im.seek(max(0, int(page_index) - 1))
         im.load()
         if im.mode == "CMYK":
             return np.asarray(im.convert("L")).astype(np.int16)
@@ -447,17 +468,46 @@ def _manifest_index(delivery_dir=None):
     return index
 
 
+def _layer_text(layer):
+    text = layer.get("text")
+    if isinstance(text, dict):
+        return str(text.get("text") or "")
+    return str(text or "")
+
+
+def _page_for_layer(layer):
+    return (layer.get("path") or "").split(" / ")[0]
+
+
+def _edited_bboxes_by_page(info):
+    master = info.get("master") or {}
+    editable = info.get("editable") or {}
+    by_parent = {}
+    for layer in editable.get("layers", []):
+        by_parent.setdefault(_layer_parent(layer.get("path") or ""), []).append(layer)
+    edited = {}
+    for old in master.get("layers", []):
+        if not old.get("text") or not old.get("bbox"):
+            continue
+        new = _match_layer(old, by_parent)
+        if new is None or _layer_text(old) != _layer_text(new):
+            edited.setdefault(_page_for_layer(old), []).append(old["bbox"])
+    for flip in info.get("flips") or []:
+        if flip.get("bbox"):
+            edited.setdefault(_page_for_layer(flip), []).append(flip["bbox"])
+    return edited
+
+
 def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=None, **_):
-    """Confirma en pixeles los flips estructurales contra el fondo compilado."""
+    """Compara cada render de revisión con su maestro y el fondo compilado."""
     failures, details = [], []
     if flips_by_file is None:
         _r, flips_by_file = check_visibility_parity(delivery_dir=delivery_dir)
     manifests = _manifest_index(delivery_dir)
     for tif, info in flips_by_file.items():
         flips = info.get("flips") or []
-        if not flips:
-            continue
-        master_name = info["master"].get("filename") or ""
+        master = info.get("master") or {}
+        master_name = master.get("filename") or ""
         entry = manifests.get(master_name)
         if entry is None:
             failures.append(
@@ -465,17 +515,18 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
                 "Regenera los fondos con generate_mvc_2027_delivery.py." % (tif, master_name))
             continue
         manifest, man_dir = entry
-        pages = {p["name"]: (i + 1, p) for i, p in enumerate(manifest.get("pages") or [])}
+        pages = manifest.get("pages") or []
+        if not pages:
+            failures.append("PARIDAD VISUAL %s: el manifest no tiene paginas." % tif)
+            continue
+        edited_by_page = _edited_bboxes_by_page(info)
         folder = os.path.dirname(tif)
-        for flip in flips:
-            page_name = (flip["path"] or "").split(" / ")[0]
-            if page_name not in pages:
-                continue
-            idx, page = pages[page_name]
+        for idx, page in enumerate(pages, 1):
+            page_name = page.get("name") or ("Pag %d" % idx)
+            page_flips = [item for item in flips if _page_for_layer(item) == page_name]
             flat_path = os.path.join(folder, "JPG_Revision", "Pag_%02d.jpg" % idx)
-            bg_path = os.path.join(man_dir, page["background"])
-            key = (flat_path, bg_path)
-            if not all(os.path.exists(p) for p in key):
+            bg_path = os.path.join(man_dir, page.get("background") or "")
+            if not all(os.path.exists(p) for p in (flat_path, bg_path)):
                 failures.append(
                     "PARIDAD VISUAL %s pag %s: faltan artefactos (%s, %s)."
                     % (tif, page_name, flat_path, bg_path))
@@ -483,27 +534,54 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
             try:
                 flat, bg = _load_lum(flat_path), _load_lum(bg_path)
             except Exception as exc:
-                failures.append("PARIDAD VISUAL %s pag %s: no se pudo leer (%r)." % (tif, page_name, exc))
+                failures.append("PARIDAD VISUAL %s pag %s: no se pudo leer (%r)."
+                                % (tif, page_name, exc))
                 continue
-            frac = _diff_frac(flat, bg, flip["bbox"])
-            if frac < 0:
+            if flat.shape != bg.shape:
                 failures.append(
                     "PARIDAD VISUAL %s pag %s: el JPG y el fondo compilado tienen dimensiones distintas. "
                     "Arreglo: regenera los JPG de revision desde el mismo render del fondo."
                     % (tif, page_name))
-            elif flip["kind"] == "disappeared" and frac < 0.01:
-                failures.append(
-                    "PARIDAD VISUAL %s pag %s: el precio '%s' se perdio en el render "
-                    "(sin tinta en el JPG frente al fondo compilado). Arreglo: restaura layer.visible=true."
-                    % (tif, page_name, flip["path"]))
-            elif flip["kind"] == "ghost" and frac > 0.05:
-                failures.append(
-                    "PARIDAD VISUAL %s pag %s: la capa oculta '%s' se renderizo (fantasma, %.0f%% de pixeles distintos al fondo). "
-                    "Arreglo: conserva layer.visible=false del maestro."
-                    % (tif, page_name, flip["path"], frac * 100))
-            else:
-                details.append("%s %s: '%s' confirmado en pixeles (%.4f)"
-                               % (os.path.basename(tif), page_name, flip["path"], frac))
+            for flip in page_flips:
+                frac = _diff_frac(flat, bg, flip["bbox"])
+                if frac < 0:
+                    continue
+                if flip["kind"] == "disappeared" and frac < 0.01:
+                    failures.append(
+                        "PARIDAD VISUAL %s pag %s: el precio '%s' se perdio en el render "
+                        "(sin tinta en el JPG frente al fondo compilado). Arreglo: restaura layer.visible=true."
+                        % (tif, page_name, flip["path"]))
+                elif flip["kind"] == "ghost" and frac > 0.05:
+                    failures.append(
+                        "PARIDAD VISUAL %s pag %s: la capa oculta '%s' se renderizo (fantasma, %.0f%% de pixeles distintos al fondo). "
+                        "Arreglo: conserva layer.visible=false del maestro."
+                        % (tif, page_name, flip["path"], frac * 100))
+                else:
+                    details.append("%s %s: '%s' confirmado en pixeles (%.4f)"
+                                   % (os.path.basename(tif), page_name, flip["path"], frac))
+            master_path = master.get("file")
+            if not master_path or not os.path.isfile(master_path):
+                failures.append("PARIDAD VISUAL %s pag %s: maestro no disponible para comparar la pagina."
+                                % (tif, page_name))
+                continue
+            try:
+                original = _load_lum(master_path, page_index=idx)
+                visible_slots = [
+                    layer.get("bbox") for layer in master.get("layers", [])
+                    if layer.get("text") and layer.get("visible")
+                    and _page_for_layer(layer) == page_name and layer.get("bbox")]
+                parity = check_page_visual_parity(
+                    original, flat, visible_slot_bboxes=visible_slots,
+                    edited_layer_bboxes=edited_by_page.get(page_name) or [])
+                failures.extend("PARIDAD VISUAL %s pag %s: %s"
+                                % (tif, page_name, problem)
+                                for problem in parity["failures"])
+                details.extend("%s pag %s: %s"
+                               % (os.path.basename(tif), page_name, detail)
+                               for detail in parity.get("details", []))
+            except Exception as exc:
+                failures.append("PARIDAD VISUAL %s pag %s: comparacion de pagina no disponible (%r)."
+                                % (tif, page_name, exc))
     return _result("visual_parity_check", failures, details)
 
 
@@ -524,15 +602,17 @@ def _walk_strings(obj, prefix=""):
 
 def _sqlite_text_hits(db_path):
     hits = []
-    conn = sqlite3.connect("file:%s?mode=ro" % db_path.replace("\\", "/"), uri=True)
+    uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
     try:
         tables = [r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")]
         for table in tables:
-            cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)]
+            quoted = '"%s"' % table.replace('"', '""')
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % quoted)]
             if not cols:
                 continue
-            for row in conn.execute("SELECT * FROM %s" % table):
+            for row in conn.execute("SELECT * FROM %s" % quoted):
                 for col, val in zip(cols, row):
                     if isinstance(val, str) and DRIVE_PATH_RE.search(val):
                         hits.append((table, col, val))
@@ -541,7 +621,154 @@ def _sqlite_text_hits(db_path):
     return hits
 
 
+_TEXT_SUFFIXES = {
+    ".py", ".pyw", ".json", ".txt", ".md", ".cmd", ".bat", ".ps1",
+    ".ini", ".cfg", ".xml", ".html", ".htm", ".js", ".css", ".pth",
+}
+
+
+def _read_text_file(path):
+    raw = Path(path).read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="ignore")
+    return raw.decode("utf-8-sig", errors="ignore")
+
+
+def _is_text_name(name):
+    return Path(name).suffix.lower() in _TEXT_SUFFIXES or Path(name).name.lower() in {
+        "manifest", "config", "license", "readme", "version"}
+
+
+def _code_values(code, include_names=False):
+    yield "co_filename", code.co_filename
+    for value in code.co_consts:
+        if isinstance(value, CodeType):
+            yield from _code_values(value, include_names=include_names)
+        elif isinstance(value, str):
+            yield "constante", value
+    if include_names:
+        for value in code.co_names:
+            yield "nombre", value
+
+
+def _has_local_machine_path(value, allow_os_defaults=False):
+    if not value:
+        return False
+    probe = _OS_DEFAULT_PATH_RE.sub("", value) if allow_os_defaults else value
+    return bool(DRIVE_PATH_RE.search(probe))
+
+
+def _pyc_path_hits(name, data):
+    try:
+        code = marshal.loads(data[16:])
+        if not isinstance(code, CodeType):
+            raise ValueError("el bytecode no contiene un objeto codigo")
+    except Exception as exc:
+        return [("ilegible", "%s: %r" % (name, exc))]
+    return [(key, value) for key, value in _code_values(code)
+            if _has_local_machine_path(value, allow_os_defaults=(key != "co_filename"))]
+
+
+_PYC_PORT_NAMES = frozenset({
+    "socket", "socketserver", "ThreadingHTTPServer", "HTTPServer",
+    "serve_forever", "wsgiref", "bottle", "flask", "uvicorn", "PyInstaller",
+})
+_PYC_CONST_PORT_RE = re.compile(
+    r"\b127\.0\.0\.1\b|(?:https?|ws)://localhost\b|\bThreadingHTTPServer\b|"
+    r"\bserve_forever\b|\bimport\s+(?:socket|socketserver|http\.server|wsgiref|bottle|flask|uvicorn)\b|"
+    r"\bfrom\s+(?:socket|socketserver|http\.server|wsgiref|bottle|flask|uvicorn)\s+import\b"
+)
+
+
+def _walk_code_port_hits(code):
+    hits = []
+    for name_val in code.co_names:
+        if name_val in _PYC_PORT_NAMES:
+            hits.append(("nombre", name_val))
+    for idx, value in enumerate(code.co_consts):
+        if isinstance(value, CodeType):
+            hits.extend(_walk_code_port_hits(value))
+        elif isinstance(value, str):
+            is_docstring = idx == 0 and "\n" in value
+            if _PYINSTALLER_RE.search(value) or value.strip() == "PyInstaller":
+                hits.append(("constante", value))
+            elif not is_docstring and (
+                _PYC_CONST_PORT_RE.search(value)
+                or value.strip() in {"http.server", "socketserver", "localhost", "127.0.0.1"}
+            ):
+                hits.append(("constante", value))
+    return hits
+
+
+def _pyc_port_hits(name, data):
+    try:
+        code = marshal.loads(data[16:])
+        if not isinstance(code, CodeType):
+            raise ValueError("el bytecode no contiene un objeto codigo")
+    except Exception as exc:
+        return [("ilegible", "%s: %r" % (name, exc))]
+    return _walk_code_port_hits(code)
+
+
+def _unsafe_zip_entry(name):
+    portable = name.replace("\\", "/")
+    return (PurePosixPath(portable).is_absolute()
+            or PureWindowsPath(name).is_absolute()
+            or ".." in portable.split("/")
+            or bool(DRIVE_PATH_RE.search(name)))
+
+
+def check_zip_no_local_paths(zip_path):
+    failures, details = [], []
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+            if "config.json" not in names:
+                failures.append("ZIP PORTABLE: falta config.json.")
+            else:
+                try:
+                    config = json.loads(zf.read("config.json").decode("utf-8-sig"))
+                    if not isinstance(config, dict):
+                        raise ValueError("config.json debe contener un objeto JSON")
+                except Exception as exc:
+                    failures.append("ZIP PORTABLE: config.json ilegible (%r)." % exc)
+            for info in sorted(zf.infolist(), key=lambda item: item.filename):
+                name = info.filename
+                rel = name
+                if _unsafe_zip_entry(name):
+                    failures.append(
+                        "ZIP PORTABLE: entrada insegura '%s' (absoluta o con '..')." % rel)
+                    continue
+                if info.is_dir():
+                    continue
+                top_dir = name.replace("\\", "/").split("/", 1)[0].lower()
+                if top_dir in _SKIP_PORTABLE_TOP_DIRS:
+                    continue
+                data = zf.read(info)
+                if name.lower().endswith(".pyc"):
+                    hits = _pyc_path_hits(name, data)
+                elif _is_text_name(name):
+                    text = data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff"))
+                                       else "utf-8-sig", errors="ignore")
+                    allow_os = name.lower().endswith((".py", ".pyw", ".txt", ".md"))
+                    hits = [("texto", value) for value in text.splitlines()
+                            if _has_local_machine_path(value, allow_os_defaults=allow_os)]
+                else:
+                    hits = []
+                for key, value in hits:
+                    failures.append(
+                        "RUTA LOCAL en ZIP '%s' (%s): %r. Usa rutas relativas al paquete."
+                        % (rel, key, value[:160]))
+            details.append("ZIP escaneado: %d entradas" % len(zf.infolist()))
+    except Exception as exc:
+        failures.append("ZIP PORTABLE: no se pudo leer '%s' (%r)." % (zip_path, exc))
+    return _result("portable_no_local_paths", failures, details)
+
+
 def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
+    portable_dir = os.fspath(portable_dir)
+    if os.path.isfile(portable_dir) and portable_dir.lower().endswith(".zip"):
+        return check_zip_no_local_paths(portable_dir)
     if not os.path.isdir(portable_dir):
         return _result("portable_no_local_paths",
                        ["PAQUETE PORTABLE: no existe la carpeta %s." % portable_dir])
@@ -549,14 +776,29 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
 
     db_path = os.path.join(portable_dir, "data", "autocarta.sqlite")
     if os.path.exists(db_path):
-        for table, col, val in _sqlite_text_hits(db_path):
-            failures.append(
-                "RUTA LOCAL en data/autocarta.sqlite tabla '%s' columna '%s': %r. "
-                "Arreglo: guarda rutas relativas al workspace portable y resuelvelas contra config.json."
-                % (table, col, val[:160]))
+        try:
+            for table, col, val in _sqlite_text_hits(db_path):
+                failures.append(
+                    "RUTA LOCAL en data/autocarta.sqlite tabla '%s' columna '%s': %r. "
+                    "Arreglo: guarda rutas relativas al workspace portable y resuelvelas contra config.json."
+                    % (table, col, val[:160]))
+        except Exception as exc:
+            failures.append("SQLITE data/autocarta.sqlite: no se pudo leer (%r)." % exc)
         details.append("sqlite escaneado: %s" % os.path.relpath(db_path, portable_dir))
     else:
         failures.append("PAQUETE PORTABLE: falta data/autocarta.sqlite en %s." % portable_dir)
+
+    cfg = os.path.join(portable_dir, "config.json")
+    if not os.path.isfile(cfg):
+        failures.append("PAQUETE PORTABLE: falta config.json en %s." % portable_dir)
+    else:
+        try:
+            with open(cfg, encoding="utf-8-sig") as f:
+                config = json.load(f)
+            if not isinstance(config, dict):
+                raise ValueError("config.json debe contener un objeto JSON")
+        except Exception as exc:
+            failures.append("CONFIG config.json: ilegible (%r)." % exc)
 
     manifests = sorted(glob.glob(os.path.join(portable_dir, "compiled", "**", "manifest.json"),
                                  recursive=True))
@@ -586,20 +828,31 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
                     "FONDO FALTANTE en %s: '%s' no existe junto al manifest."
                     % (os.path.relpath(man_path, portable_dir), bg))
 
-    cfg = os.path.join(portable_dir, "config.json")
-    if os.path.exists(cfg):
-        try:
-            with open(cfg, encoding="utf-8") as f:
-                config = json.load(f)
-        except Exception as exc:
-            failures.append("CONFIG %s: ilegible (%r)." % (cfg, exc))
-            config = None
-        if config is not None:
-            for key, val in _walk_strings(config):
-                if DRIVE_PATH_RE.search(val):
-                    failures.append(
-                        "RUTA LOCAL en config.json clave '%s': %r. Arreglo: ruta relativa."
-                        % (key, val[:160]))
+    scanned = 0
+    for base, dirs, files in os.walk(portable_dir):
+        if os.path.abspath(base) == os.path.abspath(portable_dir):
+            dirs[:] = [d for d in sorted(dirs) if d.lower() not in _SKIP_PORTABLE_TOP_DIRS]
+        else:
+            dirs.sort()
+        for fn in sorted(files):
+            path = os.path.join(base, fn)
+            rel = os.path.relpath(path, portable_dir)
+            if os.path.abspath(path) == os.path.abspath(db_path):
+                continue
+            if fn.lower().endswith(".pyc"):
+                hits = _pyc_path_hits(rel, Path(path).read_bytes())
+            elif _is_text_name(fn):
+                allow_os = fn.lower().endswith((".py", ".pyw", ".txt", ".md"))
+                hits = [("texto", line) for line in _read_text_file(path).splitlines()
+                        if _has_local_machine_path(line, allow_os_defaults=allow_os)]
+            else:
+                continue
+            scanned += 1
+            for key, value in hits:
+                failures.append(
+                    "RUTA LOCAL en %s (%s): %r. Arreglo: elimina la ruta de la maquina."
+                    % (rel, key, value[:160]))
+    details.append("archivos de texto/bytecode escaneados: %d" % scanned)
     return _result("portable_no_local_paths", failures, details)
 
 
@@ -607,19 +860,51 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
 # 6) portable_no_pyinstaller_no_ports                                          #
 # --------------------------------------------------------------------------- #
 
-_PORT_RE = re.compile(r"\bhttp\.server\b|\bsocketserver\b|\bThreadingHTTPServer\b|\bHTTPServer\b")
+_PORT_RE = re.compile(
+    r"\bsocket\b|\bbind\s*\(|\blisten\s*\(|\bserve_forever\b|\bwsgiref\b|"
+    r"\bbottle\b|\bflask\b|\buvicorn\b|\b127\.0\.0\.1\b|\blocalhost\b|"
+    r"\bhttp\.server\b|\bsocketserver\b|\bThreadingHTTPServer\b|\bHTTPServer\b")
+_JS_PORT_RE = re.compile(
+    r"\bsocket\b|\bserve_forever\b|\bwsgiref\b|\bbottle\b|\bflask\b|\buvicorn\b|"
+    r"\b127\.0\.0\.1\b|\blocalhost\b|\bhttp\.server\b|\bsocketserver\b")
+_PYINSTALLER_RE = re.compile(
+    r"\bimport\s+PyInstaller\b|\bfrom\s+PyInstaller\s+import\b|"
+    r"\bPyInstaller\s+--|\bpython(?:\.exe)?[\"']?\s+-m\s+PyInstaller\b|"
+    r"[\"']-m[\"']\s*,\s*[\"']PyInstaller[\"']|"
+    r"^\s*[\"']PyInstaller[\"']\s*,?\s*$", re.MULTILINE)
+# cli_ui.py y ui/api.py son servidores heredados excluidos del runtime; los
+# scripts de build/gate solo se distribuyen como herramientas, no como UI.
+PORT_SCAN_LEGACY_ALLOWLIST = frozenset({
+    "cli_ui.py", "cli_ui.pyc",
+    "ui/api.py", "ui/api.pyc",
+    "scripts/check_determinism.py", "scripts/check_determinism.pyc",
+    "scripts/build_portable_psf.py", "scripts/build_portable_psf.pyc",
+    "scripts/update_local_app.py", "scripts/update_local_app.pyc",
+})
 
 
-def _authenticode_status(path):
+def _check_authenticode(path):
     try:
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-AuthenticodeSignature -LiteralPath '%s' | Select-Object -ExpandProperty Status"
-             % path.replace("'", "''")],
-            capture_output=True, text=True, timeout=30)
-        return (out.stdout or out.stderr).strip()
+        return doctor._authenticode(path)
     except Exception as exc:
-        return "desconocido (%r)" % exc
+        return "desconocido (%r)" % exc, ""
+
+
+def _check_webview2_available():
+    if sys.platform != "win32":
+        return False
+    if doctor._webview2_registry_version():
+        return True
+    pf86 = os.environ.get("ProgramFiles(x86)")
+    if not pf86:
+        return False
+    app_root = os.path.join(pf86, "Microsoft", "EdgeWebView", "Application")
+    try:
+        return any(os.path.isfile(os.path.join(app_root, version, "msedgewebview2.exe"))
+                   for version in os.listdir(app_root)
+                   if os.path.isdir(os.path.join(app_root, version)))
+    except OSError:
+        return False
 
 
 def check_portable_no_pyinstaller_no_ports(portable_dir=DEFAULT_PORTABLE, **_):
@@ -636,28 +921,68 @@ def check_portable_no_pyinstaller_no_ports(portable_dir=DEFAULT_PORTABLE, **_):
             "PYINSTALLER: existe '%s' (runtime PyInstaller). "
             "Arreglo: sustituyelo por runtime/pythonw.exe oficial firmado por PSF." % internal)
 
-    sources = [os.path.join(ROOT, "autocarta", "desktop_main.py")]
-    sources += glob.glob(os.path.join(ROOT, "autocarta", "desktop", "*.py"))
-    for src in sources:
-        if not os.path.exists(src):
-            continue
-        try:
-            with open(src, encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-        except Exception:
-            continue
-        for m in _PORT_RE.finditer(text):
-            line = text[:m.start()].count("\n") + 1
-            failures.append(
-                "PUERTO/SOCKET: %s:%d importa '%s'. El runtime de escritorio debe ser 100%% nativo "
-                "(tkinter), sin localhost ni TCP." % (os.path.relpath(src, ROOT), line, m.group(0)))
+    app_root = os.path.join(portable_dir, "app", "autocarta")
+    if os.path.isdir(app_root):
+        for base, _dirs, files in os.walk(app_root):
+            for fn in sorted(files):
+                path = os.path.join(base, fn)
+                rel = os.path.relpath(path, app_root).replace("\\", "/")
+                low = rel.lower()
+                if fn.lower() in {"build_portable.py", "build_portable.pyc"}:
+                    failures.append(
+                        "PYINSTALLER: '%s' no puede distribuirse. Usa build_portable_psf.py."
+                        % rel)
+                    continue
+                if low in PORT_SCAN_LEGACY_ALLOWLIST:
+                    continue
+                if fn.lower().endswith(".pyc"):
+                    hits = _pyc_port_hits(rel, Path(path).read_bytes())
+                elif _is_text_name(fn):
+                    text = _read_text_file(path)
+                    hits = []
+                    port_re = _JS_PORT_RE if fn.lower().endswith(".js") else _PORT_RE
+                    for match in port_re.finditer(text):
+                        hits.append(("linea %d" % (text[:match.start()].count("\n") + 1),
+                                     match.group(0)))
+                    for match in _PYINSTALLER_RE.finditer(text):
+                        hits.append(("linea %d" % (text[:match.start()].count("\n") + 1),
+                                     match.group(0)))
+                else:
+                    continue
+                for key, value in hits:
+                    if _PYINSTALLER_RE.search(value):
+                        failures.append(
+                            "PYINSTALLER: %s (%s) contiene una invocacion de PyInstaller."
+                            % (rel, key))
+                    else:
+                        failures.append(
+                            "PUERTO/SOCKET: %s (%s) contiene '%s'. El runtime de escritorio "
+                            "debe usar WebView2/file://, sin localhost ni TCP."
+                            % (rel, key, value))
 
-    runtime_py = os.path.join(portable_dir, "runtime", "pythonw.exe")
-    if os.path.exists(runtime_py):
-        details.append("runtime/pythonw.exe firma Authenticode: %s"
-                       % _authenticode_status(runtime_py))
+    runtime_dir = os.path.join(portable_dir, "runtime")
+    runtime_py = os.path.join(runtime_dir, "pythonw.exe")
+    runtime_dlls = sorted(glob.glob(os.path.join(runtime_dir, "python3*.dll")))
+    if not os.path.isfile(runtime_py):
+        failures.append("RUNTIME PSF: falta runtime/pythonw.exe.")
+    if not runtime_dlls:
+        failures.append("RUNTIME PSF: falta runtime/python3*.dll.")
+    for path in ([runtime_py] if os.path.isfile(runtime_py) else []) + runtime_dlls:
+        status, subject = _check_authenticode(path)
+        details.append("%s firma Authenticode: Status=%s Signer=%s"
+                       % (os.path.relpath(path, portable_dir), status, subject or "(sin firmante)"))
+        if status != "Valid" or "Python Software Foundation" not in (subject or ""):
+            failures.append(
+                "RUNTIME PSF: firma invalida en %s (Status=%s, Signer=%s). "
+                "Se exige Authenticode Valid de Python Software Foundation."
+                % (os.path.relpath(path, portable_dir), status, subject or "(sin firmante)"))
+
+    if _check_webview2_available():
+        details.append("Edge WebView2 Runtime detectado")
     else:
-        details.append("runtime/pythonw.exe no existe aun (pendiente del paquete PSF Embeddable).")
+        failures.append(
+            "WEBVIEW2: no se detecto Edge WebView2 Runtime. Es obligatorio para abrir "
+            "la interfaz WebView2/file:// del paquete portable.")
     return _result("portable_no_pyinstaller_no_ports", failures, details)
 
 

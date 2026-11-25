@@ -133,6 +133,8 @@ def test_measure_text_width_ratio_and_catalog_overflows(tmp_path):
     assert initial_check["ok"] is True
     assert initial_check["total_checked"] == 4
     assert initial_check["overflow_count"] == 0
+    assert initial_check["blocking_overflow_count"] == 0
+    assert initial_check["blocking_items"] == []
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
@@ -228,6 +230,9 @@ def test_measure_text_width_ratio_and_catalog_overflows(tmp_path):
     assert res["ok"] is True
     assert res["total_checked"] == 4
     assert res["overflow_count"] == 3
+    assert res["blocking_overflow_count"] == 0
+    assert res["blocking_items"] == []
+    assert all(item["blocking"] is False for item in res["items"])
     by_id = res["by_product_price_id"]
 
     # $95 -> $99 sigue sin reportarse

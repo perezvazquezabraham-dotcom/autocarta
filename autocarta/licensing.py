@@ -43,7 +43,7 @@ except Exception:  # pragma: no cover - carga directa del archivo
         _ed25519_verify = _mod.verify
 
 # Llave PÚBLICA Ed25519 del autor. Con ella solo se verifica: no permite firmar.
-# La llave privada vive en F:\Descargas\Documentos\AutoCarta-Llaves\clave_privada.txt
+# La llave privada se conserva fuera del repositorio.
 _PUBLIC_KEY_B64 = "tGmTolL9XZIUYy+LFP2Aj/l14PveQ2w9HZIaIHgq6ZQ="
 _PUBLIC_KEY = base64.b64decode(_PUBLIC_KEY_B64)
 

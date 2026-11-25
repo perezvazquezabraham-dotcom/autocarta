@@ -9,6 +9,17 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.7.0 — 2026-11-25 · Bloque A+B de auditoría: Excel multicanal, gramaje preciso, precios ajustados a caja, candado de fuentes, .ai/1-página y ZIP portable comercial determinista
+
+- **Sincronizar Excel multicanal y 1-a-1 global (`excel_sync.py`, `blueprint/matcher.py`):** filtra por variante/sucursal sin cruzar ciudades ni U.G/U.P, busca equivalentes únicos en otros canales de la misma sucursal (elimina los 51 falsos "Nuevos" y 24 falsos "Sobran"), resuelve emparejamientos 1-a-1 por mejor puntaje global enviando empates a revisión, guarda respaldo bilingüe controlado y abre `diff_excel_vs_catalog` en SQLite solo lectura (`mode=ro`).
+- **Gramaje editable más fino y aislado (`portion_edit.py`):** detecta paréntesis compuestos (`(1 pza. / 220 ml)`, `(200 ml / 45 ml de alcohol)`, `(2 pzas. de huevo)`), fracciones (`1/2 lt`, `1 1/2 l`, `½`), unidades pegadas (`250ml`), rangos compartidos (`250-350 ml`) y unidades reales (`Pcs`, `guests`, `orden`), aísla estrictamente bloques multi-platillo (*Club sándwich/Montecristo*, *Jugos/Paraíso*), marca contextos ambiguos y exige visibilidad real (Regla 1).
+- **Precios que se ajustan sin salirse de su caja + bloqueo por desborde (`standalone_exporter.py`, `overflow_check.py`, `webview_bridge.py`):** calcula `fit_ratio` compartido entre `render_layer` y `_price_layer_geometry` cuando un precio editado crece más allá de su caja (sin tocar precios cortos o sin cambios) y bloquea la exportación si tras el ajuste sigue sin caber de forma legible.
+- **Candado fail-closed de fuentes (`webview_bridge.py`):** si falla el detector de fuentes instaladas, `_collect_missing_fonts` ahora registra el error y marca las fuentes requeridas como faltantes (`blocked=True`, `can_export=False`) en vez de dejar pasar a ciegas.
+- **Inspector `.ai` unificado + compilado nativo inicial de 1 página (`onboarding.py`, `illustrator_bridge.py`):** `onboarding.inspect_file` enruta `.ai` al motor de Illustrator sin fabricar `ArialMT` ni cajas `100..900` falsas cuando faltan métricas reales; los PSD/PSB de una sola página compilan nativo automáticamente desde la importación inicial con fallback seguro.
+- **Paquete `.zip` portable comercial limpio, determinista y compuerta actualizada (`build_portable_psf.py`, `build_portable.py`, `update_local_app.py`, `check_determinism.py`, `post_validator.py`, `_baseline_snapshot.json`):** retira PyInstaller del paquete, compila `.pyc` con `stripdir` y `CHECKED_HASH` sin rutas locales, publica `AutoCarta_v<VERSION>_<fecha>.zip` atómicamente con `VERSION.txt` exacto, exige runtime PSF firmado + `python3*.dll` + Edge WebView2 y actualiza `_baseline_snapshot.json` y rutas a `01_AUTOCARTA_APP` / `02_CARTAS`.
+
+---
+
 ## 1.6.8 — 2026-11-25 · Conversión profesional RGB → CMYK (LittleCMS2 + BPC) al exportar PDF/TIFF de imprenta
 
 - **Exportación CMYK real desde cualquier carta RGB (`standalone_exporter.py`):** al exportar PDF de imprenta (`_imprenta_CMYK.pdf`), TIFF plano CMYK o JPG de revisión desde maestros RGB (`Adobe RGB (1998)` / `sRGB` como MVP Comidas U.G o *Free Italian*), el motor convierte ahora automáticamente en un solo paso vía `icc_profiles.rgb_to_cmyk` (**LittleCMS2 + Black Point Compensation**) al perfil de imprenta elegido (`Coated FOGRA39`, `US Web Coated (SWOP) v2`, `Japan Web Coated`), usando caché separada para no alterar el RGB vivo de la **Vista previa**.

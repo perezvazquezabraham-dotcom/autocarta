@@ -32,7 +32,8 @@ from autocarta.inspector.tiff_psd_inspector import inspect_file
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JSX_PATH = os.path.join(ROOT, "autocarta", "engines", "jsx", "batch_update.jsx")
-SOURCE = r"F:\Descargas\Documentos\03-Auto-Carta\Comidas\Cartas Comidas 2027-MVC (1-5).tif"
+SOURCE = os.path.join(os.path.dirname(ROOT), "02_CARTAS", "01_ACTUALIZADO", "MVC",
+                      "Puebla", "Comidas", "Cartas Comidas 2027-MVC (1-5).tif")
 DB = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
 BASELINE = os.path.join(ROOT, "_baseline_snapshot.json")
 COMPILED = os.path.join(ROOT, "out", "phase3", "compiled", "comidas_1_5")
