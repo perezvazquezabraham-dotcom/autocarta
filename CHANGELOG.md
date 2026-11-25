@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.8 — 2026-11-25 · Conversión profesional RGB → CMYK (LittleCMS2 + BPC) al exportar PDF/TIFF de imprenta
+
+- **Exportación CMYK real desde cualquier carta RGB (`standalone_exporter.py`):** al exportar PDF de imprenta (`_imprenta_CMYK.pdf`), TIFF plano CMYK o JPG de revisión desde maestros RGB (`Adobe RGB (1998)` / `sRGB` como MVP Comidas U.G o *Free Italian*), el motor convierte ahora automáticamente en un solo paso vía `icc_profiles.rgb_to_cmyk` (**LittleCMS2 + Black Point Compensation**) al perfil de imprenta elegido (`Coated FOGRA39`, `US Web Coated (SWOP) v2`, `Japan Web Coated`), usando caché separada para no alterar el RGB vivo de la **Vista previa**.
+
+---
+
 ## 1.6.7 — 2026-11-25 · RGB nativo desde la importación inicial + compilado nativo en cartas de 1 sola página (`Página 1`)
 
 - **Cero lavado RGB en el respaldo inicial (`onboarding.py`):** `_load_preview_composite`, `_psd_embedded_thumbnail`, `_native_render_fallback_composite` y `_save_preview_cmyk_tif` conservan ahora el modo `RGB` nativo con su perfil ICC original en lugar de convertir con Pillow a `CMYK/FOGRA39`, y escriben el `color_mode` real en el `manifest.json` inicial.

@@ -1412,6 +1412,36 @@ def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) ->
     return out
 
 
+def _cmyk_background_for_export(bg_entry: dict, dst_icc: bytes) -> tuple[dict, bytes]:
+    rgb_arr = bg_entry["cmyk"]
+    is_rgb = (bg_entry.get("color_mode") == "RGB"
+              or (rgb_arr.ndim == 3 and rgb_arr.shape[-1] == 3))
+    if not is_rgb:
+        return bg_entry, bytes(bg_entry["icc"])
+    dst_digest = icc_profiles._profile_digest(dst_icc)
+    cmyk_map = bg_entry.setdefault("rgb_to_cmyk_by_dst", {})
+    converted = cmyk_map.get(dst_digest)
+    if converted is None:
+        cmyk_im, cmyk_icc = icc_profiles.rgb_to_cmyk(
+            Image.fromarray(rgb_arr, mode="RGB"),
+            src_icc=bg_entry.get("icc"), dst_icc=dst_icc,
+        )
+        converted = (np.asarray(cmyk_im).copy(), bytes(cmyk_icc))
+        cmyk_map[dst_digest] = converted
+    cmyk_arr, cmyk_icc = converted
+    export_entry = dict(bg_entry)
+    export_entry.update({
+        "cmyk": cmyk_arr,
+        "icc": cmyk_icc,
+        "icc_digest": icc_profiles._profile_digest(cmyk_icc),
+        "icc_name": icc_profiles.icc_name(cmyk_icc),
+        "color_mode": "CMYK",
+        "cmyk_by_dst": {},
+        "srgb_by_dst": {},
+    })
+    return export_entry, cmyk_icc
+
+
 def export_manifest(manifest: dict | str, out_dir: str,
                     options: ExportOptions | None = None) -> ExportReport:
     previous = getattr(_FONT_FALLBACK_STATE, "state", None)
@@ -1476,12 +1506,18 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         bg_key = page.get("_bg_key")
         in_mem_arr = page.get("_bg_array")
         in_mem_icc = page.get("_bg_icc")
+        inline_arr = np.asarray(in_mem_arr) if in_mem_arr is not None else None
+        use_in_mem_arr = inline_arr is not None and (
+            in_mem_icc is not None or (inline_arr.ndim == 3 and inline_arr.shape[-1] == 3)
+        )
         layers = [_norm_layer(L) for L in page.get("layers") or []]
         ratio = float(page.get("size_ratio") or manifest.get("size_ratio") or opts.size_ratio)
 
         page_dpi = float(page.get("dpi") or 300.0)
-        if in_mem_arr is not None and in_mem_icc is not None:
-            bg_id = ("mem", id(in_mem_arr), icc_profiles._profile_digest(in_mem_icc), page_dpi)
+        if use_in_mem_arr:
+            bg_id = ("mem", id(in_mem_arr),
+                     icc_profiles._profile_digest(in_mem_icc) if in_mem_icc else None,
+                     page_dpi)
         elif bg_key:
             bg_id = ("key", str(bg_key), page_dpi)
         else:
@@ -1517,36 +1553,76 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         else:
             t = time.perf_counter()
             bg_entry = None
-            if in_mem_arr is not None and in_mem_icc is not None:
-                src_icc = bytes(in_mem_icc)
+            if use_in_mem_arr:
                 dpi = float(page.get("dpi") or 300.0)
-                icc_source_name = icc_profiles.icc_name(src_icc)
-                bg_entry = icc_profiles.register_memory_background(
-                    "inline_%d_%d" % (id(in_mem_arr), len(src_icc)),
-                    None, in_mem_arr, src_icc, dpi, icc_source_name,
-                )
+                rgb_arr = inline_arr
+                if rgb_arr.ndim == 3 and rgb_arr.shape[-1] == 3:
+                    icc_source_name = (icc_profiles.icc_name(in_mem_icc) if in_mem_icc
+                                       else icc_profiles.icc_name(srgb_icc_bytes))
+                    rgb_dst_icc = dst_icc
+                    if rgb_dst_icc is None:
+                        rgb_dst_icc, _ = icc_profiles.load_icc_bytes("Coated FOGRA39")
+                    cmyk_im, src_icc = icc_profiles.rgb_to_cmyk(
+                        Image.fromarray(rgb_arr, mode="RGB"),
+                        src_icc=in_mem_icc, dst_icc=rgb_dst_icc,
+                    )
+                    base_bg_arr = np.asarray(cmyk_im).copy()
+                    bg_entry = {
+                        "cmyk": base_bg_arr, "icc": src_icc,
+                        "icc_name": icc_profiles.icc_name(src_icc), "dpi": dpi,
+                        "color_mode": "CMYK", "cmyk_by_dst": {}, "srgb_by_dst": {},
+                    }
+                else:
+                    if not in_mem_icc:
+                        raise ValueError("fondo en memoria sin perfil ICC")
+                    src_icc = bytes(in_mem_icc)
+                    icc_source_name = icc_profiles.icc_name(src_icc)
+                    bg_entry = icc_profiles.register_memory_background(
+                        "inline_%d_%d" % (id(in_mem_arr), len(src_icc)),
+                        None, rgb_arr.copy(), src_icc, dpi, icc_source_name,
+                    )
             else:
                 bg_entry = icc_profiles.get_memory_background(bg_key, bg_path)
                 if bg_entry is None:
-                    bg_im = Image.open(bg_path)
-                    if bg_im.mode != "CMYK":
-                        raise ValueError("fondo no CMYK: %s (%s)" % (bg_path, bg_im.mode))
-                    src_icc = bg_im.info.get("icc_profile")
-                    if not src_icc:
-                        raise ValueError("fondo sin perfil ICC: %s" % bg_path)
-                    dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
+                    with Image.open(bg_path) as bg_im:
+                        bg_mode = bg_im.mode
+                        raw_icc = bg_im.info.get("icc_profile")
+                        dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
+                        if bg_mode == "CMYK":
+                            if not raw_icc:
+                                raise ValueError("fondo sin perfil ICC: %s" % bg_path)
+                            src_icc = bytes(raw_icc)
+                            raw_bg_arr = np.asarray(bg_im).copy()
+                            color_mode = "CMYK"
+                        else:
+                            if bg_mode in ("RGBA", "LA", "PA"):
+                                rgb_im = Image.alpha_composite(
+                                    Image.new("RGBA", bg_im.size, (255, 255, 255)),
+                                    bg_im.convert("RGBA"),
+                                ).convert("RGB")
+                            else:
+                                rgb_im = bg_im.convert("RGB")
+                            raw_bg_arr = np.asarray(rgb_im).copy()
+                            src_icc = bytes(raw_icc) if raw_icc else srgb_icc_bytes
+                            color_mode = "RGB"
                     icc_source_name = icc_profiles.icc_name(src_icc)
-                    raw_bg_arr = np.asarray(bg_im).copy()
                     eff_key = str(bg_key or ("%s|%d|%d" % (
                         os.path.abspath(bg_path), os.stat(bg_path).st_mtime_ns, os.stat(bg_path).st_size)))
                     bg_entry = icc_profiles.register_memory_background(
                         eff_key, bg_path, raw_bg_arr, src_icc, dpi, icc_source_name,
                     )
+                    bg_entry["color_mode"] = color_mode
                 else:
                     src_icc = bg_entry["icc"]
                     dpi = float(page.get("dpi") or bg_entry["dpi"] or 300.0)
                     icc_source_name = bg_entry["icc_name"] or icc_profiles.icc_name(src_icc)
 
+            if (bg_entry.get("color_mode") == "RGB"
+                    or (bg_entry["cmyk"].ndim == 3 and bg_entry["cmyk"].shape[-1] == 3)):
+                rgb_dst_icc = dst_icc
+                if rgb_dst_icc is None:
+                    rgb_dst_icc, _ = icc_profiles.load_icc_bytes("Coated FOGRA39")
+                bg_entry, src_icc = _cmyk_background_for_export(bg_entry, rgb_dst_icc)
             base_bg_arr = bg_entry["cmyk"]
             arr = base_bg_arr.copy()
             h, w = arr.shape[:2]
