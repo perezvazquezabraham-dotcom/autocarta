@@ -2880,6 +2880,211 @@
     return `<span class="dish-portion">(${escapeHtml(portion)})</span>`;
   }
 
+  let activePortionPop = null;
+
+  function portionEditTriggerHtml(row) {
+    const portion = String(row.portion || "").trim();
+    const edited = Number(row.portion_edited_count || 0) > 0;
+    const norm = (s) => String(s || "")
+      .toLowerCase()
+      .replace(/pzas?/g, "pz")
+      .replace(/[\s.()\/,\-]+/g, "");
+    const hasPortion = !!portion && !norm(row.display_name).includes(norm(portion));
+    const label = hasPortion ? portion : (row.page_name ? "g/ml" : "");
+    if (!label) return "";
+    const cls = [
+      "portion-chip-btn",
+      edited ? "is-edited" : "",
+      hasPortion ? "" : "is-subtle",
+    ].filter(Boolean).join(" ");
+    return `<button type="button" class="${cls}" data-portion-pid="${row.product_id}" title="Editar gramaje (principal y descripción)">${edited ? `<span class="portion-dot" aria-hidden="true"></span>` : ""}${escapeHtml(label)}</button>`;
+  }
+
+  function closePortionPopover() {
+    if (!activePortionPop) return;
+    activePortionPop.remove();
+    activePortionPop = null;
+  }
+
+  function positionPortionPopover(pop, anchorEl) {
+    const rect = anchorEl.getBoundingClientRect();
+    const w = pop.offsetWidth;
+    const h = pop.offsetHeight;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.left));
+    let top = rect.bottom + 6;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, rect.top - h - 6);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
+  function applyPortionToState(productId, portion, editedCount) {
+    for (const list of [state.previewRows, state.sheetRows]) {
+      if (!Array.isArray(list)) continue;
+      for (const r of list) {
+        if (r.product_id === productId) {
+          r.portion = portion;
+          r.portion_edited_count = editedCount;
+        }
+      }
+    }
+  }
+
+  async function openPortionPopover(anchorEl, row) {
+    closePortionPopover();
+    const pop = document.createElement("div");
+    pop.className = "portion-popover";
+    pop.innerHTML = `
+      <div class="portion-pop-head">
+        <span class="portion-pop-title">Gramaje · ${escapeHtml(row.display_name || "Platillo")}</span>
+        <button type="button" class="portion-pop-close" title="Cerrar">×</button>
+      </div>
+      <div class="portion-pop-body"><div class="muted-note">Buscando gramajes...</div></div>
+    `;
+    document.body.appendChild(pop);
+    activePortionPop = pop;
+    positionPortionPopover(pop, anchorEl);
+    pop.querySelector(".portion-pop-close").addEventListener("click", closePortionPopover);
+
+    const brandCode = state.activeBrand && state.activeBrand.code;
+    const categoryCode = state.activeCategory && state.activeCategory.code;
+    const res = await api("list_dish_portions", brandCode, categoryCode, row.product_id);
+    if (activePortionPop !== pop) return;
+    const body = pop.querySelector(".portion-pop-body");
+    if (!res.ok) {
+      body.innerHTML = `<div class="muted-note">${escapeHtml(res.error || "No se pudieron cargar los gramajes.")}</div>`;
+      positionPortionPopover(pop, anchorEl);
+      return;
+    }
+
+    const items = Array.isArray(res.items) ? res.items : [];
+    if (!items.length) {
+      body.innerHTML = `<div class="muted-note">No se detectaron gramajes (g, ml, pzas, pax) en este platillo.</div>`;
+      positionPortionPopover(pop, anchorEl);
+      return;
+    }
+
+    const fieldHtml = (it, idx, label) => {
+      const current = String(it.inner_current ?? it.current_text ?? "");
+      const original = String(it.inner_original ?? current);
+      const dirty = !!it.is_edited || current !== original;
+      return `
+        <div class="portion-pop-row">
+          ${label ? `<span class="portion-pop-label" title="${escapeHtml(it.layer_path || "")}">${escapeHtml(label)}</span>` : ""}
+          <input type="text" class="portion-pop-input" value="${escapeHtml(current)}" data-idx="${idx}" />
+          ${it.is_edited && original !== current ? `<span class="portion-pop-orig" title="Texto original">${escapeHtml(original)}</span>` : ""}
+          <button type="button" class="portion-pop-undo" data-idx="${idx}" title="Restaurar este gramaje"${dirty ? "" : " hidden"}>↺</button>
+        </div>
+      `;
+    };
+    const principals = [];
+    const ingredients = [];
+    items.forEach((it, idx) => {
+      const label = it.kind === "principal" ? "" : (it.context || "Ingrediente");
+      (it.kind === "principal" ? principals : ingredients).push(fieldHtml(it, idx, label));
+    });
+    const hasExportOnly = items.some((it) => it.live_preview_supported === false);
+    const edited = Number(res.edited_count || 0) > 0 || items.some((it) => it.is_edited);
+    body.innerHTML = `
+      ${principals.length ? `<div class="portion-pop-group-title">Gramaje principal</div>${principals.join("")}` : ""}
+      ${ingredients.length ? `<div class="portion-pop-group-title">En descripción / ingredientes</div>${ingredients.join("")}` : ""}
+      ${hasExportOnly ? `<div class="portion-pop-note">En esta carta el gramaje se aplica al exportar a Photoshop.</div>` : ""}
+      <div class="portion-pop-footer">
+        <button type="button" class="ghost-btn" id="portionPopReset"${edited ? "" : " hidden"}>Restaurar</button>
+        <button type="button" class="primary-btn" id="portionPopApply">Aplicar</button>
+      </div>
+    `;
+    positionPortionPopover(pop, anchorEl);
+
+    body.querySelectorAll(".portion-pop-undo").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = body.querySelector(`.portion-pop-input[data-idx="${btn.dataset.idx}"]`);
+        const it = items[Number(btn.dataset.idx)];
+        if (!inp || !it) return;
+        inp.value = String(it.inner_original ?? it.inner_current ?? "");
+        inp.classList.add("is-flash");
+        setTimeout(() => inp.classList.remove("is-flash"), 500);
+      });
+    });
+    body.querySelectorAll(".portion-pop-input").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const undo = body.querySelector(`.portion-pop-undo[data-idx="${inp.dataset.idx}"]`);
+        const it = items[Number(inp.dataset.idx)];
+        if (undo && it) undo.hidden = inp.value.trim() === String(it.inner_original ?? it.inner_current ?? "");
+        inp.classList.remove("is-flash");
+      });
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          body.querySelector("#portionPopApply").click();
+        }
+      });
+    });
+
+    body.querySelector("#portionPopApply").addEventListener("click", async () => {
+      const applyBtn = body.querySelector("#portionPopApply");
+      applyBtn.disabled = true;
+      let last = null;
+      try {
+        for (const inp of body.querySelectorAll(".portion-pop-input")) {
+          const it = items[Number(inp.dataset.idx)];
+          const value = inp.value.trim();
+          if (!it || value === String(it.inner_current ?? "")) continue;
+          const saved = await api("save_portion_edit", {
+            template_id: it.template_id,
+            product_id: it.product_id,
+            page_name: it.page_name,
+            layer_index: it.layer_index,
+            layer_path: it.layer_path,
+            token_start: it.token_start,
+            token_end: it.token_end,
+            original_text: it.original_text,
+            new_value: value,
+            open_delim: it.open_delim,
+            close_delim: it.close_delim,
+            kind: it.kind,
+            context: it.context,
+          });
+          if (!saved.ok) {
+            toast(saved.error || "No se pudo guardar el gramaje", true);
+            return;
+          }
+          last = saved;
+        }
+      } finally {
+        applyBtn.disabled = false;
+      }
+      if (!last) {
+        closePortionPopover();
+        toast("Sin cambios en el gramaje");
+        return;
+      }
+      applyPortionToState(row.product_id, last.portion, last.edited_count);
+      closePortionPopover();
+      toast(`Gramaje actualizado: ${last.portion || "sin gramaje"}`);
+      if (state.view === "sheet") renderSheetGrid();
+      else {
+        renderPreviewTable();
+        if (items.some((it) => it.live_preview_supported === true)) renderLiveProof();
+      }
+    });
+
+    const resetBtn = body.querySelector("#portionPopReset");
+    if (resetBtn) resetBtn.addEventListener("click", async () => {
+      resetBtn.disabled = true;
+      const saved = await api("reset_dish_portions", brandCode, row.product_id);
+      resetBtn.disabled = false;
+      if (!saved.ok) {
+        toast(saved.error || "No se pudo restaurar el gramaje", true);
+        return;
+      }
+      applyPortionToState(row.product_id, saved.portion, saved.edited_count);
+      closePortionPopover();
+      toast("Gramaje restaurado");
+      if (state.view === "sheet") renderSheetGrid();
+      else { renderPreviewTable(); renderLiveProof(); }
+    });
+  }
+
   function renderPreviewTable() {
     const tbody = $("previewTableBody");
     tbody.innerHTML = "";
@@ -2959,7 +3164,7 @@
             <div class="dish-cell">
               <div class="dish-line">
                 <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
-                ${portionBadgeHtml(row.display_name, row.portion)}
+                ${portionEditTriggerHtml(row)}
                 ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
                 ${overflowBadgeHtml(row.product_price_id)}
               </div>
@@ -2982,8 +3187,14 @@
       }
 
       tr.addEventListener("click", (ev) => {
-        if (ev.target.closest("[data-spell-pid]")) return;
+        if (ev.target.closest("[data-spell-pid], [data-portion-pid]")) return;
         selectProductRow(row.product_id);
+      });
+
+      const portionBtn = tr.querySelector(".portion-chip-btn");
+      if (portionBtn) portionBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openPortionPopover(portionBtn, row);
       });
 
       const spellMarks = tr.querySelectorAll("[data-spell-pid]");
@@ -4468,6 +4679,9 @@
     const pop = $("spellPopover");
     if (!pop.hidden && !pop.contains(e.target) && !e.target.closest("[data-spell-pid]")) {
       pop.hidden = true;
+    }
+    if (activePortionPop && !activePortionPop.contains(e.target) && !e.target.closest("[data-portion-pid]")) {
+      closePortionPopover();
     }
   });
 
@@ -8497,6 +8711,11 @@
     // Atajos globales por prioridad: popover → page-jump → modal → Modo mover; luego Undo/Redo.
     document.addEventListener("keydown", async (e) => {
       if (e.key === "Escape") {
+        if (activePortionPop) {
+          closePortionPopover();
+          e.preventDefault();
+          return;
+        }
         const spell = $("spellPopover");
         if (spell && !spell.hidden) {
           spell.hidden = true;

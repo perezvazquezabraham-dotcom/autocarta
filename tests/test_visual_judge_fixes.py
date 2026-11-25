@@ -500,3 +500,107 @@ def test_rgb_fill_color_roundtrips_faithfully_on_three_channels():
     cmyk = SE._fill_color_to_cmyk(fill)
     rgb = SE._adapt_color_for_arr(cmyk, 3)
     assert np.allclose(rgb, [0.9 * 255.0, 0.2 * 255.0, 0.15 * 255.0], atol=1.0)
+
+
+# --------------------------------------------------------------------------- #
+# 7. BearingX negativo de glifos (j) y kerning por par                         #
+# --------------------------------------------------------------------------- #
+
+def _glyph_img(value: int, size=(8, 8), zero_cols: int = 0):
+    from PIL import Image
+    arr = np.full(size, value, dtype=np.uint8)
+    arr[:, :zero_cols] = 0
+    return Image.fromarray(arr, mode="L")
+
+
+class _GlyphCore(bytes):
+    """Imita el ``ImagingCore`` de Pillow: bytes crudos + ``.size``."""
+
+    def __new__(cls, data: bytes, size: tuple):
+        obj = super().__new__(cls, data)
+        obj.size = size
+        return obj
+
+
+class _FakeGlyphFont:
+    """Fuente de mentira: glifos pre-hechos con offset controlado."""
+
+    def __init__(self, glyphs: dict):
+        self._glyphs = glyphs
+
+    def getmask2(self, ch, mode="L", anchor="ls"):
+        img, off = self._glyphs[ch]
+        return _GlyphCore(img.tobytes(), img.size), off
+
+    def getlength(self, text):
+        return 10.0 * len(text)
+
+
+def _fake_char(ch, font, adv=10.0):
+    return {"ch": ch, "font": font, "adv": adv,
+            "fill": np.zeros(4, dtype=np.float64), "run": 0, "gi": 0}
+
+
+def test_line_masks_keeps_neighbor_ink_with_negative_bearing_x():
+    SE._GLYPH_MASK_CACHE.clear()
+    SE._LINE_MASKS_CACHE.clear()
+    # "j" tiene bearingX negativo y su primera columna es transparente: al
+    # pegarla encima de la letra anterior no debe borrarle tinta.
+    font = _FakeGlyphFont({
+        "A": (_glyph_img(200), (0, 0)),
+        "j": (_glyph_img(255, zero_cols=1), (-7, 0)),
+    })
+    full, segments, adv, _baseline, pad_x, boxes = SE._line_masks(
+        [_fake_char("A", font), _fake_char("j", font)], 20.0)
+
+    assert full.dtype == np.float64
+    assert segments[0][1] is full
+    assert float(full.min()) >= 0.0 and float(full.max()) <= 1.0
+    assert adv == pytest.approx(20.0)
+    # "A" en x=0 y "j" en x=10-7=3: se solapan 5 columnas.
+    assert boxes[0][0] == pytest.approx(0.0)
+    assert boxes[1][0] == pytest.approx(3.0)
+    row = int(20.0 * 1.3) + 5
+    assert full[row, pad_x] == pytest.approx(200.0 / 255.0)       # A intacta
+    assert full[row, pad_x + 2] == pytest.approx(200.0 / 255.0)   # A intacta
+    assert full[row, pad_x + 3] == pytest.approx(200.0 / 255.0)   # j transparente
+    assert full[row, pad_x + 4] == pytest.approx(1.0)             # maximo gana
+    assert full[row, pad_x + 9] == pytest.approx(1.0)             # j sigue pintada
+
+
+def test_line_masks_clips_glyph_outside_canvas_without_crash():
+    SE._GLYPH_MASK_CACHE.clear()
+    SE._LINE_MASKS_CACHE.clear()
+    font = _FakeGlyphFont({
+        "A": (_glyph_img(200), (0, 0)),
+        "b": (_glyph_img(255), (-500, 0)),
+    })
+    full, _segments, _adv, _baseline, pad_x, _boxes = SE._line_masks(
+        [_fake_char("A", font), _fake_char("b", font)], 20.0)
+    row = int(20.0 * 1.3) + 5
+    assert full[row, pad_x] == pytest.approx(200.0 / 255.0)
+    # El glifo fuera de lienzo se recorta: no pinta nada.
+    assert float(full.max()) == pytest.approx(200.0 / 255.0)
+
+
+def _pairwise_advance(font, text: str) -> float:
+    total = sum(font.getlength(c) for c in text)
+    total += sum(font.getlength(a + b) - font.getlength(a) - font.getlength(b)
+                 for a, b in zip(text, text[1:]))
+    return total
+
+
+@pytest.mark.parametrize("text", ["jitomate", "AV", "To"])
+def test_line_layout_kerning_keeps_advances_finite_and_consistent(text):
+    sr = [{"from": 0, "to": len(text), **_run(text, size=40.0)}]
+    pr = [{"from": 0, "to": len(text), "justification": "left"}]
+    chars, adv, _max_size, _just = SE._line_layout(text, 0, sr, pr, 1.0, 1.0)
+
+    assert [c["ch"] for c in chars] == list(text)
+    font = chars[0]["font"]
+    assert all(c["font"] is font for c in chars)
+    assert np.isfinite(adv) and adv > 0.0
+    assert all(np.isfinite(c["adv"]) and c["adv"] >= 0.0 for c in chars)
+    assert sum(c["adv"] for c in chars) == pytest.approx(adv, rel=1e-6)
+    # El avance total acumula exactamente el kerning nativo por par.
+    assert adv == pytest.approx(_pairwise_advance(font, text), rel=1e-6)

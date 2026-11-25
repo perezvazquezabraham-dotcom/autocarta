@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.5 — 2026-11-24 · Montserrat con kerning y bearingX reales en Vista previa + Gramaje editable (principal e ingredientes)
+
+- **Montserrat limpio en Vista previa (`standalone_exporter.py`):** corrige el desplazamiento horizontal de glifos con `bearingX` negativo (`+ off[0]` en `_line_masks`, elimina el hueco/encime en la `j` de *jitomate*, *ejote*, *rajas*), mezcla glifos con `np.maximum` para nunca borrar píxeles vecinos y añade kerning por pares nativo en `_line_layout`.
+- **Gramaje editable reversible (`portion_edit.py`, `preview_engine.py`, `webview_bridge.py`, `webview_app/app.js`, `webview_app/styles.css`):** en la **Lista de platillos** ahora puedes dar clic en el chip de gramaje (o botón `g / ml`) para editar tanto el **gramaje principal** (`(250 ml)`, `(5 pzas.)`, `[350 ml]`, `(Para 2 pax - 500 g)`) como los **gramajes de ingredientes dentro de la descripción** (`pollo (30 g)`, `carne de cerdo (40 g)`), con botón **Restaurar** sin tocar los maestros. En capas con descripción integrada (MVP) se refleja en vivo en **Vista previa**; en todas las cartas (MVP y MVC) se aplica quirúrgicamente al exportar a Photoshop.
+
+---
+
 ## 1.6.4 — 2026-11-24 · Color RGB vivo sin pasar por CMYK, contorno `FrFX` liso 2× sin dientes de sierra y caja/interlineado exactos en Comidas Pág. 1
 
 - **Color fiel en maestros RGB (`native_compositor.py`, `icc_profiles.py`, `preview_engine.py`, `standalone_exporter.py`):** los maestros RGB (`Adobe RGB (1998)` / `sRGB`, como MVP Comidas Impares U.G `.psb` y Bebidas Zacatlán) ahora se guardan en TIFF RGB nativo con su ICC y se convierten directo `RGB → sRGB` por LittleCMS2 sin aplastar saturación por CMYK (`FOGRA39`). El soft-proofing CMYK sigue funcionando bajo demanda.

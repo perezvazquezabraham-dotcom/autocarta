@@ -121,25 +121,7 @@ cayó al proveedor equivocado, no que falte dinero.
 no hay límite mientras sean gratis— pero con dos condiciones: cada uno con un encargo pequeño y
 cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 
-## 9. Consumo: contexto, caché y vueltas
-
-El costo real no es el tamaño del código: es cuántas vueltas das y cuánto contexto arrastras.
-Medido en este proyecto: 79% del tiempo de un turno es esperar el primer token, y el 97% del
-contexto enviado suele ser caché repetido.
-
-- **Agrupa.** Una sola llamada con 5 búsquedas vale más que 5 llamadas de una búsqueda.
-- **No leas archivos completos de más de 300 líneas.** Localiza con búsqueda y lee el rango.
-  `onboarding.py` (167 KB) y `webview_bridge.py` (163 KB) no se abren completos nunca.
-- **Una sola verificación por vuelta:** `pytest -q` y `check_determinism.py` en el mismo comando.
-- **Nada de capturas de pantalla en sesiones largas.** A partir de ~150K tokens de contexto,
-  cargar una imagen multiplica por 3–7 la latencia. Van en un subagente que devuelva solo texto.
-- **No repitas trabajo.** Si ya leíste un archivo o ya corriste un test en esta sesión, no lo
-  vuelvas a hacer sin motivo; usa lo que ya sabes.
-- **Cierra el contexto a tiempo.** Antes de ~400K tokens, resume decisiones y empieza sesión
-  nueva. Un contexto de 430K cuesta el doble por turno que uno de 150K.
-- **Logs y salidas largas:** lee solo el final (`tail`) o filtra por lo que buscas.
-
-## 10. Entrega, versiones y respaldos
+## 9. Entrega, versiones y respaldos
 
 Hoy hay tres `.zip` distintos y dos se llaman casi igual. No vuelvas a hacer eso.
 
@@ -168,7 +150,7 @@ coinciden, el build está mal etiquetado y no se entrega.
 **Respaldo antes de cambios riesgosos:** `git bundle create respaldo-autocarta-<fecha>.bundle --all`.
 Un commit no es un respaldo: vive en el mismo disco.
 
-## 11. Reportes y honestidad
+## 10. Reportes y honestidad
 
 - **Nunca digas "todo en verde" sin el número y el comando.** Escribe la línea real:
   `866 passed, 0 failed` o `855 passed, 11 failed`. Un reporte sin salida reproducible no es
@@ -181,7 +163,7 @@ Un commit no es un respaldo: vive en el mismo disco.
 - **Si algo no está claro, pregunta antes de asumir.** Una pregunta cuesta un mensaje;
   una suposición cuesta una tarde.
 
-## 12. Límites duros
+## 11. Límites duros
 
 - **Nunca** modifiques los maestros originales ni los datos de un cliente.
 - **Nunca** escribas llaves de API, contraseñas o rutas de cliente dentro del repo.

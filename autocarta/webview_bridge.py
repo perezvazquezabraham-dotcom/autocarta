@@ -29,8 +29,8 @@ from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
-from autocarta import (branding, doctor, links_model, preview_engine, project_archive,
-                       safety, spreadsheet, workspace)
+from autocarta import (branding, doctor, links_model, portion_edit, preview_engine,
+                       project_archive, safety, spreadsheet, workspace)
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as IP
 from autocarta.exporter import standalone_exporter as SE
@@ -1411,10 +1411,16 @@ class AutoCartaBridge:
 
             page_map = self._page_map(repo, brand["id"], menu if menu and _norm(menu)
                                       not in ("all", "todas", "todos") else None)
+            try:
+                portion_counts = portion_edit.edited_counts_by_product(self.db_path)
+            except Exception:
+                portion_counts = {}
             needle = _norm(query)
             items = []
             for record in records:
                 item = self._serialize(record, compare_prices, page_map, variant["code"])
+                item["portion_edited_count"] = int(
+                    portion_counts.get(int(record["product_id"]), 0))
                 if needle:
                     hay = _norm(" ".join(str(item[k] or "") for k in
                                          ("display_name", "section", "portion",
@@ -1429,6 +1435,56 @@ class AutoCartaBridge:
                     "count": len(items), "rows": items}
         finally:
             repo.close()
+
+    @_guard
+    def list_dish_portions(self, brand_code: str, category_code: str,
+                           product_id: int) -> dict:
+        brand_id = None
+        variant_id = None
+        repo = self._repo()
+        try:
+            brand = self._brand(repo, brand_code)
+            if brand is not None:
+                brand_id = int(brand["id"])
+                if category_code:
+                    try:
+                        variant = self._variant(repo, brand_id, category_code)
+                        if variant is not None:
+                            variant_id = int(variant["id"])
+                    except Exception:
+                        variant_id = None
+        finally:
+            repo.close()
+
+        def _manifest_lookup(tid):
+            return self._find_manifest(tid)
+
+        def _source_lookup(tid):
+            repo2 = self._repo()
+            try:
+                trow = self._template_row(repo2, tid)
+                return workspace.resolve_template_path(
+                    trow, self._settings().get("masters_root"))
+            finally:
+                repo2.close()
+
+        return portion_edit.list_dish_portions(
+            self.db_path, _manifest_lookup, int(product_id), brand_id=brand_id,
+            source_path_lookup_fn=_source_lookup, variant_id=variant_id)
+
+    @_guard
+    def save_portion_edit(self, payload: dict) -> dict:
+        result = portion_edit.save_portion_edit(self.db_path, payload or {})
+        if result.get("ok"):
+            self._session_dirty = True
+        return result
+
+    @_guard
+    def reset_dish_portions(self, brand_code: str, product_id: int) -> dict:
+        result = portion_edit.reset_dish_portions(self.db_path, int(product_id))
+        if result.get("ok"):
+            self._session_dirty = True
+        return result
 
     @_guard
     def edit_cell(self, product_price_id: int, value_or_formula, rule: str | None = None) -> dict:
@@ -3053,6 +3109,17 @@ class AutoCartaBridge:
                 tpl_fixes = [f for f in raw_text_fixes
                              if isinstance(f, dict)
                              and f.get("template_id") in (None, tid, str(tid))]
+                try:
+                    seen = {(f.get("layer_index"), f.get("start"), f.get("end"),
+                             f.get("old"), f.get("new")) for f in tpl_fixes}
+                    for fix in portion_edit.load_portion_text_fixes(self.db_path, tid):
+                        key = (fix.get("layer_index"), fix.get("start"), fix.get("end"),
+                               fix.get("old"), fix.get("new"))
+                        if key not in seen:
+                            seen.add(key)
+                            tpl_fixes.append(fix)
+                except Exception:
+                    pass
                 tpl_removals = [r for r in raw_dish_removals
                                 if isinstance(r, dict)
                                 and r.get("template_id") in (None, tid, str(tid))]

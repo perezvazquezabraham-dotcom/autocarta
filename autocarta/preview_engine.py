@@ -30,7 +30,7 @@ from autocarta import links_model
 from autocarta.blueprint.store import BlueprintStore
 from autocarta.blueprint.validator import plan_updates
 from autocarta.engines import standalone_renderer as SR
-from autocarta.engines.text_edit import adjust_ranges
+from autocarta.engines.text_edit import adjust_ranges, apply_replacements
 from autocarta.exporter import icc_profiles as IP
 from autocarta.exporter import standalone_exporter as SE
 from autocarta.inspector import fonts_check
@@ -1252,6 +1252,54 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             plan = _plan(manifest_path, manifest, page, db_path, variant_id,
                          price_overrides, db_sig=db_sig, page_only=True)
             ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
+            try:
+                from autocarta import portion_edit as _portion
+                tpl_id = (manifest.get("template") or {}).get("id")
+                portion_fixes = (_portion.load_portion_text_fixes(db_path, tpl_id)
+                                 if tpl_id is not None else [])
+                by_layer: dict[int, list] = {}
+                for fix in portion_fixes:
+                    by_layer.setdefault(int(fix["layer_index"]), []).append(fix)
+                for pl in page.get("price_layers") or []:
+                    if pl.get("layer_index") is None:
+                        continue
+                    fixes = by_layer.get(int(pl["layer_index"]))
+                    if not fixes:
+                        continue
+                    orig_text = pl.get("text") or ""
+                    entry = ready.get(pl["layer_index"])
+                    reps = list((entry or {}).get("replacements") or [])
+                    for fix in fixes:
+                        start, end, old = fix["start"], fix["end"], fix["old"]
+                        if not (0 <= start < end <= len(orig_text)) \
+                                or orig_text[start:end] != old:
+                            continue
+                        if any(not (end <= r["start"] or start >= r["end"])
+                               for r in reps):
+                            continue
+                        reps.append({"start": start, "end": end, "old": old,
+                                     "new": fix["new"], "kind": fix.get("kind"),
+                                     "text_fix_id": fix.get("id")})
+                    if not reps:
+                        continue
+                    try:
+                        new_text = apply_replacements(orig_text, reps)
+                    except ValueError:
+                        continue
+                    if entry is None:
+                        ready[pl["layer_index"]] = {
+                            "layer_index": pl["layer_index"],
+                            "layer_path": pl.get("layer_path") or "",
+                            "layer_name": pl.get("layer_name") or "",
+                            "match_text": orig_text, "new_text": new_text,
+                            "replacements": reps, "slot_ids": [],
+                            "is_text_fix": True,
+                        }
+                    else:
+                        entry["replacements"] = reps
+                        entry["new_text"] = new_text
+            except Exception:
+                pass
         page_has_own_bg = (page.get("shared_background") is False)
         is_native_clean_bg = (
             manifest.get("generated_by") == "autocarta.exporter.native_compositor"

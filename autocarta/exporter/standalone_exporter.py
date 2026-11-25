@@ -62,6 +62,7 @@ _MISSING_FONT_CACHE: set[str] = set()
 _FALLBACK_FONT_PATH: str | None = None
 
 _GLYPH_ADV_CACHE: dict[tuple, float] = {}
+_GLYPH_KERN_CACHE: dict[tuple, float] = {}
 _GLYPH_MASK_CACHE: dict[tuple, tuple] = {}
 _FILL_ARRAY_CACHE: dict[tuple, np.ndarray] = {}
 _LINE_MASKS_CACHE: dict[tuple, tuple] = {}
@@ -351,6 +352,10 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
     x = 0.0
     max_size = 0.0
     factor = size_ratio * scale
+    prev_ch = ""
+    prev_font = None
+    prev_h = 1.0
+    prev_g_len = 0.0
     for k, ch in enumerate(line):
         gi = ls + k
         run = _run_at(sr, gi)
@@ -377,10 +382,22 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
             g_len = font.getlength(ch)
             _GLYPH_ADV_CACHE[gkey] = g_len
         adv = (g_len + tracking) * h_scale
+        if prev_font is font and prev_h == h_scale:
+            kkey = (id(font), prev_ch, ch)
+            kern = _GLYPH_KERN_CACHE.get(kkey)
+            if kern is None:
+                kern = font.getlength(prev_ch + ch) - prev_g_len - g_len
+                if len(_GLYPH_KERN_CACHE) > 20000:
+                    _GLYPH_KERN_CACHE.clear()
+                _GLYPH_KERN_CACHE[kkey] = kern
+            if kern:
+                chars[-1]["adv"] += kern * h_scale
+                x += kern * h_scale
         fill = _fill_color_to_cmyk(run.get("fill_color") or {})
         chars.append({"ch": ch, "font": font, "adv": adv, "fill": fill,
                       "run": run.get("index", 0), "gi": gi})
         x += adv
+        prev_ch, prev_font, prev_h, prev_g_len = ch, font, h_scale, g_len
         if size > max_size:
             max_size = size
     just = "left"
@@ -419,8 +436,9 @@ def _line_masks(chars: list, max_size: float):
             run_order.append(r)
             run_fills[r] = c["fill"]
     single_run = len(run_order) == 1
-    full = Image.new("L", (w, h), 0)
-    seg_ims: dict = {run_order[0]: full} if single_run else {r: Image.new("L", (w, h), 0) for r in run_order}
+    full = np.zeros((h, w), dtype=np.uint8)
+    seg_ims: dict = ({run_order[0]: full} if single_run
+                     else {r: np.zeros((h, w), dtype=np.uint8) for r in run_order})
     boxes = []
     x = 0.0
     for c in chars:
@@ -433,18 +451,26 @@ def _line_masks(chars: list, max_size: float):
             _GLYPH_MASK_CACHE[gkey] = gm
         else:
             m, off, _cs = gm
-        px = int(round(x)) + pad_x
+        px = int(round(x + off[0])) + pad_x
         py = baseline_y + off[1]
-        full.paste(m, (px, py))
-        if not single_run:
-            seg_ims[c["run"]].paste(m, (px, py))
+        gm_arr = np.asarray(m)
+        gh, gw = gm_arr.shape[:2]
+        sx0, sy0 = max(0, px), max(0, py)
+        sx1, sy1 = min(w, px + gw), min(h, py + gh)
+        if sx1 > sx0 and sy1 > sy0:
+            sub = gm_arr[sy0 - py:sy1 - py, sx0 - px:sx1 - px]
+            tgt = full[sy0:sy1, sx0:sx1]
+            np.maximum(tgt, sub, out=tgt)
+            if not single_run:
+                seg = seg_ims[c["run"]][sy0:sy1, sx0:sx1]
+                np.maximum(seg, sub, out=seg)
         boxes.append((x + off[0], py, x + off[0] + gm[2][0], py + gm[2][1]))
         x += c["adv"]
-    full_arr = np.asarray(full).astype(np.float64) / 255.0
+    full_arr = full.astype(np.float64) / 255.0
     if single_run:
         segments = [(run_fills[run_order[0]], full_arr)]
     else:
-        segments = [(run_fills[r], np.asarray(seg_ims[r]).astype(np.float64) / 255.0)
+        segments = [(run_fills[r], seg_ims[r].astype(np.float64) / 255.0)
                     for r in run_order]
     with _EXPORT_LOCK:
         for _fill, seg_arr in segments:
