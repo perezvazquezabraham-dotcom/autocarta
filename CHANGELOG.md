@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.6.7 — 2026-11-25 · RGB nativo desde la importación inicial + compilado nativo en cartas de 1 sola página (`Página 1`)
+
+- **Cero lavado RGB en el respaldo inicial (`onboarding.py`):** `_load_preview_composite`, `_psd_embedded_thumbnail`, `_native_render_fallback_composite` y `_save_preview_cmyk_tif` conservan ahora el modo `RGB` nativo con su perfil ICC original en lugar de convertir con Pillow a `CMYK/FOGRA39`, y escriben el `color_mode` real en el `manifest.json` inicial.
+- **Compilado nativo en cartas de 1 sola página (`template_compiler.py`, `native_compositor.py`):** soporta documentos sin carpetas `Pag 1 / Pag 2` (modo `single_page` y portadas con `0` precios, como *Menu 3 A4 01.psd*, *Free Italian* y *Elegant Trifold*) sin lanzar `ValueError: pagina no encontrada: Página 1`, preservando color vivo y ocultando limpiamente capas de precio.
+
+---
+
 ## 1.6.6 — 2026-11-24 · Exportación PDF/JPG con gramaje editable, verificación `.psb` en Photoshop 2024 y suite completa al 100%
 
 - **Gramaje editable también en PDF/JPG rápido (`standalone_exporter.py`):** `export_from_manifest` ahora fusiona los cambios guardados en `portion_edits` antes de renderizar, de modo que la exportación rápida 0% Photoshop refleja exactamente los mismos gramajes principales y de ingredientes que la **Vista previa** y Photoshop.

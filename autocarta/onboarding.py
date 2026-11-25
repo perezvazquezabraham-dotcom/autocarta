@@ -1027,7 +1027,7 @@ def _psd_embedded_thumbnail(file_path: str):
             if isinstance(raw, (bytes, bytearray)) and raw:
                 thumb = Image.open(BytesIO(bytes(raw)))
                 thumb.load()
-                return thumb.convert("CMYK")
+                return thumb.copy() if thumb.mode == "CMYK" else thumb.convert("RGB")
     except Exception:
         pass
     return None
@@ -1053,11 +1053,16 @@ def _load_preview_composite(file_path: str, inspected: dict | None = None,
     result = None
     if fast is not None:
         image, dpi, scale, icc = fast
-        rgb_source = image.mode != "CMYK"
-        if rgb_source:
-            image = image.convert("CMYK")
-        if rgb_source or not icc:
-            icc = _default_cmyk_icc()
+        if image.mode == "CMYK":
+            if not icc:
+                icc = _default_cmyk_icc()
+        elif image.mode != "RGB":
+            if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                image = Image.alpha_composite(white, rgba).convert("RGB")
+            else:
+                image = image.convert("RGB")
         result = (image, dpi, scale, icc)
 
     if result is None:
@@ -1068,17 +1073,28 @@ def _load_preview_composite(file_path: str, inspected: dict | None = None,
                 source_mode = im.mode
                 dpi = _image_dpi(im)
                 icc = im.info.get("icc_profile")
-                rgb_source = source_mode not in ("CMYK",)
-                image = im.convert("CMYK") if rgb_source else im.copy()
-                if rgb_source or not icc:
-                    icc = _default_cmyk_icc()
+                if source_mode == "CMYK":
+                    image = im.copy()
+                    if not icc:
+                        icc = _default_cmyk_icc()
+                else:
+                    if source_mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+                        rgba = im.convert("RGBA")
+                        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                        image = Image.alpha_composite(white, rgba).convert("RGB")
+                    else:
+                        image = im.convert("RGB")
                 result = (image, dpi, 1.0, icc)
         except Exception:
             w = int((inspected or {}).get("width") or 800)
             h = int((inspected or {}).get("height") or 1000)
             dpi = float((inspected or {}).get("dpi") or 300.0)
-            icc = _default_cmyk_icc()
-            image = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
+            if (inspected or {}).get("color_mode") == "RGB":
+                image = Image.new("RGB", (max(1, w), max(1, h)), (255, 255, 255))
+                icc = None
+            else:
+                image = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
+                icc = _default_cmyk_icc()
             result = (image, dpi, 1.0, icc)
         finally:
             Image.MAX_IMAGE_PIXELS = prev_max
@@ -1132,10 +1148,7 @@ def _native_render_fallback_composite(file_path: str, inspected: dict | None = N
         if _is_blank_composite(im):
             return None
         icc = doc.icc_profile
-        if im.mode != "CMYK":
-            im = im.convert("CMYK")
-            icc = _default_cmyk_icc()
-        elif not icc:
+        if im.mode == "CMYK" and not icc:
             icc = _default_cmyk_icc()
         dpi = float(doc.dpi or (inspected or {}).get("dpi") or 300.0)
         return (im, dpi, 1.0, icc)
@@ -1165,7 +1178,7 @@ def _save_preview_cmyk_tif(image: Image.Image, bg_path: str, dpi: float,
     except Exception:
         icc_name = ""
     return {"path": bg_path, "width": new_w, "height": new_h,
-            "dpi": effective_dpi, "icc_name": icc_name,
+            "dpi": effective_dpi, "color_mode": image.mode, "icc_name": icc_name,
             "scale": total_scale,
             "source_dpi": round(float(dpi), 2),
             "source_width": int(round(w / base_scale)) if base_scale else w,
@@ -1185,7 +1198,7 @@ def _preview_scale_meta(info: dict) -> dict:
 def _extract_preview_background(file_path: str, out_dir: str,
                                  inspected: dict | None = None,
                                  status: dict | None = None) -> dict:
-    """Escribe ``pag_01_bg.tif`` (CMYK <=1600 px, con ICC) y su geometria."""
+    """Escribe ``pag_01_bg.tif`` (RGB/CMYK <=1600 px, con ICC) y su geometria."""
     bg_path = os.path.join(out_dir, "pag_01_bg.tif")
     image, dpi, base_scale, icc = _load_preview_composite(
         file_path, inspected, status=status)
@@ -1392,6 +1405,7 @@ def _rasterize_ai_preview_pages(file_path: str, out_dir: str, inspected: dict | 
                     "width": pix.width,
                     "height": pix.height,
                     "dpi": round(eff_dpi, 4),
+                    "color_mode": "CMYK",
                     "icc_name": icc_name,
                     "scale": scale,
                     "source_dpi": 300.0,
@@ -1450,13 +1464,14 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 "background_exists": True,
                 "background_info": {
                     "width": info["width"], "height": info["height"],
-                    "dpi": info["dpi"], "color_mode": "CMYK",
+                    "dpi": info["dpi"], "color_mode": info["color_mode"],
                     "icc_profile_name": info["icc_name"],
                     "source_dpi": float(info.get("source_dpi") or 300.0),
                 },
                 "price_layers": p_layers,
             })
         first_info = ai_infos[0]
+        color_mode = first_info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
         manifest = {
             "manifest_version": 1,
             "generated_by": "autocarta.onboarding",
@@ -1470,7 +1485,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             },
             "width": first_info["width"], "height": first_info["height"],
             "dpi": first_info["dpi"],
-            "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
+            "color_mode": color_mode, "icc_profile_name": first_info["icc_name"],
             **_preview_scale_meta(first_info),
             "pages": manifest_pages,
         }
@@ -1500,7 +1515,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             else:
                 cw = max(1, int(round(rect.get("width", 100) * base_scale)))
                 ch = max(1, int(round(rect.get("height", 100) * base_scale)))
-                crop_im = Image.new("CMYK", (cw, ch), (0, 0, 0, 0))
+                blank_color = (255, 255, 255) if base_im.mode == "RGB" else (0, 0, 0, 0)
+                crop_im = Image.new(base_im.mode, (cw, ch), blank_color)
             bg_name = "pag_%02d_bg.tif" % idx
             bg_path = os.path.join(out_dir, bg_name)
             info = _save_preview_cmyk_tif(crop_im, bg_path, dpi, base_scale, icc)
@@ -1527,12 +1543,13 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 "background_exists": True,
                 "background_info": {
                     "width": info["width"], "height": info["height"],
-                    "dpi": info["dpi"], "color_mode": "CMYK",
+                    "dpi": info["dpi"], "color_mode": info["color_mode"],
                     "icc_profile_name": info["icc_name"],
                     "source_dpi": float(info.get("source_dpi") or 300.0),
                 },
                 "price_layers": p_layers,
             })
+        color_mode = first_info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
         manifest = {
             "manifest_version": 1,
             "generated_by": "autocarta.onboarding",
@@ -1546,7 +1563,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             },
             "width": first_info["width"], "height": first_info["height"],
             "dpi": first_info["dpi"],
-            "color_mode": "CMYK", "icc_profile_name": first_info["icc_name"],
+            "color_mode": color_mode, "icc_profile_name": first_info["icc_name"],
             **_preview_scale_meta(first_info),
             "pages": manifest_pages,
         }
@@ -1580,6 +1597,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     manifest_pages = []
                     used_slugs = set()
                     icc_name = (inspected or {}).get("icc_profile_name") or "Coated FOGRA39"
+                    color_mode = doc.color_mode or (inspected or {}).get("color_mode") or "CMYK"
                     dpi_val = float(doc.dpi or (inspected or {}).get("dpi") or 300.0)
                     preview_scale = (
                         float(_PREVIEW_MAX_PX) / float(max(doc.width, doc.height))
@@ -1639,7 +1657,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                             "background_exists": True,
                             "background_info": {
                                 "width": actual_w, "height": actual_h,
-                                "dpi": preview_dpi, "color_mode": "CMYK",
+                                "dpi": preview_dpi, "color_mode": color_mode,
                                 "icc_profile_name": icc_name,
                                 "source_dpi": dpi_val,
                                 "preview_scale": round(preview_scale, 6),
@@ -1664,7 +1682,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         "width": preview_w, "height": preview_h,
                         "source_width": int(doc.width), "source_height": int(doc.height),
                         "dpi": preview_dpi, "source_dpi": dpi_val,
-                        "color_mode": "CMYK", "icc_profile_name": icc_name,
+                        "color_mode": color_mode, "icc_profile_name": icc_name,
                         "preview_scale": round(preview_scale, 6),
                         "all_page_roots": sorted(all_page_roots),
                         "pages": manifest_pages,
@@ -1683,6 +1701,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             bg_status: dict = {}
             info = _extract_preview_background(file_path, out_dir,
                                                inspected=inspected, status=bg_status)
+            color_mode = info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
             manifest_pages = []
             used_slugs = set()
             for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
@@ -1706,7 +1725,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "shared_background": True,
                     "background_info": {
                         "width": info["width"], "height": info["height"],
-                        "dpi": info["dpi"], "color_mode": "CMYK",
+                        "dpi": info["dpi"], "color_mode": color_mode,
                         "icc_profile_name": info["icc_name"],
                         "source_dpi": float(info.get("source_dpi") or 300.0),
                     },
@@ -1724,7 +1743,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "source_name": os.path.basename(file_path),
                 },
                 "width": info["width"], "height": info["height"], "dpi": info["dpi"],
-                "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+                "color_mode": color_mode, "icc_profile_name": info["icc_name"],
                 **_preview_scale_meta(info),
                 "all_page_roots": sorted({str(pr or pn) for pn, _, pr in grouped_pages}),
                 "source_width": int((inspected or {}).get("width") or info["width"]),
@@ -1745,6 +1764,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     bg_status: dict = {}
     info = _extract_preview_background(file_path, out_dir, inspected=inspected,
                                        status=bg_status)
+    color_mode = info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
     p_layers = _build_price_layers_for_page(
         all_slots, layers_by_index, float(info.get("scale") or 1.0),
         groups=(inspected or {}).get("groups") or [],
@@ -1762,7 +1782,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "source_name": os.path.basename(file_path),
         },
         "width": info["width"], "height": info["height"], "dpi": info["dpi"],
-        "color_mode": "CMYK", "icc_profile_name": info["icc_name"],
+        "color_mode": color_mode, "icc_profile_name": info["icc_name"],
         **_preview_scale_meta(info),
         "pages": [{
             "name": single_name, "slug": _page_slug(single_name, 1),
@@ -1770,7 +1790,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "background_exists": True,
             "background_info": {
                 "width": info["width"], "height": info["height"],
-                "dpi": info["dpi"], "color_mode": "CMYK",
+                "dpi": info["dpi"], "color_mode": color_mode,
                 "icc_profile_name": info["icc_name"],
                 "source_dpi": float(info.get("source_dpi") or 300.0),
             },

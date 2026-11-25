@@ -2597,7 +2597,7 @@ def render_page_bg_and_orig_native(
     rec_by_index = {r["index"]: r for r in doc.records}
     skip = set(hide_layer_indices or ())
 
-    if page_name:
+    if page_name is not None:
         nodes, matched = _find_page_nodes(doc.tree, page_name, set(all_page_names or {page_name}))
         if not matched:
             raise ValueError("pagina no encontrada: %s" % page_name)
@@ -2643,11 +2643,13 @@ def render_pages_preview_parallel(
 ) -> tuple[LayeredDocument, dict[str, np.ndarray]]:
     """Renderiza varias paginas en paralelo reutilizando los metadatos del documento.
 
-    ``page_jobs`` es ``[{"page_name": str, "hide_layer_indices": set[int]}]``.
+    ``page_jobs`` es ``[{"page_name": str | None, "hide_layer_indices": set[int]}]``.
+    Un ``page_name`` ``None`` renderiza el documento completo; ``key`` o ``slug``
+    opcionales definen la clave del resultado.
     Cada hilo abre su propio handle de solo lectura, asi que ``ImagingDecoder``,
     ``cv2.resize`` y NumPy corren en paralelo liberando el GIL.
 
-    Devuelve ``(doc, {page_name: bg_arr})``.
+    Devuelve ``(doc, {key: bg_arr})``.
     """
     if doc is None:
         doc = open_layered_document(file_path)
@@ -2659,7 +2661,9 @@ def render_pages_preview_parallel(
     workers = max(1, min(workers, os.cpu_count() or 2, len(page_jobs)))
 
     def _render_one(job: dict) -> tuple[str, np.ndarray]:
-        page_name = str(job.get("page_name"))
+        page_name = job.get("page_name")
+        if page_name is not None:
+            page_name = str(page_name)
         bg_arr, _ = render_page_bg_and_orig_native(
             doc,
             page_name=page_name,
@@ -2669,7 +2673,8 @@ def render_pages_preview_parallel(
             max_dim=max_dim,
             collect_garbage=False,
         )
-        return page_name, bg_arr
+        key = job.get("key") or job.get("slug") or page_name or ""
+        return key, bg_arr
 
     if workers == 1:
         rendered = [_render_one(job) for job in page_jobs]

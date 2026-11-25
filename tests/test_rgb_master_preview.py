@@ -7,6 +7,8 @@ conservando el perfil ICC RGB original.
 """
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageCms
 
+from autocarta import onboarding as ONB
 from autocarta import preview_engine as PE
 from autocarta.db.repository import CatalogRepository
 from autocarta.exporter import icc_profiles as IP
@@ -139,6 +142,98 @@ def test_rgb_fill_color_3_channel_renders_into_cmyk_buffer(tmp_path):
     SE.render_layer(arr, layer, 1.0)
     assert arr.shape == (120, 220, 4)
     assert int(arr.max()) > 10  # tinta pintada sobre el lienzo CMYK
+
+
+def _save_rgb_black_orange_tiff(path: Path) -> bytes:
+    arr = np.zeros((120, 200, 3), dtype=np.uint8)
+    arr[:, 100:, :] = (255, 120, 0)
+    icc = IP.get_srgb_icc_bytes()
+    Image.fromarray(arr, mode="RGB").save(
+        str(path), format="TIFF", compression="raw", dpi=(300, 300), icc_profile=icc,
+    )
+    return icc
+
+
+def test_onboarding_rgb_tiff_preview_preserves_black_and_orange(tmp_path, monkeypatch):
+    source = tmp_path / "maestro_rgb.tif"
+    source_icc = _save_rgb_black_orange_tiff(source)
+    assert ONB._fast_tiff_preview_extract(str(source), ONB._PREVIEW_MAX_PX) is not None
+
+    for force_pillow in (False, True):
+        if force_pillow:
+            monkeypatch.setattr(ONB, "_fast_tiff_preview_extract", lambda *_args, **_kwargs: None)
+        image, dpi, scale, icc = ONB._load_preview_composite(
+            str(source), {"color_mode": "RGB"},
+        )
+        assert image.mode == "RGB"
+        assert icc == source_icc
+        assert image.getpixel((20, 60)) == (0, 0, 0)
+        assert image.getpixel((150, 60)) == (255, 120, 0)
+
+        out_path = tmp_path / ("preview_pillow.tif" if force_pillow else "preview_fast.tif")
+        info = ONB._save_preview_cmyk_tif(image, str(out_path), dpi, scale, icc)
+        assert info["color_mode"] == "RGB"
+        with Image.open(out_path) as saved:
+            saved_icc = saved.info.get("icc_profile")
+            assert saved.mode == "RGB"
+            assert saved_icc == source_icc
+            assert IP.icc_color_space(saved_icc) == "RGB"
+            assert saved.getpixel((20, 60)) == (0, 0, 0)
+            assert saved.getpixel((150, 60)) == (255, 120, 0)
+
+
+def _make_onboarding_rgb_project(tmp_path: Path) -> tuple[str, str, int]:
+    source = tmp_path / "maestro_rgb.tif"
+    _save_rgb_black_orange_tiff(source)
+    db_path = str(tmp_path / "catalogo.sqlite")
+    repo = CatalogRepository(db_path)
+    try:
+        brand_id = repo.ensure_brand("MVP", "Mi Viejo Pueblito")
+        variant_id = repo.ensure_variant(brand_id, "Zacatlán")
+        repo.ensure_menu(variant_id, "bebidas")
+    finally:
+        repo.close()
+
+    compiled_root = tmp_path / "compiled"
+    meta: dict = {}
+    manifest_path = ONB._build_preview_manifest(
+        str(compiled_root), 1, str(source),
+        {"brand_id": brand_id, "variant_id": variant_id, "menu_type": "bebidas"},
+        meta,
+        inspected={
+            "file": str(source), "filename": source.name, "format": "TIFF",
+            "width": 200, "height": 120, "dpi": 300.0, "color_mode": "RGB",
+            "layers": [], "groups": [], "artboards": [],
+        },
+        grouped_pages=[("Pag 1", [], None)],
+    )
+    assert manifest_path is not None
+    return manifest_path, db_path, variant_id
+
+
+def test_onboarding_rgb_manifest_preview_keeps_vivid_colors(tmp_path):
+    man_path, db_path, variant_id = _make_onboarding_rgb_project(tmp_path)
+    manifest = json.loads(Path(man_path).read_text(encoding="utf-8"))
+    page = manifest["pages"][0]
+    assert manifest["generated_by"] == "autocarta.onboarding"
+    assert manifest["color_mode"] == "RGB"
+    assert page["background_info"]["color_mode"] == "RGB"
+
+    res = PE.render_page_preview(
+        man_path, db_path, variant_id, page["slug"],
+        icc_profile="Original", prewarm=False,
+    )
+    assert res.get("ok") is True, res
+    raw = base64.b64decode(res["image_data_uri"].split(",", 1)[1])
+    with Image.open(io.BytesIO(raw)) as rendered:
+        arr = np.asarray(rendered.convert("RGB"))
+
+    black = np.median(arr[30:90, 20:80].reshape(-1, 3), axis=0)
+    orange = np.median(arr[30:90, 120:180].reshape(-1, 3), axis=0)
+    assert np.all(black < 10), black
+    assert orange[0] > 245, orange
+    assert 110 <= orange[1] <= 130, orange
+    assert orange[2] < 10, orange
 
 
 def test_real_zacatlan_bebidas_rgb_preview_ok():

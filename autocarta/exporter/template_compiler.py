@@ -789,6 +789,15 @@ def _page_hide_indices(page: dict, inspect_result, blueprint, page_name: str) ->
     return idx
 
 
+def _native_page_name(page: dict, doc, NC, roots: set, single_page: bool) -> str | None:
+    page_name = page.get("page_root") or page.get("name") or page.get("slug") or ""
+    if single_page and not page.get("page_root"):
+        _, matched = NC._find_page_nodes(doc.tree, page_name, roots)
+        if matched is False:
+            return None
+    return page_name
+
+
 def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float) -> list:
     old = float(old_scale or 1.0) or 1.0
     same_scale = abs(old - float(new_scale)) < 1e-9
@@ -1009,16 +1018,17 @@ def compile_single_page_preview_native(source_file: str, blueprint: dict,
 
     slug = page.get("slug") or page_slug_target
     page_name = page.get("name") or slug
-    page_root = str(page.get("page_root") or page_name)
     all_roots = _page_roots(manifest, inspect_result)
     hide_idx = _page_hide_indices(page, inspect_result, blueprint, page_name)
 
     doc = NC.open_layered_document(source_file)
+    page_name = _native_page_name(
+        page, doc, NC, all_roots, len(manifest.get("pages") or []) == 1)
     new_scale = _preview_scale_for(doc, max_dim)
     preview_dpi = round(float(doc.dpi or 300.0) * new_scale, 2)
     bg_arr, _orig = NC.render_page_bg_and_orig_native(
         doc,
-        page_name=page_root,
+        page_name=page_name,
         all_page_names=all_roots,
         hide_layer_indices=hide_idx,
         also_render_orig=False,
@@ -1062,15 +1072,17 @@ def _render_pages_parallel(NC, source_file: str, jobs: list, roots: set,
             pass
     out = {}
     for job in jobs:
+        page_name = job.get("page_name")
         arr, _orig = NC.render_page_bg_and_orig_native(
             doc,
-            page_name=job["page_name"],
+            page_name=page_name,
             all_page_names=roots,
             hide_layer_indices=job["hide_layer_indices"],
             also_render_orig=False,
             max_dim=max_dim,
         )
-        out[job["page_name"]] = arr
+        key = job.get("key") or job.get("slug") or page_name or ""
+        out[key] = arr
     return doc, out
 
 
@@ -1127,15 +1139,19 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
         doc = NC.open_layered_document(source_file)
         new_scale = _preview_scale_for(doc, max_dim)
         preview_dpi = round(float(doc.dpi or 300.0) * new_scale, 2)
-        jobs = [{"page_name": j["page_name"],
-                 "hide_layer_indices": j["hide_layer_indices"]} for j in todo]
+        jobs = []
+        single_page = len(manifest.get("pages") or []) == 1
+        for j in todo:
+            j["page_name"] = _native_page_name(j["page"], doc, NC, roots, single_page)
+            jobs.append({"key": j["slug"], "page_name": j["page_name"],
+                         "hide_layer_indices": j["hide_layer_indices"]})
         doc, bg_map = _render_pages_parallel(NC, source_file, jobs, roots, max_dim, doc)
         bg_map = bg_map or {}
         for j in todo:
             page = j["page"]
-            bg_arr = bg_map.get(j["page_name"])
+            bg_arr = bg_map.get(j["slug"])
             if bg_arr is None:
-                bg_arr = bg_map.get(j["slug"])
+                bg_arr = bg_map.get(j["page_name"])
             if bg_arr is None:
                 bg_arr = bg_map.get(j["name"])
             if bg_arr is None:

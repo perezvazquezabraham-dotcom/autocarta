@@ -101,8 +101,9 @@ El dueño paga cada llamada. Elige el modelo más barato que resuelva la tarea.
 
 | Tarea | Modelo | Motivo |
 |---|---|---|
-| **Por defecto: casi todo** | `opencode-go/hy4-flash-free` | Es gratis. Ediciones mecánicas, renombres, formato, docs, correr tests |
-| Un poco más difícil | **`opencode-go/deepseek-v4.1-flash`** | Razonamiento corto, cambios en varios archivos, depurar un fallo concreto |
+| **Por defecto: casi todo** | **`opencode-go/hungerg-free`** | Es gratis y mejor que deepseek. Código, depuración, pruebas, investigación, refactors |
+| Alternativa gratis rápida | `opencode-go/hy4-flash-free` | Es gratis. Ediciones mecánicas, renombres, formato, docs |
+| Respaldo adicional | `opencode-go/deepseek-v4.1-flash` | Respaldo si `hungerg-free` no está disponible |
 | Arquitectura o algo atascado | Preguntar antes | `deepseek-v4-pro`, `kimi-k3.1-pro` — solo con autorización explícita |
 | Orquestar y decidir | Lo elige el dueño | No lo cambies por iniciativa propia |
 
@@ -117,7 +118,7 @@ cayó al proveedor equivocado, no que falte dinero.
 - **Subagentes con Hydrogen o Neon**: consumen la cuota que el dueño necesita para orquestar.
 - **`hermes-local/qwen4-max`**: devuelve 429 y tarda minutos; no está disponible hoy.
 
-**Subagentes:** solo con `hy4-flash-free` o `deepseek-v4.1-flash`. Úsalos tanto como haga falta —
+**Subagentes:** usar **`opencode-go/hungerg-free`** por defecto (o `hy4-flash-free` / `deepseek-v4.1-flash` de respaldo). Úsalos tanto como haga falta —
 no hay límite mientras sean gratis— pero con dos condiciones: cada uno con un encargo pequeño y
 cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 

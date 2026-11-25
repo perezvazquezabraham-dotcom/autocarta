@@ -333,7 +333,7 @@ def test_binary_artboard_parser_and_manifest_crop(tmp_path):
     with Image.open(bg1_path) as im1, Image.open(bg2_path) as im2:
         assert im1.size == (300, 400)
         assert im2.size == (300, 400)
-        assert im1.mode == "CMYK" and im2.mode == "CMYK"
+        assert im1.mode == "RGB" and im2.mode == "RGB"
         # Los dos artboards tenian colores distintos en el composite
         assert im1.getpixel((150, 200)) != im2.getpixel((150, 200))
 
