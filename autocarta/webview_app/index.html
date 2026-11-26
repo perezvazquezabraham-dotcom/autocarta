@@ -199,18 +199,6 @@
           </div>
         </div>
 
-        <!-- Drawer opcional de Complementos enlazados (Hazlo paquete, etc.) -->
-        <div id="globalsDrawer" class="globals-drawer" hidden>
-          <div class="globals-drawer-head">
-            <div>
-              <strong class="mono-label">Precios repetidos en varias páginas</strong>
-              <p class="drawer-hint">Por defecto cada página es independiente. Activa «Enlazar» solo si quieres que al cambiar el precio aquí, se cambie al mismo tiempo en todas las páginas donde aparece.</p>
-            </div>
-            <button type="button" id="btnCloseGlobals" class="icon-close" aria-label="Cerrar">×</button>
-          </div>
-          <div id="globalsList" class="globals-list"></div>
-        </div>
-
         <!-- Tabla puntual: únicamente # | Platillo | Precio <Categoría activa> -->
         <div class="preview-table-wrap">
           <table class="preview-table" aria-label="Platillos de la página activa">
@@ -751,6 +739,24 @@
       <div id="manageFoot" class="modal-foot wizard-foot" hidden>
         <button type="button" id="btnManageBack" class="secondary-btn">← Volver</button>
         <button type="button" class="primary-btn" data-close-modal="importModal">Cerrar</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="globalsModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-compact" role="dialog" aria-modal="true" aria-labelledby="globalsModalTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="globalsModalTitle" class="modal-title">Precios repetidos en varias páginas</h2>
+          <p class="modal-sub">Enlaza un precio para cambiarlo una vez y aplicarlo en todas las páginas donde aparece. Si no, cada página conserva su precio.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="globalsModal" aria-label="Cerrar">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="globalsList" class="globals-list"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="primary-btn" data-close-modal="globalsModal">Listo</button>
       </div>
     </div>
   </div>

@@ -112,7 +112,7 @@ def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
     if re.search(r"lorem\s+ipsum|consectetur|adipiscing", clean, re.IGNORECASE):
         return True
     tokens = extract_price_tokens(clean)
-    if for_heading and tokens:
+    if for_heading and (tokens or "$" in clean or "€" in clean):
         return True
     if len(tokens) >= 2:
         return True
@@ -724,7 +724,8 @@ def _heading_info(layers: list) -> list:
 def _section_for(path: str, bbox: dict, headings: list, page_name: str) -> str:
     parts = [_clean(p) for p in (path or "").split(" / ")]
     for seg in parts[1:-1]:
-        if seg and not _GENERIC_GROUP_RE.match(seg):
+        if (seg and not _GENERIC_GROUP_RE.match(seg)
+                and not _is_junk_text(seg, for_heading=True)):
             return seg
     best = None
     top = (bbox or {}).get("top", 0)
@@ -736,7 +737,7 @@ def _section_for(path: str, bbox: dict, headings: list, page_name: str) -> str:
                  - max(hb.get("left", 0), (bbox or {}).get("left", 0)))
         if ox > 0 and (best is None or hb.get("bottom", 0) > best["bbox"].get("bottom", 0)):
             best = h
-    return best["text"] if best else page_name
+    return best["text"] if best else _page_root_label(page_name)
 
 
 def _save_template_and_slots(conn, template: dict, slots: list) -> int:

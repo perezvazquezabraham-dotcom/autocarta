@@ -295,13 +295,15 @@ def _check_compiled_portability(workspace_dir):
         rel = os.path.relpath(man_path, os.path.abspath(str(workspace_dir)))
         try:
             with open(man_path, encoding="utf-8") as fh:
-                data = json.load(fh)
+                raw = fh.read()
+            data = json.loads(raw)
         except (OSError, ValueError) as exc:
             problems.append("%s: ilegible (%r)" % (rel, exc))
             continue
-        for key, val in _walk_strings(data):
-            if workspace.DRIVE_PATH_RE.search(val):
-                problems.append("%s: ruta local en '%s'" % (rel, key))
+        if workspace.DRIVE_PATH_RE.search(raw) or "\\u" in raw or "\\/" in raw:
+            for key, val in _walk_strings(data):
+                if workspace.DRIVE_PATH_RE.search(val):
+                    problems.append("%s: ruta local en '%s'" % (rel, key))
         for page in data.get("pages") or []:
             bg = page.get("background") or ""
             pages_checked += 1

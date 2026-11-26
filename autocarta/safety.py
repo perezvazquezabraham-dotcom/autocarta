@@ -404,12 +404,15 @@ _PORTABLE_PRIORITY_WORDS = (
 _PORTABLE_PS_CACHE: dict[str, tuple[float, list[str]]] = {}
 # Clave -> (marca de tiempo monotona, raices existentes) para no repetir isdir.
 _PORTABLE_ROOTS_CACHE: dict[str, tuple[float, list[str]]] = {}
+_PHOTOSHOP_RESULT_CACHE: dict[tuple[str, ...], tuple[float, list[dict]]] = {}
+_PHOTOSHOP_RESULT_TTL_S = 5.0
 
 
 def clear_photoshop_detection_cache() -> None:
     """Vacia la cache del escaneo portatil (util en pruebas o tras mover carpetas)."""
     _PORTABLE_PS_CACHE.clear()
     _PORTABLE_ROOTS_CACHE.clear()
+    _PHOTOSHOP_RESULT_CACHE.clear()
 
 
 def _portable_scan_drives(workspace_dir=None) -> list[str]:
@@ -608,6 +611,18 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
     """
     results: list[dict] = []
     seen: set[str] = set()
+    cfg_exe = _configured_photoshop_exe(workspace_dir)
+    env_exe = (os.environ.get("AUTOCARTA_PHOTOSHOP_EXE") or "").strip().strip('"')
+    cache_key = (
+        os.path.normcase(os.path.abspath(str(workspace_dir))) if workspace_dir else "",
+        cfg_exe,
+        env_exe,
+        os.environ.get("ProgramFiles") or "",
+        os.environ.get("ProgramFiles(x86)") or "",
+    )
+    cached = _PHOTOSHOP_RESULT_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < _PHOTOSHOP_RESULT_TTL_S:
+        return [dict(item) for item in cached[1]]
 
     def add(name, exe, source):
         exe = os.path.abspath(str(exe))
@@ -623,14 +638,10 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
             "source": source, "exists": os.path.isfile(exe),
         })
 
-    cfg_exe = _configured_photoshop_exe(workspace_dir)
     if cfg_exe:
         add(os.path.basename(os.path.dirname(cfg_exe)) or "Photoshop (configurado)",
             cfg_exe, "config")
 
-    env_exe = os.environ.get("AUTOCARTA_PHOTOSHOP_EXE")
-    if env_exe:
-        env_exe = env_exe.strip().strip('"')
     if env_exe:
         add(os.path.basename(os.path.dirname(env_exe)) or "Photoshop (env)",
             env_exe, "env")
@@ -681,4 +692,5 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
         return (2, item["year"] or 9999, item["name"])
 
     results.sort(key=rank)
+    _PHOTOSHOP_RESULT_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in results])
     return results

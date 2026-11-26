@@ -1764,27 +1764,52 @@
         badge.textContent = linked > 0 ? String(linked) : "";
       }
       btn.classList.toggle("has-candidates", linked === 0);
-      renderGlobalsDrawer();
+      renderGlobalsModal();
     } else {
       btn.hidden = true;
-      $("globalsDrawer").hidden = true;
+      closeModal("globalsModal");
     }
   }
 
-  function renderGlobalsDrawer() {
+  function globalPageLabels(group) {
+    const source = Array.isArray(group.page_labels) && group.page_labels.length ? group.page_labels : group.pages;
+    if (!Array.isArray(source)) return [];
+    const numbers = new Set();
+    for (const value of source) {
+      for (const match of String(value || "").matchAll(/(?:p[aá]gina|pag)[\s_-]*(\d+)/gi)) {
+        numbers.add(Number(match[1]));
+      }
+    }
+    return [...numbers].sort((a, b) => a - b).map((number) => `Pag ${number}`);
+  }
+
+  function formatGlobalPagesSummary(group) {
+    const labels = globalPageLabels(group);
+    const pageCount = labels.length || Number(group.page_count) || 0;
+    const categoryName = state.activeCategory ? (state.activeCategory.name || state.activeCategory.code) : "esta carta";
+    let pagesText = labels.join(", ");
+    if (labels.length > 4) {
+      const numbers = labels.map((label) => Number(label.slice(4)));
+      const contiguous = numbers.every((number, index) => index === 0 || number === numbers[index - 1] + 1);
+      if (contiguous) pagesText = `${labels[0]}–${labels[labels.length - 1]}`;
+    }
+    return `Aparece en ${pageCount} ${pageCount === 1 ? "página" : "páginas"} de ${categoryName}${pagesText ? ` (${pagesText})` : ""}`;
+  }
+
+  function renderGlobalsModal() {
     const list = $("globalsList");
     list.innerHTML = "";
     for (const g of state.globals) {
       const linked = g.linked === true;
       const item = document.createElement("div");
       item.className = "global-item" + (linked ? " is-linked" : "");
-      const pagesTxt = (g.pages || []).join(", ") || `${g.page_count || 0} páginas`;
+      const pagesSummary = formatGlobalPagesSummary(g);
       const priceVal = g.active_price === null || g.active_price === undefined ? "" : formatMoney(g.active_price);
       item.innerHTML = `
         <div class="global-item-info">
           <div class="global-item-name">${escapeHtml(g.display_name)}</div>
-          <div class="global-item-meta">Aparece en: ${escapeHtml(pagesTxt)}</div>
-          ${g.warning ? `<div class="global-item-warn">Aviso: ${escapeHtml(g.warning)}</div>` : ""}
+          <div class="global-item-meta">${escapeHtml(pagesSummary)}</div>
+          ${g.editable === false ? `<div class="global-item-warn">Aviso: no se encontró un archivo enlazado en esta PC.</div>` : ""}
         </div>
         <div class="global-item-actions">
           <button type="button" class="global-link-toggle${linked ? " is-on" : ""}" aria-pressed="${linked ? "true" : "false"}">${linked ? "Enlazado" : "Enlazar"}</button>
@@ -1838,6 +1863,27 @@
       }
       list.appendChild(item);
     }
+  }
+
+  function updatePageSpecsLabel(page) {
+    const sourceDpi = Number(page.source_dpi);
+    const hasSourceDpi = Number.isFinite(sourceDpi) && sourceDpi > 0;
+    const realDpi = hasSourceDpi ? sourceDpi : Number(page.dpi);
+    const sourceWidth = Number(page.source_width);
+    const sourceHeight = Number(page.source_height);
+    const useSourceSize = hasSourceDpi && sourceWidth > 0 && sourceHeight > 0;
+    const width = useSourceSize ? sourceWidth : Number(page.width);
+    const height = useSourceSize ? sourceHeight : Number(page.height);
+    const dimensionsDpi = useSourceSize ? sourceDpi : realDpi;
+    if (!(width > 0 && height > 0 && dimensionsDpi > 0)) return;
+    const wCm = ((width / dimensionsDpi) * 2.54).toFixed(1);
+    const hCm = ((height / dimensionsDpi) * 2.54).toFixed(1);
+    const label = $("pageSpecsLabel");
+    label.textContent = `${wCm} × ${hCm} cm · ${Math.round(realDpi)} DPI · ${page.color_mode || "CMYK"}`;
+    const previewDpi = Number(page.dpi);
+    label.title = hasSourceDpi && previewDpi > 0 && previewDpi !== sourceDpi
+      ? `Archivo maestro a ${Math.round(realDpi)} DPI (vista previa ligera a ${Math.round(previewDpi)} DPI)`
+      : "";
   }
 
   // ---------- Template Pages & Live Proof ----------
@@ -1901,11 +1947,7 @@
     state.activePage = preferredPage || combined[0] || null;
     if (state.activePage) {
       state.activeTemplate = tpls.find((t) => t.id === state.activePage.template_id) || tpls[0];
-      if (state.activePage.width && state.activePage.height && state.activePage.dpi) {
-        const wCm = ((state.activePage.width / state.activePage.dpi) * 2.54).toFixed(1);
-        const hCm = ((state.activePage.height / state.activePage.dpi) * 2.54).toFixed(1);
-        $("pageSpecsLabel").textContent = `${wCm} × ${hCm} cm · ${Math.round(state.activePage.dpi)} DPI · CMYK`;
-      }
+      updatePageSpecsLabel(state.activePage);
       $("expPageFrom").max = String(state.pages.length || 1);
       $("expPageTo").max = String(state.pages.length || 1);
       $("expPageTo").value = String(state.pages.length || 1);
@@ -3505,6 +3547,8 @@
           template_id: r.template_id,
           page_name: r.page_name,
           page_slug: r.page_slug,
+          page_number: Number.isFinite(r.page_number) ? r.page_number : pageNumberFromName(r.page_name),
+          visual_order: r.visual_order,
           slot_id: r.slot_id,
           menu_type: r.menu_type,
         };
@@ -3521,6 +3565,7 @@
       }
     });
 
+    order.sort(compareSheetRows);
     state.sheetRows = order;
     renderSheetGrid();
   }
@@ -3611,6 +3656,29 @@
     return null;
   }
 
+  function compareSheetRows(a, b) {
+    const aMeta = sheetJumpMetaForRow(a);
+    const bMeta = sheetJumpMetaForRow(b);
+    const aLinked = !!(aMeta && aMeta.page_name);
+    const bLinked = !!(bMeta && bMeta.page_name);
+    if (aLinked !== bLinked) return aLinked ? -1 : 1;
+    if (aLinked) {
+      const aPage = aMeta.page_number != null ? Number(aMeta.page_number) : NaN;
+      const bPage = bMeta.page_number != null ? Number(bMeta.page_number) : NaN;
+      const aPageOrder = Number.isFinite(aPage) ? aPage : Infinity;
+      const bPageOrder = Number.isFinite(bPage) ? bPage : Infinity;
+      if (aPageOrder !== bPageOrder) return aPageOrder - bPageOrder;
+      const aVisual = aMeta.visual_order != null ? Number(aMeta.visual_order) : NaN;
+      const bVisual = bMeta.visual_order != null ? Number(bMeta.visual_order) : NaN;
+      const aVisualOrder = Number.isFinite(aVisual) ? aVisual : Infinity;
+      const bVisualOrder = Number.isFinite(bVisual) ? bVisual : Infinity;
+      if (aVisualOrder !== bVisualOrder) return aVisualOrder - bVisualOrder;
+    }
+    const byName = String(a.display_name || "").localeCompare(String(b.display_name || ""), "es");
+    if (byName) return byName;
+    return String(a.price_label || "").localeCompare(String(b.price_label || ""), "es");
+  }
+
   function renderSheetGrid() {
     const wrap = $("sheetGridWrap");
     const scrollTop = wrap ? wrap.scrollTop : 0;
@@ -3665,12 +3733,14 @@
     }
 
     visibleRows.forEach(({ row, rIdx }) => {
-      // Fila divisoria combinada de A hasta última columna por cada sección
-      if (row.section !== lastSection) {
-        lastSection = row.section;
+      const targetMeta = sheetJumpMetaForRow(row);
+      const pageBtnLabel = targetMeta ? formatSheetPageBtn(targetMeta.page_name) : "";
+      const pageSection = targetMeta ? pageBtnLabel : "Sin vínculo";
+      if (pageSection !== lastSection) {
+        lastSection = pageSection;
         const secTr = document.createElement("tr");
         secTr.className = "sheet-section-row";
-        secTr.innerHTML = `<td colspan="${totalCols}">${escapeHtml(row.section)}</td>`;
+        secTr.innerHTML = `<td colspan="${totalCols}">${escapeHtml(pageSection)}</td>`;
         tbody.appendChild(secTr);
       }
 
@@ -3682,8 +3752,6 @@
       if (storedRowH > 0) tr.style.height = `${storedRowH}px`;
       else if (globalRowH > 0) tr.style.height = `${globalRowH}px`;
       const spell = state.spellFlags[row.product_id];
-      const targetMeta = sheetJumpMetaForRow(row);
-      const pageBtnLabel = targetMeta ? formatSheetPageBtn(targetMeta.page_name) : "";
       const pageJumpBtn = targetMeta
         ? `<button type="button" class="sheet-page-jump-btn" title="Ir a ${escapeHtml(pageBtnLabel)} en la carta y seleccionar este platillo">${escapeHtml(pageBtnLabel)}</button>`
         : "";
@@ -8651,16 +8719,8 @@
       if (e.code === "Backslash") setShowOriginal(false);
     });
 
-    // Complementos enlazados drawer
-    $("btnToggleGlobals").addEventListener("click", () => {
-      const open = $("globalsDrawer").hidden;
-      $("globalsDrawer").hidden = !open;
-      $("btnToggleGlobals").classList.toggle("is-open", open);
-    });
-    $("btnCloseGlobals").addEventListener("click", () => {
-      $("globalsDrawer").hidden = true;
-      $("btnToggleGlobals").classList.remove("is-open");
-    });
+    // Complementos enlazados
+    $("btnToggleGlobals").addEventListener("click", () => openModal("globalsModal"));
 
     // Modals close
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {

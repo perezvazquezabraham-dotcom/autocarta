@@ -67,6 +67,14 @@ def _sorted_unique(values):
     return sorted({v for v in values if v is not None})
 
 
+def _page_label_sort_key(label):
+    text = str(label or "")
+    match = re.search(r"\d+", text)
+    if match:
+        return (0, int(match.group()), _norm(text))
+    return (1, 0, _norm(text))
+
+
 def _candidate(name_norm, display_name, portion, label):
     return {
         "name_norm": name_norm,
@@ -77,6 +85,7 @@ def _candidate(name_norm, display_name, portion, label):
         "product_price_ids": set(),
         "page_keys": set(),
         "page_labels": set(),
+        "page_names": set(),
         "template_ids": set(),
         "slot_texts": set(),
         "slot_ids": set(),
@@ -255,18 +264,17 @@ def _classify_link(candidate, group_key, meta_dirs, db_path, compiled_root, laye
             records.extend(_collect_so_records(layer_records, compiled_root))
         elif isinstance(layer_records, list):
             records.extend(_collect_so_records(layer_records, compiled_root))
-    if compiled_root and os.path.isdir(str(compiled_root)):
-        for root, _dirs, files in os.walk(str(compiled_root)):
-            for name in files:
-                if name.lower() != "manifest.json":
-                    continue
-                path = os.path.join(root, name)
-                try:
-                    with open(path, "r", encoding="utf-8") as handle:
-                        manifest = json.load(handle)
-                except (OSError, ValueError):
-                    continue
-                records.extend(_collect_so_records(manifest, root))
+    manifest_dirs = list(dict.fromkeys(
+        os.path.abspath(str(value)) for value in meta_dirs or ()
+        if value and os.path.isdir(str(value))))
+    for base in manifest_dirs:
+        path = os.path.join(base, "manifest.json")
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        records.extend(_collect_so_records(manifest, base))
     dirs = _search_dirs(compiled_root, meta_dirs, db_path)
     targets = {candidate["name_norm"], _norm(candidate["display_name"]), _norm(group_key)}
     targets |= {_norm(text) for text in candidate["slot_texts"]}
@@ -323,9 +331,13 @@ def detect_global_complements(db_path, brand_code, category_code, menu_type=None
             return result
         brand_id = brand["id"]
         variant = conn.execute(
-            "SELECT id FROM variants WHERE brand_id=? AND (code=? OR lower(name)=lower(?))",
+            "SELECT id, code, name FROM variants WHERE brand_id=?"
+            " AND (code=? OR lower(name)=lower(?))",
             (brand_id, category_code, category_code)).fetchone()
         variant_id = variant["id"] if variant else None
+        brand_uses_variants = conn.execute(
+            "SELECT 1 FROM templates WHERE brand_id=? AND variant_id IS NOT NULL LIMIT 1",
+            (brand_id,)).fetchone() is not None
         product_sql = "SELECT * FROM products WHERE brand_id=?"
         product_params = [brand_id]
         if menu_type:
@@ -349,6 +361,12 @@ def detect_global_complements(db_path, brand_code, category_code, menu_type=None
         if menu_type:
             slot_sql += " AND t.menu_type=?"
             slot_params.append(menu_type)
+        if variant_id is not None:
+            if brand_uses_variants:
+                slot_sql += " AND t.variant_id=?"
+                slot_params.append(variant_id)
+            else:
+                slot_sql += " AND t.variant_id IS NULL"
         slots = conn.execute(slot_sql, slot_params).fetchall()
         slots_by_product = {}
         for slot in slots:
@@ -374,6 +392,8 @@ def detect_global_complements(db_path, brand_code, category_code, menu_type=None
             key, label = page_info(slot)
             cand["page_keys"].add(key)
             cand["page_labels"].add(label)
+            if slot["page_name"]:
+                cand["page_names"].add(slot["page_name"])
             cand["template_ids"].add(slot["template_id"])
             for value in (slot["matched_dish_text"], slot["layer_name"], slot["original_token"]):
                 if value:
@@ -416,25 +436,65 @@ def detect_global_complements(db_path, brand_code, category_code, menu_type=None
             if slot["product_id"]:
                 cand["product_ids"].add(slot["product_id"])
 
+        template_sql = ("SELECT id, variant_id, metadata_json FROM templates"
+                        " WHERE brand_id=?")
+        template_params = [brand_id]
+        if menu_type:
+            template_sql += " AND menu_type=?"
+            template_params.append(menu_type)
+        if variant_id is not None:
+            if brand_uses_variants:
+                template_sql += " AND variant_id=?"
+                template_params.append(variant_id)
+            else:
+                template_sql += " AND variant_id IS NULL"
+        template_rows = conn.execute(template_sql, template_params).fetchall()
+        allowed_template_ids = {int(row["id"]) for row in template_rows}
         meta_dirs = []
-        template_meta = conn.execute(
-            "SELECT metadata_json FROM templates WHERE brand_id=?", (brand_id,)).fetchall()
-        for row in template_meta:
+        db_dir = (os.path.dirname(os.path.abspath(str(db_path)))
+                  if db_path and db_path != ":memory:" else "")
+        for row in template_rows:
             try:
                 meta = json.loads(row["metadata_json"] or "{}")
-            except ValueError:
+            except (TypeError, ValueError):
                 continue
             if not isinstance(meta, dict):
                 continue
-            manifest = meta.get("compiled_manifest")
-            if isinstance(manifest, str) and manifest:
-                meta_dirs.append(os.path.dirname(manifest))
+            raw = meta.get("compiled_manifest")
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            path_candidates = [raw] if os.path.isabs(raw) else [
+                os.path.join(compiled_root, raw) if compiled_root else raw,
+                os.path.join(db_dir, raw) if db_dir else raw,
+            ]
+            resolved = next((os.path.abspath(c) for c in path_candidates
+                             if os.path.isfile(c) or os.path.isdir(c)), None)
+            if resolved:
+                meta_dirs.append(resolved if os.path.isdir(resolved)
+                                 else os.path.dirname(resolved))
+        if compiled_root and os.path.isdir(str(compiled_root)):
+            for root, _dirs, files in os.walk(str(compiled_root)):
+                if "manifest.json" not in files:
+                    continue
+                try:
+                    with open(os.path.join(root, "manifest.json"), "r", encoding="utf-8") as handle:
+                        manifest = json.load(handle)
+                except (OSError, ValueError):
+                    continue
+                try:
+                    manifest_template_id = int((manifest.get("template") or {}).get("id"))
+                except (TypeError, ValueError):
+                    continue
+                if manifest_template_id in allowed_template_ids:
+                    meta_dirs.append(os.path.abspath(root))
+        meta_dirs = list(dict.fromkeys(meta_dirs))
 
         groups = []
         excluded_products = set()
         excluded_prices = set()
         for (name, label), cand in sorted(candidates.items()):
-            page_count = len(cand["page_keys"])
+            page_labels = sorted(cand["page_names"], key=_page_label_sort_key)
+            page_count = len(page_labels)
             if not (page_count >= 2 or cand["occurrences"] >= 2 or cand["global_marked"]):
                 continue
             product_ids = _sorted_unique(cand["product_ids"])
@@ -452,7 +512,9 @@ def detect_global_complements(db_path, brand_code, category_code, menu_type=None
                 "current_price": first_price["current_price"] if first_price else None,
                 "active_price": first_price["final_price"] if first_price else None,
                 "pages": _sorted_unique(cand["page_labels"]),
+                "page_labels": page_labels,
                 "page_count": page_count,
+                "variant_code": variant["code"] if variant else None,
                 "product_ids": product_ids,
                 "product_price_ids": price_ids,
                 "link_status": link_status,

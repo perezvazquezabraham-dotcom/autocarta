@@ -114,16 +114,29 @@ def unblock_runtime_dlls(roots=None) -> int:
             continue
         seen.add(aroot)
         try:
-            for base, _dirs, files in os.walk(aroot):
-                for fn in files:
-                    if not fn.lower().endswith(_UNBLOCK_EXTS):
-                        continue
-                    ads = os.path.join(base, fn) + ":Zone.Identifier"
-                    try:
-                        os.remove(ads)
-                        unblocked += 1
-                    except OSError:
-                        pass
+            pending = [aroot]
+            while pending:
+                base = pending.pop()
+                try:
+                    with os.scandir(base) as entries:
+                        for entry in entries:
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    pending.append(entry.path)
+                                    continue
+                                if not entry.name.lower().endswith(_UNBLOCK_EXTS):
+                                    continue
+                                if entry.is_symlink() and entry.is_dir():
+                                    continue
+                                try:
+                                    os.remove(entry.path + ":Zone.Identifier")
+                                    unblocked += 1
+                                except OSError:
+                                    pass
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
         except OSError:
             continue
     return unblocked

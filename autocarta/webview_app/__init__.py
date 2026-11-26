@@ -5,10 +5,12 @@ Carga ``index.html`` directamente desde disco en Edge WebView2 mediante
 """
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 logger = logging.getLogger("autocarta.webview_app")
@@ -33,6 +35,28 @@ def launch_webview_app(
 ) -> int:
     """Inicia la ventana nativa de escritorio en Edge WebView2."""
     import webview
+
+    def _prewarm_edge():
+        try:
+            importlib.import_module("webview.platforms.edgechromium")
+        except Exception:
+            pass
+
+    def _prewarm_photoshop():
+        if not getattr(webview, "__file__", None):
+            return
+        try:
+            from autocarta import safety
+            safety.detect_photoshop_installations(workspace_dir)
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_prewarm_edge,
+        name="autocarta-startup-edge",
+        daemon=True,
+    ).start()
+    time.sleep(0.001)
     from autocarta import branding
     from autocarta.webview_bridge import AutoCartaBridge
 
@@ -139,5 +163,11 @@ def launch_webview_app(
         _install_native_drop_hook()
 
     window.events.loaded += _on_loaded
+    threading.Thread(
+        target=_prewarm_photoshop,
+        name="autocarta-startup-photoshop",
+        daemon=True,
+    ).start()
+    time.sleep(0.001)
     webview.start(gui="edgechromium", debug=bool(debug))
     return 0

@@ -127,6 +127,18 @@ def _page_sort_key(page: dict):
     return (num, face, text)
 
 
+def _page_number(text) -> int | None:
+    match = re.search(r"\bpag(?:\.|ina)?\s*(\d+)\b", _norm(text))
+    return int(match.group(1)) if match else None
+
+
+def _display_section(section, page_name) -> str:
+    clean = str(section or "").strip()
+    if re.search(r"[$€]|\bIND\b.*\$", clean, re.IGNORECASE):
+        return str(page_name or "").strip()
+    return clean
+
+
 def _name_parity(text) -> str | None:
     low = str(text or "").lower()
     if "impar" in low:
@@ -969,9 +981,9 @@ class AutoCartaBridge:
         el orden fisico del menu; el ORDER BY de la hoja es alfabetico y no
         debe confundirse con el orden visual de la carta.
         """
-        sql = ("SELECT t.id AS template_id, t.menu_type, bs.product_id, bs.page_name,"
-               " bs.id AS slot_id, bs.slot_key, bs.line_index, bs.layer_index,"
-               " bs.bbox_json"
+        sql = ("SELECT t.id AS template_id, t.menu_type, bs.product_id, bs.price_label,"
+               " bs.page_name, bs.id AS slot_id, bs.slot_key, bs.line_index,"
+               " bs.layer_index, bs.bbox_json"
                " FROM blueprint_slots bs JOIN templates t ON t.id=bs.template_id"
                " WHERE bs.product_id IS NOT NULL AND (t.brand_id=? OR t.brand_id IS NULL)")
         params = [brand_id]
@@ -1002,13 +1014,15 @@ class AutoCartaBridge:
         mapping = {}
         for row in rows:
             product_id = row["product_id"]
-            if product_id in mapping:
+            if product_id in mapping and (product_id, row["price_label"]) in mapping:
                 continue
             line = row["line_index"]
-            mapping[product_id] = {
+            page_name = row["page_name"]
+            page = {
                 "template_id": row["template_id"],
-                "page_name": row["page_name"],
-                "page_slug": re.sub(r"[^a-z0-9]+", "", _norm(row["page_name"])) or None,
+                "page_name": page_name,
+                "page_number": _page_number(page_name),
+                "page_slug": re.sub(r"[^a-z0-9]+", "", _norm(page_name)) or None,
                 "menu_type": row["menu_type"],
                 "slot_id": int(row["slot_id"]),
                 "slot_key": row["slot_key"],
@@ -1017,6 +1031,8 @@ class AutoCartaBridge:
                 "visual_order": rank[int(row["slot_id"])],
                 "layer_index": row["layer_index"],
             }
+            mapping.setdefault((product_id, row["price_label"]), page)
+            mapping.setdefault(product_id, page)
         return mapping
 
     def _serialize(self, record, price_map, page_map, variant_code):
@@ -1025,9 +1041,12 @@ class AutoCartaBridge:
         delta = None
         if final is not None and compare is not None:
             delta = str(_decimal(final, Decimal("0")) - compare)
-        page = page_map.get(record["product_id"]) or {}
+        page = (page_map.get((record["product_id"], record["price_label"]))
+                or page_map.get(record["product_id"]) or {})
         slot_line_index = page.get("slot_line_index")
         visual_y = page.get("visual_y")
+        section = record["section"] or ""
+        display_section = _display_section(section, page.get("page_name"))
         return {
             "row_index": None,
             "product_price_id": record["product_price_id"],
@@ -1037,9 +1056,12 @@ class AutoCartaBridge:
             "price_label": record["price_label"],
             "display_name": record["display_name"],
             "portion": record["portion"],
-            "section": record["section"] or "",
+            "section": section,
+            "section_clean": display_section,
+            "display_section": display_section,
             "menu_type": record["menu_type"],
             "page_name": page.get("page_name"),
+            "page_number": page.get("page_number"),
             "page_slug": page.get("page_slug"),
             "template_id": page.get("template_id"),
             "slot_id": page.get("slot_id"),
@@ -1506,8 +1528,19 @@ class AutoCartaBridge:
                                           "active_price", "base_price")))
                     if needle not in hay:
                         continue
-                item["row_index"] = len(items)
                 items.append(item)
+            items.sort(key=lambda item: (
+                str(item.get("menu_type") or "").lower(),
+                0 if item["page_number"] is not None else 1,
+                item["page_number"] if item["page_number"] is not None else 999999,
+                item["visual_order"] if item["visual_order"] is not None else 999999,
+                str(item.get("display_name") or "").lower(),
+                item.get("price_label") or "",
+                int(item["product_price_id"]),
+            ))
+            for row_index, item in enumerate(items):
+                item["row_index"] = row_index
+
             return {"ok": True, "brand_code": brand["code"],
                     "category_code": variant["code"], "menu": menu,
                     "compare_category_code": compare["code"] if compare else None,
@@ -2097,6 +2130,14 @@ class AutoCartaBridge:
                 "width": width,
                 "height": height,
                 "dpi": info.get("dpi") or manifest.get("dpi"),
+                "source_dpi": (page.get("source_dpi") or info.get("source_dpi")
+                               or manifest.get("source_dpi")),
+                "source_width": (page.get("source_width") or info.get("source_width")
+                                 or manifest.get("source_width")),
+                "source_height": (page.get("source_height") or info.get("source_height")
+                                  or manifest.get("source_height")),
+                "color_mode": (info.get("color_mode") or page.get("color_mode")
+                               or manifest.get("color_mode") or "CMYK"),
                 "price_layers": len(page.get("price_layers") or []),
             })
         return {"ok": True, "template_id": int(template_id),

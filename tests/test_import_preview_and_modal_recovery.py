@@ -287,6 +287,7 @@ function pickTemplatesForContext() {
   return state.templates.filter((item) => item.context === state.context);
 }
 function renderPagePaginator() {}
+function updatePageSpecsLabel() {}
 """ + function_source(js, "loadTemplatePages") + """
 const oldLoad = loadTemplatePages();
 state.context = "new";

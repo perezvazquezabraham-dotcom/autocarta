@@ -298,3 +298,333 @@ console.log(JSON.stringify({
     assert run_node(script) == {"heading": "Desayunos", "pids": ["1", "2"]}
     assert "function startInitialBootstrap()" in app_js
     assert 'window.addEventListener("unhandledrejection"' in app_js
+
+
+def test_sheet_rows_sort_by_real_page_and_visual_order_in_node(app_js):
+    script = """
+const assert = require("node:assert/strict");
+""" + "\n".join(function_source(app_js, name) for name in (
+    "pageNumberFromName",
+    "sheetJumpMetaForRow",
+    "compareSheetRows",
+    "loadMultiCategorySheet",
+)) + """
+const row = (product_id, display_name, price_label, page_name, page_number, visual_order) => ({
+  product_id,
+  product_price_id: product_id * 10,
+  display_name,
+  price_label,
+  portion: null,
+  section: "$49 $56 $49 $49 IND $149",
+  page_name,
+  page_number,
+  visual_order,
+  template_id: 1,
+  page_slug: page_name ? `pag${page_number}` : null,
+  slot_id: product_id,
+  menu_type: "comidas",
+  base_price: 49,
+  active_price: 49,
+});
+const rowsByCat = {
+  UG: [
+    row(10, "Zeta", "$49", "Pag 10", 10, 1),
+    row(11, "Beta", "$56", "Pag 2", null, 2),
+    row(12, "Alfa", "$49", "Página 2", null, 1),
+    row(13, "Sin vínculo", "$149", null, null, null),
+    row(14, "Pag 1 B", "IND $49", "Pag 1", 1, 2),
+    row(15, "Pag 1 A", "$49", "Página 1", null, 1),
+    row(16, "Pag 6 A", "$49", "Pag 6", null, 1),
+    row(17, "Pag 6 B", "$49", "Pag 6", null, 2),
+    row(18, "Mismo", "$56", "Pag 4", 4, 1),
+    row(19, "Mismo", "$49", "Pag 4", 4, 1),
+  ],
+  Zac: [
+    row(20, "Solo Zac", "$49", "Pag 3", 3, 1),
+    row(11, "Beta en Zac", "$56", "Pag 8", 8, 1),
+  ],
+};
+const state = {
+  activeBrand: { code: "UG" },
+  activeCategory: { code: "UG", name: "U.G" },
+  activeMenu: "comidas",
+  categories: [{ code: "UG", name: "U.G" }, { code: "Zac", name: "Zac" }],
+  sheetRows: [],
+};
+const api = async (_method, _brand, category) => ({ ok: true, rows: rowsByCat[category] });
+const $ = () => ({ value: "" });
+let renderCount = 0;
+const renderSheetGrid = () => { renderCount += 1; };
+(async () => {
+  await loadMultiCategorySheet();
+  const order = state.sheetRows.map((item) => item.product_id);
+  assert.deepEqual(order, [15, 14, 12, 11, 20, 19, 18, 16, 17, 10, 13]);
+  const beta = state.sheetRows.find((item) => item.product_id === 11);
+  assert.equal(beta.metaByCat.UG.page_number, 2);
+  assert.equal(beta.metaByCat.UG.visual_order, 2);
+  assert.equal(beta.metaByCat.Zac.page_number, 8);
+  assert.equal(state.sheetRows.find((item) => item.product_id === 12).metaByCat.UG.page_number, 2);
+  assert.equal(renderCount, 1);
+  console.log(JSON.stringify({ order, betaPages: [beta.metaByCat.UG.page_number, beta.metaByCat.Zac.page_number] }));
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+    assert run_node(script) == {
+        "order": [15, 14, 12, 11, 20, 19, 18, 16, 17, 10, 13],
+        "betaPages": [2, 8],
+    }
+
+
+def test_sheet_grid_groups_by_real_page_and_keeps_row_indices_in_node(app_js):
+    script = """
+const assert = require("node:assert/strict");
+""" + "\n".join(function_source(app_js, name) for name in (
+    "formatSheetPageBtn",
+    "sheetJumpMetaForRow",
+    "renderSheetGrid",
+)) + """
+class El {
+  constructor(tag = "div") {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.className = "";
+    this.style = { setProperty() {} };
+    this.classList = { add() {}, remove() {}, toggle() {} };
+    this._innerHTML = "";
+  }
+  set innerHTML(value) {
+    this._innerHTML = String(value);
+    this.children = [];
+    if (this.tagName === "TR") {
+      const rowMatch = this._innerHTML.match(/data-r="(\\d+)"/);
+      if (rowMatch) this.dataset.r = rowMatch[1];
+    }
+  }
+  get innerHTML() { return this._innerHTML; }
+  appendChild(child) { this.children.push(child); return child; }
+  addEventListener() {}
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+}
+const elements = {
+  sheetGridWrap: new El(),
+  sheetTableHead: new El(),
+  sheetTableBody: new El(),
+  sheetTable: new El(),
+};
+const $ = (id) => elements[id];
+const document = { createElement: (tag) => new El(tag) };
+const makeRow = (product_id, display_name, page_name, page_number, visual_order, price_label) => ({
+  product_id,
+  price_label,
+  display_name,
+  portion: null,
+  section: price_label,
+  base_price: 49,
+  metaByCat: {
+    UG: { page_name, page_number, visual_order, template_id: 1, page_slug: null, slot_id: product_id, menu_type: "comidas" },
+  },
+  pricesByCat: {
+    UG: { product_price_id: product_id * 10, active_price: 49, base_price: 49, page_name },
+    Zac: { product_price_id: product_id * 20, active_price: 56, base_price: 56, page_name },
+  },
+});
+const state = {
+  activeCategory: { code: "UG" },
+  categories: [{ code: "UG", name: "U.G" }, { code: "Zac", name: "Zac" }],
+  activeMenu: "comidas",
+  sheetZoom: 1,
+  sheetColWidths: {},
+  sheetRowHeights: {},
+  spellFlags: {},
+  overflowFlags: {},
+  selStart: null,
+  sheetRows: [
+    makeRow(1, "A", "Página 1", 1, 1, "$49"),
+    makeRow(2, "B", "Pag 1", 1, 2, "$56"),
+    makeRow(3, "C", "Pag 2", 2, 1, "$49"),
+    makeRow(4, "D", "Pag 6", 6, 1, "$49"),
+    makeRow(5, "E", "Pag 6", 6, 2, "$49"),
+    makeRow(6, "F", "Pag 10", 10, 1, "IND $149"),
+    makeRow(7, "G", null, null, null, "$49"),
+  ],
+};
+const rowMatchesSheetFilter = () => true;
+const colLetter = (index) => String.fromCharCode(65 + index);
+const escapeHtml = (value) => String(value ?? "");
+const wireColumnResizeHandles = () => {};
+const bindColumnHeaderActions = () => {};
+const sheetPrimaryCatCode = () => "UG";
+const formatMoney = (value) => `$${value}`;
+const parseNumeric = Number;
+const highlightTypoWords = (name) => name;
+const portionBadgeHtml = () => "";
+const priceLabelText = () => "";
+const overflowBadgeHtml = () => "";
+const variationPillHtml = () => "";
+const computeRowVariationPct = () => null;
+const onSheetCellMouseDown = () => {};
+const onSheetCellMouseEnter = () => {};
+const startInlineSheetEdit = () => {};
+const requestDeleteProduct = () => {};
+const startRowResize = () => {};
+const saveSheetLayout = () => {};
+const toast = () => {};
+renderSheetGrid();
+const children = elements.sheetTableBody.children;
+const sections = children.filter((child) => child.className === "sheet-section-row")
+  .map((child) => child.innerHTML.replace(/<[^>]+>/g, ""));
+const dataRows = children.filter((child) => child.dataset.r !== undefined);
+const indices = dataRows.map((child) => Number(child.dataset.r));
+const rowNumbers = dataRows.map((child) => Number(child.innerHTML.match(/row-num-text">(\\d+)/)[1]));
+assert.deepEqual(sections, ["Pag 1", "Pag 2", "Pag 6", "Pag 10", "Sin vínculo"]);
+assert.deepEqual(indices, [0, 1, 2, 3, 4, 5, 6]);
+assert.deepEqual(rowNumbers, [1, 2, 3, 4, 5, 6, 7]);
+for (const dataRow of dataRows) {
+  assert.equal((dataRow.innerHTML.match(/data-r="\\d+"/g) || []).length, 3);
+}
+console.log(JSON.stringify({ sections, indices, rowNumbers }));
+"""
+    assert run_node(script) == {
+        "sections": ["Pag 1", "Pag 2", "Pag 6", "Pag 10", "Sin vínculo"],
+        "indices": [0, 1, 2, 3, 4, 5, 6],
+        "rowNumbers": [1, 2, 3, 4, 5, 6, 7],
+    }
+
+
+def test_globals_modal_summary_hides_file_paths_in_node(app_js):
+    script = """
+const assert = require("node:assert/strict");
+""" + "\n".join(function_source(app_js, name) for name in (
+    "globalPageLabels",
+    "formatGlobalPagesSummary",
+    "renderGlobalsModal",
+)) + """
+class El {
+  constructor() {
+    this.children = [];
+    this.className = "";
+    this._innerHTML = "";
+    this._toggle = { addEventListener() {} };
+  }
+  set innerHTML(value) { this._innerHTML = String(value); this.children = []; }
+  get innerHTML() { return this._innerHTML; }
+  appendChild(child) { this.children.push(child); return child; }
+  querySelector(selector) { return selector === ".global-link-toggle" ? this._toggle : null; }
+}
+const list = new El();
+const $ = (id) => id === "globalsList" ? list : null;
+const document = { createElement: () => new El() };
+const state = {
+  activeBrand: { code: "UG" },
+  activeCategory: { code: "UG", name: "U.G" },
+  activeMenu: "comidas",
+  roundingRule: "none",
+  globals: [
+    {
+      display_name: "Salsa",
+      page_labels: ["Pag 3", "Pag 4", "Pag 5", "Pag 6", "Pag 7", "Pag 8", "Pag 9", "Pag 10"],
+      page_count: 8,
+      active_price: 49,
+      linked: false,
+      editable: true,
+    },
+    {
+      display_name: "Crema",
+      pages: [
+        "C:/maestros/UG_Pag_2.tif",
+        "C:/maestros/UG_Pag_5.psb",
+        "C:/maestros/UG_Pag_8.tif",
+        "C:/maestros/UG_Pag_2.tif",
+      ],
+      page_count: 3,
+      active_price: 56,
+      linked: false,
+      editable: true,
+    },
+    {
+      display_name: "Extra",
+      pages: ["Pag 1", "Pag 9"],
+      page_count: 2,
+      active_price: 49,
+      linked: false,
+      editable: false,
+      warning: "Archivo enlazado externo no encontrado: C:/maestros/muy_largo.psb",
+    },
+  ],
+};
+const escapeHtml = (value) => String(value ?? "");
+const formatMoney = (value) => `$${value}`;
+const parseNumeric = Number;
+const api = async () => ({ ok: true });
+const toast = () => {};
+const refreshActiveContext = async () => {};
+renderGlobalsModal();
+const html = list.children.map((item) => item.innerHTML);
+const summaries = html.map((item) => item.match(/global-item-meta">([^<]+)/)[1]);
+assert.deepEqual(summaries, [
+  "Aparece en 8 páginas de U.G (Pag 3–Pag 10)",
+  "Aparece en 3 páginas de U.G (Pag 2, Pag 5, Pag 8)",
+  "Aparece en 2 páginas de U.G (Pag 1, Pag 9)",
+]);
+const hasFileNames = (item) => /\\.tif|\\.psb/i.test(item) || item.includes("C:/");
+assert.ok(html.every((item) => !hasFileNames(item)));
+assert.ok(html.every((item) => item.includes("Enlazar")));
+console.log(JSON.stringify({ summaries, hasFileNames: html.some(hasFileNames) }));
+"""
+    assert run_node(script) == {
+        "summaries": [
+            "Aparece en 8 páginas de U.G (Pag 3–Pag 10)",
+            "Aparece en 3 páginas de U.G (Pag 2, Pag 5, Pag 8)",
+            "Aparece en 2 páginas de U.G (Pag 1, Pag 9)",
+        ],
+        "hasFileNames": False,
+    }
+
+    index_html = APP_JS.with_name("index.html").read_text(encoding="utf-8")
+    css = STYLES_CSS.read_text(encoding="utf-8")
+    assert 'id="globalsModal" class="modal-backdrop"' in index_html
+    assert 'class="modal-card modal-compact"' in index_html
+    assert "Precios repetidos en varias páginas" in index_html
+    assert index_html.count('data-close-modal="globalsModal"') == 2
+    assert "globalsDrawer" not in index_html
+    assert "globalsDrawer" not in app_js
+    assert 'openModal("globalsModal")' in app_js
+    assert "set_global_complement_linked" in app_js
+    assert "#globalsModal .global-item" in css
+    assert "backdrop-filter" not in css[css.index(".modal-backdrop {"):css.index(".modal-card {")]
+
+
+def test_page_specs_label_uses_master_dpi_in_node(app_js):
+    script = """
+const assert = require("node:assert/strict");
+""" + function_source(app_js, "updatePageSpecsLabel") + """
+const label = { textContent: "", title: "" };
+const $ = (id) => id === "pageSpecsLabel" ? label : null;
+updatePageSpecsLabel({
+  width: 2910,
+  height: 4200,
+  dpi: 109.4,
+  source_dpi: 300,
+  source_width: 2658,
+  source_height: 3839,
+  color_mode: "CMYK",
+});
+assert.equal(label.textContent, "22.5 × 32.5 cm · 300 DPI · CMYK");
+assert.equal(label.title, "Archivo maestro a 300 DPI (vista previa ligera a 109 DPI)");
+const master = { text: label.textContent, title: label.title };
+updatePageSpecsLabel({ width: 1181, height: 1684, dpi: 150, color_mode: "RGB" });
+assert.equal(label.textContent, "20.0 × 28.5 cm · 150 DPI · RGB");
+assert.equal(label.title, "");
+updatePageSpecsLabel({ width: 1181, height: 1684, dpi: 150 });
+assert.equal(label.textContent, "20.0 × 28.5 cm · 150 DPI · CMYK");
+console.log(JSON.stringify({ master, fallback: label.textContent }));
+"""
+    result = run_node(script)
+    assert result["master"] == {
+        "text": "22.5 × 32.5 cm · 300 DPI · CMYK",
+        "title": "Archivo maestro a 300 DPI (vista previa ligera a 109 DPI)",
+    }
+    assert result["fallback"] == "20.0 × 28.5 cm · 150 DPI · CMYK"
+    assert "updatePageSpecsLabel(state.activePage)" in function_source(app_js, "loadTemplatePages")
+    assert "Math.round(state.activePage.dpi)} DPI · CMYK" not in app_js
