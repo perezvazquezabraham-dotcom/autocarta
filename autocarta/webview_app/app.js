@@ -82,6 +82,14 @@
     sheetRowHeights: {},
     sheetZoom: 1,
     sheetProofOpen: false,
+    sheetProofWidth: 360,
+    sheetProofZoom: 1,
+    sheetProofPanX: 0,
+    sheetProofPanY: 0,
+    sheetProofPageOverride: null,
+    sheetProofShowOriginal: false,
+    sheetProofGuides: false,
+    sheetProofSpaceHeld: false,
 
     // Controles Pro + Pantalla de Inicio (proyectos recientes)
     overflowFlags: {}, // product_price_id -> item de desbordamiento
@@ -114,6 +122,10 @@
       state.sheetRowHeights = raw.rows && typeof raw.rows === "object" ? raw.rows : {};
       const z = Number(raw.zoom);
       state.sheetZoom = Number.isFinite(z) ? Math.max(0.8, Math.min(1.35, z)) : 1;
+      const proofWidth = Number(raw.sheetProofWidth);
+      state.sheetProofWidth = Number.isFinite(proofWidth)
+        ? Math.max(300, Math.min(780, Math.round(proofWidth)))
+        : 360;
       state.sheetProofOpen = typeof raw.sheetProofOpen === "boolean"
         ? raw.sheetProofOpen
         : window.innerWidth >= 1360;
@@ -121,6 +133,7 @@
       state.sheetColWidths = {};
       state.sheetRowHeights = {};
       state.sheetZoom = 1;
+      state.sheetProofWidth = 360;
       state.sheetProofOpen = window.innerWidth >= 1360;
     }
   }
@@ -132,6 +145,7 @@
         rows: state.sheetRowHeights,
         zoom: state.sheetZoom,
         sheetProofOpen: state.sheetProofOpen,
+        sheetProofWidth: state.sheetProofWidth,
       }));
     } catch (_e) { /* almacenamiento no disponible */ }
   }
@@ -140,6 +154,7 @@
   let proofSeq = 0;
   let sheetProofSeq = 0;
   let sheetProofTimer = null;
+  let sheetProofGuidesSeq = 0;
   let lastSheetProofKey = "";
   let linksSeq = 0;
   let templatePagesSeq = 0;
@@ -3959,8 +3974,12 @@
       const r = Number(selected.r);
       const row = Number.isInteger(r) && r >= 0 ? state.sheetRows[r] : null;
       if (!row) return null;
-      const exact = exactMeta(row, cat && cat.code);
-      if (exact) return { row, meta: exact };
+      if (Number.isInteger(selectedCol) && selectedCol >= 0 && cat) {
+        const exact = exactMeta(row, cat.code);
+        return exact
+          ? { row, meta: exact }
+          : { row, meta: null, missingInCat: cat.code };
+      }
       const fallback = sheetJumpMetaForRow(row);
       const meta = fallback ? validMeta(fallback, fallback.catCode) : null;
       return meta ? { row, meta } : null;
@@ -3975,19 +3994,316 @@
     return null;
   }
 
+  function applySheetProofWidth(rawWidth, persist = true) {
+    const parsed = Number(rawWidth);
+    const width = Math.max(300, Math.min(780, Math.round(Number.isFinite(parsed) ? parsed : 360)));
+    state.sheetProofWidth = width;
+    const split = $("sheetMainSplit");
+    if (split) split.style.setProperty("--sheet-proof-width", `${width}px`);
+    const splitter = $("sheetProofSplitter");
+    if (splitter) splitter.setAttribute("aria-valuenow", String(width));
+    if (persist) saveSheetLayout();
+  }
+
+  function sheetProofPagesForCat(catCode) {
+    const pagesByKey = new Map();
+    for (const row of state.sheetRows || []) {
+      const meta = (row.metaByCat || {})[catCode];
+      if (!meta || meta.template_id === null || meta.template_id === undefined || !meta.page_slug) continue;
+      const key = `${meta.template_id}:${meta.page_slug}`;
+      if (!pagesByKey.has(key)) {
+        pagesByKey.set(key, { ...meta, catCode, menu: meta.menu_type || state.activeMenu });
+      }
+    }
+    const pageNumber = (meta) => {
+      const stored = Number(meta.page_number);
+      if (Number.isFinite(stored)) return stored;
+      const match = String(meta.page_name || meta.page_slug || "").match(/\d+/);
+      return match ? Number(match[1]) : Infinity;
+    };
+    return [...pagesByKey.values()].sort((a, b) => {
+      const byNumber = pageNumber(a) - pageNumber(b);
+      if (byNumber) return byNumber;
+      return String(a.page_slug).localeCompare(String(b.page_slug), "es", { numeric: true });
+    });
+  }
+
+  function sheetProofContextForSelection() {
+    const selection = sheetProofMetaForSelection();
+    if (!selection) return null;
+    const catCode = selection.meta ? selection.meta.catCode : selection.missingInCat;
+    if (!catCode) return null;
+    const pages = sheetProofPagesForCat(catCode);
+    let meta = selection.meta;
+    const override = state.sheetProofPageOverride;
+    if (override && override.catCode === catCode) {
+      const overridden = pages.find((page) =>
+        String(page.template_id) === String(override.template_id)
+        && String(page.page_slug) === String(override.page_slug)
+      );
+      if (overridden) meta = overridden;
+    }
+    const pageIndex = meta
+      ? pages.findIndex((page) =>
+        String(page.template_id) === String(meta.template_id)
+        && String(page.page_slug) === String(meta.page_slug)
+      )
+      : -1;
+    return { selection, catCode, pages, meta, pageIndex };
+  }
+
+  function updateSheetProofPager(context) {
+    const label = $("sheetProofPageLabel");
+    const prev = $("btnSheetProofPrevPage");
+    const next = $("btnSheetProofNextPage");
+    const orig = $("btnSheetProofOrig");
+    const guides = $("btnSheetProofGuides");
+    const total = context ? context.pages.length : 0;
+    const index = context ? context.pageIndex : -1;
+    if (label) label.textContent = total ? `Pag ${index >= 0 ? index + 1 : "—"} / ${total}` : "Pag — / —";
+    if (prev) prev.disabled = index <= 0;
+    if (next) next.disabled = !total || (index >= 0 && index >= total - 1);
+    if (orig) orig.disabled = !(context && context.meta);
+    if (guides) guides.disabled = !(context && context.meta);
+  }
+
+  function applySheetProofTransform() {
+    const canvas = $("sheetProofCanvas");
+    const viewport = $("sheetProofViewport");
+    if (canvas) {
+      canvas.style.transform = `translate3d(${state.sheetProofPanX}px, ${state.sheetProofPanY}px, 0) scale(${state.sheetProofZoom})`;
+    }
+    if (viewport) viewport.classList.toggle("is-can-pan", state.sheetProofZoom > 1);
+    const label = $("btnSheetProofZoomReset");
+    if (label) label.textContent = `${Math.round(state.sheetProofZoom * 100)}%`;
+    const range = $("sheetProofZoomRange");
+    if (range) range.value = String(state.sheetProofZoom);
+  }
+
+  function setSheetProofZoom(next, focalClientX = null, focalClientY = null) {
+    const previous = state.sheetProofZoom || 1;
+    const clamped = Math.max(0.5, Math.min(3.5, Math.round(Number(next) * 100) / 100));
+    if (!Number.isFinite(clamped)) return;
+    if (focalClientX !== null && focalClientY !== null) {
+      const viewport = $("sheetProofViewport");
+      const rect = viewport ? viewport.getBoundingClientRect() : null;
+      if (rect) {
+        const cx = focalClientX - (rect.left + rect.width / 2);
+        const cy = focalClientY - (rect.top + rect.height / 2);
+        const ratio = clamped / previous;
+        state.sheetProofPanX = cx - (cx - state.sheetProofPanX) * ratio;
+        state.sheetProofPanY = cy - (cy - state.sheetProofPanY) * ratio;
+      }
+    } else if (clamped <= 1) {
+      state.sheetProofPanX = 0;
+      state.sheetProofPanY = 0;
+    }
+    state.sheetProofZoom = clamped;
+    applySheetProofTransform();
+  }
+
+  async function loadSheetProofGuides(meta) {
+    const overlay = $("sheetProofGuidesOverlay");
+    const seq = ++sheetProofGuidesSeq;
+    if (!overlay) return;
+    if (!state.sheetProofGuides || !meta) {
+      overlay.hidden = true;
+      overlay.innerHTML = "";
+      return;
+    }
+    try {
+      const res = await api("get_guides", meta.template_id, meta.page_slug);
+      if (seq !== sheetProofGuidesSeq) return;
+      if (!res || !res.ok) {
+        overlay.hidden = true;
+        overlay.innerHTML = "";
+        return;
+      }
+      overlay.innerHTML = "";
+      const verticals = res.vertical_guides || res.columns || [];
+      const horizontals = res.horizontal_guides || res.baselines || [];
+      for (const guide of verticals) {
+        const pct = typeof guide === "number" ? guide * 100 : (guide.x_norm ?? guide.norm ?? 0) * 100;
+        if (pct > 0 && pct < 100) {
+          const line = document.createElement("div");
+          line.className = "guide-v";
+          line.style.left = `${pct}%`;
+          overlay.appendChild(line);
+        }
+      }
+      for (const guide of horizontals) {
+        const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.norm ?? 0) * 100;
+        if (pct > 0 && pct < 100) {
+          const line = document.createElement("div");
+          line.className = "guide-h";
+          line.style.top = `${pct}%`;
+          overlay.appendChild(line);
+        }
+      }
+      overlay.hidden = false;
+    } catch (_error) {
+      if (seq !== sheetProofGuidesSeq) return;
+      overlay.hidden = true;
+      overlay.innerHTML = "";
+    }
+  }
+
+  function initSheetProofControls() {
+    applySheetProofWidth(state.sheetProofWidth, false);
+    applySheetProofTransform();
+
+    const splitter = $("sheetProofSplitter");
+    const split = $("sheetMainSplit");
+    if (splitter && split) {
+      let resizing = false;
+      const updateWidth = (clientX) => {
+        const rect = split.getBoundingClientRect();
+        if (rect.width) applySheetProofWidth(rect.right - clientX, false);
+      };
+      const endResize = () => {
+        if (!resizing) return;
+        resizing = false;
+        splitter.classList.remove("is-dragging");
+        document.body.classList.remove("is-resizing-split");
+        saveSheetLayout();
+      };
+      splitter.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        resizing = true;
+        splitter.classList.add("is-dragging");
+        document.body.classList.add("is-resizing-split");
+        if (splitter.setPointerCapture) {
+          try { splitter.setPointerCapture(event.pointerId); } catch (_error) {}
+        }
+        updateWidth(event.clientX);
+      });
+      splitter.addEventListener("pointermove", (event) => {
+        if (resizing) updateWidth(event.clientX);
+      });
+      splitter.addEventListener("pointerup", (event) => {
+        if (splitter.releasePointerCapture) {
+          try { splitter.releasePointerCapture(event.pointerId); } catch (_error) {}
+        }
+        endResize();
+      });
+      splitter.addEventListener("pointercancel", endResize);
+      splitter.addEventListener("dblclick", (event) => {
+        event.preventDefault();
+        applySheetProofWidth(360);
+      });
+      splitter.addEventListener("keydown", (event) => {
+        const step = event.shiftKey ? 40 : 10;
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          applySheetProofWidth(state.sheetProofWidth - step);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          applySheetProofWidth(state.sheetProofWidth + step);
+        } else if (event.key === "Home" || event.key === "Enter") {
+          event.preventDefault();
+          applySheetProofWidth(360);
+        }
+      });
+      window.addEventListener("blur", endResize);
+    }
+
+    $("btnSheetProofZoomOut").addEventListener("click", () => setSheetProofZoom(state.sheetProofZoom - 0.25));
+    $("btnSheetProofZoomIn").addEventListener("click", () => setSheetProofZoom(state.sheetProofZoom + 0.25));
+    $("btnSheetProofZoomReset").addEventListener("click", () => setSheetProofZoom(1));
+    $("sheetProofZoomRange").addEventListener("input", (event) => setSheetProofZoom(Number(event.target.value)));
+
+    const viewport = $("sheetProofViewport");
+    viewport.addEventListener("wheel", (event) => {
+      if (!event.altKey && !event.ctrlKey) return;
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setSheetProofZoom(state.sheetProofZoom * factor, event.clientX, event.clientY);
+    }, { passive: false });
+
+    let dragging = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    const releaseSpacePan = () => {
+      state.sheetProofSpaceHeld = false;
+      viewport.classList.remove("is-space-pan");
+      if (!dragging) viewport.classList.remove("is-dragging");
+    };
+    window.addEventListener("keydown", (event) => {
+      if (event.code !== "Space" || state.view !== "sheet") return;
+      const tag = document.activeElement && document.activeElement.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      event.preventDefault();
+      state.sheetProofSpaceHeld = true;
+      viewport.classList.add("is-space-pan");
+    });
+    window.addEventListener("keyup", (event) => {
+      if (event.code === "Space") releaseSpacePan();
+    });
+    window.addEventListener("blur", () => {
+      releaseSpacePan();
+      stopPan();
+    });
+    viewport.addEventListener("mousedown", (event) => {
+      if (event.button !== 0 || !(state.sheetProofZoom > 1 || state.sheetProofSpaceHeld)) return;
+      event.preventDefault();
+      dragging = true;
+      dragStartX = event.clientX - state.sheetProofPanX;
+      dragStartY = event.clientY - state.sheetProofPanY;
+      viewport.classList.add("is-dragging");
+    });
+    window.addEventListener("mousemove", (event) => {
+      if (!dragging) return;
+      state.sheetProofPanX = event.clientX - dragStartX;
+      state.sheetProofPanY = event.clientY - dragStartY;
+      applySheetProofTransform();
+    });
+    function stopPan() {
+      if (!dragging) return;
+      dragging = false;
+      viewport.classList.remove("is-dragging");
+    }
+    window.addEventListener("mouseup", stopPan);
+    document.addEventListener("mouseleave", stopPan);
+
+    const stepPage = (delta) => {
+      const context = sheetProofContextForSelection();
+      if (!context || !context.pages.length) return;
+      const nextIndex = Math.max(0, Math.min(context.pages.length - 1, context.pageIndex + delta));
+      state.sheetProofPageOverride = { ...context.pages[nextIndex] };
+      renderSheetProof(true);
+    };
+    $("btnSheetProofPrevPage").addEventListener("click", () => stepPage(-1));
+    $("btnSheetProofNextPage").addEventListener("click", () => stepPage(1));
+    $("btnSheetProofOrig").addEventListener("click", () => {
+      state.sheetProofShowOriginal = !state.sheetProofShowOriginal;
+      $("btnSheetProofOrig").setAttribute("aria-pressed", String(state.sheetProofShowOriginal));
+      renderSheetProof(true);
+    });
+    $("btnSheetProofGuides").addEventListener("click", () => {
+      state.sheetProofGuides = !state.sheetProofGuides;
+      $("btnSheetProofGuides").setAttribute("aria-pressed", String(state.sheetProofGuides));
+      renderSheetProof();
+    });
+  }
+
   function syncSheetProofPanel() {
     const open = !!state.sheetProofOpen;
     const panel = $("sheetProofPanel");
     const split = $("sheetMainSplit");
+    const splitter = $("sheetProofSplitter");
     const toggle = $("btnToggleSheetPreview");
     if (panel) panel.hidden = !open;
     if (split) split.classList.toggle("is-proof-open", open);
+    if (splitter) splitter.hidden = !open;
+    applySheetProofWidth(state.sheetProofWidth, false);
     if (toggle) {
       toggle.classList.toggle("is-toggled", open);
       toggle.setAttribute("aria-pressed", open ? "true" : "false");
     }
     if (!open) {
       sheetProofSeq += 1;
+      sheetProofGuidesSeq += 1;
       clearTimeout(sheetProofTimer);
       sheetProofTimer = null;
       const loader = $("sheetProofLoader");
@@ -4032,9 +4348,11 @@
       return;
     }
 
-    const selection = sheetProofMetaForSelection();
-    if (!selection) {
+    const context = sheetProofContextForSelection();
+    updateSheetProofPager(context);
+    if (!context) {
       sheetProofSeq += 1;
+      sheetProofGuidesSeq += 1;
       clearTimeout(sheetProofTimer);
       sheetProofTimer = null;
       lastSheetProofKey = "";
@@ -4046,10 +4364,28 @@
       }
       if (metaLabel) metaLabel.textContent = "Sin vínculo";
       if (expand) expand.disabled = true;
+      loadSheetProofGuides(null);
       return;
     }
 
-    const { meta } = selection;
+    const { meta } = context;
+    if (!meta) {
+      sheetProofSeq += 1;
+      sheetProofGuidesSeq += 1;
+      clearTimeout(sheetProofTimer);
+      sheetProofTimer = null;
+      lastSheetProofKey = "";
+      if (loader) loader.hidden = true;
+      if (image) image.hidden = true;
+      if (empty) {
+        empty.hidden = false;
+        empty.textContent = `Este platillo no está en la carta de ${context.catCode}`;
+      }
+      if (metaLabel) metaLabel.textContent = `${context.catCode} · Sin vínculo`;
+      if (expand) expand.disabled = true;
+      loadSheetProofGuides(null);
+      return;
+    }
     const pageLabel = formatSheetPageBtn(meta.page_name)
       || String(meta.page_slug || "").replace(/^pag\s*(\d+)$/i, "Pag $1")
       || "Vista previa";
@@ -4058,11 +4394,13 @@
     if (expand) expand.disabled = false;
 
     const icc = state.activeIcc || null;
-    const key = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc]);
+    const key = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc, !!state.sheetProofShowOriginal]);
     if (!force && key === lastSheetProofKey) {
       if (image) image.hidden = false;
+      loadSheetProofGuides(meta);
       return;
     }
+    loadSheetProofGuides(meta);
 
     const seq = ++sheetProofSeq;
     clearTimeout(sheetProofTimer);
@@ -4076,7 +4414,7 @@
     sheetProofTimer = loaderTimer;
 
     try {
-      const res = await api("render_preview", meta.template_id, meta.catCode, meta.page_slug, false, icc, false);
+      const res = await api("render_preview", meta.template_id, meta.catCode, meta.page_slug, false, icc, !!state.sheetProofShowOriginal);
       if (seq !== sheetProofSeq || state.view !== "sheet" || !state.sheetProofOpen) return;
       if (res && res.ok && (res.image_data_uri || res.data_uri)) {
         image.src = res.image_data_uri || res.data_uri;
@@ -4088,6 +4426,7 @@
         image.hidden = true;
         empty.hidden = false;
         empty.textContent = (res && res.error) || "No se pudo mostrar esta página";
+        loadSheetProofGuides(null);
         toast(empty.textContent, true, "sheet_proof");
       }
     } catch (error) {
@@ -4096,6 +4435,7 @@
       image.hidden = true;
       empty.hidden = false;
       empty.textContent = (error && error.message) || "No se pudo mostrar esta página";
+      loadSheetProofGuides(null);
       toast(empty.textContent, true, "sheet_proof");
     } finally {
       clearTimeout(loaderTimer);
@@ -4672,6 +5012,7 @@
     sheetDragPointer = { clientX: e.clientX, clientY: e.clientY };
     const r = Number(td.dataset.r);
     const c = Number(td.dataset.c);
+    state.sheetProofPageOverride = null;
     state.selStart = { r, c };
     state.selEnd = { r, c };
     updateSheetSelectionVisuals();
@@ -5089,6 +5430,7 @@
         toast(`Aplicado a ${okCount} celda(s)`);
         renderSheetGrid();
         updateSheetSelectionVisuals();
+        scheduleSheetProof(80, true);
         loadOverflowFlags();
         return true;
       }
@@ -5105,6 +5447,7 @@
         toast(`Aplicado a ${applied} celda(s) en un solo lote`);
         renderSheetGrid();
         updateSheetSelectionVisuals();
+        scheduleSheetProof(80, true);
         loadOverflowFlags();
         return true;
       }
@@ -5126,6 +5469,7 @@
       toast(`Aplicado a ${okCount} celda(s)`);
       renderSheetGrid();
       updateSheetSelectionVisuals();
+      scheduleSheetProof(80, true);
       loadOverflowFlags();
       return true;
     }
@@ -9012,8 +9356,8 @@
     $("btnToggleSheetPreview").addEventListener("click", () => setSheetProofOpen(!state.sheetProofOpen));
     $("btnSheetProofClose").addEventListener("click", () => setSheetProofOpen(false));
     $("btnSheetProofExpand").addEventListener("click", () => {
-      const selection = sheetProofMetaForSelection();
-      if (selection) jumpFromSheetToDish(selection.row, selection.meta);
+      const context = sheetProofContextForSelection();
+      if (context && context.meta) jumpFromSheetToDish(context.selection.row, context.meta);
     });
     window.addEventListener("resize", () => {
       if (state.sheetProofOpen && window.innerWidth < 1200) setSheetProofOpen(false);
@@ -9560,6 +9904,12 @@
       scheduleSheetProof(180);
     });
 
+    $("btnApplyFormula").addEventListener("click", async () => {
+      if (!$("formulaInput").value.trim()) return;
+      const ok = await applyFormulaToSelection($("formulaInput").value.trim());
+      if (ok) scheduleSheetProof(0, true);
+    });
+
     $("formulaInput").addEventListener("keydown", async (e) => {
       if (e.key === "Enter") {
         const expr = $("formulaInput").value.trim();
@@ -10065,6 +10415,7 @@
   });
 
   bindEvents();
+  initSheetProofControls();
   initPreviewSplitter();
   setupLiquidObservers();
   window.addEventListener("pywebviewready", () => { startInitialBootstrap(); });

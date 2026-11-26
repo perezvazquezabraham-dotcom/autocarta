@@ -2103,8 +2103,30 @@ body.links-active .specimen-img {
   border-color: var(--brand-primary);
   box-shadow: 0 0 0 2px rgba(67, 105, 91, 0.14);
 }
+.formula-apply-btn {
+  height: 28px;
+  margin-left: 6px;
+  padding: 0 14px;
+  flex-shrink: 0;
+  border: 1px solid var(--brand-primary);
+  border-radius: 6px;
+  background: var(--brand-primary);
+  color: #FFFFFF;
+  font-family: var(--font-header);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.formula-apply-btn:hover {
+  background: var(--brand-primary-ink);
+}
+.formula-apply-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
 .formula-preview-badge {
   margin-left: 10px;
+
   padding: 3px 10px;
   border-radius: var(--radius-pill);
   background: var(--brand-accent-wash);
@@ -2130,7 +2152,7 @@ body.links-active .specimen-img {
   grid-template-columns: minmax(0, 1fr);
 }
 .sheet-main-split.is-proof-open {
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) 1px var(--sheet-proof-width, 360px);
 }
 .sheet-grid-wrap {
   width: 100%;
@@ -2142,13 +2164,15 @@ body.links-active .specimen-img {
   padding-right: var(--gutter-x);
   background: var(--surface-canvas);
 }
+.sheet-proof-splitter {
+  min-height: 0;
+}
 .sheet-proof-panel {
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-left: 1px solid var(--border-strong);
   background: var(--surface-white);
 }
 .sheet-proof-head {
@@ -2201,20 +2225,132 @@ body.links-active .specimen-img {
   background: var(--surface-white);
   color: var(--ink-primary);
 }
+.sheet-proof-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--surface-white);
+}
+.sheet-proof-zoom-controls,
+.sheet-proof-page-controls,
+.sheet-proof-view-options {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.sheet-proof-toolbar button {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface-white);
+  color: var(--ink-secondary);
+  font-family: var(--font-header);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+.sheet-proof-toolbar button:hover:not(:disabled) {
+  border-color: var(--brand-primary);
+  color: var(--brand-primary-ink);
+}
+.sheet-proof-toolbar button[aria-pressed="true"] {
+  border-color: var(--brand-primary);
+  background: var(--brand-primary);
+  color: #FFFFFF;
+}
+.sheet-proof-toolbar button:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+.sheet-proof-toolbar button:focus-visible,
+.sheet-proof-toolbar input:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+#btnSheetProofZoomReset {
+  min-width: 42px;
+}
+#sheetProofZoomRange {
+  width: 54px;
+  height: 18px;
+  margin: 0 2px;
+  accent-color: var(--brand-primary);
+  cursor: pointer;
+}
+.sheet-proof-page-label {
+  min-width: 62px;
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+.sheet-proof-view-options {
+  margin-left: auto;
+}
 .sheet-proof-body {
   position: relative;
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   background: var(--surface-canvas);
+}
+.sheet-proof-viewport {
+  container-type: size;
+  cursor: default;
+  outline: none;
+  touch-action: none;
+}
+.sheet-proof-viewport.is-can-pan,
+.sheet-proof-viewport.is-space-pan {
+  cursor: grab;
+}
+.sheet-proof-viewport.is-dragging {
+  cursor: grabbing;
+}
+.sheet-proof-canvas {
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: center center;
+  will-change: transform;
+}
+.sheet-proof-paper {
+  position: relative;
+  max-width: 100%;
+  max-height: 100%;
+  display: flex;
+  overflow: hidden;
+  background: #FFFFFF;
+  box-shadow: 0 12px 28px rgba(23, 33, 29, 0.2);
+  line-height: 0;
 }
 .sheet-proof-image {
   display: block;
-  width: 100%;
+  width: auto;
   height: auto;
+  max-width: calc(100cqw - 28px);
+  max-height: calc(100cqh - 28px);
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.sheet-proof-guides-overlay {
+  z-index: 2;
 }
 .sheet-proof-empty {
-  min-height: 100%;
+  position: absolute;
+  inset: 0;
   padding: 32px 22px;
   display: flex;
   align-items: center;
@@ -2226,6 +2362,7 @@ body.links-active .specimen-img {
 }
 .sheet-proof-loader {
   position: absolute;
+  z-index: 4;
   top: 12px;
   right: 12px;
   padding: 7px 10px;
@@ -3428,12 +3565,13 @@ body.links-active .specimen-img {
 }
 @media (max-width: 1199px) {
   .sheet-main-split.is-proof-open { grid-template-columns: minmax(0, 1fr); }
+  .sheet-proof-splitter { display: none; }
   .sheet-proof-panel {
     position: absolute;
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(360px, 100%);
+    width: min(var(--sheet-proof-width, 360px), 100%);
     z-index: 8;
     box-shadow: -12px 0 28px rgba(23, 33, 29, 0.16);
   }

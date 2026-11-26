@@ -365,6 +365,18 @@ class PreviewCache:
 _CACHE = PreviewCache()
 
 
+def _manifest_with_template_override(manifest_path: str,
+                                     template_id_override: int | None = None):
+    manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
+    if template_id_override is None:
+        return manifest_key, manifest
+    template_id = int(template_id_override)
+    cloned = dict(manifest)
+    cloned["template"] = dict(manifest.get("template") or {})
+    cloned["template"]["id"] = template_id
+    return manifest_key + (template_id,), cloned
+
+
 def invalidate_font_overrides_cache() -> None:
     with _CACHE._lock:
         _CACHE._font_overrides.clear()
@@ -690,8 +702,11 @@ def _load_prices(db_path: str, variant_id: int, overrides: dict | None) -> dict:
 
 def _plan(manifest_path: str, manifest: dict, page: dict, db_path: str,
           variant_id: int, overrides: dict | None,
-          db_sig: tuple | None = None, page_only: bool = False) -> dict:
-    tpl = manifest.get("template") or {}
+          db_sig: tuple | None = None, page_only: bool = False,
+          template_id_override: int | None = None) -> dict:
+    tpl = dict(manifest.get("template") or {})
+    if template_id_override is not None:
+        tpl["id"] = int(template_id_override)
     tpl_id = int(tpl["id"]) if tpl.get("id") is not None else None
     if db_sig is None:
         db_sig = _db_signature(db_path)
@@ -1003,7 +1018,9 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
                        db_path: str) -> dict:
     """Banda X ajustada del texto de plato (px pagina), por capa de precio."""
     manifest_key, _ = _CACHE.manifest_with_key(manifest_path)
-    cache_key = (manifest_key, str(page.get("slug") or page.get("name") or ""))
+    template_id = (manifest.get("template") or {}).get("id")
+    cache_key = (manifest_key, int(template_id) if template_id is not None else None,
+                 str(page.get("slug") or page.get("name") or ""))
 
     def compute():
         try:
@@ -1259,9 +1276,10 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         highlight_changes: bool = False,
                         max_height: int = DEFAULT_MAX_HEIGHT,
                         icc_profile: str | None = None,
-                        use_dirty_rects: bool = True,
-                        prewarm: bool = True,
-                        show_original: bool = False) -> dict:
+                         use_dirty_rects: bool = True,
+                         prewarm: bool = True,
+                         show_original: bool = False,
+                         template_id_override: int | None = None) -> dict:
     """Renderiza una pagina real con los precios actualizados, como JPEG sRGB.
 
     Con ``icc_profile`` se aplica soft-proofing CMYK real: la imagen CMYK se
@@ -1280,7 +1298,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             if IP.icc_color_space(loaded_icc) == "CMYK":
                 target_icc, icc_profile_applied = loaded_icc, loaded_name
 
-        manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
+        manifest_key, manifest = _manifest_with_template_override(
+            manifest_path, template_id_override)
         page = _page(manifest, page_slug)
         if page is None:
             return {"ok": False, "error": "pagina no encontrada: %s" % page_slug}
@@ -1323,11 +1342,13 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             highlight_changes = False
         else:
             plan = _plan(manifest_path, manifest, page, db_path, variant_id,
-                         price_overrides, db_sig=db_sig, page_only=True)
+                         price_overrides, db_sig=db_sig, page_only=True,
+                         template_id_override=template_id_override)
             ready = {u["layer_index"]: u for u in plan.get("ready_updates") or []}
             try:
                 from autocarta import portion_edit as _portion
-                tpl_id = (manifest.get("template") or {}).get("id")
+                tpl_id = (int(template_id_override) if template_id_override is not None
+                          else (manifest.get("template") or {}).get("id"))
                 portion_fixes = (_portion.load_portion_text_fixes(db_path, tpl_id)
                                  if tpl_id is not None else [])
                 by_layer: dict[int, list] = {}
@@ -1570,10 +1591,12 @@ def _median(values: list) -> float:
 
 
 def get_page_guides(manifest_path: str, page_slug: str,
-                    db_path: str | None = None) -> dict:
+                    db_path: str | None = None,
+                    template_id_override: int | None = None) -> dict:
     """Guias verticales (columnas X) y horizontales (baseline de cada fila)."""
     try:
-        manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
+        manifest_key, manifest = _manifest_with_template_override(
+            manifest_path, template_id_override)
         page = _page(manifest, page_slug)
         if page is None:
             return {"ok": False, "error": "pagina no encontrada: %s" % page_slug}

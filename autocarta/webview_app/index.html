@@ -372,6 +372,7 @@
         </div>
         <div class="fx-label">fx</div>
         <input type="text" id="formulaInput" class="formula-input" placeholder="Escribe un precio o fórmula (ej. =B1*1.12, +10%, -5) y pulsa Enter…" autocomplete="off" />
+        <button type="button" id="btnApplyFormula" class="formula-apply-btn">Aplicar</button>
         <div id="formulaPreviewBadge" class="formula-preview-badge" hidden></div>
         <div id="selectionSummaryInline" class="selection-inline"></div>
       </div>
@@ -384,14 +385,38 @@
           </table>
         </div>
 
+        <div id="sheetProofSplitter" class="workspace-splitter sheet-proof-splitter" role="separator" aria-orientation="vertical" aria-label="Ajustar ancho de la vista previa" aria-valuemin="300" aria-valuemax="780" aria-valuenow="360" tabindex="0" title="Arrastra para ajustar el ancho · Doble clic para restablecer" hidden></div>
+
         <aside id="sheetProofPanel" class="sheet-proof-panel" aria-labelledby="sheetProofMeta" hidden>
           <div class="sheet-proof-head">
             <span id="sheetProofMeta" class="sheet-proof-meta">Selecciona un platillo</span>
             <button type="button" id="btnSheetProofExpand" class="sheet-proof-expand" disabled>Abrir completa</button>
             <button type="button" id="btnSheetProofClose" class="sheet-proof-close" title="Cerrar vista previa" aria-label="Cerrar vista previa">×</button>
           </div>
-          <div class="sheet-proof-body">
-            <img id="sheetProofImage" class="sheet-proof-image" alt="Página de la carta vinculada a la celda seleccionada" draggable="false" hidden />
+          <div class="sheet-proof-toolbar" role="toolbar" aria-label="Controles de la vista previa">
+            <div class="sheet-proof-zoom-controls" role="group" aria-label="Zoom de la vista previa">
+              <button type="button" id="btnSheetProofZoomOut" title="Alejar" aria-label="Alejar">−</button>
+              <button type="button" id="btnSheetProofZoomReset" title="Restablecer zoom y posición" aria-label="Restablecer zoom y posición">100%</button>
+              <button type="button" id="btnSheetProofZoomIn" title="Acercar" aria-label="Acercar">+</button>
+              <input type="range" id="sheetProofZoomRange" min="0.5" max="3.5" step="0.05" value="1" aria-label="Zoom de 50 a 350 por ciento" />
+            </div>
+            <div class="sheet-proof-page-controls" role="group" aria-label="Páginas de la variante">
+              <button type="button" id="btnSheetProofPrevPage" aria-label="Página anterior" disabled>‹</button>
+              <span id="sheetProofPageLabel" class="sheet-proof-page-label">Pag — / —</span>
+              <button type="button" id="btnSheetProofNextPage" aria-label="Página siguiente" disabled>›</button>
+            </div>
+            <div class="sheet-proof-view-options">
+              <button type="button" id="btnSheetProofOrig" aria-pressed="false" title="Comparar con la carta original" disabled>Orig.</button>
+              <button type="button" id="btnSheetProofGuides" aria-pressed="false" title="Mostrar guías de la página" disabled>Guías</button>
+            </div>
+          </div>
+          <div id="sheetProofViewport" class="sheet-proof-body sheet-proof-viewport" tabindex="0" title="Alt o Ctrl + rueda para zoom · Arrastra para mover cuando hay zoom · Espacio + arrastrar">
+            <div id="sheetProofCanvas" class="sheet-proof-canvas">
+              <div class="sheet-proof-paper">
+                <img id="sheetProofImage" class="sheet-proof-image" alt="Página de la carta vinculada a la celda seleccionada" draggable="false" hidden />
+                <div id="sheetProofGuidesOverlay" class="guides-overlay sheet-proof-guides-overlay" hidden></div>
+              </div>
+            </div>
             <div id="sheetProofEmpty" class="sheet-proof-empty">Selecciona un platillo vinculado para ver su página en vivo</div>
             <div id="sheetProofLoader" class="sheet-proof-loader" role="status" aria-live="polite" hidden>
               <span class="spinner" aria-hidden="true"></span>

@@ -2386,11 +2386,14 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     tpl = manifest.get("template") or {}
     store = BlueprintStore(db_path)
     try:
-        variant_id = tpl.get("variant_id")
-        if variant_id is None and tpl.get("id") is not None:
+        variant_id = None
+        if tpl.get("id") is not None:
             row = store.conn.execute("SELECT variant_id FROM templates WHERE id=?",
                                      (tpl["id"],)).fetchone()
-            variant_id = row["variant_id"] if row else None
+            if row and row["variant_id"] is not None:
+                variant_id = row["variant_id"]
+        if variant_id is None:
+            variant_id = tpl.get("variant_id")
         if variant_id is None:
             raise ValueError("manifest sin variant_id y sin plantilla en la db")
         prices = _load_db_prices(db_path, variant_id)

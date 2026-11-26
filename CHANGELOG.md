@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.9.1 — 2026-11-26 · Blindaje definitivo de manifiestos en disco (precios en lote en U.G), limpieza de duplicados y zoom/pan/paginador en la Vista Previa de la Hoja
+
+- **Blindaje estructural de `manifest.json` en disco (`webview_bridge.py`, `preview_engine.py`, `standalone_exporter.py`):** al detectar un manifiesto huérfano o con `template.id` / `variant_id` desfasado tras restaurar un respaldo, ahora se reescribe atómicamente en disco (`os.replace`) al iniciar (`get_bootstrap`) y al abrir (`_find_manifest`), y tanto Vista Previa como Exportación 0-PSD siempre usan los IDs reales de SQLite como fuente de verdad. Con esto los cambios de precios en lote en `U.G` se reflejan al instante en vista previa y exportación.
+- **Deduplicación segura de platillos con secciones basura (`autocarta/db/dedupe.py`):** fusiona de forma transaccional e idempotente los 6 duplicados heredados (`Muffin tradicional`, `Hot cakes`, `Muffin de chocolate`, `Panadería tradicional`, `Panadería gourmet` y `Espagueti XEX`) conservando todos los precios, slots e historial en una sola fila con las 4 variantes.
+- **Columna `U.G` sin saltos a `Zacatlán` + botón «Aplicar» en barra de fórmulas (`index.html`, `app.js`):** cuando seleccionas una columna de variante (`U.G`), la vista previa nunca salta a otra variante si una fila no tiene vínculo en `U.G`; además la barra de fórmulas suma un botón claro **Aplicar** y garantiza refresco inmediato tras cualquier cambio en lote.
+- **Vista Previa completa dentro de la Hoja de Cálculo (`index.html`, `styles.css`, `app.js`):** ahora incluye zoom (`Alt+Rueda`, `-`/`100%`/`+`), pan arrastrando en GPU, paginador `< Pag N >`, botón `Orig.`, `Guías` y divisor vertical arrastrable persistente.
+
+---
+
 ## 1.9.0 — 2026-11-26 · Arranque < 1 s, Hoja de Cálculo ordenada con Vista Previa en vivo, Enlazados en popup por variante y modo mover fluido con Ctrl+Z real
 
 - **Hoja de Cálculo ordenada por página real (`onboarding.py`, `webview_bridge.py`, `app.js`):** rechaza grupos de capas con precios como nombre de sección, ordena siempre numéricamente (`Pag 1 → Pag 2 → ... → Pag 10` + `visual_order`) y agrupa por página real.

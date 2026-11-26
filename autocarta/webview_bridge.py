@@ -913,14 +913,55 @@ class AutoCartaBridge:
         return bool(m_names & r_names)
 
     @staticmethod
-    def _rebind_manifest_tid(data: dict, tid: int) -> dict:
-        if (data.get("template") or {}).get("id") == tid:
+    def _manifest_template_id(data: dict) -> int | None:
+        value = (data.get("template") or {}).get("id")
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _rebind_manifest_tid(data: dict, tid: int, variant_id=None) -> dict:
+        same_tid = AutoCartaBridge._manifest_template_id(data) == int(tid)
+        cur_vid = (data.get("template") or {}).get("variant_id")
+        want_vid = int(variant_id) if variant_id is not None else cur_vid
+        if same_tid and cur_vid == want_vid:
             return data
         cloned = dict(data)
         tpl = dict(data.get("template") or {})
-        tpl["id"] = tid
+        tpl["id"] = int(tid)
+        if want_vid is not None:
+            tpl["variant_id"] = want_vid
         cloned["template"] = tpl
         return cloned
+
+    def _persist_rebound_manifest(self, path: str, data: dict, tid: int,
+                                  variant_id=None) -> dict:
+        import tempfile
+
+        rebound = self._rebind_manifest_tid(data, tid, variant_id=variant_id)
+        if rebound is data:
+            return data
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=os.path.dirname(path),
+                    prefix=".manifest-", suffix=".tmp", delete=False) as fh:
+                tmp_path = fh.name
+                json.dump(rebound, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except OSError:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            return rebound
+        self._invalidate_preview_cache(path)
+        return rebound
 
     def _find_manifest(self, template_id):
         tid = int(template_id)
@@ -951,22 +992,31 @@ class AutoCartaBridge:
             if resolved:
                 data, error, _local_paths = doctor._load_manifest(resolved)
                 if error is None:
-                    m_tid = (data.get("template") or {}).get("id")
+                    m_tid = self._manifest_template_id(data)
                     if m_tid == tid:
                         return resolved, data
                     if (row is not None and m_tid not in active_tids
                             and self._manifest_matches_row_by_name(data, row)):
-                        return resolved, self._rebind_manifest_tid(data, tid)
+                        return resolved, self._persist_rebound_manifest(
+                            resolved, data, tid, variant_id=row["variant_id"])
         entries = self._manifests()
         for entry in entries:
-            if (entry["manifest"].get("template") or {}).get("id") == tid:
+            if self._manifest_template_id(entry["manifest"]) == tid:
+                if row is not None and row["variant_id"] is not None:
+                    cur_vid = (entry["manifest"].get("template") or {}).get("variant_id")
+                    if cur_vid != int(row["variant_id"]):
+                        return entry["path"], self._persist_rebound_manifest(
+                            entry["path"], entry["manifest"], tid,
+                            variant_id=row["variant_id"])
                 return entry["path"], entry["manifest"]
         if row is not None:
             for entry in entries:
-                m_tid = (entry["manifest"].get("template") or {}).get("id")
+                m_tid = self._manifest_template_id(entry["manifest"])
                 if (m_tid not in active_tids
                         and self._manifest_matches_row_by_name(entry["manifest"], row)):
-                    return entry["path"], self._rebind_manifest_tid(entry["manifest"], tid)
+                    return entry["path"], self._persist_rebound_manifest(
+                        entry["path"], entry["manifest"], tid,
+                        variant_id=row["variant_id"])
         return None, None
 
     def _manifest_needs_page_compile(self, manifest: dict, page_slug: str) -> bool:
@@ -1293,9 +1343,12 @@ class AutoCartaBridge:
                         m_tid = (cand["manifest"].get("template") or {}).get("id")
                         if (m_tid not in active_tids
                                 and self._manifest_matches_row_by_name(cand["manifest"], row)):
+                            rebound = self._persist_rebound_manifest(
+                                cand["path"], cand["manifest"], row_tid,
+                                variant_id=row["variant_id"])
                             entry = {
                                 "path": cand["path"],
-                                "manifest": self._rebind_manifest_tid(cand["manifest"], row_tid),
+                                "manifest": rebound,
                             }
                             compiled[row_tid] = entry
                             break
@@ -2287,14 +2340,15 @@ class AutoCartaBridge:
         return preview_engine.render_page_preview(
             path, self.db_path, variant_id, page_slug,
             highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
-            show_original=bool(show_original))
+            show_original=bool(show_original), template_id_override=int(template_id))
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:
         path, _manifest = self._find_manifest(template_id)
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
-        return preview_engine.get_page_guides(path, page_slug, self.db_path)
+        return preview_engine.get_page_guides(
+            path, page_slug, self.db_path, template_id_override=int(template_id))
 
     # ------------------------------------------------------------------ #
     # Ligas plato <-> precio (Fase D)                                      #
