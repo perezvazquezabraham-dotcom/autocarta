@@ -325,7 +325,7 @@ def test_gastronomy_vocabulary_has_no_typos(word):
 
 @pytest.mark.parametrize("word,expected", [
     ("PEROLEROS", "PETROLEROS"),
-    ("CHILACOS", "CHILACAS"),
+    ("FETICCINI", "FETUCCINI"),
     ("NUETRO", "NUESTRO"),
 ])
 def test_real_typos_get_useful_suggestions(word, expected):

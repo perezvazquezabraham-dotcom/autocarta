@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -25,6 +26,8 @@ from PIL import Image
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
 
+from autocarta import links_model
+from autocarta import preview_engine as PE
 from autocarta.webview_bridge import AutoCartaBridge
 
 MANIFEST = os.path.join(ROOT, "out", "phase5", "compiled_all", "desayunos_1_4",
@@ -132,6 +135,7 @@ class TestLinksBridge(unittest.TestCase):
                         "locked", "dish_box", "price_box", "baseline_y"):
                 self.assertIn(key, pair)
             self.assertIsNotNone(pair["product_id"])
+            self.assertIsNotNone(pair["slot_db_id"])
             for box_name in ("dish_box", "price_box"):
                 for axis in ("x", "y", "w", "h"):
                     value = pair[box_name][axis]
@@ -279,6 +283,94 @@ class TestLinksBridge(unittest.TestCase):
                          self._pair(self.base, "PANADERÍA")["dish_box"])
         self.assertEqual(self._saved_count(), 0)
         self.assertTrue(np.array_equal(self._render(), baseline_img))
+
+
+class TestLinkPayloadUnits(unittest.TestCase):
+    def setUp(self):
+        self.bridge = AutoCartaBridge.__new__(AutoCartaBridge)
+        self.layer = {
+            "layer_index": 10,
+            "layer_path": "Pag 1 / BOWL DE FRUTOS ROJOS $169",
+            "bbox": {"top": 230, "left": 555, "bottom": 582, "right": 791},
+            "text": "BOWL DE FRUTOS ROJOS\r$169\r(240 g)\rYogurt con fruta.",
+            "slots": [{
+                "layer_index": 10,
+                "line_index": 1,
+                "dish_layer_path": "Pag 1 / BOWL DE FRUTOS ROJOS $169",
+                "is_inline": False,
+            }],
+        }
+        self.pair = links_model.LinkPair(
+            slot_id=0,
+            dish_label="BOWL DE FRUTOS ROJOS",
+            dish_layer_index=-1,
+            price_layer_index=10,
+            line_index=1,
+            dish_bbox={"top": 230, "left": 0, "bottom": 582, "right": 555},
+            price_bbox=dict(self.layer["bbox"]),
+        )
+        self.group = links_model.LinkGroup("ligas:pag1:10", 28, "pag1", [self.pair])
+        self.manifest = {"template": {"id": 28}, "width": 1107, "height": 1600}
+        self.page = {
+            "name": "Pag 1",
+            "slug": "pag1",
+            "background_info": {"width": 969, "height": 1400},
+            "price_layers": [self.layer],
+        }
+
+    def test_integrated_box_uses_page_dimensions_and_position_lookup(self):
+        payload = self.bridge._serialize_link_payload(
+            self.manifest, self.page, [self.group],
+            {"_by_pos": {(10, 1): {
+                "slot_db_id": 629,
+                "product_id": 851,
+                "display_name": "BOWL DE FRUTOS ROJOS (240 g)",
+            }}},
+            geometry={10: {"baselines": {1: 260.0}, "font_px": 25.0}},
+            dish_columns={10: (0.0, 500.0)},
+        )
+        self.assertEqual((payload["width"], payload["height"]), (969, 1400))
+        pair = payload["groups"][0]["pairs"][0]
+        self.assertEqual(pair["slot_id"], 0)
+        self.assertEqual(pair["slot_db_id"], 629)
+        self.assertEqual(pair["product_id"], 851)
+        self.assertEqual(pair["display_name"], "BOWL DE FRUTOS ROJOS (240 g)")
+        self.assertAlmostEqual(pair["dish_box"]["x"], 555 / 969, places=6)
+        self.assertAlmostEqual(pair["dish_box"]["w"], 236 / 969, places=6)
+        self.assertAlmostEqual(pair["price_box"]["x"], pair["dish_box"]["x"], places=6)
+        self.assertAlmostEqual(pair["baseline_y"], 260 / 1400, places=6)
+        self.assertAlmostEqual(pair["dish_box"]["y"], 240 / 1400, places=6)
+
+    def test_enrich_keeps_integrated_dish_inside_price_layer(self):
+        enriched = self.bridge._enrich_link_group(
+            self.group, {}, manifest=self.manifest, page=self.page)
+        dish = enriched.pairs[0].dish_bbox
+        self.assertEqual((dish["left"], dish["right"]), (555.0, 791.0))
+
+    def test_dimensions_fall_back_to_actual_background_image(self):
+        with tempfile.TemporaryDirectory(prefix="autocarta_link_dims_") as tmp:
+            bg_path = os.path.join(tmp, "bg.png")
+            Image.new("RGB", (320, 200), "white").save(bg_path)
+            manifest_path = os.path.join(tmp, "manifest.json")
+            page = dict(self.page, background_info={}, background="bg.png")
+            payload = self.bridge._serialize_link_payload(
+                {}, page, [self.group], {}, manifest_path=manifest_path)
+        self.assertEqual((payload["width"], payload["height"]), (320, 200))
+
+    def test_dish_column_scan_skips_integrated_layers(self):
+        with tempfile.TemporaryDirectory(prefix="autocarta_link_scan_") as tmp:
+            bg_path = os.path.join(tmp, "bg.png")
+            Image.new("RGB", (10, 10), "white").save(bg_path)
+            with mock.patch.object(PE._CACHE, "manifest_with_key",
+                                   return_value=(("fixture",), self.manifest)), \
+                    mock.patch.object(PE, "_bg_path", return_value=bg_path), \
+                    mock.patch.object(PE._CACHE, "background", return_value={
+                        "scale": 1.0, "cmyk": np.zeros((10, 10, 4), dtype=np.uint8),
+                    }), \
+                    mock.patch.object(PE, "_dish_ink_layout") as scan:
+                columns = PE.page_dish_columns("unused.json", self.manifest, self.page, "")
+        scan.assert_not_called()
+        self.assertEqual(columns[10], (555.0, 791.0))
 
 
 if __name__ == "__main__":

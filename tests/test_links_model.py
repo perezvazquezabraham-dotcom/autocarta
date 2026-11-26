@@ -16,6 +16,7 @@ from autocarta.links_model import (
     build_link_groups_from_manifest,
     detect_collisions,
     ensure_links_table,
+    is_integrated_price_layer,
     load_link_groups,
     save_link_group,
 )
@@ -123,6 +124,30 @@ def test_detect_collisions_overlap_tight_gap_and_clean():
     at_margin = LinkGroup("g", 1, "pag1", [base, LinkPair(
         6, "F", 1, 2, 1, {}, _bbox(126.0, left=200.0))])
     assert detect_collisions(at_margin) == []
+
+
+def test_integrated_price_layer_detection():
+    assert is_integrated_price_layer({
+        "text": "BOWL DE FRUTOS ROJOS\r$169\r(240 g)\rYogurt con fruta.",
+        "layer_path": "Pag 1 / bowl",
+        "slots": [{"dish_layer_path": "Pag 1 / bowl", "is_inline": False}],
+    })
+    assert is_integrated_price_layer({
+        "text": "$49 $56 IND $149 / PAQ $219",
+        "slots": [{"is_inline": True}],
+    })
+    pair = LinkPair(0, "Tacos", 4, 4, 0, {}, _bbox(0))
+    assert is_integrated_price_layer({"text": "$100"}, pair)
+    assert not is_integrated_price_layer({
+        "text": "$104\r$85\r$169\rIND $149 / PAQ $219",
+        "layer_path": "Pag 1 / precios",
+        "slots": [{"dish_layer_path": "Pag 1 / platos", "is_inline": False}],
+    })
+    assert not is_integrated_price_layer({
+        "layer_index": 50,
+        "text": "PLATO A $10\rPLATO B $20",
+        "slots": [{"dish_layer_index": 49, "is_inline": False}],
+    })
 
 
 def test_build_link_groups_from_manifest():

@@ -518,6 +518,27 @@ def _bg_path(manifest_path: str, manifest: dict, page: dict) -> str:
     return os.path.join(base, str(bg))
 
 
+def page_dimensions(manifest: dict, page: dict,
+                    manifest_path: str | None = None) -> tuple[int, int]:
+    info = page.get("background_info") or {}
+    try:
+        width = int(info.get("width") or manifest.get("width") or 0)
+    except (TypeError, ValueError):
+        width = 0
+    try:
+        height = int(info.get("height") or manifest.get("height") or 0)
+    except (TypeError, ValueError):
+        height = 0
+    if (width <= 0 or height <= 0) and manifest_path:
+        bg_path = _bg_path(manifest_path, manifest, page)
+        if os.path.isfile(bg_path):
+            with Image.open(bg_path) as image:
+                image_width, image_height = image.size
+            width = width if width > 0 else int(image_width)
+            height = height if height > 0 else int(image_height)
+    return max(1, width), max(1, height)
+
+
 def _to_decimal(value) -> Decimal:
     if isinstance(value, Decimal):
         return value
@@ -733,10 +754,7 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
         return manifest, page
     manifest = copy.deepcopy(manifest)
     page = _page(manifest, page_slug) or page
-    page_w = int(manifest.get("width")
-                 or (page.get("background_info") or {}).get("width") or 1)
-    page_h = int(manifest.get("height")
-                 or (page.get("background_info") or {}).get("height") or 1)
+    page_w, page_h = page_dimensions(manifest, page)
     for layer in page.get("price_layers") or []:
         delta = overrides.get(int(layer.get("layer_index")))
         if delta is None:
@@ -947,11 +965,16 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
             base_ratio = _page_base_ratio(manifest, page)
             out = {}
             for pl in page.get("price_layers") or []:
+                bbox = pl.get("bbox") or {}
+                left = float(bbox.get("left") or 0.0)
+                right = float(bbox.get("right") if bbox.get("right") is not None else left)
+                if links_model.is_integrated_price_layer(pl):
+                    out[int(pl.get("layer_index"))] = (left, right)
+                    continue
                 geom = price_layer_geometry(pl, base_ratio)
                 if not geom:
                     continue
                 baselines = [float(v) for _k, v in sorted(geom["baselines"].items())]
-                left = float((pl.get("bbox") or {}).get("left") or 0.0)
                 layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f,
                                           left, bg_entry=bg)
                 if layout:
@@ -1336,8 +1359,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             arr = bg["cmyk"].copy()
             f = float(bg["scale"])
             base_ratio = _page_base_ratio(manifest, page)
-            page_w = int(manifest.get("width")
-                         or (page.get("background_info") or {}).get("width") or 1)
+            page_w, _page_h = page_dimensions(manifest, page, manifest_path)
             dirty_rects: list[tuple[int, int, int, int]] = []
             _DIRTY_TLS.target_arr = arr
             _DIRTY_TLS.rects = dirty_rects
@@ -1371,15 +1393,16 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                             ] if pair_offsets else [
                                 max(-left0, min(page_w - right0, delta["dx"])) * f
                             ] * len(keys))
-                            layout = _dish_ink_layout(bg["cmyk"], baselines,
-                                                      geom0["font_px"], f, left0,
-                                                      bg_entry=bg)
-                            if layout:
-                                drect = _move_dish_with_price(
-                                    arr, bg["cmyk"], layout, shifts, dx_views, bg_entry=bg
-                                )
-                                if drect is not None:
-                                    dirty_rects.append(drect)
+                            if not links_model.is_integrated_price_layer(orig_pl):
+                                layout = _dish_ink_layout(bg["cmyk"], baselines,
+                                                          geom0["font_px"], f, left0,
+                                                          bg_entry=bg)
+                                if layout:
+                                    drect = _move_dish_with_price(
+                                        arr, bg["cmyk"], layout, shifts, dx_views, bg_entry=bg
+                                    )
+                                    if drect is not None:
+                                        dirty_rects.append(drect)
                     update = ready.get(pl["layer_index"]) or {
                         "layer_index": pl.get("layer_index"),
                         "new_text": pl.get("text") or "",
@@ -1509,10 +1532,7 @@ def get_page_guides(manifest_path: str, page_slug: str) -> dict:
         if cached is not None:
             return cached
 
-        width = int(manifest.get("width")
-                    or (page.get("background_info") or {}).get("width") or 1)
-        height = int(manifest.get("height")
-                     or (page.get("background_info") or {}).get("height") or 1)
+        width, height = page_dimensions(manifest, page, manifest_path)
         tolerance = max(6.0, width * 0.006)
 
         edges = []

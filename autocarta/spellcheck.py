@@ -17,7 +17,7 @@ from typing import Iterable, Optional
 
 _DICT_RAW = """
 panaderia pan gourmet muffin muffins galleta galletas canilla canillas gelatina
-jugo jugos natural naturales paraiso detox energy citrux rey body light super
+jugo jugos natural naturales paraíso paraiso detox energy citrux rey body light super súper
 verde omelette omelettes omelet claras revueltas revuelto atun atunes salmon
 salmones toast toasts hotcake hotcakes brioche plato frutas mixtas mixta mixto
 bowl avena dragon fruit frito fritos frita fritas huevo huevos ranchero
@@ -39,11 +39,11 @@ pescados empapelado salmon a la toscana toscana poke veracruzana refresco
 normal premium embotellada naranjada limonada limón limones limonada rosa té
 traditional tradicional vaso leche caliente frío fria frío fria calientes
 jamaica horchata jarra pepino pepinos cerveza cervezas espresso expreso
-macchiato macciato americano cappuccino capuchino capuchinos cappuccinos
-saborizado saborizada cacao moka mocha matcha chai tisana jicotepec paso obeja
+macchiato americano cappuccino capuchino capuchinos cappuccinos
+saborizado saborizada cacao moka mocha matcha chai tisana jocotepec paso oveja
 malvavisco malvaviscos sodas italianas italiana taro arroz arroz con leche
-carajillo tonic irlandes irlandés pastel pasteles fresa sinfoniq rebanada
-cheesecake flan flanes variedad sabores strudell strudel manzana helado
+carajillo tonic irlandes irlandés pastel pasteles fresa sinfonía rebanada
+cheesecake flan flanes variedad sabores strudel manzana helado
 helados sencillo sencilla extra individual compartir cortado flat white
 café cafes cafe lechero baseball
 brasa asado asada asados asadas horno parrilla grill ahumado ahumada marinado
@@ -76,7 +76,7 @@ horchata jamaica limonada naranjada agua aguas refresco refrescos soda sodas
 cerveza chela vino tinto blanco rosado licor licores tequila mezcal whiskey
 whisky vodka ron ginebra gin brandy coñac cognac martini margarita mojito
 daiquiri cosmopolitan tonic sprite fanta
-pastel tarta tartas pay pie brownie sundaes gelato sorbete nieva nieve gelatina
+pastel tarta tartas pay pie brownie sundaes gelato sorbete nieve gelatina
 crema chantilly merengue crep crepas waffle waffles bagel bagels focaccia
 ciabatta telera bolillo bolillos concha conchas cuernos croissant croissants
 mollete molletes pancake pancakes tostada tostadas brindis baguette
@@ -87,9 +87,9 @@ natural fresca fresco frescos suave crocante dorado dorada dorados doradas
 tierno tierna jugoso jugosa crujiente ligero ligera espeso espesa caliente
 templado frío helado congelado deshidratado liofilizado
 jamón salmón camarón chicharrón piñón azúcar limón atún arándano consomé
-sándwich sándwitch sandwitch panela taco tacos quesadilla quesadillas tamal
+sándwich panela taco tacos quesadilla quesadillas tamal
 tamales pipián pepita pepitas jitomate jitomates frijol frijoles mayonesa
-mostaza espaguetti ajillo
+mostaza ajillo
 achiote ajonjolí almendra almendras albahaca achiotes chayote chayotes nopal
 nopales huauzontle quelites verdolagas xoconostle guajillos chilhuacle
 chilaca manzano habanero habaneros tabasco moritas pasillas mulatos güero
@@ -110,7 +110,7 @@ mascarpone neufchatel baguettes bolillos teleras conchas cuernos croissants
 challah pretzel bagels pita naan totopos rosca roscón mantecado polvorón
 mazapán turrón oblea obleas fideos cabellín tagliatelle canelones cannelloni
 fusilli rigatoni linguini spaghetti orzo cuscús quinoa amaranto trigo cebada
-centeno mijo atole champurrado aguas horchatas jamaicas tés macciatos
+centeno mijo atole champurrado aguas horchatas jamaicas tés
 cappuccinos cortaditos carajillos irlandesas vodkas ginebras whiskys bourbon
 scotch jerez sherry portos vinos espumoso champán champagne cava sidra chelas
 michelada sodas colas hielo cubitos toronja pomelo batido licuado smoothie
@@ -155,6 +155,12 @@ naturales extras salsas crema queso pollo huevos res cerdo jamón tocino
 chorizo salchicha atún salmón pescado mariscos carne filete pechuga costilla
 chamorro milanesa tampiqueña parrillada platillos individual chico mediano
 grande familiar media orden piezas pzas pza pz ml gr kg lt pax nuestro nuestra
+fruta fruto huerto huerta agrega chilaco chilacos tlayoyo tlayoyos tortita
+tortitas clara santa santo mezcalina xalapa puebla veracruz chipilo atlixco
+cazuela temporada estrellado estrellados pochado pochados benedictino benedictinos
+ejecutivo ejecutiva infantil combinado combinados surtido surtida triple adicional
+e u sinfonía paraíso súper francés clásica yucateca oaxaqueño oaxaqueña divorciado
+campesino campesina granjero vaquero
 """
 
 
@@ -173,7 +179,7 @@ def _canonical_map():
         key = _strip_accents(word)
         if not key:
             continue
-        if word != key or key not in mapping:
+        if key not in mapping or (word != key and mapping[key] == key):
             mapping[key] = word
     return mapping
 
@@ -228,6 +234,7 @@ chela clamato margarita colada carajillo expreso espresso americano latte
 chocolate tisana infusión postres pastas cortes ensaladas entradas especiales
 especialidades especial clásicos tradicionales mexicanos gourmet naturales extras
 ensalada chamorro costilla salchicha mariscos pescado familiar mediano grande
+sinfonía oveja nieve jocotepec paraíso súper francés
 """
 
 
@@ -249,8 +256,32 @@ for _bucket in _CORE_BY_LEN.values():
     _bucket.sort()
 
 
+_VALID_ACCENTED = frozenset(
+    word.lower()
+    for word in (_DICT_RAW + " " + _CORE_RAW).split()
+    if _strip_accents(word.lower()) != word.lower()
+)
+
+
+_ENGLISH_MENU_WORDS = frozenset("""
+and bean beans beef breast bread butter cheddar cheese chicken chocolate coffee
+cream crust cupcake cupcakes dessert desserts dinner fish flour fries from fruit
+french green grilled house ice jam lemon melted milk muffin muffins mushroom
+mushrooms oil omelet onion orange pancake pancakes pepper pie pork potato pudding
+rice red salad sandwich sausage shrimp soup special skirt steak strawberry sugar
+sweet tea tomato tuna turkey vanilla vegetable vegetables with without two pcs
+piece pieces slice slices of
+""".split())
+
+
+_ENGLISH_MARKERS = frozenset({
+    "and", "with", "from", "of", "bean", "cheese", "chicken", "cream", "pepper",
+    "red", "green", "salad", "soup", "special", "steak", "breast", "melted", "tuna",
+})
+
+
 def _accepted_forms():
-    base_words = set(_DICT_STRIPPED) | set(_CORE)
+    base_words = set(_DICT_STRIPPED) | set(_CORE) | set(_ENGLISH_MENU_WORDS)
     forms = set(base_words)
     for word in list(base_words):
         forms.add(word + "s")
@@ -268,13 +299,12 @@ def _accepted_forms():
     return frozenset(forms)
 
 
-_ACCEPTED = _accepted_forms() - {"chilacos"}
+_ACCEPTED = _accepted_forms()
 
 
 # Frequent misspellings whose edit distance to the canonical form exceeds the
 # fuzzy threshold; kept as exact aliases so precision stays high.
 _ALIASES = {
-    "chilacos": "chilacas",
     "omellet": "omelette",
     "omlette": "omelette",
     "omlett": "omelette",
@@ -335,7 +365,10 @@ def _extra_key(extra_vocab: Optional[Iterable[str]]):
 
 def _suggest_close(base: str, extra: frozenset, catalog: frozenset) -> list:
     """difflib sobre el vocabulario completo (incluidos nombres del catalogo)."""
-    words = set(_DICT_STRIPPED) | set(_CORE) | set(extra) | set(catalog)
+    words = (
+        set(_DICT_STRIPPED) | set(_CORE) | set(_ENGLISH_MENU_WORDS)
+        | set(extra) | set(catalog)
+    )
     matches = difflib.get_close_matches(base, words, n=3, cutoff=0.84)
     return [word for word in matches if word != base]
 
@@ -374,6 +407,8 @@ def _check_cached(text: str, extra: frozenset,
     flags = []
     typo_count = 0
     accent_count = 0
+    tokens = [_strip_accents(word.lower()) for word in _TOKEN_RE.findall(text)]
+    english_title = not _ENGLISH_MARKERS.isdisjoint(tokens)
 
     for match in _TOKEN_RE.finditer(text):
         word = match.group(0)
@@ -383,7 +418,12 @@ def _check_cached(text: str, extra: frozenset,
 
         if base in extra or base in _ACCEPTED:
             canonical = _CANON.get(base)
-            if canonical is not None and word.lower() != canonical:
+            if (
+                canonical is not None
+                and word.lower() != canonical
+                and word.lower() not in _VALID_ACCENTED
+                and not english_title
+            ):
                 flags.append({
                     "word": word,
                     "start": match.start(),

@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.7.1 — 2026-11-25 · Correcciones en vivo: variantes separadas sin 4× Pag 1, rectángulos de vista previa alineados, ortografía sin falsos positivos y botón `Pag N` en Hoja de cálculo
+
+- **Variantes separadas en la barra superior (`app.js`, `webview_bridge.py`):** `pickTemplatesForContext` y `_page_map` ahora filtran siempre por `variant_id` activo (`U.G`, `U.P`, `Inglés`, `Zacatlán`) en lugar de mezclar las 4 variantes en 4 botones `Pag 1` ni filtrar `Bebidas Zacatlán` (`Pag 11` vacía) dentro de `U.G`. Al cambiar de variante arriba, la vista previa salta de inmediato a las cartas de esa variante (conservando la página equivalente si existe) o muestra un aviso claro si esa variante no tiene carta importada para ese menú.
+- **Rectángulos de vista previa alineados (`webview_bridge.py`, `preview_engine.py`, `links_model.py`, `app.js`):** `_serialize_link_payload` ahora normaliza contra las dimensiones reales de la página compilada (`background_info`, p. ej. `969×1400`) en vez de un `manifest` desfasado (`1107×1600`), y en capas integradas de MVP (*Plato de fruta*, *Bowl de fruta*, *Jugos naturales*) mantiene cada caja dentro de su columna real sin estirarla hasta el borde izquierdo (`x=0`).
+- **Ortografía sin falsos positivos (`spellcheck.py`):** agrega `fruta`, `huerto`, vocabulario gastronómico regional (`chilacos`, `tlayoyos`, `tortita`, `clara`, `mezcalina`, `jocotepec`, `sinfonía`, `paraíso`, `súper`, `francés`) y menú en inglés (`cheese`, `cream`, `salad`, `special`, etc.), retira typos infiltrados en el diccionario (`sinfoniq`, `strudell`, `obeja`, `macciato`) y corrige la preferencia de acentos (0 falsos positivos en los 453 platillos reales; conserva los 4 errores reales).
+- **Salto directo desde Hoja de cálculo (`app.js`, `styles.css`):** agrega un botón clickeable **`Pag N`** a la izquierda del platillo en la columna A que cambia a la vista previa en la carta, variante y página exactas de ese platillo y lo deja seleccionado automáticamente.
+
+---
+
 ## 1.7.0 — 2026-11-25 · Bloque A+B de auditoría: Excel multicanal, gramaje preciso, precios ajustados a caja, candado de fuentes, .ai/1-página y ZIP portable comercial determinista
 
 - **Sincronizar Excel multicanal y 1-a-1 global (`excel_sync.py`, `blueprint/matcher.py`):** filtra por variante/sucursal sin cruzar ciudades ni U.G/U.P, busca equivalentes únicos en otros canales de la misma sucursal (elimina los 51 falsos "Nuevos" y 24 falsos "Sobran"), resuelve emparejamientos 1-a-1 por mejor puntaje global enviando empates a revisión, guarda respaldo bilingüe controlado y abre `diff_excel_vs_catalog` en SQLite solo lectura (`mode=ro`).

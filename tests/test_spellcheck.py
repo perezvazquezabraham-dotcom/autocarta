@@ -33,6 +33,18 @@ def _accent_flags(result):
 
 CHEF_TYPOS = [
     ("Omellet", "Omellet", "omelette"),
+    ("Feticcini", "Feticcini", "fetuccini"),
+    ("Expresso", "Expresso", "espresso"),
+    ("Lasagana", "Lasagana", "lasagn"),
+    ("Arracgera", "Arracgera", "arrachera"),
+    ("Sinfoniq", "Sinfoniq", "sinfoni"),
+    ("Strudell", "Strudell", "strudel"),
+    ("Obeja", "Obeja", "oveja"),
+    ("Sándwitch", "Sándwitch", "sandwich"),
+    ("Espaguetti", "Espaguetti", "espagueti"),
+    ("Macciato", "Macciato", "macchiato"),
+    ("Nieva", "Nieva", "nieve"),
+    ("Jicotepec", "Jicotepec", "jocotepec"),
     ("Chilaqiles", "Chilaqiles", "chilaquiles"),
     ("Aguacte", "Aguacte", "aguacate"),
     ("Espinacs", "Espinacs", "espinac"),
@@ -88,6 +100,10 @@ ACCENT_CASES = [
     ("Camaron", "Camaron", "Camarón"),
     ("Chicharron", "Chicharron", "Chicharrón"),
     ("Atun", "Atun", "Atún"),
+    ("Paraiso", "Paraiso", "Paraíso"),
+    ("Super verde", "Super", "Súper"),
+    ("Omelette frances", "frances", "francés"),
+    ("Pipian de pollo", "Pipian", "Pipián"),
 ]
 
 
@@ -101,14 +117,86 @@ def test_missing_accents(text, word, expected):
 
 
 def test_correctly_accented_words_are_clean():
-    for text in ["Jamón serrano", "Café americano", "Salmón", "Azúcar",
-                 "Limón", "Piñón", "Camarón", "Chicharrón"]:
-        assert _accent_flags(check_dish_name(text)) == [], text
+    for text in [
+        "Jamón serrano", "Café americano", "Salmón", "Azúcar", "Limón",
+        "Piñón", "Camarón", "Chicharrón", "Sinfonía", "Paraíso", "Súper",
+        "Omelette francés", "Clásico", "Yucateca", "Oaxaqueño",
+    ]:
+        assert check_dish_name(text)["flags"] == [], text
+
+
+SPANISH_MENU_WORDS = [
+    "fruta", "fruto", "huerto", "huerta", "agrega", "chilaco", "chilacos",
+    "tlayoyo", "tlayoyos", "tortita", "tortitas", "clara", "claras", "santa",
+    "santo", "mezcalina", "jocotepec", "xalapa", "oaxaca", "puebla", "veracruz",
+    "chipilo", "atlixco", "cholula", "cuetzalan", "copa", "copas", "cazuela",
+    "temporada", "estrellado", "estrellados", "pochado", "pochados",
+    "benedictino", "benedictinos", "ejecutivo", "ejecutiva", "infantil",
+    "combinado", "combinados", "surtido", "surtida", "triple", "adicional",
+    "por", "en", "al", "a", "e", "u", "sinfonía", "paraíso", "súper", "francés",
+    "oveja", "clásico", "clásica", "casera", "casero", "mexicana", "mexicano",
+    "poblano", "poblana", "veracruzano", "veracruzana", "yucateco", "yucateca",
+    "oaxaqueño", "oaxaqueña", "norteño", "norteña", "ranchero", "ranchera",
+    "divorciado", "divorciados", "ahogado", "ahogados", "campesino", "campesina",
+    "granjero", "vaquero",
+]
+
+
+@pytest.mark.parametrize("word", SPANISH_MENU_WORDS)
+def test_valid_spanish_and_regional_menu_words_are_clean(word):
+    assert check_dish_name(word)["flags"] == [], word
+
+
+REPORTED_CLEAN_DISH_NAMES = [
+    "PLATO DE FRUTA",
+    "DEL HUERTO",
+    "Sinfonía de chocolate",
+    "Paraíso",
+    "Súper verde",
+    "Omelette francés",
+    "Chilacos",
+    "TLAYOYOS DE CUETZALAN",
+    "TORTITA DE SANTA CLARA",
+    "MEZCALINA de fresa",
+    "Tisana jocotepec",
+    "AGREGA ARRACHERA EXTRA",
+    "Melted Cheese",
+    "TUNA SALAD",
+    "CREAM OF POBLANO PEPPER SOUP",
+    "RED PIPIAN WITH CHICKEN",
+]
+
+
+@pytest.mark.parametrize("name", REPORTED_CLEAN_DISH_NAMES)
+def test_reported_false_positives_are_clean(name):
+    assert check_dish_name(name)["flags"] == [], name
+
+
+ENGLISH_DISH_NAMES = [
+    "CREAM OF POBLANO PEPPER SOUP",
+    "BEAN CREAM",
+    "Cheese",
+    "Melted Cheese",
+    "Special MELTED CHEESE",
+    "Skirt Steak Cheese Crust",
+    "TUNA SALAD",
+    "RED PIPIAN WITH CHICKEN",
+    "GREEN PIPIAN WITH CHICKEN",
+    "TWO-PIPIAN CHICKEN BREAST",
+    "TLAYOYOS FROM CUETZALAN",
+    "PIPIAN WITH CHICKEN",
+    "CAFE WITH MILK",
+]
+
+
+@pytest.mark.parametrize("name", ENGLISH_DISH_NAMES)
+def test_english_menu_titles_do_not_get_spanish_corrections(name):
+    assert check_dish_name(name)["flags"] == [], name
 
 
 @pytest.mark.parametrize("name", [
     "Capricho", "Campirano", "Valsequillo", "Loreto", "Aragón",
-    "Sinfoniq de chocolate", "Monte Cristo", "Bowl Dragon Fruit",
+    "Sinfonía de chocolate", "Monte Cristo", "Bowl Dragon Fruit",
 ])
 def test_house_brand_names_not_flagged(name):
     assert _typo_flags(check_dish_name(name)) == [], name
@@ -202,7 +290,7 @@ def test_no_self_suggestions_and_mvp_culinary_vocab():
         assert _plain(typos[0]["suggestions"][0]).startswith(expected_stem), (bad, typos)
 
 
-def test_clean_mvc_catalog_low_false_positive_rate_and_speed():
+def test_mvc_catalog_flags_only_real_typos_and_speed():
     if not DB_PATH.exists():
         pytest.skip("MVC catalog not present")
     connection = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
@@ -222,11 +310,16 @@ def test_clean_mvc_catalog_low_false_positive_rate_and_speed():
 
     assert result["ok"] is True
     assert result["total"] == len(names)
-    flagged_typos = sum(
-        1 for res in result["by_index"].values() if _typo_flags(res)
-    )
-    rate = flagged_typos / len(names)
-    assert rate < 0.05, (
-        f"false-positive typo rate {rate:.3f} on clean MVC catalog"
-    )
+    expected_typos = {
+        "enchildas", "chilaqueles", "sandwitch", "lasagana", "feticcini",
+        "espaguetti", "salmona", "macciato", "jicotepec", "obeja", "sinfoniq",
+        "strudell",
+    }
+    unexpected = [
+        (name, flag)
+        for name, res in zip(names, result["by_index"].values())
+        for flag in _typo_flags(res)
+        if _plain(flag["word"]) not in expected_typos
+    ]
+    assert unexpected == []
     assert elapsed < 0.05, f"batch of {len(names)} rows took {elapsed:.4f}s"

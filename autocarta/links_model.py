@@ -11,6 +11,7 @@ Funciones puras: ninguna muta su entrada, todas devuelven copias/dicts nuevos.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -19,6 +20,10 @@ BBox = dict[str, Any]
 
 _BBOX_KEYS = ("top", "left", "bottom", "right")
 _LINKS_TABLE = "price_link_groups"
+_PRICE_TEXT_NOISE = {
+    "ind", "paq", "ml", "g", "kg", "lt", "l", "oz", "cc",
+    "pza", "pz", "pieza", "piezas", "onza", "onzas",
+}
 
 
 @dataclass
@@ -49,6 +54,42 @@ class LinkGroup:
 
 def _as_int(value, default: int) -> int:
     return default if value is None else int(value)
+
+
+def is_integrated_price_layer(layer: dict, pair: LinkPair | None = None) -> bool:
+    slots = list(layer.get("slots") or [])
+    separate_dish = bool(pair is not None and pair.dish_layer_index >= 0
+                         and pair.dish_layer_index != pair.price_layer_index)
+    if pair is not None:
+        matching = [
+            slot for slot in slots
+            if _as_int(slot.get("layer_index"), pair.price_layer_index) == pair.price_layer_index
+            and _as_int(slot.get("line_index"), pair.line_index) == pair.line_index
+        ]
+        if matching:
+            slots = matching
+        if pair.dish_layer_index >= 0 and pair.dish_layer_index == pair.price_layer_index:
+            return True
+    if any(bool(slot.get("is_inline")) for slot in slots):
+        return True
+    if separate_dish:
+        return False
+    layer_index = layer.get("layer_index")
+    if layer_index is not None and any(
+            _as_int(slot.get("dish_layer_index"), -1) >= 0
+            and _as_int(slot.get("dish_layer_index"), -1) != int(layer_index)
+            for slot in slots):
+        return False
+    text = str(layer.get("original_text") or layer.get("text") or "")
+    words = [
+        word.casefold() for word in re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
+        if word.casefold() not in _PRICE_TEXT_NOISE
+    ]
+    if len(words) >= 2:
+        return True
+    layer_path = str(layer.get("layer_path") or "").strip()
+    return bool(layer_path and words and any(
+        str(slot.get("dish_layer_path") or "").strip() == layer_path for slot in slots))
 
 
 def _bbox_top(bbox: BBox):

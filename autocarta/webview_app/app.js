@@ -773,6 +773,21 @@
     }
   }
 
+  async function switchView(nextView) {
+    if (!["preview", "sheet"].includes(nextView) || nextView === state.view) return;
+    const dir = nextView === "sheet" ? 1 : -1;
+    exitLinksMode();
+    applyAppView(nextView);
+    triggerDirectionalSlide(nextView === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
+    if (nextView === "sheet") {
+      await loadMultiCategorySheet();
+    } else {
+      renderPreviewTable();
+      await renderLiveProof();
+    }
+    scheduleUiStateSave();
+  }
+
   function openNewProjectWizard() {
     openImportWizard();
   }
@@ -1534,14 +1549,44 @@
     }
   }
 
+  function pageNumberFromName(value) {
+    const match = String(value || "").match(/\d+/);
+    return match ? Number(match[0]) : null;
+  }
+
+  function normalizedPageName(value) {
+    return String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
+  }
+
+  function emptyMenuMessage() {
+    const menu = prettyMenu(state.activeMenu);
+    const cat = state.activeCategory ? (state.activeCategory.name || state.activeCategory.code) : "esta marca";
+    return `No hay carta de ${menu} importada para ${cat}`;
+  }
+
   async function selectCategory(catCode) {
     exitLinksMode();
     const cat = state.categories.find((c) => c.code === catCode);
     if (!cat) return;
+    const previousPageNum = pageNumberFromName(state.activePage && (state.activePage.name || state.activePage.slug));
     state.activeCategory = cat;
     renderCategoryPills();
     $("expCategorySelect").value = cat.code;
-    await refreshActiveContext();
+
+    let rowsRes = await api("list_sheet_rows", state.activeBrand.code, cat.code, state.activeMenu, null, null);
+    const hasRows = !!(rowsRes.ok && Array.isArray(rowsRes.rows) && rowsRes.rows.length);
+    if (!pickTemplatesForContext(state.activeMenu, cat).length && !hasRows) {
+      const variantTpls = state.templates.filter((t) => t.brand_id === state.activeBrand.id
+        && (t.variant_id === cat.id || t.variant_id === null || t.variant_id === undefined));
+      const nextMenu = sortMenus([...new Set(variantTpls.map((t) => t.menu_type).filter(Boolean))])[0];
+      if (nextMenu && String(nextMenu).toLowerCase() !== String(state.activeMenu || "").toLowerCase()) {
+        state.activeMenu = state.menus.find((m) => String(m).toLowerCase() === String(nextMenu).toLowerCase()) || nextMenu;
+        renderMenuPills(true);
+        rowsRes = null;
+      }
+    }
+
+    await refreshActiveContext({ rowsRes, preservePageNum: previousPageNum });
     scheduleUiStateSave();
   }
 
@@ -1563,13 +1608,21 @@
     scheduleUiStateSave();
   }
 
-  function pickTemplatesForContext() {
+  function pickTemplatesForContext(menuOverride = null, catOverride = null) {
     if (!state.activeBrand) return [];
     const brandTpls = state.templates.filter((t) => t.brand_id === state.activeBrand.id);
-    const menuTpls = brandTpls.filter((t) => (t.menu_type || "").toLowerCase() === (state.activeMenu || "").toLowerCase());
-    const pool = menuTpls.length ? menuTpls : brandTpls;
-    const compiled = pool.filter((t) => t.compiled);
-    return compiled.length ? compiled : pool;
+    const cat = catOverride || state.activeCategory;
+    const hasVariantScoped = brandTpls.some((t) => t.variant_id !== null && t.variant_id !== undefined);
+    const variantTpls = hasVariantScoped && cat && cat.id != null
+      ? brandTpls.filter((t) => t.variant_id === cat.id || t.variant_id === null || t.variant_id === undefined)
+      : brandTpls;
+    const menu = (menuOverride !== null ? menuOverride : state.activeMenu || "").toLowerCase();
+    const menuTpls = menu
+      ? variantTpls.filter((t) => (t.menu_type || "").toLowerCase() === menu)
+      : variantTpls;
+    if (menu && variantTpls.length && !menuTpls.length) return [];
+    const compiled = menuTpls.filter((t) => t.compiled);
+    return compiled.length ? compiled : menuTpls;
   }
 
   function pickTemplateForContext() {
@@ -1577,12 +1630,12 @@
     return list[0] || null;
   }
 
-  async function refreshActiveContext() {
+  async function refreshActiveContext({ rowsRes = null, preservePageNum = null } = {}) {
     if (!state.activeBrand || !state.activeCategory) return;
 
     // 1. Cargar filas de la categoría activa + complementos enlazados + ortografía en paralelo
-    const [rowsRes, loadedGlobals] = await Promise.all([
-      api("list_sheet_rows", state.activeBrand.code, state.activeCategory.code, state.activeMenu, null, null),
+    const [loadedRows, loadedGlobals] = await Promise.all([
+      rowsRes ? Promise.resolve(rowsRes) : api("list_sheet_rows", state.activeBrand.code, state.activeCategory.code, state.activeMenu, null, null),
       api("list_global_complements", state.activeBrand.code, state.activeCategory.code, state.activeMenu),
     ]);
     let globalsRes = loadedGlobals;
@@ -1591,7 +1644,7 @@
       if (alt && alt.ok) globalsRes = alt;
     }
 
-    state.previewRows = rowsRes.ok ? (rowsRes.rows || []) : [];
+    state.previewRows = loadedRows.ok ? (loadedRows.rows || []) : [];
 
     if (globalsRes.ok && Array.isArray(globalsRes.groups)) {
       state.globals = globalsRes.groups;
@@ -1624,7 +1677,7 @@
 
     // 2. Plantilla compilada y páginas
     state.activeTemplate = pickTemplateForContext();
-    await loadTemplatePages();
+    await loadTemplatePages(preservePageNum);
 
     // 3. Render vista activa
     if (state.view === "preview") {
@@ -1729,12 +1782,27 @@
   }
 
   // ---------- Template Pages & Live Proof ----------
-  async function loadTemplatePages() {
+  async function loadTemplatePages(pageNum = null) {
     state.pages = [];
     state.activePage = null;
+    state.activeTemplate = null;
+    state.linkGroups = [];
+    state.selectedGroupId = null;
+    state.selectedSlotId = null;
+    state.selectedProductId = null;
+    state.linkPageW = 0;
+    state.linkPageH = 0;
+    linksSeq += 1;
+    const overlay = $("linksOverlay");
+    if (overlay) overlay.innerHTML = "";
 
     const tpls = pickTemplatesForContext().filter((t) => t.compiled);
     if (!tpls.length) {
+      $("pageSpecsLabel").textContent = "Sin páginas";
+      $("expPageFrom").max = "1";
+      $("expPageTo").max = "1";
+      $("expPageTo").value = "1";
+      $("expPageRangeHint").textContent = "Total: 0 página(s)";
       renderPagePaginator();
       return;
     }
@@ -1757,7 +1825,19 @@
     combined.sort((a, b) => a.page_num - b.page_num);
 
     state.pages = combined;
-    state.activePage = combined[0] || null;
+    if (!combined.length) {
+      $("pageSpecsLabel").textContent = "Sin páginas";
+      $("expPageFrom").max = "1";
+      $("expPageTo").max = "1";
+      $("expPageTo").value = "1";
+      $("expPageRangeHint").textContent = "Total: 0 página(s)";
+      renderPagePaginator();
+      return;
+    }
+    const preferredPage = pageNum !== null && pageNum !== undefined
+      ? combined.find((p) => p.page_num === Number(pageNum))
+      : null;
+    state.activePage = preferredPage || combined[0] || null;
     if (state.activePage) {
       state.activeTemplate = tpls.find((t) => t.id === state.activePage.template_id) || tpls[0];
       if (state.activePage.width && state.activePage.height && state.activePage.dpi) {
@@ -2009,9 +2089,16 @@
       if (seq !== proofSeq) return;
       img.hidden = true;
       const msg = empty.querySelector("p");
-      if (msg) msg.textContent = "Sin paquete compilado para esta plantilla.";
+      if (msg) msg.textContent = emptyMenuMessage();
       empty.hidden = false;
       loader.hidden = true;
+      const fontWarnEl = $("previewFontWarn");
+      if (fontWarnEl) {
+        fontWarnEl.hidden = true;
+        fontWarnEl.classList.remove("has-action");
+        fontWarnEl.textContent = "";
+      }
+      if ($("btnQuickPreviewInfo")) $("btnQuickPreviewInfo").hidden = true;
       return;
     }
 
@@ -2224,6 +2311,26 @@
       || Math.abs(Number(group.spacing_delta_px || 0)) > 0.5;
   }
 
+  function isValidLinkBox(box) {
+    return !!box
+      && Number.isFinite(box.x)
+      && Number.isFinite(box.y)
+      && Number.isFinite(box.w)
+      && Number.isFinite(box.h)
+      && box.w > 0
+      && box.h > 0;
+  }
+
+  function getLinkBoxBounds(dBox, pBox) {
+    const boxes = [dBox, pBox].filter(isValidLinkBox);
+    if (!boxes.length) return null;
+    const minX = Math.min(...boxes.map((box) => box.x));
+    const maxX = Math.max(...boxes.map((box) => box.x + box.w));
+    const topY = Math.min(...boxes.map((box) => box.y));
+    const bottomY = Math.max(...boxes.map((box) => box.y + box.h));
+    return { minX, maxX, topY, bottomY, height: Math.max(bottomY - topY, 0.014) };
+  }
+
   function renderLinksOverlay() {
     const overlay = $("linksOverlay");
     if (!overlay) return;
@@ -2236,10 +2343,9 @@
       pairs.forEach((pair, pIdx) => {
         const dBox = pair.dish_box || {};
         const pBox = pair.price_box || {};
-        const minX = Math.min(dBox.x ?? 0.1, pBox.x ?? 0.6);
-        const maxX = Math.max((dBox.x ?? 0.1) + (dBox.w ?? 0.4), (pBox.x ?? 0.6) + (pBox.w ?? 0.15));
-        const topY = Math.min(dBox.y ?? (pair.baseline_y - 0.015), pBox.y ?? (pair.baseline_y - 0.015));
-        const height = Math.max(dBox.h ?? 0.022, pBox.h ?? 0.022, 0.018);
+        const bounds = getLinkBoxBounds(dBox, pBox);
+        if (!bounds) return;
+        const { minX, maxX, topY, height } = bounds;
         const isSel = state.selectedSlotId !== null && String(pair.slot_id) === String(state.selectedSlotId);
         const groupMode = state.linkMoveMode === "group";
 
@@ -2249,7 +2355,7 @@
         hit.dataset.groupId = String(group.group_id);
         hit.style.left = `${Math.max(0, minX * 100)}%`;
         hit.style.top = `${Math.max(0, topY * 100)}%`;
-        hit.style.width = `${Math.min(100, Math.max(8, (maxX - minX) * 100))}%`;
+        hit.style.width = `${Math.min(100, (maxX - minX) * 100)}%`;
         hit.style.height = `${Math.min(100, height * 100)}%`;
         hit.title = state.linksUnlocked
           ? `${pair.display_name || "Platillo"} — Arrastra ${groupMode ? "toda la columna (platillos y precios)" : "para mover este platillo y su precio"}`
@@ -2273,7 +2379,7 @@
         }
 
         // Sub-manejador dedicado: solo desplaza el precio en X
-        if (state.linksUnlocked && typeof pBox.x === "number") {
+        if (state.linksUnlocked && isValidLinkBox(pBox)) {
           const priceHandle = document.createElement("div");
           priceHandle.className = "link-price-x-handle";
           priceHandle.style.left = `${(pBox.x + (pBox.w || 0)) * 100}%`;
@@ -3092,21 +3198,35 @@
     const catName = state.activeCategory ? (state.activeCategory.name || state.activeCategory.code) : "";
     $("previewPriceColHeader").textContent = `Precio ${catName}`;
 
+    if (!state.activePage) {
+      const message = emptyMenuMessage();
+      $("activePageHeading").textContent = message;
+      $("editorStats").innerHTML = `<span>0 platillos</span>`;
+      const emptyTr = document.createElement("tr");
+      emptyTr.className = "is-empty-row";
+      emptyTr.innerHTML = `<td colspan="3" class="empty-row-cell">${escapeHtml(message)}</td>`;
+      tbody.appendChild(emptyTr);
+      return;
+    }
+
     // Filtrar filas: excluir complementos enlazados y ordenar en el orden visual exacto de la página (arriba → abajo)
     const nonGlobal = state.previewRows.filter((r) => !state.excludedGlobalIds.has(r.product_id));
-    let pageRows = nonGlobal;
-    if (state.activePage && state.activePage.name) {
-      // Sin fallback: una página vacía debe verse vacía (nunca toda la carta).
-      pageRows = nonGlobal.filter((r) => r.page_name && r.page_name.toLowerCase() === state.activePage.name.toLowerCase());
-      if (!pageRows.length) {
-        $("activePageHeading").textContent = state.activePage.name;
-        $("editorStats").innerHTML = `<span>0 platillos</span>`;
-        const emptyTr = document.createElement("tr");
-        emptyTr.className = "is-empty-row";
-        emptyTr.innerHTML = `<td colspan="3" class="empty-row-cell">Sin platillos vinculados en esta página</td>`;
-        tbody.appendChild(emptyTr);
-        return;
-      }
+    const activePageName = normalizedPageName(state.activePage.name);
+    const pageRows = nonGlobal.filter((r) => {
+      const samePage = r.page_name && normalizedPageName(r.page_name) === activePageName;
+      const sameTemplate = r.template_id === null || r.template_id === undefined
+        || !state.activeTemplate
+        || r.template_id === state.activeTemplate.id;
+      return samePage && sameTemplate;
+    });
+    if (!pageRows.length) {
+      $("activePageHeading").textContent = state.activePage.name;
+      $("editorStats").innerHTML = `<span>0 platillos</span>`;
+      const emptyTr = document.createElement("tr");
+      emptyTr.className = "is-empty-row";
+      emptyTr.innerHTML = `<td colspan="3" class="empty-row-cell">Sin platillos vinculados en esta página</td>`;
+      tbody.appendChild(emptyTr);
+      return;
     }
     pageRows = [...pageRows].sort((a, b) => {
       const oa = a.visual_order !== undefined && a.visual_order !== null ? Number(a.visual_order) : 999999;
@@ -3314,11 +3434,24 @@
             page_name: r.page_name,
             base_price: r.base_price,
             pricesByCat: {},
+            metaByCat: {},
           };
           byProduct.set(key, item);
           order.push(item);
         }
-        byProduct.get(key).pricesByCat[cat.code] = {
+        const item = byProduct.get(key);
+        const meta = {
+          template_id: r.template_id,
+          page_name: r.page_name,
+          page_slug: r.page_slug,
+          slot_id: r.slot_id,
+          menu_type: r.menu_type,
+        };
+        item.metaByCat[cat.code] = meta;
+        const activeMeta = state.activeCategory && cat.code === state.activeCategory.code ? meta : null;
+        const linkedMeta = Object.values(item.metaByCat).find((entry) => entry.page_name);
+        Object.assign(item, activeMeta || linkedMeta || meta);
+        item.pricesByCat[cat.code] = {
           product_price_id: r.product_price_id,
           active_price: r.active_price,
           base_price: r.base_price,
@@ -3395,6 +3528,28 @@
     });
   }
 
+  function formatSheetPageBtn(pageName) {
+    const clean = String(pageName || "").trim().replace(/\s+/g, " ");
+    const match = clean.match(/^(?:p[aá]gina|pag)\s*(\d+)/i);
+    return match ? `Pag ${match[1]}` : clean;
+  }
+
+  function sheetJumpMetaForRow(row) {
+    const metaByCat = row.metaByCat || {};
+    const codes = [...new Set([
+      state.activeCategory ? state.activeCategory.code : null,
+      ...state.categories.map((cat) => cat.code),
+      ...Object.keys(metaByCat),
+    ].filter(Boolean))];
+    for (const code of codes) {
+      const meta = metaByCat[code];
+      if (meta && meta.page_name) {
+        return { catCode: code, ...meta, menu: meta.menu_type || state.activeMenu };
+      }
+    }
+    return null;
+  }
+
   function renderSheetGrid() {
     const wrap = $("sheetGridWrap");
     const scrollTop = wrap ? wrap.scrollTop : 0;
@@ -3466,7 +3621,11 @@
       if (storedRowH > 0) tr.style.height = `${storedRowH}px`;
       else if (globalRowH > 0) tr.style.height = `${globalRowH}px`;
       const spell = state.spellFlags[row.product_id];
-      const pageShort = row.page_name ? row.page_name.replace(/pag\s*/i, "P.") : "";
+      const targetMeta = sheetJumpMetaForRow(row);
+      const pageBtnLabel = targetMeta ? formatSheetPageBtn(targetMeta.page_name) : "";
+      const pageJumpBtn = targetMeta
+        ? `<button type="button" class="sheet-page-jump-btn" title="Ir a ${escapeHtml(pageBtnLabel)} en la carta y seleccionar este platillo">${escapeHtml(pageBtnLabel)}</button>`
+        : "";
       const flaggedEntry = cats
         .map((c) => row.pricesByCat[c.code])
         .find((e) => e && state.overflowFlags[e.product_price_id]);
@@ -3479,11 +3638,12 @@
         </td>
         <td class="col-dish-sheet">
           <div class="dish-flex-row">
+            ${pageJumpBtn}
             <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
             ${portionBadgeHtml(row.display_name, row.portion)}
             ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
             ${flaggedEntry ? overflowBadgeHtml(flaggedEntry.product_price_id) : ""}
-            ${pageShort ? `<span class="page-tag-mini">${escapeHtml(pageShort)}</span>` : `<span class="pill-badge badge-unlinked" title="Este producto aún no está enlazado a una capa del diseño">Sin vínculo</span>`}
+            ${targetMeta ? "" : `<span class="pill-badge badge-unlinked" title="Este producto aún no está enlazado a una capa del diseño">Sin vínculo</span>`}
           </div>
         </td>
         <td class="cell-locked" title="Escaneado del original · Solo lectura">${escapeHtml(formatMoney(row.base_price))}</td>
@@ -3507,6 +3667,12 @@
       html += `<td class="col-var-cell" data-r="${rIdx}">${variationPillHtml(computeRowVariationPct(row, primaryCat))}</td>`;
 
       tr.innerHTML = html;
+
+      const jumpBtn = tr.querySelector(".sheet-page-jump-btn");
+      if (jumpBtn) jumpBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        jumpFromSheetToDish(row, targetMeta);
+      });
 
       const spellMarks = tr.querySelectorAll("[data-spell-pid]");
       if (spellMarks.length && spell) {
@@ -3553,6 +3719,69 @@
       wrap.scrollTop = scrollTop;
       wrap.scrollLeft = scrollLeft;
     }
+  }
+
+  async function jumpFromSheetToDish(row, targetMeta) {
+    if (!row || !targetMeta || !targetMeta.page_name) return;
+    exitLinksMode();
+    if (state.view !== "preview") await switchView("preview");
+
+    let contextChanged = false;
+    const targetCat = state.categories.find((cat) => cat.code === targetMeta.catCode);
+    if (targetCat && (!state.activeCategory || state.activeCategory.code !== targetCat.code)) {
+      state.activeCategory = targetCat;
+      renderCategoryPills();
+      $("expCategorySelect").value = targetCat.code;
+      contextChanged = true;
+    }
+
+    const targetMenu = String(targetMeta.menu || "").toLowerCase();
+    if (targetMenu && targetMenu !== String(state.activeMenu || "").toLowerCase()) {
+      const menu = state.menus.find((item) => String(item).toLowerCase() === targetMenu);
+      state.activeMenu = menu || targetMeta.menu;
+      if (!menu) state.menus = sortMenus([...state.menus, state.activeMenu]);
+      renderMenuPills(true);
+      contextChanged = true;
+    }
+    if (contextChanged) await refreshActiveContext();
+
+    const targetName = normalizedPageName(targetMeta.page_name);
+    const targetSlug = String(targetMeta.page_slug || "").toLowerCase();
+    const hasTemplate = targetMeta.template_id !== null && targetMeta.template_id !== undefined;
+    const matchesPage = (page, requireTemplate) => {
+      const sameTemplate = !hasTemplate || !requireTemplate || page.template_id === targetMeta.template_id;
+      const samePage = (targetSlug && String(page.slug || "").toLowerCase() === targetSlug)
+        || normalizedPageName(page.name) === targetName;
+      return sameTemplate && samePage;
+    };
+    const targetPage = state.pages.find((page) => matchesPage(page, true))
+      || state.pages.find((page) => matchesPage(page, false));
+    if (!targetPage) {
+      toast(`No se encontró ${formatSheetPageBtn(targetMeta.page_name)} en esta carta`, true);
+      return;
+    }
+
+    state.activePage = targetPage;
+    state.activeTemplate = state.templates.find((tpl) => tpl.id === targetPage.template_id) || state.activeTemplate;
+    renderPagePaginator();
+    renderPreviewTable();
+    await renderLiveProof();
+
+    const pair = (targetMeta.slot_id !== null && targetMeta.slot_id !== undefined ? findLinkPair(targetMeta.slot_id) : null)
+      || state.linkGroups.flatMap((group) => (group.pairs || []).map((entry) => ({ group, pair: entry })))
+        .find((entry) => Number(entry.pair.product_id) === Number(row.product_id));
+    state.selectedProductId = row.product_id;
+    state.selectedSlotId = pair ? pair.pair.slot_id : (targetMeta.slot_id ?? null);
+    state.selectedGroupId = pair ? pair.group.group_id : null;
+    syncPreviewTableSelection();
+    renderLinksOverlay();
+
+    const selectedRow = Array.from(document.querySelectorAll("#previewTableBody tr[data-pid]"))
+      .find((tr) => Number(tr.dataset.pid) === Number(row.product_id));
+    if (selectedRow && typeof selectedRow.scrollIntoView === "function") {
+      selectedRow.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    scheduleUiStateSave();
   }
 
   function wireColumnResizeHandles(thead) {
@@ -8057,30 +8286,7 @@
 
     // View switcher (siempre sale del modo mover al cambiar de vista)
     document.querySelectorAll("[data-switch-view]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const next = btn.dataset.switchView;
-        if (next === state.view) return;
-        const dir = next === "sheet" ? 1 : -1;
-        exitLinksMode();
-        state.view = next;
-        document.body.dataset.view = next;
-        document.querySelectorAll("[data-switch-view]").forEach((b) => {
-          const active = b.dataset.switchView === next;
-          b.classList.toggle("is-active", active);
-          b.setAttribute("aria-selected", active ? "true" : "false");
-        });
-        syncLiquidPillTabs(true);
-        $("previewWorkspace").hidden = next !== "preview";
-        $("sheetWorkspace").hidden = next !== "sheet";
-        triggerDirectionalSlide(next === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
-        if (next === "sheet") {
-          await loadMultiCategorySheet();
-        } else {
-          renderPreviewTable();
-          await renderLiveProof();
-        }
-        scheduleUiStateSave();
-      });
+      btn.addEventListener("click", () => switchView(btn.dataset.switchView));
     });
 
     // Brand selector

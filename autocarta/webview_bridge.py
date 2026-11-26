@@ -921,14 +921,14 @@ class AutoCartaBridge:
                            page_slug, tid, exc_info=True)
             return False
 
-    def _page_map(self, repo, brand_id, menu=None):
+    def _page_map(self, repo, brand_id, menu=None, variant_id: int | None = None):
         """product_id -> pagina + posicion visual real (arriba -> abajo).
 
         ``blueprint_slots.line_index`` y el ``line_y`` de la calibracion guardan
         el orden fisico del menu; el ORDER BY de la hoja es alfabetico y no
         debe confundirse con el orden visual de la carta.
         """
-        sql = ("SELECT t.id AS template_id, bs.product_id, bs.page_name,"
+        sql = ("SELECT t.id AS template_id, t.menu_type, bs.product_id, bs.page_name,"
                " bs.id AS slot_id, bs.slot_key, bs.line_index, bs.layer_index,"
                " bs.bbox_json"
                " FROM blueprint_slots bs JOIN templates t ON t.id=bs.template_id"
@@ -937,7 +937,12 @@ class AutoCartaBridge:
         if menu:
             sql += " AND t.menu_type=?"
             params.append(menu)
-        sql += " ORDER BY t.id, bs.id"
+        if variant_id is not None:
+            sql += " AND (t.variant_id=? OR t.variant_id IS NULL)"
+            params.append(int(variant_id))
+            sql += " ORDER BY (t.variant_id IS NULL), t.id, bs.id"
+        else:
+            sql += " ORDER BY t.id, bs.id"
         rows = [dict(r) for r in repo.conn.execute(sql, params)]
 
         per_page = {}
@@ -962,6 +967,8 @@ class AutoCartaBridge:
             mapping[product_id] = {
                 "template_id": row["template_id"],
                 "page_name": row["page_name"],
+                "page_slug": re.sub(r"[^a-z0-9]+", "", _norm(row["page_name"])) or None,
+                "menu_type": row["menu_type"],
                 "slot_id": int(row["slot_id"]),
                 "slot_key": row["slot_key"],
                 "slot_line_index": int(line) if line is not None else None,
@@ -992,7 +999,9 @@ class AutoCartaBridge:
             "section": record["section"] or "",
             "menu_type": record["menu_type"],
             "page_name": page.get("page_name"),
+            "page_slug": page.get("page_slug"),
             "template_id": page.get("template_id"),
+            "slot_id": page.get("slot_id"),
             "slot_line_index": slot_line_index,
             "visual_y": visual_y if visual_y is not None else slot_line_index,
             "visual_order": page.get("visual_order"),
@@ -1423,7 +1432,8 @@ class AutoCartaBridge:
                         " WHERE variant_id=?", (compare["id"],))}
 
             page_map = self._page_map(repo, brand["id"], menu if menu and _norm(menu)
-                                      not in ("all", "todas", "todos") else None)
+                                      not in ("all", "todas", "todos") else None,
+                                      variant_id=int(variant["id"]))
             try:
                 portion_counts = portion_edit.edited_counts_by_product(self.db_path)
             except Exception:
@@ -1504,7 +1514,7 @@ class AutoCartaBridge:
         repo = self._repo()
         try:
             row = repo.conn.execute(
-                "SELECT pp.final_price, pp.current_price, v.code AS variant_code"
+                "SELECT pp.final_price, pp.current_price, pp.variant_id, v.code AS variant_code"
                 " FROM product_prices pp JOIN variants v ON v.id=pp.variant_id"
                 " WHERE pp.id=?", (int(product_price_id),)).fetchone()
             if row is None:
@@ -1522,7 +1532,7 @@ class AutoCartaBridge:
             page_map = self._page_map(repo, repo.conn.execute(
                 "SELECT brand_id FROM products WHERE id=(SELECT product_id FROM"
                 " product_prices WHERE id=?)", (int(product_price_id),)).fetchone()["brand_id"],
-                None)
+                None, variant_id=int(row["variant_id"]))
             updated = self._row_by_id(repo, product_price_id, page_map)
             self._session_dirty = True
             return {"ok": True, "batch_id": result["batch_id"],
@@ -2023,12 +2033,13 @@ class AutoCartaBridge:
         pages = []
         for index, page in enumerate(manifest.get("pages") or [], start=1):
             info = page.get("background_info") or {}
+            width, height = preview_engine.page_dimensions(manifest, page, path)
             pages.append({
                 "index": index,
                 "name": page.get("name"),
                 "slug": page.get("slug"),
-                "width": info.get("width") or manifest.get("width"),
-                "height": info.get("height") or manifest.get("height"),
+                "width": width,
+                "height": height,
                 "dpi": info.get("dpi") or manifest.get("dpi"),
                 "price_layers": len(page.get("price_layers") or []),
             })
@@ -2112,6 +2123,7 @@ class AutoCartaBridge:
                     " WHERE bs.id IN (%s)" % marks, list(slot_ids)).fetchall()
             for row in rows:
                 info[int(row["id"])] = {
+                    "slot_db_id": int(row["id"]),
                     "product_id": row["product_id"],
                     "display_name": row["display_name"],
                     "line_index": row["line_index"],
@@ -2155,16 +2167,18 @@ class AutoCartaBridge:
         # Geometria real en el espacio de coordenadas del manifest (evita mezclar
         # coordenadas 300 DPI de blueprint_slots con manifests compilados a 1400 px).
         geom_by_layer = {}
+        price_layers = {}
         if manifest is not None and page is not None:
+            price_layers = {
+                int(pl["layer_index"]): pl for pl in page.get("price_layers") or []
+                if pl.get("layer_index") is not None
+            }
             try:
                 base_ratio = preview_engine._page_base_ratio(manifest, page)
-                for pl in page.get("price_layers") or []:
-                    li = pl.get("layer_index")
-                    if li is None:
-                        continue
+                for li, pl in price_layers.items():
                     g = preview_engine.price_layer_geometry(pl, base_ratio)
                     if g:
-                        geom_by_layer[int(li)] = g
+                        geom_by_layer[li] = g
             except Exception:
                 pass
 
@@ -2218,9 +2232,21 @@ class AutoCartaBridge:
             price_bbox = {"top": round(line_y - half, 2),
                           "bottom": round(line_y + half, 2),
                           "left": round(left, 2), "right": round(right, 2)}
-            dish_left = max(0.0, left - max(600.0 * pscale, (right - left) * 8.0))
+            layer = price_layers.get(int(pair.price_layer_index)) or {}
+            if links_model.is_integrated_price_layer(layer, pair):
+                dish_left, dish_right = left, right
+            else:
+                dish_left = max(0.0, left - 600.0 * pscale)
+                try:
+                    page_width = float(bg_info.get("width")
+                                       or (manifest or {}).get("width") or 0.0)
+                except (TypeError, ValueError):
+                    page_width = 0.0
+                if page_width > 0.0 and left >= page_width * 0.5:
+                    dish_left = max(dish_left, page_width * 0.5)
+                dish_right = left
             dish_bbox = {"top": price_bbox["top"], "bottom": price_bbox["bottom"],
-                         "left": round(dish_left, 2), "right": round(left, 2)}
+                         "left": round(dish_left, 2), "right": round(dish_right, 2)}
             fresh_label = str(record.get("display_name") or pair.dish_label or "")
             pairs.append(replace(pair, dish_label=fresh_label,
                                  dish_bbox=dish_bbox, price_bbox=price_bbox))
@@ -2262,11 +2288,14 @@ class AutoCartaBridge:
         return next((group for group in groups if str(group.group_id) == needle), None)
 
     def _serialize_link_payload(self, manifest, page, groups, slot_info,
-                                geometry=None, dish_columns=None):
-        background_info = page.get("background_info") or {}
-        width = int(manifest.get("width") or background_info.get("width") or 1)
-        height = int(manifest.get("height") or background_info.get("height") or 1)
+                                geometry=None, dish_columns=None, manifest_path=None):
+        width, height = preview_engine.page_dimensions(manifest, page, manifest_path)
         geometry, dish_columns = geometry or {}, dish_columns or {}
+        by_pos = slot_info.get("_by_pos") or {}
+        price_layers = {
+            int(pl["layer_index"]): pl for pl in page.get("price_layers") or []
+            if pl.get("layer_index") is not None
+        }
         payload_groups, all_collisions = [], []
         head_dx = head_dy = head_spacing = 0.0
         for index, group in enumerate(groups):
@@ -2274,7 +2303,9 @@ class AutoCartaBridge:
             all_collisions.extend(collisions)
             pairs = []
             for pair in sorted(group.pairs, key=lambda p: (p.line_index, p.slot_id)):
-                record = slot_info.get(int(pair.slot_id)) or {}
+                record = (slot_info.get(int(pair.slot_id))
+                          or by_pos.get((int(pair.price_layer_index), int(pair.line_index)))
+                          or {})
                 geom = geometry.get(int(pair.price_layer_index)) or {}
                 y_k = (geom.get("baselines") or {}).get(int(pair.line_index))
                 font_px = float(geom.get("font_px") or 0.0)
@@ -2288,16 +2319,21 @@ class AutoCartaBridge:
                     box_top = y_k - 0.80 * font_px
                     box_bottom = y_k + 0.16 * font_px
                 price_x = dict(pair.price_bbox or {})
-                dish_x = dict(pair.dish_bbox or {})
-                measured = dish_columns.get(int(pair.price_layer_index))
-                if measured:
-                    pair_dx = float(pair.dx_offset)
-                    dish_x["left"] = measured[0] + pair_dx
-                    dish_x["right"] = measured[1] + pair_dx
+                layer = price_layers.get(int(pair.price_layer_index)) or {}
+                if links_model.is_integrated_price_layer(layer, pair):
+                    dish_x = dict(price_x)
+                else:
+                    dish_x = dict(pair.dish_bbox or {})
+                    measured = dish_columns.get(int(pair.price_layer_index))
+                    if measured:
+                        pair_dx = float(pair.dx_offset)
+                        dish_x["left"] = measured[0] + pair_dx
+                        dish_x["right"] = measured[1] + pair_dx
                 price_box = dict(price_x, top=box_top, bottom=box_bottom)
                 dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
                 pairs.append({
                     "slot_id": pair.slot_id,
+                    "slot_db_id": record.get("slot_db_id") or record.get("id"),
                     "product_id": record.get("product_id"),
                     "display_name": record.get("display_name") or pair.dish_label,
                     "line_index": pair.line_index,
@@ -2353,7 +2389,8 @@ class AutoCartaBridge:
         dish_columns = preview_engine.page_dish_columns(
             path, manifest, page, self.db_path) if path else {}
         return self._serialize_link_payload(
-            manifest, page, groups, slot_info, geometry, dish_columns)
+            manifest, page, groups, slot_info, geometry, dish_columns,
+            manifest_path=path)
 
     @_guard
     def move_link_group(self, template_id, page_slug: str, group_id: str,

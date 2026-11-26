@@ -2361,14 +2361,32 @@ body.links-active .specimen-img {
   outline: none;
 }
 
-.page-tag-mini {
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--surface-muted);
-  color: var(--ink-muted);
+.sheet-page-jump-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: calc(48px * var(--sheet-z));
+  height: calc(22px * var(--sheet-z));
+  padding: 0 calc(6px * var(--sheet-z));
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-white);
+  color: var(--brand-primary-ink);
   font-family: var(--font-header);
-  font-size: 10.5px;
-  margin-left: auto;
+  font-size: calc(10.5px * var(--sheet-z));
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+.sheet-page-jump-btn:hover {
+  background: var(--brand-primary-tint);
+  border-color: var(--brand-primary);
+}
+.sheet-page-jump-btn:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
 }
 .dish-flex-row {
   display: flex;
