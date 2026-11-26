@@ -413,3 +413,24 @@ def test_native_dialog_shows_window_and_serializes_picker_calls():
     assert calls[1][0] == "dialog"
     assert calls[1][1] == 10
     assert calls[1][2]["allow_multiple"] is True
+
+
+def test_orphan_manifest_rebinds_by_template_name_after_checkpoint_restore(tmp_path):
+    bridge = _live_snapshot_bridge(tmp_path)
+    # Simulate checkpoint restore where manifest.json on disk kept stale template.id=999
+    # while DB has active template.id=45 with the exact same file name.
+    manifest_file = next((tmp_path / "compiled").rglob("manifest.json"))
+    data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    orig_tid = int(data["template"]["id"])
+    data["template"]["id"] = 999
+    manifest_file.write_text(json.dumps(data), encoding="utf-8")
+
+    boot = bridge.get_bootstrap()
+    assert boot["ok"]
+    tpl = next(item for item in boot["templates"] if item["id"] == orig_tid)
+    assert tpl["compiled"] is True
+    assert tpl["compiled_pages"] == 5
+
+    pages = bridge.get_template_pages(orig_tid)
+    assert pages["ok"]
+    assert pages["count"] == 5

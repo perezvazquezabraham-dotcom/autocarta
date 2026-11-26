@@ -1,3 +1,3 @@
 """AutoCarta - inspector de solo lectura para cartas Layered TIFF / PSD / PSB."""
 
-__version__ = "1.8.1"
+__version__ = "1.8.2"

@@ -766,11 +766,41 @@ class AutoCartaBridge:
                     add(os.path.join(base, "manifest.json"))
         return entries
 
+    @staticmethod
+    def _manifest_matches_row_by_name(data: dict, row) -> bool:
+        tpl = (data or {}).get("template") or {}
+        m_names = {
+            str(tpl.get("name") or "").strip().lower(),
+            os.path.basename(str(tpl.get("file_path") or "")).strip().lower(),
+        } - {""}
+        r_names = {
+            str(row["name"] or "").strip().lower(),
+            str((row["file_name"] if "file_name" in row.keys() else "") or "").strip().lower(),
+            os.path.basename(str(row["file_path"] or "")).strip().lower(),
+        } - {""}
+        return bool(m_names & r_names)
+
+    @staticmethod
+    def _rebind_manifest_tid(data: dict, tid: int) -> dict:
+        if (data.get("template") or {}).get("id") == tid:
+            return data
+        cloned = dict(data)
+        tpl = dict(data.get("template") or {})
+        tpl["id"] = tid
+        cloned["template"] = tpl
+        return cloned
+
     def _find_manifest(self, template_id):
         tid = int(template_id)
         repo = self._repo()
+        row = None
+        active_tids: set[int] = set()
         try:
             row = self._template_row(repo, tid)
+            active_tids = {
+                int(r["id"])
+                for r in repo.conn.execute("SELECT id FROM templates").fetchall()
+            }
             try:
                 meta = json.loads(row["metadata_json"] or "{}")
             except (TypeError, ValueError):
@@ -790,14 +820,24 @@ class AutoCartaBridge:
                 try:
                     with open(resolved, encoding="utf-8") as fh:
                         data = json.load(fh)
-                    if (data.get("template") or {}).get("id") == tid:
+                    m_tid = (data.get("template") or {}).get("id")
+                    if m_tid == tid:
                         return resolved, data
+                    if (row is not None and m_tid not in active_tids
+                            and self._manifest_matches_row_by_name(data, row)):
+                        return resolved, self._rebind_manifest_tid(data, tid)
                 except (OSError, ValueError):
                     pass
         entries = self._manifests()
         for entry in entries:
             if (entry["manifest"].get("template") or {}).get("id") == tid:
                 return entry["path"], entry["manifest"]
+        if row is not None:
+            for entry in entries:
+                m_tid = (entry["manifest"].get("template") or {}).get("id")
+                if (m_tid not in active_tids
+                        and self._manifest_matches_row_by_name(entry["manifest"], row)):
+                    return entry["path"], self._rebind_manifest_tid(entry["manifest"], tid)
         return None, None
 
     def _manifest_needs_page_compile(self, manifest: dict, page_slug: str) -> bool:
@@ -1087,12 +1127,15 @@ class AutoCartaBridge:
             menus_by_brand = {k: _sort_menus(v) for k, v in menus_by_brand.items()}
             all_menus = _sort_menus(m for lst in menus_by_brand.values() for m in lst)
             templates = []
+            entries = self._manifests()
             compiled = {}
-            for entry in self._manifests():
+            for entry in entries:
                 tid = (entry["manifest"].get("template") or {}).get("id")
                 if tid is not None:
                     compiled[int(tid)] = entry
-            for row in repo.conn.execute("SELECT * FROM templates ORDER BY id"):
+            tpl_rows = repo.conn.execute("SELECT * FROM templates ORDER BY id").fetchall()
+            active_tids = {int(r["id"]) for r in tpl_rows}
+            for row in tpl_rows:
                 item = dict(row)
                 try:
                     meta = json.loads(item.get("metadata_json") or "{}")
@@ -1100,7 +1143,19 @@ class AutoCartaBridge:
                         meta = {}
                 except ValueError:
                     meta = {}
-                entry = compiled.get(int(row["id"]))
+                row_tid = int(row["id"])
+                entry = compiled.get(row_tid)
+                if entry is None:
+                    for cand in entries:
+                        m_tid = (cand["manifest"].get("template") or {}).get("id")
+                        if (m_tid not in active_tids
+                                and self._manifest_matches_row_by_name(cand["manifest"], row)):
+                            entry = {
+                                "path": cand["path"],
+                                "manifest": self._rebind_manifest_tid(cand["manifest"], row_tid),
+                            }
+                            compiled[row_tid] = entry
+                            break
                 item["compiled"] = entry is not None
                 item["compiled_manifest"] = entry["path"] if entry else None
                 item["compiled_pages"] = len(entry["manifest"].get("pages") or []) if entry else 0

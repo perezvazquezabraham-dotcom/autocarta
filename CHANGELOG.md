@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.8.2 — 2026-11-25 · Recuperación automática de vistas compiladas tras restaurar checkpoint / reimportar (sin perder cartas U.G)
+
+- **Revinculación segura de manifiestos huérfanos (`webview_bridge.py`):** si un `manifest.json` en `compiled/` quedó con un `template.id` huérfano tras borrar/reimportar y luego restaurar un checkpoint de SQLite (como ocurrió con las 4 cartas `U.G` de Mi Viejo Pueblito), `get_bootstrap()` y `_find_manifest()` ahora lo revinculan de forma segura por nombre de archivo exacto siempre que el ID viejo no pertenezca a otra plantilla activa, restaurando las 4 cartas de `U.G` al instante sin recompilar.
+
+---
+
 ## 1.8.1 — 2026-11-25 · Vista previa estable tras importar y modales recuperables sin desenfoque en WebView2
 
 - **Carga de vista previa a prueba de respuestas viejas (`app.js`):** descarta páginas y contexto obsoletos para que una importación o cambio rápido no borre la carta recién cargada; selecciona automáticamente la variante y el menú que sí tienen plantilla.
