@@ -31,6 +31,8 @@
     selectedSlotId: null,
     linkPageW: 0,
     linkPageH: 0,
+    linkCanUndo: false,
+    linkCanRedo: false,
     fontsOverview: null,
     pendingFontOverrides: null,
     fontFamilyPreview: null,
@@ -1888,6 +1890,8 @@
 
   // ---------- Template Pages & Live Proof ----------
   async function loadTemplatePages(pageNum = null) {
+    if (typeof linkNudgeState !== "undefined" && linkNudgeState) flushLinkNudge();
+    if (typeof linkDragState !== "undefined" && linkDragState && typeof linkDragState.cancel === "function") linkDragState.cancel();
     const seq = ++templatePagesSeq;
     state.pages = [];
     state.activePage = null;
@@ -1898,6 +1902,8 @@
     state.selectedProductId = null;
     state.linkPageW = 0;
     state.linkPageH = 0;
+    state.linkCanUndo = false;
+    state.linkCanRedo = false;
     linksSeq += 1;
     const overlay = $("linksOverlay");
     if (overlay) overlay.innerHTML = "";
@@ -1976,6 +1982,7 @@
     const activeIdx = Math.max(0, state.pages.findIndex((p) => state.activePage && p.slug === state.activePage.slug && p.template_id === state.activePage.template_id));
 
     const goToPage = async (p) => {
+      clearLinkSelection();
       exitLinksMode();
       state.activePage = p;
       if (p.template_id) {
@@ -2208,7 +2215,7 @@
     // Mantiene visible la imagen anterior; el loader solo aparece si tarda >120 ms.
     empty.hidden = true;
     loader.hidden = true;
-    const loaderTimer = setTimeout(() => {
+    const loaderTimer = opts.skipReloadLinks ? null : setTimeout(() => {
       if (seq === proofSeq) {
         loader.title = "Cargando vista real de la página…";
         loader.setAttribute("aria-label", "Cargando vista real de la página…");
@@ -2227,7 +2234,7 @@
       args.push(false, state.activeIcc);
     }
     const res = await api("render_preview", ...args);
-    clearTimeout(loaderTimer);
+    if (loaderTimer) clearTimeout(loaderTimer);
     if (seq !== proofSeq) return;
 
     loader.hidden = true;
@@ -2317,28 +2324,63 @@
       if (seq === linksSeq && overlay) overlay.innerHTML = "";
       return;
     }
-    const res = await api("get_page_link_groups", state.activeTemplate.id, state.activePage.slug);
-    if (seq !== linksSeq) return;
-    if (!res.ok) {
-      state.linkGroups = [];
-      overlay.innerHTML = "";
+    const context = currentLinkContext();
+    let res;
+    try {
+      res = await api("get_page_link_groups", context.templateId, context.pageSlug);
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No se pudieron cargar las ligas", true, "links_load");
       return;
     }
-    state.linkGroups = res.groups || [];
-    state.linkPageW = Number(res.width) || (state.activePage && state.activePage.width) || 0;
-    state.linkPageH = Number(res.height) || (state.activePage && state.activePage.height) || 0;
+    if (seq !== linksSeq || !isCurrentLinkContext(context)) return;
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudieron cargar las ligas", true, "links_load");
+      return;
+    }
+    state.linkGroups = res.groups || res.link_groups || [];
+    const width = res.page_w ?? res.width;
+    const height = res.page_h ?? res.height;
+    state.linkPageW = Number(width) || (state.activePage && state.activePage.width) || 0;
+    state.linkPageH = Number(height) || (state.activePage && state.activePage.height) || 0;
+    state.linkCanUndo = !!res.can_undo;
+    state.linkCanRedo = !!res.can_redo;
     if (!state.selectedGroupId && state.linkGroups.length) {
       state.selectedGroupId = state.linkGroups[0].group_id;
     }
-    if (state.selectedSlotId && !findLinkPair(state.selectedSlotId)) {
-      state.selectedSlotId = null;
-    }
+    validateLinkSelection();
     renderLinksOverlay();
   }
 
-  function findLinkPair(slotId) {
+  function clearLinkSelection() {
+    state.selectedProductId = null;
+    state.selectedGroupId = null;
+    state.selectedSlotId = null;
+  }
+
+  function currentLinkContext(groupId = null, slotId = null) {
+    if (!state.activeTemplate || !state.activePage) return null;
+    return {
+      templateId: state.activeTemplate.id,
+      pageSlug: state.activePage.slug,
+      groupId,
+      slotId,
+    };
+  }
+
+  function isCurrentLinkContext(context) {
+    return !!context
+      && !!state.activeTemplate
+      && !!state.activePage
+      && String(state.activeTemplate.id) === String(context.templateId)
+      && String(state.activePage.slug) === String(context.pageSlug);
+  }
+
+  function findLinkPair(slotId, groupId = state.selectedGroupId) {
     if (slotId === null || slotId === undefined) return null;
-    for (const group of state.linkGroups) {
+    const groups = groupId === null || groupId === undefined
+      ? state.linkGroups
+      : state.linkGroups.filter((group) => String(group.group_id) === String(groupId));
+    for (const group of groups) {
       const pair = (group.pairs || []).find((p) => String(p.slot_id) === String(slotId));
       if (pair) return { group, pair };
     }
@@ -2346,22 +2388,50 @@
   }
 
   function selectedLinkPair() {
-    return state.selectedSlotId !== null ? findLinkPair(state.selectedSlotId) : null;
+    return findLinkPair(state.selectedSlotId, state.selectedGroupId);
+  }
+
+  function validateLinkSelection() {
+    if (!state.linkGroups.length) {
+      clearLinkSelection();
+      return null;
+    }
+    const group = state.linkGroups.find((entry) => String(entry.group_id) === String(state.selectedGroupId));
+    if (!group) {
+      clearLinkSelection();
+      return null;
+    }
+    if (state.selectedSlotId === null || state.selectedSlotId === undefined) {
+      if (state.selectedProductId === null || state.selectedProductId === undefined) return null;
+      const pair = (group.pairs || []).find((entry) => String(entry.product_id) === String(state.selectedProductId));
+      if (!pair) {
+        clearLinkSelection();
+        return null;
+      }
+      state.selectedSlotId = pair.slot_id;
+      state.selectedProductId = pair.product_id;
+      return { group, pair };
+    }
+    const pair = (group.pairs || []).find((entry) => String(entry.slot_id) === String(state.selectedSlotId));
+    if (!pair) {
+      clearLinkSelection();
+      return null;
+    }
+    state.selectedProductId = pair.product_id ?? null;
+    return { group, pair };
   }
 
   function applyLinkPayload(res) {
     const groups = res && (res.groups || res.link_groups);
     if (!Array.isArray(groups)) return false;
     state.linkGroups = groups;
-    if (res.width) state.linkPageW = Number(res.width);
-    if (res.height) state.linkPageH = Number(res.height);
-    if (state.selectedGroupId && !state.linkGroups.some((g) => g.group_id === state.selectedGroupId)) {
-      state.selectedGroupId = state.linkGroups.length ? state.linkGroups[0].group_id : null;
-    }
-    if (state.selectedSlotId && !findLinkPair(state.selectedSlotId)) {
-      state.selectedSlotId = null;
-      state.selectedProductId = null;
-    }
+    const width = res.page_w ?? res.width;
+    const height = res.page_h ?? res.height;
+    if (width) state.linkPageW = Number(width);
+    if (height) state.linkPageH = Number(height);
+    state.linkCanUndo = !!res.can_undo;
+    state.linkCanRedo = !!res.can_redo;
+    validateLinkSelection();
     renderLinksOverlay();
     return true;
   }
@@ -2400,18 +2470,33 @@
   }
 
   function exitLinksMode() {
+    if (linkNudgeState) flushLinkNudge();
+    if (linkDragState && typeof linkDragState.cancel === "function") linkDragState.cancel();
     if (state.linksUnlocked) setLinksMode(false);
   }
 
   function activeLinkGroup() {
-    return state.linkGroups.find((g) => g.group_id === state.selectedGroupId) || state.linkGroups[0] || null;
+    return state.linkGroups.find((g) => String(g.group_id) === String(state.selectedGroupId))
+      || (state.selectedGroupId === null || state.selectedGroupId === undefined ? state.linkGroups[0] : null)
+      || null;
+  }
+
+  function hasLinkOffset(value) {
+    const number = Number(value);
+    return Number.isFinite(number) && number !== 0;
   }
 
   function hasLinkModifications(group) {
     if (!group) return false;
-    return Math.abs(Number(group.dx || 0)) > 0.5
-      || Math.abs(Number(group.dy || 0)) > 0.5
-      || Math.abs(Number(group.spacing_delta_px || 0)) > 0.5;
+    const baselinesChanged = [group.dish_baseline_deltas, group.price_baseline_deltas]
+      .some((deltas) => Array.isArray(deltas) && deltas.some(hasLinkOffset));
+    return hasLinkOffset(group.dx)
+      || hasLinkOffset(group.dy)
+      || hasLinkOffset(group.spacing_delta_px)
+      || baselinesChanged
+      || (group.pairs || []).some((pair) => hasLinkOffset(pair.dx_offset)
+        || hasLinkOffset(pair.dy_offset)
+        || hasLinkOffset(pair.price_dx_offset));
   }
 
   function isValidLinkBox(box) {
@@ -2449,13 +2534,15 @@
         const bounds = getLinkBoxBounds(dBox, pBox);
         if (!bounds) return;
         const { minX, maxX, topY, height } = bounds;
-        const isSel = state.selectedSlotId !== null && String(pair.slot_id) === String(state.selectedSlotId);
+        const isSel = String(group.group_id) === String(state.selectedGroupId)
+          && String(pair.slot_id) === String(state.selectedSlotId);
         const groupMode = state.linkMoveMode === "group";
 
         const hit = document.createElement("div");
         hit.className = "link-row-hit" + (isSel ? " is-selected" : "");
         hit.dataset.slotId = String(pair.slot_id);
         hit.dataset.groupId = String(group.group_id);
+        hit.dataset.pairKey = pair.pair_key || `${group.group_id}::${pair.slot_id}`;
         hit.style.left = `${Math.max(0, minX * 100)}%`;
         hit.style.top = `${Math.max(0, topY * 100)}%`;
         hit.style.width = `${Math.min(100, (maxX - minX) * 100)}%`;
@@ -2485,6 +2572,9 @@
         if (state.linksUnlocked && isValidLinkBox(pBox)) {
           const priceHandle = document.createElement("div");
           priceHandle.className = "link-price-x-handle";
+          priceHandle.dataset.slotId = String(pair.slot_id);
+          priceHandle.dataset.groupId = String(group.group_id);
+          priceHandle.dataset.pairKey = pair.pair_key || `${group.group_id}::${pair.slot_id}`;
           priceHandle.style.left = `${(pBox.x + (pBox.w || 0)) * 100}%`;
           priceHandle.style.top = `${(pBox.y + (pBox.h || 0) / 2) * 100}%`;
           priceHandle.title = "Arrastra horizontalmente para mover solo el precio en X (ligado en Y a su platillo)";
@@ -2540,11 +2630,19 @@
 
   function selectProductRow(productId, groupId = null) {
     state.selectedProductId = productId;
-    if (groupId) state.selectedGroupId = groupId;
-    const found = state.linkGroups
-      .flatMap((g) => g.pairs || [])
-      .find((p) => productId !== null && p.product_id === productId);
-    state.selectedSlotId = found ? found.slot_id : null;
+    if (groupId !== null && groupId !== undefined) state.selectedGroupId = groupId;
+    const preferredGroup = state.linkGroups.find((group) => String(group.group_id) === String(state.selectedGroupId));
+    const scopedGroups = preferredGroup ? [preferredGroup] : state.linkGroups;
+    let found = productId === null || productId === undefined ? null : scopedGroups
+      .flatMap((group) => (group.pairs || []).map((pair) => ({ group, pair })))
+      .find((entry) => String(entry.pair.product_id) === String(productId));
+    if (!found && preferredGroup && productId !== null && productId !== undefined) {
+      found = state.linkGroups
+        .flatMap((group) => (group.pairs || []).map((pair) => ({ group, pair })))
+        .find((entry) => String(entry.pair.product_id) === String(productId));
+    }
+    state.selectedSlotId = found ? found.pair.slot_id : null;
+    if (found) state.selectedGroupId = found.group.group_id;
     syncPreviewTableSelection();
     renderLinksOverlay();
   }
@@ -2557,6 +2655,8 @@
     if ($("btnLinksReset")) {
       $("btnLinksReset").disabled = !hasLinkModifications(activeLinkGroup());
     }
+    if ($("btnLinkUndo")) $("btnLinkUndo").disabled = !state.linkCanUndo;
+    if ($("btnLinkRedo")) $("btnLinkRedo").disabled = !state.linkCanRedo;
     document.querySelectorAll("[data-link-scope]").forEach((btn) => {
       const on = btn.dataset.linkScope === state.linkMoveMode;
       btn.classList.toggle("is-active", on);
@@ -2569,9 +2669,9 @@
       if ($(id)) $(id).disabled = !pair;
     });
     if ($("btnLinksResetPair")) {
-      const modified = !!pair && (Math.abs(Number(pair.dx_offset || 0)) > 0.5
-        || Math.abs(Number(pair.dy_offset || 0)) > 0.5
-        || Math.abs(Number(pair.price_dx_offset || 0)) > 0.5);
+      const modified = !!pair && (hasLinkOffset(pair.dx_offset)
+        || hasLinkOffset(pair.dy_offset)
+        || hasLinkOffset(pair.price_dx_offset));
       $("btnLinksResetPair").disabled = !modified;
     }
     const setVal = (id, value) => {
@@ -2584,19 +2684,27 @@
     setVal("linkOffPriceX", pair && pair.price_dx_offset);
   }
 
+  function previewLinkHudMove(pair, mode, dx, dy) {
+    if (!pair) return;
+    const setVal = (id, value) => {
+      const el = $(id);
+      if (el) el.value = String(Math.round(Number(value) || 0));
+    };
+    if (mode === "price") {
+      setVal("linkOffPriceX", Number(pair.price_dx_offset || 0) + dx);
+      return;
+    }
+    setVal("linkOffX", Number(pair.dx_offset || 0) + dx);
+    setVal("linkOffY", Number(pair.dy_offset || 0) + dy);
+  }
+
   // ---------- Arrastre fluido a 60 FPS (sin RPC hasta soltar) ----------
   let linkDragState = null;
   let linkNudgeState = null;
 
-  function linkOverlayScale(overlay) {
-    const paper = $("specimenPaper");
-    if (!paper || !overlay || !overlay.offsetWidth) return 1;
-    return paper.getBoundingClientRect().width / overlay.offsetWidth || 1;
-  }
-
   function makeLinkGhost(box, isPrice) {
     const el = document.createElement("div");
-    el.className = "link-drag-ghost" + (isPrice ? " is-price" : "");
+    el.className = "link-drag-ghost is-dragging" + (isPrice ? " is-price" : "");
     el.style.left = `${Math.max(0, (box && box.x) || 0) * 100}%`;
     el.style.top = `${Math.max(0, (box && box.y) || 0) * 100}%`;
     el.style.width = `${Math.max(0, (box && box.w) || 0) * 100}%`;
@@ -2618,7 +2726,8 @@
     const paper = $("specimenPaper");
     if (!overlay || !paper) return;
     const paperRect = paper.getBoundingClientRect();
-    const scale = linkOverlayScale(overlay) || 1;
+    const overlayRect = overlay.getBoundingClientRect();
+    const scale = paperRect.width / (overlayRect.width || paperRect.width) || 1;
     const pageW = state.linkPageW || (state.activePage && state.activePage.width) || 2953;
     const pageH = state.linkPageH || (state.activePage && state.activePage.height) || 4134;
     const startX = ev.clientX;
@@ -2640,6 +2749,26 @@
         ghosts.push(g);
       }
     });
+
+    const draggedElements = [];
+    overlay.querySelectorAll(".link-row-hit").forEach((el) => {
+      const sameGroup = String(el.dataset.groupId) === String(group.group_id);
+      const samePair = affected.some((entry) => String(entry.slot_id) === String(el.dataset.slotId));
+      if (sameGroup && samePair) draggedElements.push(el);
+    });
+    if (priceOnly) {
+      overlay.querySelectorAll(".link-price-x-handle").forEach((el) => {
+        if (String(el.dataset.groupId) === String(group.group_id)
+          && String(el.dataset.slotId) === String(pair.slot_id)) {
+          draggedElements.push(el);
+        }
+      });
+    }
+    const restoredElements = draggedElements.map((el) => ({
+      el,
+      transform: el.style.transform,
+    }));
+    draggedElements.forEach((el) => el.classList.add("is-dragging"));
 
     const dBox = pair.dish_box || pair.price_box || {};
     const vGuide = document.createElement("div");
@@ -2664,26 +2793,47 @@
     let dyPx = 0;
     let raf = 0;
     let finished = false;
+    let lastClientX = startX;
+    let lastClientY = startY;
+    let lastShift = !!ev.shiftKey;
+
+    const updateDelta = () => {
+      const movedX = lastClientX - startX;
+      const movedY = lastClientY - startY;
+      if (priceOnly) {
+        dxScreen = movedX;
+        dyScreen = 0;
+      } else if (lastShift) {
+        dxScreen = Math.abs(movedX) >= Math.abs(movedY) ? movedX : 0;
+        dyScreen = Math.abs(movedX) >= Math.abs(movedY) ? 0 : movedY;
+      } else {
+        dxScreen = movedX;
+        dyScreen = movedY;
+      }
+    };
 
     const applyFrame = () => {
       raf = 0;
+      updateDelta();
       const lx = dxScreen / scale;
       const ly = dyScreen / scale;
+      dxPx = Math.round((dxScreen / Math.max(1, paperRect.width)) * pageW);
+      dyPx = Math.round((dyScreen / Math.max(1, paperRect.height)) * pageH);
       const tf = `translate3d(${lx}px, ${ly}px, 0)`;
       ghosts.forEach((g) => { g.style.transform = tf; });
+      draggedElements.forEach((el) => { el.style.transform = tf; });
+      vGuide.style.transform = tf;
+      hGuide.style.transform = tf;
       const sy = priceOnly ? 0 : dyPx;
       label.textContent = priceOnly
         ? `Precio X ${dxPx >= 0 ? "+" : ""}${dxPx} px`
         : `X ${dxPx >= 0 ? "+" : ""}${dxPx} px · Y ${sy >= 0 ? "+" : ""}${sy} px`;
+      label.style.left = `${Math.max(6, Math.min(window.innerWidth - 12, lastClientX + 16))}px`;
+      label.style.top = `${Math.max(6, Math.min(window.innerHeight - 12, lastClientY + 18))}px`;
     };
 
     const schedule = () => {
       if (!raf) raf = requestAnimationFrame(applyFrame);
-    };
-
-    const moveLabel = (clientX, clientY) => {
-      label.style.left = `${Math.max(6, Math.min(window.innerWidth - 12, clientX + 16))}px`;
-      label.style.top = `${Math.max(6, Math.min(window.innerHeight - 12, clientY + 18))}px`;
     };
 
     const detach = () => {
@@ -2693,21 +2843,13 @@
       window.removeEventListener("blur", onCancel);
       window.removeEventListener("keydown", onKey, true);
       if (raf) cancelAnimationFrame(raf);
+      raf = 0;
     };
 
     const onMove = (moveEv) => {
-      let dx = moveEv.clientX - startX;
-      let dy = moveEv.clientY - startY;
-      if (priceOnly || moveEv.shiftKey) {
-        if (priceOnly || Math.abs(dx) >= Math.abs(dy)) dy = 0;
-        else dx = 0;
-      }
-      dxScreen = dx;
-      dyScreen = priceOnly ? 0 : dy;
-      dxPx = Math.round((dxScreen / Math.max(1, paperRect.width)) * pageW);
-      dyPx = Math.round((dyScreen / Math.max(1, paperRect.height)) * pageH);
-      label.style.display = "";
-      moveLabel(moveEv.clientX, moveEv.clientY);
+      lastClientX = moveEv.clientX;
+      lastClientY = moveEv.clientY;
+      lastShift = !!moveEv.shiftKey;
       schedule();
     };
 
@@ -2722,42 +2864,45 @@
       if (finished) return;
       finished = true;
       detach();
+      restoredElements.forEach(({ el, transform }) => {
+        el.classList.remove("is-dragging");
+        el.style.transform = transform;
+      });
       setProofInteracting(false);
-      clearLinkDragPreview();
-      if (cancelled) return;
-      if (!dxPx && !dyPx) return;
+      linkDragState = null;
+      if (cancelled) {
+        clearLinkDragPreview();
+        syncLinkHudState();
+        return;
+      }
+      if (!dxPx && !dyPx) {
+        clearLinkDragPreview();
+        syncLinkHudState();
+        return;
+      }
+      label.remove();
+      previewLinkHudMove(pair, mode, dxPx, dyPx);
       commitLinkMove(group, pair, mode, dxPx, dyPx);
     };
 
     const onUp = (upEv) => {
-      const movedX = upEv.clientX - startX;
-      const movedY = upEv.clientY - startY;
-      if (priceOnly) {
-        dyScreen = 0;
-        dxScreen = movedX;
-      } else if (upEv.shiftKey) {
-        if (Math.abs(movedX) >= Math.abs(movedY)) {
-          dxScreen = movedX;
-          dyScreen = 0;
-        } else {
-          dxScreen = 0;
-          dyScreen = movedY;
-        }
-      } else {
-        dxScreen = movedX;
-        dyScreen = movedY;
-      }
-      dxPx = Math.round((dxScreen / Math.max(1, paperRect.width)) * pageW);
-      dyPx = Math.round((dyScreen / Math.max(1, paperRect.height)) * pageH);
+      lastClientX = upEv.clientX;
+      lastClientY = upEv.clientY;
+      lastShift = !!upEv.shiftKey;
+      const movedX = lastClientX - startX;
+      const movedY = lastClientY - startY;
+      applyFrame();
       if (Math.abs(movedX) < 2 && Math.abs(movedY) < 2) {
-        dxPx = 0;
-        dyPx = 0;
+        dxScreen = 0;
+        dyScreen = 0;
+        applyFrame();
       }
       finish(false);
     };
 
     const onCancel = () => finish(true);
 
+    linkDragState = { cancel: onCancel };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
@@ -2765,20 +2910,31 @@
     window.addEventListener("keydown", onKey, true);
 
     applyFrame();
-    moveLabel(startX, startY);
   }
 
   async function commitLinkMove(group, pair, mode, dxPx, dyPx) {
-    if (!state.activeTemplate || !state.activePage) return;
-    const tplId = state.activeTemplate.id;
-    const pageSlug = state.activePage.slug;
+    const context = currentLinkContext(group.group_id, pair.slot_id);
+    if (!context) return;
     let res;
-    if (mode === "price") {
-      res = await api("move_link_price_x", tplId, pageSlug, group.group_id, pair.slot_id, dxPx);
-    } else if (mode === "group") {
-      res = await api("move_link_group", tplId, pageSlug, group.group_id, dxPx, dyPx, true);
-    } else {
-      res = await api("move_link_pair", tplId, pageSlug, group.group_id, pair.slot_id, dxPx, dyPx, true);
+    try {
+      if (mode === "price") {
+        res = await api("move_link_price_x", context.templateId, context.pageSlug, context.groupId, context.slotId, dxPx);
+      } else if (mode === "group") {
+        res = await api("move_link_group", context.templateId, context.pageSlug, context.groupId, dxPx, dyPx, true);
+      } else {
+        res = await api("move_link_pair", context.templateId, context.pageSlug, context.groupId, context.slotId, dxPx, dyPx, true);
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) {
+        clearLinkDragPreview();
+        renderLinksOverlay();
+        toast(error.message || "No se pudo mover la liga", true, "links_move");
+      }
+      return;
+    }
+    if (!isCurrentLinkContext(context)) {
+      clearLinkDragPreview();
+      return;
     }
     if (res && res.ok) {
       applyLinkPayload(res);
@@ -2788,65 +2944,83 @@
       toast(summary, false, "links_move");
       await renderLiveProof({ skipReloadLinks: true });
     } else {
+      clearLinkDragPreview();
+      renderLinksOverlay();
       toast((res && res.error) || "No se pudo mover la liga", true, "links_move");
     }
   }
 
-  function buildLinkNudgeGhosts() {
-    const sel = selectedLinkPair();
+  function buildLinkNudgeGhosts(n) {
     const overlay = $("linksOverlay");
-    if (!sel || !overlay) return [];
-    const n = linkNudgeState;
+    const group = state.linkGroups.find((entry) => String(entry.group_id) === String(n.groupId));
+    if (!overlay || !group) return [];
+    const pairs = n.moveMode === "group"
+      ? (group.pairs || [])
+      : (group.pairs || []).filter((pair) => String(pair.slot_id) === String(n.slotId));
     const ghosts = [];
-    if (!n.priceOnly && sel.pair.dish_box) {
-      const g = makeLinkGhost(sel.pair.dish_box, false);
-      overlay.appendChild(g);
-      ghosts.push(g);
-    }
-    if (sel.pair.price_box) {
-      const g = makeLinkGhost(sel.pair.price_box, true);
-      overlay.appendChild(g);
-      ghosts.push(g);
-    }
+    pairs.forEach((pair) => {
+      if (!n.priceOnly && pair.dish_box) {
+        const ghost = makeLinkGhost(pair.dish_box, false);
+        overlay.appendChild(ghost);
+        ghosts.push(ghost);
+      }
+      if (pair.price_box) {
+        const ghost = makeLinkGhost(pair.price_box, true);
+        overlay.appendChild(ghost);
+        ghosts.push(ghost);
+      }
+    });
     return ghosts;
   }
 
   function updateLinkNudgePreview() {
     const n = linkNudgeState;
     if (!n) return;
-    const overlay = $("linksOverlay");
-    const paper = $("specimenPaper");
-    if (!overlay || !paper) return;
-    if (!n.ghosts || !n.ghosts.length) n.ghosts = buildLinkNudgeGhosts();
-    const scale = linkOverlayScale(overlay) || 1;
-    const pageW = state.linkPageW || 2953;
-    const pageH = state.linkPageH || 4134;
-    const paperRect = paper.getBoundingClientRect();
-    const tx = ((n.dx / pageW) * paperRect.width) / scale;
-    const ty = ((n.dy / pageH) * paperRect.height) / scale;
+    if (!n.ghosts || !n.ghosts.length) n.ghosts = buildLinkNudgeGhosts(n);
+    const tx = ((n.dx / n.pageW) * n.paperRect.width) / n.scale;
+    const ty = ((n.dy / n.pageH) * n.paperRect.height) / n.scale;
     const tf = `translate3d(${tx}px, ${ty}px, 0)`;
-    (n.ghosts || []).forEach((g) => { g.style.transform = tf; });
+    (n.ghosts || []).forEach((ghost) => { ghost.style.transform = tf; });
   }
 
   function queueLinkNudge(dx, dy, priceOnly) {
     const sel = selectedLinkPair();
     if (!sel) return;
-    if (linkNudgeState && (String(linkNudgeState.slotId) !== String(sel.pair.slot_id)
+    const context = currentLinkContext(sel.group.group_id, sel.pair.slot_id);
+    if (!context) return;
+    const moveMode = state.linkMoveMode;
+    if (linkNudgeState && (String(linkNudgeState.templateId) !== String(context.templateId)
+      || String(linkNudgeState.pageSlug) !== String(context.pageSlug)
+      || String(linkNudgeState.groupId) !== String(context.groupId)
+      || String(linkNudgeState.slotId) !== String(context.slotId)
+      || linkNudgeState.moveMode !== moveMode
       || linkNudgeState.priceOnly !== priceOnly)) {
       flushLinkNudge();
     }
     if (!linkNudgeState) {
+      const overlay = $("linksOverlay");
+      const paper = $("specimenPaper");
+      if (!overlay || !paper) return;
+      const paperRect = paper.getBoundingClientRect();
+      const overlayRect = overlay.getBoundingClientRect();
       linkNudgeState = {
-        dx: 0, dy: 0, priceOnly,
-        groupId: sel.group.group_id,
-        slotId: sel.pair.slot_id,
+        ...context,
+        dx: 0,
+        dy: 0,
+        priceOnly,
+        moveMode,
         timer: null,
         ghosts: [],
+        paperRect,
+        scale: paperRect.width / (overlayRect.width || paperRect.width) || 1,
+        pageW: state.linkPageW || (state.activePage && state.activePage.width) || 2953,
+        pageH: state.linkPageH || (state.activePage && state.activePage.height) || 4134,
       };
     }
     const n = linkNudgeState;
     n.dx += dx;
     n.dy += dy;
+    previewLinkHudMove(sel.pair, priceOnly ? "price" : moveMode, n.dx, n.dy);
     clearTimeout(n.timer);
     n.timer = setTimeout(flushLinkNudge, 120);
     updateLinkNudgePreview();
@@ -2857,19 +3031,50 @@
     if (!n) return;
     linkNudgeState = null;
     clearTimeout(n.timer);
-    (n.ghosts || []).forEach((g) => g.remove());
-    if (!state.activeTemplate || !state.activePage) return;
+    const context = {
+      templateId: n.templateId,
+      pageSlug: n.pageSlug,
+      groupId: n.groupId,
+      slotId: n.slotId,
+    };
+    if (!isCurrentLinkContext(context)) {
+      (n.ghosts || []).forEach((ghost) => ghost.remove());
+      return;
+    }
     const dx = Math.round(n.dx);
     const dy = Math.round(n.dy);
-    if (!dx && !dy) return;
-    const res = n.priceOnly
-      ? await api("move_link_price_x", state.activeTemplate.id, state.activePage.slug, n.groupId, n.slotId, dx)
-      : await api("move_link_pair", state.activeTemplate.id, state.activePage.slug, n.groupId, n.slotId, dx, dy, true);
+    if (!dx && !dy) {
+      (n.ghosts || []).forEach((ghost) => ghost.remove());
+      return;
+    }
+    let res;
+    try {
+      if (n.priceOnly) {
+        res = await api("move_link_price_x", n.templateId, n.pageSlug, n.groupId, n.slotId, dx);
+      } else if (n.moveMode === "group") {
+        res = await api("move_link_group", n.templateId, n.pageSlug, n.groupId, dx, dy, true);
+      } else {
+        res = await api("move_link_pair", n.templateId, n.pageSlug, n.groupId, n.slotId, dx, dy, true);
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) {
+        (n.ghosts || []).forEach((ghost) => ghost.remove());
+        renderLinksOverlay();
+        toast(error.message || "No se pudo mover la liga", true, "links_nudge");
+      }
+      return;
+    }
+    if (!isCurrentLinkContext(context)) {
+      (n.ghosts || []).forEach((ghost) => ghost.remove());
+      return;
+    }
     if (res && res.ok) {
       applyLinkPayload(res);
       await renderLiveProof({ skipReloadLinks: true });
-    } else if (res && res.error) {
-      toast(res.error, true, "links_nudge");
+    } else {
+      (n.ghosts || []).forEach((ghost) => ghost.remove());
+      renderLinksOverlay();
+      toast((res && res.error) || "No se pudo mover la liga", true, "links_nudge");
     }
   }
 
@@ -2879,7 +3084,9 @@
     const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     const dir = dirs[keyEv.key];
     if (!dir) return false;
-    const priceOnly = keyEv.altKey && (keyEv.key === "ArrowLeft" || keyEv.key === "ArrowRight");
+    const priceOnly = state.linkMoveMode === "product"
+      && keyEv.altKey
+      && (keyEv.key === "ArrowLeft" || keyEv.key === "ArrowRight");
     if (keyEv.altKey && !priceOnly) return false;
     if (!selectedLinkPair()) return false;
     const step = keyEv.shiftKey ? 10 : 1;
@@ -2894,24 +3101,32 @@
       toast("Selecciona primero un platillo en la vista previa", true, "links_offsets");
       return;
     }
+    const context = currentLinkContext(sel.group.group_id, sel.pair.slot_id);
     const dx = Math.round(Number($("linkOffX") && $("linkOffX").value) || 0);
     const dy = Math.round(Number($("linkOffY") && $("linkOffY").value) || 0);
     const priceDx = Math.round(Number($("linkOffPriceX") && $("linkOffPriceX").value) || 0);
-    const res = await api(
-      "set_link_pair_offsets",
-      state.activeTemplate.id,
-      state.activePage.slug,
-      sel.group.group_id,
-      sel.pair.slot_id,
-      dx,
-      dy,
-      priceDx
-    );
-    if (res && res.ok) {
-      applyLinkPayload(res);
-      await renderLiveProof({ skipReloadLinks: true });
-    } else {
-      toast((res && res.error) || "No se pudo aplicar el desplazamiento", true, "links_offsets");
+    try {
+      const res = await api(
+        "set_link_pair_offsets",
+        context.templateId,
+        context.pageSlug,
+        context.groupId,
+        context.slotId,
+        dx,
+        dy,
+        priceDx
+      );
+      if (!isCurrentLinkContext(context)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No se pudo aplicar el desplazamiento", true, "links_offsets");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No se pudo aplicar el desplazamiento", true, "links_offsets");
+    } finally {
+      if (isCurrentLinkContext(context)) syncLinkHudState();
     }
   }
 
@@ -2921,44 +3136,90 @@
       toast("Selecciona primero un platillo", true, "links_align");
       return;
     }
-    const res = await api(
-      "align_link_group",
-      state.activeTemplate.id,
-      state.activePage.slug,
-      sel.group.group_id,
-      target,
-      sel.pair.slot_id
-    );
-    if (res && res.ok) {
-      applyLinkPayload(res);
-      toast(target === "prices_x" ? "Precios alineados" : "Platillos alineados", false, "links_align");
-      await renderLiveProof({ skipReloadLinks: true });
-    } else {
-      toast((res && res.error) || "No se pudo alinear la columna", true, "links_align");
+    const context = currentLinkContext(sel.group.group_id, sel.pair.slot_id);
+    const btn = $(target === "prices_x" ? "btnLinkAlignPrices" : "btnLinkAlignDishes");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api(
+        "align_link_group",
+        context.templateId,
+        context.pageSlug,
+        context.groupId,
+        target,
+        context.slotId
+      );
+      if (!isCurrentLinkContext(context)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        toast(target === "prices_x" ? "Precios alineados" : "Platillos alineados", false, "links_align");
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No se pudo alinear la columna", true, "links_align");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No se pudo alinear la columna", true, "links_align");
+    } finally {
+      if (btn && !isCurrentLinkContext(context)) btn.disabled = false;
+      if (isCurrentLinkContext(context)) syncLinkHudState();
     }
   }
 
   async function resetSelectedLinkPair() {
     const sel = selectedLinkPair();
     if (!sel || !state.activeTemplate || !state.activePage) return;
-    if ($("btnLinksResetPair")) $("btnLinksResetPair").disabled = true;
-    const res = await api(
-      "reset_link_pair",
-      state.activeTemplate.id,
-      state.activePage.slug,
-      sel.group.group_id,
-      sel.pair.slot_id
-    );
-    if (res && res.ok) {
-      applyLinkPayload(res);
-      toast("Producto restaurado a su posición original", false, "links_reset_pair");
-      await renderLiveProof({ skipReloadLinks: true });
-    } else {
-      toast((res && res.error) || "No se pudo restaurar el producto", true, "links_reset_pair");
+    const context = currentLinkContext(sel.group.group_id, sel.pair.slot_id);
+    const btn = $("btnLinksResetPair");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api(
+        "reset_link_pair",
+        context.templateId,
+        context.pageSlug,
+        context.groupId,
+        context.slotId
+      );
+      if (!isCurrentLinkContext(context)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        toast("Producto restaurado a su posición original", false, "links_reset_pair");
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No se pudo restaurar el producto", true, "links_reset_pair");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No se pudo restaurar el producto", true, "links_reset_pair");
+    } finally {
+      if (btn && !isCurrentLinkContext(context)) btn.disabled = false;
+      if (isCurrentLinkContext(context)) syncLinkHudState();
+    }
+  }
+
+  async function resetLinkGroup() {
+    const group = activeLinkGroup();
+    if (!group || !hasLinkModifications(group) || !state.activeTemplate || !state.activePage) return;
+    const context = currentLinkContext(group.group_id);
+    const btn = $("btnLinksReset");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("reset_link_group", context.templateId, context.pageSlug, context.groupId);
+      if (!isCurrentLinkContext(context)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        toast("Posiciones originales restauradas", false, "links_reset");
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No se pudo restaurar el bloque", true, "links_reset");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No se pudo restaurar el bloque", true, "links_reset");
+    } finally {
+      if (btn && !isCurrentLinkContext(context)) btn.disabled = false;
+      if (isCurrentLinkContext(context)) syncLinkHudState();
     }
   }
 
   function setLinkMoveMode(mode) {
+    if (linkNudgeState) flushLinkNudge();
     state.linkMoveMode = mode === "group" ? "group" : "product";
     renderLinksOverlay();
   }
@@ -2969,6 +3230,7 @@
     const rect = paper.getBoundingClientRect();
     const startY = ev.clientY;
     const pageH = state.linkPageH || (state.activePage && state.activePage.height) || 4134;
+    const context = currentLinkContext(group.group_id);
     setProofInteracting(true);
     let finished = false;
 
@@ -3010,7 +3272,7 @@
         return;
       }
       const deltaPx = Math.round((dyScreen / Math.max(1, rect.height)) * pageH);
-      nudgeGroupSpacing(group.group_id, deltaPx);
+      nudgeGroupSpacing(group.group_id, deltaPx, context);
     };
     const onCancel = () => cancel();
 
@@ -3021,20 +3283,29 @@
     window.addEventListener("keydown", onKey, true);
   }
 
-  async function nudgeGroupSpacing(groupId, deltaPx) {
-    if (!state.activeTemplate || !state.activePage || !groupId || !deltaPx) return;
-    const res = await api(
-      "adjust_link_group_spacing",
-      state.activeTemplate.id,
-      state.activePage.slug,
-      groupId,
-      deltaPx
-    );
-    if (res.ok) {
-      toast(`Espaciado ajustado (${deltaPx >= 0 ? "+" : ""}${deltaPx} px)`, false, "links_spacing");
-      await renderLiveProof();
-    } else {
-      toast(res.error || "No se pudo ajustar el espaciado", true, "links_spacing");
+  async function nudgeGroupSpacing(groupId, deltaPx, context = null) {
+    const requestContext = context || currentLinkContext(groupId);
+    if (!requestContext || !groupId || !deltaPx) return;
+    try {
+      const res = await api(
+        "adjust_link_group_spacing",
+        requestContext.templateId,
+        requestContext.pageSlug,
+        groupId,
+        deltaPx
+      );
+      if (!isCurrentLinkContext(requestContext)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        toast(`Espaciado ajustado (${deltaPx >= 0 ? "+" : ""}${deltaPx} px)`, false, "links_spacing");
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No se pudo ajustar el espaciado", true, "links_spacing");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(requestContext)) toast(error.message || "No se pudo ajustar el espaciado", true, "links_spacing");
+    } finally {
+      if (isCurrentLinkContext(requestContext)) syncLinkHudState();
     }
   }
 
@@ -3890,15 +4161,20 @@
       return;
     }
 
+    clearLinkSelection();
     state.activePage = targetPage;
     state.activeTemplate = state.templates.find((tpl) => tpl.id === targetPage.template_id) || state.activeTemplate;
     renderPagePaginator();
     renderPreviewTable();
     await renderLiveProof();
 
-    const pair = (targetMeta.slot_id !== null && targetMeta.slot_id !== undefined ? findLinkPair(targetMeta.slot_id) : null)
-      || state.linkGroups.flatMap((group) => (group.pairs || []).map((entry) => ({ group, pair: entry })))
-        .find((entry) => Number(entry.pair.product_id) === Number(row.product_id));
+    const candidates = state.linkGroups
+      .flatMap((group) => (group.pairs || []).map((entry) => ({ group, pair: entry })));
+    const pair = candidates.find((entry) => String(entry.pair.product_id) === String(row.product_id)
+      && targetMeta.slot_id !== null
+      && targetMeta.slot_id !== undefined
+      && String(entry.pair.slot_id) === String(targetMeta.slot_id))
+      || candidates.find((entry) => String(entry.pair.product_id) === String(row.product_id));
     state.selectedProductId = row.product_id;
     state.selectedSlotId = pair ? pair.pair.slot_id : (targetMeta.slot_id ?? null);
     state.selectedGroupId = pair ? pair.group.group_id : null;
@@ -4808,6 +5084,71 @@
     } else {
       toast(res.message || res.error || "Sin cambios para rehacer");
     }
+  }
+
+  async function runLinkUndo() {
+    const context = currentLinkContext();
+    if (!context) return;
+    const btn = $("btnLinkUndo");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("undo_link_move", context.templateId, context.pageSlug);
+      if (!isCurrentLinkContext(context)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        toast(res.undone ? "Movimiento deshecho" : "No hay movimientos por deshacer", false, "links_undo");
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No hay movimientos por deshacer", true, "links_undo");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No hay movimientos por deshacer", true, "links_undo");
+    } finally {
+      if (isCurrentLinkContext(context)) syncLinkHudState();
+      else if (btn) btn.disabled = true;
+    }
+  }
+
+  async function runLinkRedo() {
+    const context = currentLinkContext();
+    if (!context) return;
+    const btn = $("btnLinkRedo");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("redo_link_move", context.templateId, context.pageSlug);
+      if (!isCurrentLinkContext(context)) return;
+      if (res && res.ok) {
+        applyLinkPayload(res);
+        toast(res.redone ? "Movimiento rehecho" : "No hay movimientos por rehacer", false, "links_redo");
+        await renderLiveProof({ skipReloadLinks: true });
+      } else {
+        toast((res && res.error) || "No hay movimientos por rehacer", true, "links_redo");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No hay movimientos por rehacer", true, "links_redo");
+    } finally {
+      if (isCurrentLinkContext(context)) syncLinkHudState();
+      else if (btn) btn.disabled = true;
+    }
+  }
+
+  async function handleLinkHistoryShortcut(keyEv) {
+    if (state.view !== "preview" || !state.linksUnlocked) return false;
+    if (!(keyEv.ctrlKey || keyEv.metaKey)) return false;
+    const el = document.activeElement;
+    if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return false;
+    const key = String(keyEv.key || "").toLowerCase();
+    if (key === "z" && !keyEv.shiftKey) {
+      keyEv.preventDefault();
+      await runLinkUndo();
+      return true;
+    }
+    if (key === "y" || (key === "z" && keyEv.shiftKey)) {
+      keyEv.preventDefault();
+      await runLinkRedo();
+      return true;
+    }
+    return false;
   }
 
   // ---------- Spellcheck Popover (clic en sugerencia corrige el nombre en BD; prioriza palabras reales de la carta) ----------
@@ -8593,6 +8934,8 @@
     $("btnLinksUnlock").addEventListener("click", () => {
       setLinksMode(!state.linksUnlocked);
     });
+    if ($("btnLinkUndo")) $("btnLinkUndo").addEventListener("click", runLinkUndo);
+    if ($("btnLinkRedo")) $("btnLinkRedo").addEventListener("click", runLinkRedo);
 
     // Control scrubby estilo DaVinci / Photoshop para Espaciado (mantener clic + arrastrar)
     const scrub = $("spacingScrub");
@@ -8605,6 +8948,7 @@
         const startX = ev.clientX;
         const startY = ev.clientY;
         const baseSpacing = Math.round(Number(grp.spacing_delta_px || 0));
+        const context = currentLinkContext(grp.group_id);
         let pendingDelta = 0;
         scrub.classList.add("is-scrubbing");
         setProofInteracting(true);
@@ -8627,7 +8971,7 @@
           stopMove();
           scrub.classList.remove("is-scrubbing");
           if (pendingDelta !== 0) {
-            await nudgeGroupSpacing(grp.group_id, pendingDelta);
+            await nudgeGroupSpacing(grp.group_id, pendingDelta, context);
           } else {
             renderLinksOverlay();
           }
@@ -8642,17 +8986,7 @@
       });
     }
 
-    $("btnLinksReset").addEventListener("click", async () => {
-      const grp = activeLinkGroup();
-      if (!grp || !hasLinkModifications(grp) || !state.activeTemplate || !state.activePage) return;
-      $("btnLinksReset").disabled = true;
-      const res = await api("reset_link_group", state.activeTemplate.id, state.activePage.slug, grp.group_id);
-      if (res.ok) {
-        applyLinkPayload(res);
-        toast("Posiciones originales restauradas", false, "links_reset");
-        await renderLiveProof({ skipReloadLinks: true });
-      }
-    });
+    $("btnLinksReset").addEventListener("click", resetLinkGroup);
 
     // Alcance del movimiento: producto individual | bloque completo
     document.querySelectorAll("[data-link-scope]").forEach((btn) => {
@@ -9128,6 +9462,7 @@
         return;
       }
 
+      if (await handleLinkHistoryShortcut(e)) return;
       if (!(e.ctrlKey || e.metaKey)) return;
       const el = document.activeElement;
       if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;

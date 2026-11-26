@@ -14,11 +14,14 @@ from autocarta.links_model import (
     apply_group_spacing,
     apply_linked_move,
     build_link_groups_from_manifest,
+    compute_group_dy_base,
     detect_collisions,
     ensure_links_table,
     is_integrated_price_layer,
     load_link_groups,
+    restore_link_groups,
     save_link_group,
+    snapshot_link_groups,
 )
 
 
@@ -204,5 +207,53 @@ def test_sqlite_persistence_roundtrip():
         for original, copy in zip(group.pairs, restored.pairs):
             assert copy == original
         assert load_link_groups(conn, 999, "pag1") == []
+    finally:
+        conn.close()
+
+
+def test_build_link_groups_excludes_hidden_layers_and_hidden_slots():
+    page = {
+        "slug": "pag1",
+        "template": {"id": 7},
+        "price_layers": [
+            {"layer_index": 11, "visible": False, "slots": [{"id": 0}]},
+            {"layer_index": 12, "slots": [
+                {"id": 0, "visible": False, "line_index": 0},
+                {"id": 1, "line_index": 1},
+            ]},
+            {"layer_index": 13, "slots": [{"id": 0, "visible": False}]},
+            {"layer_index": 14, "slots": [{"id": 0, "line_index": 0}]},
+        ],
+    }
+    groups = build_link_groups_from_manifest(page)
+    assert [group.group_id for group in groups] == ["ligas:pag1:12", "ligas:pag1:14"]
+    assert [(pair.slot_id, pair.line_index) for pair in groups[0].pairs] == [(1, 1)]
+
+
+def test_sparse_spacing_uses_shared_group_base():
+    group = _group(n=2)
+    group = type(group)(
+        group.group_id, group.template_id, group.page_slug,
+        [type(group.pairs[0])(**{**group.pairs[0].__dict__, "line_index": 3}),
+         type(group.pairs[1])(**{**group.pairs[1].__dict__, "line_index": 4})],
+    )
+    spaced = apply_group_spacing(group, 10.0)["group"]
+    assert [pair.dy_offset for pair in spaced.pairs] == [30.0, 40.0]
+    assert compute_group_dy_base(spaced) == 0.0
+
+
+def test_snapshot_restore_roundtrip_and_absent_state():
+    conn = sqlite3.connect(":memory:")
+    try:
+        ensure_links_table(conn)
+        group = apply_group_spacing(_group(n=2), 4.0)["group"]
+        save_link_group(conn, group)
+        snapshot = snapshot_link_groups(conn, 7, "pag1")
+        moved = apply_linked_move(group, 1, delta_y=12.0)
+        save_link_group(conn, moved)
+        restore_link_groups(conn, 7, "pag1", snapshot)
+        assert load_link_groups(conn, 7, "pag1") == [group]
+        restore_link_groups(conn, 7, "pag1", [])
+        assert load_link_groups(conn, 7, "pag1") == []
     finally:
         conn.close()

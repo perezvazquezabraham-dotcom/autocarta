@@ -38,6 +38,7 @@ from autocarta.inspector import fonts_check
 from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
 
 logger = logging.getLogger("autocarta.bridge")
+_LINKS_HISTORY_LIMIT = 50
 
 
 def _guard(func):
@@ -47,6 +48,14 @@ def _guard(func):
             return func(self, *args, **kwargs)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+    return wrapper
+
+
+def _links_locked(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with self._links_lock:
+            return func(self, *args, **kwargs)
     return wrapper
 
 
@@ -299,6 +308,8 @@ class AutoCartaBridge:
         self._pending_archive = self.initial_archive
         self._allow_close = False
         self._session_dirty = False
+        self._links_lock = threading.RLock()
+        self._links_history = {}
         self._analysis_lock = threading.Lock()
         self._dialog_lock = threading.Lock()
         self._analysis_jobs = {}
@@ -371,6 +382,11 @@ class AutoCartaBridge:
 
     def _repo(self) -> CatalogRepository:
         return CatalogRepository(self.db_path)
+
+    def _read_repo(self) -> CatalogRepository:
+        if self.db_path == ":memory:" or not os.path.isfile(self.db_path):
+            return self._repo()
+        return CatalogRepository.open_readonly(self.db_path)
 
     def _brand(self, repo, code):
         needle = _norm(code)
@@ -752,14 +768,13 @@ class AutoCartaBridge:
             if not resolved or resolved in seen:
                 return
             try:
-                with open(resolved, encoding="utf-8") as fh:
-                    data = json.load(fh)
+                data = preview_engine._CACHE.manifest(resolved)
             except (OSError, ValueError):
                 return
             seen.add(resolved)
             entries.append({"path": resolved, "manifest": data})
 
-        repo = self._repo()
+        repo = self._read_repo()
         try:
             for row in repo.conn.execute("SELECT metadata_json FROM templates"):
                 try:
@@ -804,7 +819,7 @@ class AutoCartaBridge:
 
     def _find_manifest(self, template_id):
         tid = int(template_id)
-        repo = self._repo()
+        repo = self._read_repo()
         row = None
         active_tids: set[int] = set()
         try:
@@ -830,8 +845,7 @@ class AutoCartaBridge:
             resolved = next((os.path.abspath(p) for p in candidates if os.path.isfile(p)), None)
             if resolved:
                 try:
-                    with open(resolved, encoding="utf-8") as fh:
-                        data = json.load(fh)
+                    data = preview_engine._CACHE.manifest(resolved)
                     m_tid = (data.get("template") or {}).get("id")
                     if m_tid == tid:
                         return resolved, data
@@ -937,10 +951,13 @@ class AutoCartaBridge:
         thread.start()
         return thread
 
-    def _ensure_page_preview_background(self, tid: int, page_slug: str) -> bool:
+    def _ensure_page_preview_background(self, tid: int, page_slug: str,
+                                        manifest_path: str | None = None,
+                                        manifest: dict | None = None) -> bool:
         """Prepara el fondo real de una pagina antes de la vista previa (sin bloquear mucho)."""
         try:
-            manifest_path, manifest = self._find_manifest(tid)
+            if manifest_path is None or manifest is None:
+                manifest_path, manifest = self._find_manifest(tid)
             if not manifest_path or not self._manifest_needs_page_compile(manifest, page_slug):
                 return False
             from autocarta.exporter import photoshop_exporter as PE
@@ -2152,7 +2169,7 @@ class AutoCartaBridge:
         path, manifest = self._find_manifest(template_id)
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
-        repo = self._repo()
+        repo = self._read_repo()
         try:
             tpl = self._template_row(repo, template_id)
             variant = self._variant(repo, tpl["brand_id"], category_code)
@@ -2161,7 +2178,8 @@ class AutoCartaBridge:
             variant_id = variant["id"]
         finally:
             repo.close()
-        self._ensure_page_preview_background(int(template_id), str(page_slug))
+        self._ensure_page_preview_background(
+            int(template_id), str(page_slug), path, manifest)
         return preview_engine.render_page_preview(
             path, self.db_path, variant_id, page_slug,
             highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
@@ -2172,7 +2190,7 @@ class AutoCartaBridge:
         path, _manifest = self._find_manifest(template_id)
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
-        return preview_engine.get_page_guides(path, page_slug)
+        return preview_engine.get_page_guides(path, page_slug, self.db_path)
 
     # ------------------------------------------------------------------ #
     # Ligas plato <-> precio (Fase D)                                      #
@@ -2358,6 +2376,28 @@ class AutoCartaBridge:
             else _bbox_deltas(pairs, "dish_bbox"),
         )
 
+    @staticmethod
+    def _link_history_key(template_id, page_slug):
+        return int(template_id), str(page_slug)
+
+    def _link_history_flags(self, template_id, page_slug):
+        history = getattr(self, "_links_history", {}).get(
+            self._link_history_key(template_id, page_slug)) or {}
+        return bool(history.get("undo")), bool(history.get("redo"))
+
+    def _record_link_move(self, group):
+        key = self._link_history_key(group.template_id, group.page_slug)
+        repo = self._read_repo()
+        try:
+            snapshot = links_model.snapshot_link_groups(
+                repo.conn, group.template_id, group.page_slug)
+        finally:
+            repo.close()
+        history = self._links_history.setdefault(key, {"undo": [], "redo": []})
+        history["redo"].clear()
+        history["undo"].append(snapshot)
+        del history["undo"][:-_LINKS_HISTORY_LIMIT]
+
     def _effective_link_groups(self, template_id, page_slug):
         manifest, page = self._link_page_info(template_id, page_slug)
         tid = int((manifest.get("template") or {}).get("id") or template_id)
@@ -2365,7 +2405,7 @@ class AutoCartaBridge:
         built = [replace(group, template_id=tid, page_slug=slug)
                  for group in links_model.build_link_groups_from_manifest(page)]
         slot_ids = [pair.slot_id for group in built for pair in group.pairs]
-        repo = self._repo()
+        repo = self._read_repo()
         try:
             slot_info = self._link_slot_info(
                 repo.conn, slot_ids, template_id=tid, page_name=page.get("name"),
@@ -2429,6 +2469,7 @@ class AutoCartaBridge:
                 price_box = dict(price_x, top=box_top, bottom=box_bottom)
                 dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
                 pairs.append({
+                    "pair_key": f"{group.group_id}::{pair.slot_id}",
                     "slot_id": pair.slot_id,
                     "slot_db_id": record.get("slot_db_id") or record.get("id"),
                     "product_id": record.get("product_id"),
@@ -2461,10 +2502,15 @@ class AutoCartaBridge:
                 "pairs": pairs,
                 "count": len(pairs),
             })
+        template_id = int((manifest.get("template") or {}).get("id") or 0)
+        page_slug = page.get("slug") or page.get("name")
+        can_undo, can_redo = self._link_history_flags(template_id, page_slug)
         return {
             "ok": True,
-            "template_id": int((manifest.get("template") or {}).get("id") or 0),
-            "page_slug": page.get("slug") or page.get("name"),
+            "template_id": template_id,
+            "page_slug": page_slug,
+            "can_undo": can_undo,
+            "can_redo": can_redo,
             "page_name": page.get("name"),
             "width": width, "height": height,
             "dx": round(head_dx, 4), "dy": round(head_dy, 4),
@@ -2476,6 +2522,7 @@ class AutoCartaBridge:
         }
 
     @_guard
+    @_links_locked
     def get_page_link_groups(self, template_id, page_slug: str) -> dict:
         """Ligas de una pagina con cajas normalizadas para el overlay JS."""
         manifest, page, groups, slot_info = self._effective_link_groups(
@@ -2490,6 +2537,7 @@ class AutoCartaBridge:
             manifest_path=path)
 
     @_guard
+    @_links_locked
     def move_link_group(self, template_id, page_slug: str, group_id: str,
                         delta_x_px: float = 0.0, delta_y_px: float = 0.0,
                         move_price_with_x: bool = True) -> dict:
@@ -2513,6 +2561,7 @@ class AutoCartaBridge:
                         dish[key] = float(dish[key]) + dx
                 moved.append(replace(pair, dish_bbox=dish))
             group = replace(group, pairs=moved)
+        self._record_link_move(group)
         repo = self._repo()
         try:
             links_model.save_link_group(repo.conn, group)
@@ -2522,6 +2571,7 @@ class AutoCartaBridge:
         return self.get_page_link_groups(template_id, page_slug)
 
     @_guard
+    @_links_locked
     def adjust_link_group_spacing(self, template_id, page_slug: str, group_id: str,
                                   delta_spacing_px: float = 0.0) -> dict:
         """Distribuye ``k * delta`` en las lineas k de ambas columnas (0 drift)."""
@@ -2531,17 +2581,20 @@ class AutoCartaBridge:
         if group is None:
             return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
         result = links_model.apply_group_spacing(group, float(delta_spacing_px))
+        self._record_link_move(result["group"])
         repo = self._repo()
         try:
             links_model.save_link_group(repo.conn, result["group"])
         finally:
             repo.close()
+        self._session_dirty = True
         payload = self.get_page_link_groups(template_id, page_slug)
         payload["spacing_result"] = {key: value for key, value in result.items()
                                      if key != "group"}
         return payload
 
     @_guard
+    @_links_locked
     def reset_link_group(self, template_id, page_slug: str, group_id: str) -> dict:
         """Borra el override guardado y devuelve la liga en su estado original."""
         _manifest, _page, groups, _slot_info = self._effective_link_groups(
@@ -2549,6 +2602,7 @@ class AutoCartaBridge:
         group = self._link_group_by_id(groups, group_id)
         if group is None:
             return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
+        self._record_link_move(group)
         repo = self._repo()
         try:
             links_model.ensure_links_table(repo.conn)
@@ -2559,7 +2613,52 @@ class AutoCartaBridge:
             repo.conn.commit()
         finally:
             repo.close()
+        self._session_dirty = True
         return self.get_page_link_groups(template_id, page_slug)
+
+    def _step_link_history(self, template_id, page_slug, redo):
+        manifest, page, _groups, _slot_info = self._effective_link_groups(
+            template_id, page_slug)
+        tid = int((manifest.get("template") or {}).get("id") or template_id)
+        slug = str(page.get("slug") or page.get("name") or page_slug)
+        key = self._link_history_key(tid, slug)
+        history = self._links_history.get(key) or {"undo": [], "redo": []}
+        source = history["redo" if redo else "undo"]
+        destination = history["undo" if redo else "redo"]
+        if not source:
+            payload = self.get_page_link_groups(tid, slug)
+            payload["redone" if redo else "undone"] = False
+            return payload
+        repo = self._read_repo()
+        try:
+            current = links_model.snapshot_link_groups(repo.conn, tid, slug)
+        finally:
+            repo.close()
+        state = source[-1]
+        repo = self._repo()
+        try:
+            links_model.restore_link_groups(repo.conn, tid, slug, state)
+        finally:
+            repo.close()
+        source.pop()
+        destination.append(current)
+        if len(destination) > _LINKS_HISTORY_LIMIT:
+            del destination[:-_LINKS_HISTORY_LIMIT]
+        self._links_history[key] = history
+        self._session_dirty = True
+        payload = self.get_page_link_groups(tid, slug)
+        payload["redone" if redo else "undone"] = True
+        return payload
+
+    @_guard
+    @_links_locked
+    def undo_link_move(self, template_id: int, page_slug: str) -> dict:
+        return self._step_link_history(template_id, page_slug, redo=False)
+
+    @_guard
+    @_links_locked
+    def redo_link_move(self, template_id: int, page_slug: str) -> dict:
+        return self._step_link_history(template_id, page_slug, redo=True)
 
     # ------------------------------------------------------------------ #
     # Movimiento individual plato / precio dentro de una liga              #
@@ -2574,6 +2673,7 @@ class AutoCartaBridge:
         return group, None
 
     def _save_group_and_payload(self, group, template_id, page_slug):
+        self._record_link_move(group)
         repo = self._repo()
         try:
             links_model.save_link_group(repo.conn, group)
@@ -2583,6 +2683,7 @@ class AutoCartaBridge:
         return self.get_page_link_groups(template_id, page_slug)
 
     @_guard
+    @_links_locked
     def move_link_pair(self, template_id, page_slug: str, group_id: str, slot_id: int,
                        delta_x_px: float = 0.0, delta_y_px: float = 0.0,
                        move_price_with_x: bool = True) -> dict:
@@ -2595,6 +2696,7 @@ class AutoCartaBridge:
         return self._save_group_and_payload(group, template_id, page_slug)
 
     @_guard
+    @_links_locked
     def move_link_price_x(self, template_id, page_slug: str, group_id: str, slot_id: int,
                           delta_x_px: float = 0.0) -> dict:
         group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
@@ -2604,6 +2706,7 @@ class AutoCartaBridge:
         return self._save_group_and_payload(group, template_id, page_slug)
 
     @_guard
+    @_links_locked
     def set_link_pair_offsets(self, template_id, page_slug: str, group_id: str, slot_id: int,
                               dx_px: float, dy_px: float, price_dx_px: float) -> dict:
         group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
@@ -2614,6 +2717,7 @@ class AutoCartaBridge:
         return self._save_group_and_payload(group, template_id, page_slug)
 
     @_guard
+    @_links_locked
     def align_link_group(self, template_id, page_slug: str, group_id: str,
                          target: str = "prices_x", anchor_slot_id=None) -> dict:
         _m, _p, groups, _si = self._effective_link_groups(template_id, page_slug)
@@ -2628,6 +2732,7 @@ class AutoCartaBridge:
         return self._save_group_and_payload(group, template_id, page_slug)
 
     @_guard
+    @_links_locked
     def reset_link_pair(self, template_id, page_slug: str, group_id: str, slot_id: int) -> dict:
         group, error = self._link_group_and_slot(template_id, page_slug, group_id, slot_id)
         if error:
@@ -3356,6 +3461,7 @@ class AutoCartaBridge:
                             text_fixes=tpl_fixes or None,
                             dish_removals=tpl_removals or None)
                         reports.append(("photoshop", trow, report))
+                        warnings.extend(report.get("warnings") or [])
                         engines_used.append("photoshop")
                         engines_by_template[str(tid)] = "photoshop"
                         if isinstance(report.get("text_fixes_applied"), list):
@@ -3432,6 +3538,19 @@ class AutoCartaBridge:
                         nres = _new.export_editable_native(
                             master["path"], dst_editable, planned.get("ready_updates") or [], verify=True
                         )
+                        link_layout = PE.build_link_layout_moves(insp_m, bp, self.db_path)
+                        native_warnings = list(link_layout.get("warnings") or [])
+                        for move in link_layout.get("layout_moves") or []:
+                            message = (
+                                "Página %s, capa %s: los movimientos de ligas no se aplican "
+                                "al editable nativo; solo se ven en el render plano (JPG/PDF 0-PSD)."
+                                % (move.get("page_name") or "sin página",
+                                   move.get("layer_path") or move.get("layer_index"))
+                            )
+                            if message not in native_warnings:
+                                native_warnings.append(message)
+                        nres["warnings"] = native_warnings
+                        warnings.extend(native_warnings)
                         reports.append(("native_editable", trow, nres))
                         engines_used.append("native_editable")
                         files.append({"type": "editable_tiff", "path": nres["path"]})

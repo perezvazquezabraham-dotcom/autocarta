@@ -1645,8 +1645,11 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   line-height: 1;
 }
 .hud-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.26); }
+.hud-btn:disabled { opacity: 0.35; cursor: default; }
+.hud-history { padding: 0 8px; }
 .hud-reset { background: rgba(190, 170, 113, 0.24); color: #F5E6B8; }
 .hud-reset:disabled { opacity: 0.35; }
+
 
 /* Overlay interactivo de Ligas sobre la carta */
 .links-overlay {
@@ -1676,6 +1679,12 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   background: rgba(67, 105, 91, 0.18);
   outline: 1.5px dashed var(--brand-primary);
 }
+.links-overlay .is-dragging {
+  will-change: transform;
+  transition: none !important;
+  animation: none !important;
+}
+
 .link-baseline-guide {
   position: absolute;
   left: 0;

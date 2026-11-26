@@ -65,10 +65,16 @@ SE.resolve_font_path = _cached_resolve_font_path
 
 _LINE_MASKS_CACHE: dict[tuple, tuple] = {}
 _LINE_MASKS_MAX = 512
+_LINE_MASKS_OBJECT_CACHE: dict[tuple, tuple] = {}
 _ORIG_LINE_MASKS = SE._line_masks
 
 
 def _cached_line_masks(chars: list, max_size: float):
+    object_key = (id(chars), round(float(max_size), 3))
+    with _ENGINE_LOCK:
+        object_cached = _LINE_MASKS_OBJECT_CACHE.get(object_key)
+    if object_cached is not None and object_cached[0] is chars:
+        return object_cached[1]
     try:
         key = (
             tuple(
@@ -88,12 +94,19 @@ def _cached_line_masks(chars: list, max_size: float):
     with _ENGINE_LOCK:
         cached = _LINE_MASKS_CACHE.get(key)
         if cached is not None:
+            with _ENGINE_LOCK:
+                if len(_LINE_MASKS_OBJECT_CACHE) >= _LINE_MASKS_MAX:
+                    _LINE_MASKS_OBJECT_CACHE.pop(next(iter(_LINE_MASKS_OBJECT_CACHE)))
+                _LINE_MASKS_OBJECT_CACHE[object_key] = (chars, cached)
             return cached
     res = _ORIG_LINE_MASKS(chars, max_size)
     with _ENGINE_LOCK:
         if len(_LINE_MASKS_CACHE) >= _LINE_MASKS_MAX:
             _LINE_MASKS_CACHE.pop(next(iter(_LINE_MASKS_CACHE)))
         _LINE_MASKS_CACHE[key] = res
+        if len(_LINE_MASKS_OBJECT_CACHE) >= _LINE_MASKS_MAX:
+            _LINE_MASKS_OBJECT_CACHE.pop(next(iter(_LINE_MASKS_OBJECT_CACHE)))
+        _LINE_MASKS_OBJECT_CACHE[object_key] = (chars, res)
     return res
 
 
@@ -116,7 +129,12 @@ def _tracked_paste_alpha(region: np.ndarray, mask: np.ndarray, x0: int, y0: int,
         rects = getattr(_DIRTY_TLS, "rects", None)
         if rects is not None:
             rects.append((sy0, sy1, sx0, sx1))
-    _ORIG_PASTE_ALPHA(region, mask, x0, y0, color)
+    alpha = mask[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0][..., None]
+    target = region[sy0:sy1, sx0:sx1].astype(np.float64)
+    np.multiply(target, 1.0 - alpha, out=target)
+    target += color * alpha
+    np.clip(target, 0, 255, out=target)
+    region[sy0:sy1, sx0:sx1] = target.astype(np.uint8)
 
 
 SR._paste_alpha = _tracked_paste_alpha
@@ -357,6 +375,7 @@ def invalidate_font_overrides_cache() -> None:
 _PREWARM_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autocarta-prewarm")
 _PREWARM_LOCK = threading.Lock()
 _PREWARM_PENDING: set[tuple] = set()
+_PREWARM_DONE: set[tuple] = set()
 _PREWARM_LAST_FUTURE: Future | None = None
 
 
@@ -451,20 +470,41 @@ def prewarm_adjacent_pages(manifest_path: str, page_slug: str,
     apath = os.path.abspath(str(manifest_path))
     norm_slug = str(page_slug or "").strip().lower()
     norm_icc = str(icc_profile or "").strip().casefold()
-    task_key = (apath, norm_slug, norm_icc, int(max_height))
+    try:
+        manifest = _CACHE.manifest(apath)
+        signatures = [os.stat(apath)]
+        for page in manifest.get("pages") or []:
+            bg_path = _bg_path(apath, manifest, page)
+            try:
+                signatures.append(os.stat(bg_path))
+            except OSError:
+                signatures.append(None)
+        fingerprint = tuple((st.st_mtime_ns, st.st_size) if st is not None else None
+                            for st in signatures)
+    except Exception:
+        fingerprint = None
+    task_key = (apath, norm_slug, norm_icc, int(max_height), fingerprint)
     if blocking:
         return _do_prewarm(apath, norm_slug, icc_profile, int(max_height),
                            db_path=db_path, variant_id=variant_id)
 
     with _PREWARM_LOCK:
+        if task_key in _PREWARM_DONE:
+            return None
         if task_key in _PREWARM_PENDING:
             return _PREWARM_LAST_FUTURE
         _PREWARM_PENDING.add(task_key)
 
     def _runner():
         try:
-            return _do_prewarm(apath, norm_slug, icc_profile, int(max_height),
-                               db_path=db_path, variant_id=variant_id)
+            result = _do_prewarm(apath, norm_slug, icc_profile, int(max_height),
+                                 db_path=db_path, variant_id=variant_id)
+            with _PREWARM_LOCK:
+                if result.get("ok"):
+                    _PREWARM_DONE.add(task_key)
+                    if len(_PREWARM_DONE) > 64:
+                        _PREWARM_DONE.pop(next(iter(_PREWARM_DONE)))
+            return result
         finally:
             with _PREWARM_LOCK:
                 _PREWARM_PENDING.discard(task_key)
@@ -720,10 +760,10 @@ def _saved_link_calibration(manifest: dict, page: dict, db_path: str,
     for group in groups:
         if not group.pairs:
             continue
-        pair = group.pairs[0]
+        pair = min(group.pairs, key=lambda p: (p.line_index, p.slot_id))
         out[int(pair.price_layer_index)] = {
             "dx": float(pair.dx_offset or 0.0),
-            "dy": float(pair.dy_offset or 0.0),
+            "dy": links_model.compute_group_dy_base(group),
             "spacing": float(group.spacing_delta_px or 0.0),
             "baseline_deltas": [float(d) for d in (group.price_baseline_deltas or [])],
             "pair_offsets": {
@@ -752,8 +792,13 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
         overrides = _saved_link_calibration(manifest, page, db_path)
     if not overrides:
         return manifest, page
-    manifest = copy.deepcopy(manifest)
-    page = _page(manifest, page_slug) or page
+    pages = list(manifest.get("pages") or [])
+    page_index = next((i for i, candidate in enumerate(pages) if candidate is page), -1)
+    page = copy.deepcopy(page)
+    if page_index >= 0:
+        pages[page_index] = page
+    manifest = dict(manifest)
+    manifest["pages"] = pages
     page_w, page_h = page_dimensions(manifest, page)
     for layer in page.get("price_layers") or []:
         delta = overrides.get(int(layer.get("layer_index")))
@@ -768,11 +813,16 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
         dx = max(-left, min(page_w - right, delta["dx"]))
         dy = max(10.0 - ty, min(page_h - ty - 10.0, delta["dy"]))
         if dx:
+            has_dx_key = any(
+                key in cal for key in ("left_dx", "center_dx", "right_dx")
+            )
             for key in ("left_dx", "center_dx", "right_dx"):
                 if key in cal:
                     cal[key] = float(cal[key]) + dx
-            if not any(key in cal for key in ("left_dx", "center_dx", "right_dx")):
+            if not has_dx_key:
                 cal["left_dx"] = dx
+                cal["center_dx"] = (left + right) / 2.0 - float(transform[4]) + dx
+                cal["right_dx"] = right - float(transform[4]) + dx
         base_ratio = _page_base_ratio(manifest, page)
         geom = price_layer_geometry(layer, base_ratio)
         if geom is not None and (dy or delta.get("spacing")):
@@ -1519,14 +1569,21 @@ def _median(values: list) -> float:
     return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
-def get_page_guides(manifest_path: str, page_slug: str) -> dict:
+def get_page_guides(manifest_path: str, page_slug: str,
+                    db_path: str | None = None) -> dict:
     """Guias verticales (columnas X) y horizontales (baseline de cada fila)."""
     try:
         manifest_key, manifest = _CACHE.manifest_with_key(manifest_path)
         page = _page(manifest, page_slug)
         if page is None:
             return {"ok": False, "error": "pagina no encontrada: %s" % page_slug}
-        gkey = (manifest_key, str(page.get("slug") or page.get("name") or page_slug))
+        orig_page = page
+        db_sig = _db_signature(db_path) if db_path else None
+        if db_path:
+            manifest, page = _apply_saved_link_calibration(
+                manifest, page, db_path, page_slug)
+        gkey = (manifest_key, db_sig,
+                str(page.get("slug") or page.get("name") or page_slug))
         with _CACHE._lock:
             cached = _CACHE._guides.get(gkey)
         if cached is not None:
@@ -1534,6 +1591,9 @@ def get_page_guides(manifest_path: str, page_slug: str) -> dict:
 
         width, height = page_dimensions(manifest, page, manifest_path)
         tolerance = max(6.0, width * 0.006)
+        orig_layers = {
+            pl.get("layer_index"): pl for pl in orig_page.get("price_layers") or []
+        }
 
         edges = []
         horizontals = []
@@ -1546,12 +1606,20 @@ def get_page_guides(manifest_path: str, page_slug: str) -> dict:
             if left is None or right is None:
                 continue
             left, right = float(left), float(right)
+            cal = pl.get("calibration") or {}
+            orig_cal = (orig_layers.get(pl.get("layer_index")) or {}).get("calibration") or {}
+            anchor = str(cal.get("anchor") or "left")
+            dx_key = anchor + "_dx"
+            if dx_key not in ("left_dx", "center_dx", "right_dx"):
+                dx_key = "left_dx"
+            dx = float(cal.get(dx_key, orig_cal.get(dx_key, 0.0))) - float(
+                orig_cal.get(dx_key, 0.0))
+            left, right = left + dx, right + dx
             for kind, x in (("left", left), ("center", (left + right) / 2.0),
                             ("right", right)):
                 edges.append((x, kind, pl))
 
             slots = pl.get("slots") or []
-            cal = pl.get("calibration") or {}
             transform = pl.get("transform") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
             ty = float(transform[5])
             first_dy = cal.get("first_baseline_dy")
@@ -1573,6 +1641,8 @@ def get_page_guides(manifest_path: str, page_slug: str) -> dict:
                 else:
                     pos = min(len(non_empty) - 1, max(0, line_index)) if non_empty else 0
                 baseline = y0 + sum(float(d) for d in deltas[:pos])
+                line_dy = cal.get("line_dy_offsets") or {}
+                baseline += float(line_dy.get(line_index, line_dy.get(str(line_index), 0)) or 0)
                 if len(slots) == 1 or not deltas:
                     top = float(bbox.get("top") or baseline - font_size * 0.7)
                     bottom = float(bbox.get("bottom") or baseline + font_size * 0.3)

@@ -56,6 +56,14 @@ def _as_int(value, default: int) -> int:
     return default if value is None else int(value)
 
 
+def compute_group_dy_base(group: LinkGroup) -> float:
+    if not group.pairs:
+        return 0.0
+    head = min(group.pairs, key=lambda p: (p.line_index, p.slot_id))
+    return float(head.dy_offset or 0.0) - float(head.line_index or 0) * float(
+        group.spacing_delta_px or 0.0)
+
+
 def is_integrated_price_layer(layer: dict, pair: LinkPair | None = None) -> bool:
     slots = list(layer.get("slots") or [])
     separate_dish = bool(pair is not None and pair.dish_layer_index >= 0
@@ -135,11 +143,19 @@ def build_link_groups_from_manifest(manifest_page: dict) -> list[LinkGroup]:
 
     groups = []
     for layer in manifest_page.get("price_layers") or []:
+        if layer.get("visible") is False:
+            continue
         price_index = _as_int(layer.get("layer_index"), -1)
         price_bbox = dict(layer.get("bbox") or {})
-        slots = layer.get("slots") or [None]
+        raw_slots = layer.get("slots") or [None]
+        visible_slots = [slot for slot in raw_slots
+                         if not isinstance(slot, dict) or slot.get("visible") is not False]
+        if not visible_slots:
+            continue
         pairs = []
-        for n, slot in enumerate(slots):
+        for n, slot in enumerate(raw_slots):
+            if isinstance(slot, dict) and slot.get("visible") is False:
+                continue
             slot = slot or {}
             pairs.append(LinkPair(
                 slot_id=_as_int(slot.get("id"), n),
@@ -337,13 +353,49 @@ def save_link_group(conn, group: LinkGroup) -> None:
 
 def load_link_groups(conn, template_id: int, page_slug: str) -> list[LinkGroup]:
     """Carga todos los grupos de una plantilla/página."""
-    ensure_links_table(conn)
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_LINKS_TABLE,)
+    ).fetchone()
+    if not exists:
+        return []
     rows = conn.execute(
         "SELECT payload_json FROM %s WHERE template_id=? AND page_slug=? "
         "ORDER BY group_id" % _LINKS_TABLE,
         (int(template_id), page_slug),
     ).fetchall()
     return [_group_from_dict(json.loads(row[0])) for row in rows]
+
+
+def snapshot_link_groups(conn, template_id: int, page_slug: str) -> list[dict]:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_LINKS_TABLE,)
+    ).fetchone()
+    if not exists:
+        return []
+    rows = conn.execute(
+        "SELECT payload_json FROM %s WHERE template_id=? AND page_slug=? "
+        "ORDER BY group_id" % _LINKS_TABLE,
+        (int(template_id), page_slug),
+    ).fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
+def restore_link_groups(conn, template_id: int, page_slug: str,
+                        snapshot: list[dict]) -> None:
+    ensure_links_table(conn)
+    conn.execute(
+        "DELETE FROM %s WHERE template_id=? AND page_slug=?" % _LINKS_TABLE,
+        (int(template_id), page_slug),
+    )
+    for data in snapshot:
+        group = _group_from_dict(data)
+        payload = json.dumps(_group_to_dict(group), ensure_ascii=False, sort_keys=True)
+        conn.execute(
+            "INSERT OR REPLACE INTO %s (group_id, template_id, page_slug, payload_json) "
+            "VALUES (?, ?, ?, ?)" % _LINKS_TABLE,
+            (group.group_id, int(group.template_id), group.page_slug, payload),
+        )
+    conn.commit()
 
 
 def _pair_by_slot(group: LinkGroup, slot_id: int) -> LinkPair | None:

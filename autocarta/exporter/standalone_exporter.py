@@ -67,6 +67,14 @@ _GLYPH_MASK_CACHE: dict[tuple, tuple] = {}
 _FILL_ARRAY_CACHE: dict[tuple, np.ndarray] = {}
 _LINE_MASKS_CACHE: dict[tuple, tuple] = {}
 _LINE_MASKS_MAX = 1024
+_LINE_LAYOUT_CACHE: dict[tuple, tuple] = {}
+_LINE_LAYOUT_MAX = 2048
+_VISUAL_LINES_CACHE: dict[tuple, tuple] = {}
+_VISUAL_LINES_MAX = 512
+_LAYOUT_RUNS_KEY_CACHE: dict[tuple, tuple] = {}
+_LAYOUT_RUNS_KEY_MAX = 64
+_RENDER_PLAN_CACHE: dict[tuple, tuple] = {}
+_RENDER_PLAN_MAX = 128
 _SEG_BBOX_CACHE: dict[int, tuple[int, int, int, int] | None] = {}
 _RENDER_DIRTY_TLS = threading.local()
 
@@ -351,8 +359,55 @@ def _fill_color_to_cmyk(fill_color: dict) -> np.ndarray:
     return arr
 
 
+def _layout_runs_key(sr: list, pr: list) -> tuple:
+    cache_key = (id(sr), id(pr))
+    with _EXPORT_LOCK:
+        cached = _LAYOUT_RUNS_KEY_CACHE.get(cache_key)
+    if (cached is not None and cached[0] is sr and cached[1] is pr
+            and cached[2] == sr and cached[3] == pr):
+        return cached[4]
+    style = tuple(
+        (
+            run.get("from"), run.get("to"), run.get("index"),
+            run.get("font_name"), run.get("font_size"), run.get("font_caps"),
+            run.get("horizontal_scale"), run.get("tracking"),
+            run.get("leading"), run.get("auto_leading"), run.get("baseline_shift"),
+            (run.get("fill_color") or {}).get("Type"),
+            tuple((run.get("fill_color") or {}).get("Values") or ()),
+        )
+        for run in sr
+    )
+    paragraph = tuple(
+        (
+            run.get("from"), run.get("to"), run.get("justification"),
+            run.get("justification_code"), run.get("space_after"), run.get("space_before"),
+        )
+        for run in pr
+    )
+    result = (style, paragraph)
+    with _EXPORT_LOCK:
+        if len(_LAYOUT_RUNS_KEY_CACHE) >= _LAYOUT_RUNS_KEY_MAX:
+            _LAYOUT_RUNS_KEY_CACHE.pop(next(iter(_LAYOUT_RUNS_KEY_CACHE)))
+        _LAYOUT_RUNS_KEY_CACHE[cache_key] = (
+            sr, pr, copy.deepcopy(sr), copy.deepcopy(pr), result,
+        )
+    return result
+
+
 def _line_layout(line: str, ls: int, sr: list, pr: list,
                  scale: float, size_ratio: float):
+    try:
+        cache_key = (
+            line, int(ls), _layout_runs_key(sr, pr),
+            round(float(scale), 6), round(float(size_ratio), 6),
+        )
+    except (TypeError, ValueError):
+        cache_key = None
+    if cache_key is not None:
+        with _EXPORT_LOCK:
+            cached = _LINE_LAYOUT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     chars = []
     x = 0.0
     max_size = 0.0
@@ -410,7 +465,13 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
         if p["from"] <= ls < p["to"]:
             just = p.get("justification") or _JUST_BY_CODE.get(p.get("justification_code", 0), "left")
             break
-    return chars, x, max_size, just
+    result = (chars, x, max_size, just)
+    if cache_key is not None:
+        with _EXPORT_LOCK:
+            if len(_LINE_LAYOUT_CACHE) >= _LINE_LAYOUT_MAX:
+                _LINE_LAYOUT_CACHE.pop(next(iter(_LINE_LAYOUT_CACHE)))
+            _LINE_LAYOUT_CACHE[cache_key] = result
+    return result
 
 
 def _line_masks(chars: list, max_size: float):
@@ -769,20 +830,41 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
 def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
                             scale: float, size_ratio: float, box_w: float,
                             wrap: bool, edited: bool, rendered_lines=None):
+    try:
+        cache_key = (
+            tuple(lines), tuple(offsets), _layout_runs_key(sr, pr),
+            round(float(scale), 6), round(float(size_ratio), 6),
+            round(float(box_w), 6), bool(wrap), bool(edited), rendered_lines,
+        )
+    except (TypeError, ValueError):
+        cache_key = None
+    if cache_key is not None:
+        with _EXPORT_LOCK:
+            cached = _VISUAL_LINES_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w, wrap)
     if rendered_lines:
         vlines = vlines[:int(rendered_lines)]
     if not edited or box_w <= 0 or not vlines:
-        return 1.0, vlines
-    max_adv = max(float(v["adv"]) for v in vlines)
-    if max_adv <= box_w * 1.02:
-        return 1.0, vlines
-    fit_ratio = min(1.0, (box_w * 0.96) / max_adv)
-    fitted = _visual_lines(lines, offsets, sr, pr, scale,
-                           size_ratio * fit_ratio, box_w, wrap)
-    if rendered_lines:
-        fitted = fitted[:int(rendered_lines)]
-    return fit_ratio, fitted
+        result = (1.0, vlines)
+    else:
+        max_adv = max(float(v["adv"]) for v in vlines)
+        if max_adv <= box_w * 1.02:
+            result = (1.0, vlines)
+        else:
+            fit_ratio = min(1.0, (box_w * 0.96) / max_adv)
+            fitted = _visual_lines(lines, offsets, sr, pr, scale,
+                                   size_ratio * fit_ratio, box_w, wrap)
+            if rendered_lines:
+                fitted = fitted[:int(rendered_lines)]
+            result = (fit_ratio, fitted)
+    if cache_key is not None:
+        with _EXPORT_LOCK:
+            if len(_VISUAL_LINES_CACHE) >= _VISUAL_LINES_MAX:
+                _VISUAL_LINES_CACHE.pop(next(iter(_VISUAL_LINES_CACHE)))
+            _VISUAL_LINES_CACHE[cache_key] = result
+    return result
 
 
 def _line_step(next_line: dict, sr: list, scale: float, size_ratio: float) -> float:
@@ -1057,30 +1139,77 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             vlines = [vlines[k] for k in keep]
             baselines = [baselines[k] for k in keep]
 
-    rendered = []
-    for idx, vline in enumerate(vlines):
-        chars, adv, max_size, just = _line_layout(vline["text"], vline["ls"],
-                                                  sr, pr, scale, effective_size_ratio)
-        mask, segments, adv, baseline_y, pad_x, boxes = _line_masks(chars, max_size)
+    sc = _shadow_params(layer, cal)
+    st = _stroke_params(layer, effective_size_ratio)
+    plan_key = None
+    if deltas and fit_ratio == 1.0 and sc is None and st is None:
+        plan_key = (
+            text, _layout_runs_key(sr, pr), round(float(scale), 6),
+            round(float(effective_size_ratio), 6),
+            tuple(float(d) for d in deltas),
+            tuple(sorted((int(k), float(v)) for k, v in line_dx.items())),
+            tuple(sorted((int(k), float(v)) for k, v in line_dy.items())),
+            cal.get("anchor"), rendered_lines,
+            float(bb["right"]) - float(bb["left"]),
+            float(bb["bottom"]) - float(bb["top"]),
+        )
+    cached_plan = None
+    if plan_key is not None:
+        with _EXPORT_LOCK:
+            cached_plan = _RENDER_PLAN_CACHE.get(plan_key)
+    if cached_plan is not None:
+        first_vline = vlines[0]
+        chars, adv, _max_size, just = _line_layout(
+            first_vline["text"], first_vline["ls"], sr, pr, scale, effective_size_ratio)
         anchor = cal.get("anchor") or just
         if anchor == "center":
             dx = float(cal.get("center_dx", (bb["left"] + bb["right"]) / 2.0 - tx))
-            x_pen = tx + dx - adv / 2.0
+            origin_x = tx + dx - adv / 2.0
         elif anchor == "right":
             dx = float(cal.get("right_dx", bb["right"] - tx))
-            x_pen = tx + dx - adv
+            origin_x = tx + dx - adv
         else:
-            x_pen = tx + float(cal.get("left_dx", 0.0))
-        if line_dx:
-            li = vline["line"]
-            x_pen += float(line_dx.get(li, line_dx.get(str(li), 0)) or 0)
-        rendered.append({"i": idx, "ls": vline["ls"], "mask": mask,
-                         "segments": segments, "x_pen": x_pen, "y": baselines[idx],
-                         "baseline_y": baseline_y, "pad_x": pad_x,
-                         "boxes": boxes, "chars": chars})
-
-    if fit_ratio < 1.0:
-        _contain_fitted_ink(rendered, bb)
+            origin_x = tx + float(cal.get("left_dx", 0.0))
+        li = first_vline["line"]
+        origin_x += float(line_dx.get(li, line_dx.get(str(li), 0)) or 0)
+        origin_y = baselines[0]
+        rendered = [dict(record, x_pen=origin_x + rel_x, y=origin_y + rel_y)
+                    for rel_x, rel_y, record in cached_plan]
+    else:
+        rendered = []
+        for idx, vline in enumerate(vlines):
+            chars, adv, max_size, just = _line_layout(
+                vline["text"], vline["ls"], sr, pr, scale, effective_size_ratio)
+            mask, segments, adv, baseline_y, pad_x, boxes = _line_masks(chars, max_size)
+            anchor = cal.get("anchor") or just
+            if anchor == "center":
+                dx = float(cal.get("center_dx", (bb["left"] + bb["right"]) / 2.0 - tx))
+                x_pen = tx + dx - adv / 2.0
+            elif anchor == "right":
+                dx = float(cal.get("right_dx", bb["right"] - tx))
+                x_pen = tx + dx - adv
+            else:
+                x_pen = tx + float(cal.get("left_dx", 0.0))
+            if line_dx:
+                li = vline["line"]
+                x_pen += float(line_dx.get(li, line_dx.get(str(li), 0)) or 0)
+            rendered.append({"i": idx, "ls": vline["ls"], "mask": mask,
+                             "segments": segments, "x_pen": x_pen, "y": baselines[idx],
+                             "baseline_y": baseline_y, "pad_x": pad_x,
+                             "boxes": boxes, "chars": chars})
+        if fit_ratio < 1.0:
+            _contain_fitted_ink(rendered, bb)
+        if plan_key is not None:
+            origin_x = rendered[0]["x_pen"]
+            origin_y = rendered[0]["y"]
+            cached_plan = tuple(
+                (record["x_pen"] - origin_x, record["y"] - origin_y, record)
+                for record in rendered
+            )
+            with _EXPORT_LOCK:
+                if len(_RENDER_PLAN_CACHE) >= _RENDER_PLAN_MAX:
+                    _RENDER_PLAN_CACHE.pop(next(iter(_RENDER_PLAN_CACHE)))
+                _RENDER_PLAN_CACHE[plan_key] = cached_plan
 
     regions = []
     for rep in reps:
@@ -1111,8 +1240,6 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     dirty_list = getattr(_RENDER_DIRTY_TLS, "rects", None) \
         if getattr(_RENDER_DIRTY_TLS, "target_arr", None) is arr else None
 
-    sc = _shadow_params(layer, cal)
-    st = _stroke_params(layer, effective_size_ratio)
     if sc is not None or st is not None:
         m = _shadow_layer_margin(layer)
         if st is not None:
@@ -2084,14 +2211,15 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
     paper_color = (np.median(np.concatenate(paper_samples), axis=0)
                    if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
     ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
-    for y in range(block0, block1):
-        left = arr[y, max(0, x0 - sample):x0]
-        right = arr[y, x1:min(w, x1 + sample)]
-        lcolor = np.median(left, axis=0) if left.size else paper_color
-        rcolor = np.median(right, axis=0) if right.size else paper_color
-        arr[y, x0:x1] = np.clip(
-            lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
-            0, 255).astype(np.uint8)
+    left = arr[block0:block1, max(0, x0 - sample):x0]
+    right = arr[block0:block1, x1:min(w, x1 + sample)]
+    lcolors = np.median(left, axis=1) if left.size else np.broadcast_to(
+        paper_color, (block1 - block0, 4))
+    rcolors = np.median(right, axis=1) if right.size else np.broadcast_to(
+        paper_color, (block1 - block0, 4))
+    arr[block0:block1, x0:x1] = np.clip(
+        lcolors[:, None, :] + (rcolors - lcolors)[:, None, :] * ramp[None, :, :],
+        0, 255).astype(np.uint8)
 
     dy0, dy1, dx0, dx1 = block0, block1, x0, x1
     for strip, (y0, _y1), sh, idx_dx in zip(strips, layout["rows"], int_shifts, int_dxs):
@@ -2177,16 +2305,7 @@ def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict
         head = ordered_pairs[0]
         layer_idx = int(head.price_layer_index)
         if layer_idx not in visible_indices:
-            parts = str(group.group_id or "").rsplit(":", 1)
-            if len(parts) == 2:
-                try:
-                    cand_idx = int(parts[1])
-                    if cand_idx in visible_indices:
-                        layer_idx = cand_idx
-                except ValueError:
-                    pass
-            if layer_idx not in visible_indices and len(visible_indices) == 1:
-                layer_idx = visible_indices[0]
+            continue
 
         spacing = float(group.spacing_delta_px or 0.0)
         pair_offsets = {
@@ -2198,18 +2317,7 @@ def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict
             for p in group.pairs
         }
         dx = float(head.dx_offset or 0.0)
-        if not pair_offsets and dx == 0.0:
-            for p in ordered_pairs:
-                if p.dx_offset:
-                    dx = float(p.dx_offset)
-                    break
-        dy = float(head.dy_offset or 0.0) - float(head.line_index or 0) * spacing
-        if not pair_offsets and dy == 0.0:
-            for p in ordered_pairs:
-                cand_dy = float(p.dy_offset or 0.0) - float(p.line_index or 0) * spacing
-                if cand_dy != 0.0:
-                    dy = cand_dy
-                    break
+        dy = links_model.compute_group_dy_base(group)
         b_deltas = [float(d) for d in (group.price_baseline_deltas or [])]
         out[layer_idx] = {
             "dx": dx,

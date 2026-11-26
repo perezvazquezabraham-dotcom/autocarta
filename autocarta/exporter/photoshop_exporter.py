@@ -23,6 +23,7 @@ import re
 import sqlite3
 from decimal import Decimal
 
+from autocarta import links_model
 from autocarta.blueprint import validator
 from autocarta.blueprint.store import BlueprintStore
 from autocarta.blueprint.validator import plan_updates
@@ -92,9 +93,116 @@ def _norm_cr(text: str) -> str:
     return text[:-1] if text.endswith("\r") else text
 
 
+def build_link_layout_moves(inspect_result: dict, blueprint: dict,
+                            db_path: str | None) -> dict:
+    template_id = (blueprint.get("template") or {}).get("id")
+    if template_id is None or not db_path or not os.path.isfile(db_path):
+        return {"layout_moves": [], "warnings": []}
+    conn = None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % os.path.abspath(db_path).replace("\\", "/"),
+                               uri=True)
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='price_link_groups'"
+        ).fetchone()
+        if not exists:
+            return {"layout_moves": [], "warnings": []}
+        rows = conn.execute(
+            "SELECT payload_json FROM price_link_groups WHERE template_id=? ORDER BY group_id",
+            (int(template_id),),
+        ).fetchall()
+        groups = [links_model._group_from_dict(json.loads(row[0])) for row in rows]
+    except Exception:
+        return {"layout_moves": [], "warnings": []}
+    finally:
+        if conn is not None:
+            conn.close()
+
+    source_by_index = {int(layer["index"]): layer
+                       for layer in inspect_result.get("layers") or []
+                       if layer.get("index") is not None}
+    source_groups = inspect_result.get("groups") or []
+    moves_by_layer = {}
+    conflicted = set()
+    warnings = []
+
+    def warning(page, layer):
+        message = (
+            "Página %s, capa %s: tiene movimientos individuales de ligas que solo se "
+            "aplican en el render plano (JPG/PDF 0-PSD); el editable los conserva en "
+            "la posición original." % (page, layer)
+        )
+        if message not in warnings:
+            warnings.append(message)
+
+    def add_move(layer_index, dx, dy, fallback_page=""):
+        layer_index = int(layer_index)
+        layer = source_by_index.get(layer_index)
+        if layer is None or not is_layer_active_in_page(layer, source_groups):
+            return
+        dx, dy = float(dx), float(dy)
+        if dx == 0.0 and dy == 0.0:
+            return
+        path = str(layer.get("path") or "")
+        page = TC._slot_page({"layer_path": path}) or fallback_page
+        key = (page, layer_index)
+        if key in conflicted:
+            return
+        move = {
+            "page_name": page,
+            "layer_index": layer_index,
+            "layer_path": path,
+            "id": "layer_%d" % layer_index,
+            "dx_px": dx,
+            "dy_px": dy,
+            "expected_visible": True,
+        }
+        previous = moves_by_layer.get(key)
+        if previous is not None and (
+                previous["dx_px"] != dx or previous["dy_px"] != dy):
+            moves_by_layer.pop(key, None)
+            conflicted.add(key)
+            warning(page, path)
+            return
+        moves_by_layer[key] = move
+
+    for group in groups:
+        if not group.pairs:
+            continue
+        price_pairs = {}
+        dish_pairs = {}
+        for pair in group.pairs:
+            price_pairs.setdefault(int(pair.price_layer_index), []).append(pair)
+            dish_index = int(pair.dish_layer_index)
+            if dish_index >= 0 and dish_index != int(pair.price_layer_index):
+                dish_pairs.setdefault(dish_index, []).append(pair)
+        for layer_index, pairs in price_pairs.items():
+            dxs = {round(float(p.dx_offset) + float(p.price_dx_offset), 4) for p in pairs}
+            dys = {round(float(p.dy_offset), 4) for p in pairs}
+            if len(dxs) > 1 or len(dys) > 1:
+                layer = source_by_index.get(layer_index) or {}
+                path = str(layer.get("path") or "índice %d" % layer_index)
+                page = TC._slot_page({"layer_path": path}) or group.page_slug
+                warning(page, path)
+                continue
+            add_move(layer_index, dxs.pop(), dys.pop(), group.page_slug)
+        for layer_index, pairs in dish_pairs.items():
+            dxs = {round(float(p.dx_offset), 4) for p in pairs}
+            dys = {round(float(p.dy_offset), 4) for p in pairs}
+            if len(dxs) > 1 or len(dys) > 1:
+                layer = source_by_index.get(layer_index) or {}
+                path = str(layer.get("path") or "índice %d" % layer_index)
+                page = TC._slot_page({"layer_path": path}) or group.page_slug
+                warning(page, path)
+                continue
+            add_move(layer_index, dxs.pop(), dys.pop(), group.page_slug)
+    return {"layout_moves": list(moves_by_layer.values()), "warnings": warnings}
+
+
 def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
                    out_dir: str, compiled_dir: str, actions: dict | None = None,
-                   installed_fonts: dict | None = None) -> dict:
+                   installed_fonts: dict | None = None,
+                   db_path: str | None = None) -> dict:
     """JOB combinado: solo ``ready_updates`` validados entran como capas a editar."""
     acts = {
         "compile_backgrounds": True,
@@ -139,6 +247,7 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
                       "output_slug": TC.delivery_page_slug(name),
                       "price_layer_specs": specs})
     font_names = TC._collect_font_names(inspect_result, edit_paths | price_paths)
+    link_layout = build_link_layout_moves(inspect_result, blueprint, db_path)
     return {
         "source": PB.fwd(inspect_result["file"]),
         "out_dir": PB.fwd(out_dir),
@@ -147,6 +256,8 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         "font_map": PB.build_font_map(font_names, installed_fonts=installed_fonts),
         "layers": layers,
         "actions": acts,
+        "layout_moves": link_layout["layout_moves"],
+        "warnings": link_layout["warnings"],
     }
 
 
@@ -576,7 +687,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
     compiled_dir = os.path.abspath(compiled_dir)
     acts = dict(actions or {})
     acts.setdefault("save_editable_tiff", True)
-    job = build_edit_job(inspect_result, blueprint, plan, out_dir, compiled_dir, actions=acts)
+    job = build_edit_job(inspect_result, blueprint, plan, out_dir, compiled_dir,
+                         actions=acts, db_path=db_path)
     job["editable_tiff_path"] = PB.fwd(editable_path)
     if rem_plan is not None:
         job["hide_layers"] = list(rem_plan.get("hide_layers") or [])
@@ -615,6 +727,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         "runner": runner,
         "ps_error": res.get("error"),
         "dish_removals_summary": (rem_plan or {}).get("summary"),
+        "layout_moves": list(job.get("layout_moves") or []),
+        "warnings": list(job.get("warnings") or []),
     }
     if not res.get("ok") or runner.get("status") != "ok":
         detail = (res.get("error") or runner.get("timeout_detail")
