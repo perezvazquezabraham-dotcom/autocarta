@@ -49,8 +49,8 @@ _PUBLIC_KEY = base64.b64decode(_PUBLIC_KEY_B64)
 
 # Claves v2 (Ed25519, actuales): AC2-TIER-AAAAMMDD-XXXX-<103 chars base32>
 _KEY2_RE = re.compile(r"^AC2-(EVAL|FULL|PERM)-(\d{8})-([0-9A-F]{4})-([A-Z2-7]{103})$")
-# Claves v1 (HMAC, heredadas). Se siguen aceptando para no romper las ya entregadas.
-_ALLOW_V1 = True
+# Claves v1 (HMAC, heredadas). Solo se aceptan con allow_v1=True explícito.
+_ALLOW_V1 = False
 
 
 def _verify_v2(tier: str, yyyymmdd: str, key_id: str, sig_b32: str) -> bool:
@@ -139,10 +139,13 @@ def generate_key(
 
 
 def parse_and_verify_key(
-    raw_key: str, today: datetime.date | None = None
+    raw_key: str,
+    today: datetime.date | None = None,
+    allow_v1: bool | None = None,
 ) -> dict[str, Any]:
     """Valida sintaxis, firma criptográfica y fecha de vencimiento de una clave."""
     key = normalize_key(raw_key)
+    use_v1 = _ALLOW_V1 if allow_v1 is None else bool(allow_v1)
 
     if key.startswith("AC2-"):
         m2 = _KEY2_RE.match(key)
@@ -177,13 +180,14 @@ def parse_and_verify_key(
                     "AC2-EVAL-AAAAMMDD-XXXX-<firma>."
                 ),
             }
-        if not _ALLOW_V1:
+        if not use_v1:
             return {
                 "ok": False,
+                "valid": False,
                 "status": "retired",
                 "error": (
-                    "Esta clave pertenece a una versión anterior de AutoCarta. "
-                    "Solicita una clave nueva."
+                    "Esta clave v1 (AC-...) ya no es aceptada. "
+                    "Usa una clave oficial v2 firmada (AC2-...)."
                 ),
             }
         tier, exp_str, key_id, sig = m.groups()

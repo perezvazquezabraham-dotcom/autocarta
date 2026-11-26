@@ -14,6 +14,8 @@ import os
 import shutil
 import sys
 
+from autocarta.safety import WorkspaceAlreadyOpenError, acquire_workspace_lock
+
 DOTNET_MIN_RELEASE = 461808  # .NET Framework 4.7.2
 DOTNET_DOWNLOAD_URL = "https://dotnet.microsoft.com/es-es/download/dotnet-framework/net48"
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/es-es/microsoft-edge/webview2/"
@@ -305,7 +307,9 @@ def main(argv=None) -> int:
     if logger is not None:
         logger.info("Arranque AutoCarta: workspace=%s python=%s archivo_inicial=%s",
                     ws, sys.version.split()[0], initial_archive or "-")
+    workspace_lock = None
     try:
+        workspace_lock = acquire_workspace_lock(ws)
         register_autocarta_association(ws)
         seed_dev_workspace(ws, db_path, compiled_root)
         ensure_db(db_path)
@@ -326,11 +330,23 @@ def main(argv=None) -> int:
             debug=args.debug,
             initial_archive=initial_archive,
         )
+    except WorkspaceAlreadyOpenError as exc:
+        if logger is not None:
+            logger.warning("AutoCarta ya está abierta en esta carpeta: lock=%s pid=%s",
+                           exc.lock_path, exc.holder_pid)
+        _fatal(
+            "AutoCarta ya está abierta en esta carpeta.\n\n"
+            "Cierra la otra ventana antes de abrir una nueva para evitar perder cambios."
+        )
+        return 2
     except Exception as exc:
         if logger is not None:
             logger.exception("Fallo fatal iniciando AutoCarta")
         _fatal(_format_startup_error(exc))
         return 2
+    finally:
+        if workspace_lock is not None:
+            workspace_lock.release()
 
 
 if __name__ == "__main__":

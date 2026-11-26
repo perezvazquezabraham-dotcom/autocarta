@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import pytest
 
-from autocarta import desktop_main
+from autocarta import desktop_main, safety
 from autocarta.scripts import build_portable_psf as bpsf
 
 
@@ -37,6 +39,139 @@ def _patch_env(monkeypatch, tmp_path, *, dotnet_ok, dotnet_rel, webview2_ver,
     fake_mod = SimpleNamespace(launch_webview_app=launch_fn or _default_launch)
     monkeypatch.setitem(sys.modules, "autocarta.webview_app", fake_mod)
     return ws, fatal_msgs, launched
+
+
+def test_workspace_lock_acquire_release_and_context_manager(tmp_path):
+    ws = str(tmp_path / "ws")
+    lock = safety.WorkspaceInstanceLock(ws)
+    assert lock.acquire() is lock
+    assert lock.lock_path == os.path.join(ws, "data", ".autocarta.lock")
+    lock.release()
+    lock.release()
+    with lock:
+        pass
+    with safety.acquire_workspace_lock(ws) as acquired:
+        assert acquired.lock_path == lock.lock_path
+
+
+def test_workspace_lock_blocks_other_process_and_survives_kill(tmp_path):
+    ws = tmp_path / "ws"
+    other_ws = tmp_path / "other-ws"
+    ready = tmp_path / "holder-ready"
+    script = (
+        "import os, sys, time\n"
+        "from autocarta.safety import acquire_workspace_lock\n"
+        "lock = acquire_workspace_lock(sys.argv[1])\n"
+        "with open(sys.argv[2] + '.tmp', 'w', encoding='ascii') as fh:\n"
+        "    fh.write(str(os.getpid()))\n"
+        "os.replace(sys.argv[2] + '.tmp', sys.argv[2])\n"
+        "time.sleep(60)\n"
+    )
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(ws), str(ready)],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.is_file():
+            if child.poll() is not None:
+                pytest.fail(f"El proceso portador del lock terminó: {child.stderr.read()}")
+            if time.monotonic() >= deadline:
+                pytest.fail("El proceso portador del lock no estuvo listo a tiempo")
+            time.sleep(0.01)
+        assert int(ready.read_text(encoding="ascii")) == child.pid
+
+        lock_path = os.path.join(str(ws), "data", ".autocarta.lock")
+        with pytest.raises(safety.WorkspaceAlreadyOpenError) as caught:
+            safety.acquire_workspace_lock(str(ws))
+        assert caught.value.lock_path == lock_path
+        assert caught.value.holder_pid == child.pid
+
+        with safety.acquire_workspace_lock(str(other_ws)) as other_lock:
+            assert other_lock.lock_path == os.path.join(
+                str(other_ws), "data", ".autocarta.lock"
+            )
+            with pytest.raises(safety.WorkspaceAlreadyOpenError):
+                safety.acquire_workspace_lock(str(ws))
+
+        child.kill()
+        child.wait(timeout=5)
+        with safety.acquire_workspace_lock(str(ws)):
+            pass
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        child.stderr.close()
+
+
+def test_main_rejects_second_instance_before_db_or_webview(monkeypatch, tmp_path):
+    ws, fatal_msgs, launched = _patch_env(
+        monkeypatch, tmp_path, dotnet_ok=True, dotnet_rel=528040, webview2_ver="157.0.0.1"
+    )
+    ensure_calls = []
+    prereq_calls = []
+    lock_path = os.path.join(str(ws), "data", ".autocarta.lock")
+
+    def already_open(_workspace):
+        raise safety.WorkspaceAlreadyOpenError(lock_path, 4321)
+
+    monkeypatch.setattr(desktop_main, "acquire_workspace_lock", already_open)
+    monkeypatch.setattr(desktop_main, "ensure_db", lambda path: ensure_calls.append(path))
+    monkeypatch.setattr(
+        desktop_main, "check_windows_prereqs",
+        lambda workspace: prereq_calls.append(workspace) or (True, None),
+    )
+
+    rc = desktop_main.main(["--workspace", str(ws)])
+
+    assert rc == 2
+    assert not launched
+    assert ensure_calls == []
+    assert prereq_calls == []
+    assert fatal_msgs == [
+        "AutoCarta ya está abierta en esta carpeta.\n\n"
+        "Cierra la otra ventana antes de abrir una nueva para evitar perder cambios."
+    ]
+    log = (ws / "logs" / "autocarta.log").read_text(encoding="utf-8")
+    assert "AutoCarta ya está abierta en esta carpeta" in log
+    assert "pid=4321" in log
+
+
+@pytest.mark.parametrize("scenario", ["ok", "launch_error", "missing_prereqs"])
+def test_main_releases_workspace_lock_on_every_exit(monkeypatch, tmp_path, scenario):
+    released = []
+    launch_calls = []
+
+    class FakeLock:
+        def release(self):
+            released.append(True)
+
+    def launch(**kwargs):
+        launch_calls.append(kwargs)
+        if scenario == "launch_error":
+            raise RuntimeError("fallo de lanzamiento")
+        return 0
+
+    ws, _fatal_msgs, _launched = _patch_env(
+        monkeypatch, tmp_path,
+        dotnet_ok=scenario != "missing_prereqs",
+        dotnet_rel=528040,
+        webview2_ver="157.0.0.1",
+        launch_fn=launch,
+    )
+    monkeypatch.setattr(desktop_main, "acquire_workspace_lock", lambda _workspace: FakeLock())
+
+    rc = desktop_main.main(["--workspace", str(ws)])
+
+    assert rc == (0 if scenario == "ok" else 2)
+    assert len(launch_calls) == (0 if scenario == "missing_prereqs" else 1)
+    assert released == [True]
 
 
 def test_missing_dotnet_shows_spanish_message_with_link(monkeypatch, tmp_path):

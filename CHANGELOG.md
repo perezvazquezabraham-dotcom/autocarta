@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.8.0 — 2026-11-25 · Blindaje comercial pre-venta: licencias Ed25519 v2 obligatorias, candado de instancia única, escape Excel y rollback seguro + prueba en blanco del ZIP
+
+- **Licencias Ed25519 v2 obligatorias (`licensing.py`):** desactiva por defecto las claves heredadas v1 (`_ALLOW_V1 = False`), rechazando claves HMAC falsificables (`AC-PERM-...`) y exigiendo firma asimétrica Ed25519 (`AC2-...`).
+- **Candado de instancia única por carpeta (`safety.py`, `desktop_main.py`):** bloqueo a nivel de sistema operativo (`data/.autocarta.lock` con `msvcrt.locking`, liberación automática incluso si se cierra de golpe) que impide abrir dos ventanas simultáneas sobre la misma base de datos y muestra aviso claro en español.
+- **Protección contra inyección de fórmulas en Excel (`onboarding.py`):** escapa automáticamente textos que empiecen con `=`, `+`, `-`, `@`, `\t` o `\r` al exportar hojas `.xlsx`, manteniendo los precios como números reales.
+- **Rollback seguro sin pisar cambios posteriores (`db/repository.py`):** `rollback_batch` ahora valida dentro de `BEGIN IMMEDIATE` que cada precio siga en el estado `after_state` del lote antes de revertirlo; si existen cambios más nuevos lanza `RollbackConflictError` sin tocar la base (salvo `force=True` explícito).
+- **Prueba en blanco tipo PC nueva y barrido MVP:** validado `AutoCarta_v1.8.0_2026-11-25.zip` descomprimido en carpeta limpia (runtime PSF firmado → importar carta → editar precio/gramaje → exportar JPG + PDF CMYK) y barrido integral de las 17 cartas de Mi Viejo Pueblito.
+
+---
+
 ## 1.7.1 — 2026-11-25 · Correcciones en vivo: variantes separadas sin 4× Pag 1, rectángulos de vista previa alineados, ortografía sin falsos positivos y botón `Pag N` en Hoja de cálculo
 
 - **Variantes separadas en la barra superior (`app.js`, `webview_bridge.py`):** `pickTemplatesForContext` y `_page_map` ahora filtran siempre por `variant_id` activo (`U.G`, `U.P`, `Inglés`, `Zacatlán`) en lugar de mezclar las 4 variantes en 4 botones `Pag 1` ni filtrar `Bebidas Zacatlán` (`Pag 11` vacía) dentro de `U.G`. Al cambiar de variante arriba, la vista previa salta de inmediato a las cartas de esa variante (conservando la página equivalente si existe) o muestra un aviso claro si esa variante no tiene carta importada para ese menú.

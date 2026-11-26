@@ -3959,6 +3959,15 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
 # --------------------------------------------------------------------------- #
 # 2. Exportador de maestro Excel                                               #
 # --------------------------------------------------------------------------- #
+def escape_excel_cell_text(value):
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" ")
+        if value[0] in ("=", "+", "-", "@", "\t", "\r") or (
+                stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r")):
+            return "'" + value
+    return value
+
+
 def _safe_sheet_name(name: str) -> str:
     clean = re.sub(r"[\\/*?:\[\]]", "_", _clean(name) or "Hoja")[:31]
     return clean or "Hoja"
@@ -4020,7 +4029,8 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
     for menu in sorted(data):
         ws = wb.create_sheet(_safe_sheet_name(menu))
         sheet_names.append(ws.title)
-        headers = ["Platillo", "Porción", "Actual"] + variants
+        headers = [escape_excel_cell_text(v) for v in
+                   ["Platillo", "Porción", "Actual"] + variants]
         ws.append(headers)
         for cell in ws[1]:
             cell.fill = _HDR_FILL
@@ -4032,13 +4042,14 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
         for section in sorted(data[menu]):
             products = data[menu][section]
             if section:
-                ws.append([section] + [None] * (len(headers) - 1))
+                ws.append([escape_excel_cell_text(section)] + [None] * (len(headers) - 1))
                 sc = ws.cell(row=ws.max_row, column=1)
                 sc.fill = _SEC_FILL
                 sc.font = _SEC_FONT
             for key in sorted(products):
                 p = products[key]
-                values = [p["name"], p["portion"],
+                values = [escape_excel_cell_text(p["name"]),
+                          escape_excel_cell_text(p["portion"]),
                           float(p["actual"]) if p["actual"] is not None else None]
                 for v in variants:
                     val = p["prices"].get(v)
@@ -4254,7 +4265,7 @@ def export_changes_summary_xlsx(
     ws_res = wb.active
     ws_res.title = "Resumen"
 
-    res_headers = ["Indicador", "Valor"]
+    res_headers = [escape_excel_cell_text(v) for v in ["Indicador", "Valor"]]
     ws_res.append(res_headers)
     for cell in ws_res[1]:
         cell.fill = _HDR_FILL
@@ -4278,7 +4289,7 @@ def export_changes_summary_xlsx(
     if page_labels:
         summary_items.append(("Páginas", ", ".join(page_labels)))
     for label, val in summary_items:
-        ws_res.append([label, val])
+        ws_res.append([escape_excel_cell_text(label), escape_excel_cell_text(val)])
         lbl_cell = ws_res.cell(row=ws_res.max_row, column=1)
         val_cell = ws_res.cell(row=ws_res.max_row, column=2)
         lbl_cell.font = Font(bold=True)
@@ -4292,15 +4303,17 @@ def export_changes_summary_xlsx(
     # Hoja 2: Cambios
     ws_cam = wb.create_sheet("Cambios")
     cam_headers = [
-        "Menú",
-        "Sección",
-        "Platillo",
-        "Variante de precio",
-        "Precio anterior",
-        "Precio nuevo",
-        "Diferencia $",
-        "Diferencia %",
-        "Estado",
+        escape_excel_cell_text(v) for v in [
+            "Menú",
+            "Sección",
+            "Platillo",
+            "Variante de precio",
+            "Precio anterior",
+            "Precio nuevo",
+            "Diferencia $",
+            "Diferencia %",
+            "Estado",
+        ]
     ]
     ws_cam.append(cam_headers)
     for cell in ws_cam[1]:
@@ -4312,15 +4325,15 @@ def export_changes_summary_xlsx(
 
     for item in changed_rows:
         ws_cam.append([
-            item["menu"],
-            item["section"],
-            item["dish"],
-            item["price_label"],
+            escape_excel_cell_text(item["menu"]),
+            escape_excel_cell_text(item["section"]),
+            escape_excel_cell_text(item["dish"]),
+            escape_excel_cell_text(item["price_label"]),
             item["old_price"],
             item["new_price"],
             item["diff_amount"],
             item["diff_pct_ratio"],
-            item["status"],
+            escape_excel_cell_text(item["status"]),
         ])
         r_idx = ws_cam.max_row
         ws_cam.cell(row=r_idx, column=5).number_format = _CURRENCY

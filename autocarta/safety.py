@@ -15,16 +15,26 @@ registro de Windows: es filesystem puro + sqlite3.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 import sqlite3
 import time
 from collections import deque
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 __all__ = [
     "SafetyViolationError",
+    "WorkspaceAlreadyOpenError",
+    "WorkspaceInstanceLock",
+    "acquire_workspace_lock",
     "canonical_path",
     "is_same_file_or_path",
     "assert_not_master_file",
@@ -39,6 +49,115 @@ __all__ = [
 
 class SafetyViolationError(RuntimeError):
     """Una operacion de archivo viola las guardas de seguridad portables."""
+
+
+class WorkspaceAlreadyOpenError(RuntimeError):
+    """Otra instancia de AutoCarta ya tiene bloqueado el workspace."""
+
+    def __init__(self, lock_path: str, holder_pid: int | None = None):
+        self.lock_path = str(lock_path)
+        self.holder_pid = holder_pid
+        holder = f" (PID {holder_pid})" if holder_pid is not None else ""
+        super().__init__(f"AutoCarta ya está abierta en esta carpeta: {self.lock_path}{holder}")
+
+
+class WorkspaceInstanceLock:
+    """Bloqueo exclusivo por workspace que el sistema operativo libera al morir."""
+
+    def __init__(self, workspace_root: str):
+        workspace = os.path.abspath(os.path.realpath(os.fspath(workspace_root)))
+        data_dir = os.path.join(workspace, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        self.lock_path = os.path.join(data_dir, ".autocarta.lock")
+        self._file = None
+
+    @staticmethod
+    def _read_holder_pid(lock_path: str) -> int | None:
+        try:
+            with open(lock_path, "rb") as fh:
+                if os.name == "nt":
+                    fh.seek(1)
+                    raw = b"{" + fh.read()
+                else:
+                    raw = fh.read()
+            data = json.loads(raw.decode("utf-8"))
+            pid = data.get("pid")
+            return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+        except (OSError, ValueError, TypeError, UnicodeError, AttributeError):
+            return None
+
+    @staticmethod
+    def _unlock(fh) -> None:
+        with suppress(OSError):
+            fh.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def acquire(self) -> WorkspaceInstanceLock:
+        if self._file is not None:
+            return self
+        payload = json.dumps(
+            {"pid": os.getpid(), "started_at": datetime.now(timezone.utc).isoformat()},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        fh = open(self.lock_path, "a+b")
+        locked = False
+        try:
+            if os.name == "nt":
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    with suppress(OSError):
+                        os.write(fh.fileno(), payload)
+                        os.fsync(fh.fileno())
+            fh.seek(0)
+            try:
+                if os.name == "nt":
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise WorkspaceAlreadyOpenError(
+                    self.lock_path, self._read_holder_pid(self.lock_path)
+                ) from exc
+            locked = True
+            fh.seek(0)
+            fh.truncate(0)
+            fh.write(payload)
+            fh.flush()
+        except WorkspaceAlreadyOpenError:
+            with suppress(OSError):
+                fh.close()
+            raise
+        except Exception:
+            if locked:
+                self._unlock(fh)
+            with suppress(OSError):
+                fh.close()
+            raise
+        self._file = fh
+        return self
+
+    def release(self) -> None:
+        fh = self._file
+        if fh is None:
+            return
+        self._file = None
+        self._unlock(fh)
+        with suppress(OSError):
+            fh.close()
+
+    def __enter__(self) -> WorkspaceInstanceLock:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        self.release()
+        return False
+
+
+def acquire_workspace_lock(workspace_root: str) -> WorkspaceInstanceLock:
+    return WorkspaceInstanceLock(workspace_root).acquire()
 
 
 _SYSTEM_ROOTS = (

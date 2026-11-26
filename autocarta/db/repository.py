@@ -46,6 +46,15 @@ def _change_type(old, new) -> str:
     return "unchanged"
 
 
+class RollbackConflictError(ValueError):
+    def __init__(self, conflicts):
+        self.conflicts = list(conflicts)
+        super().__init__(
+            "No se revirtió el lote: hay cambios posteriores. "
+            "Se canceló el rollback para no perderlos."
+        )
+
+
 class CatalogRepository:
     def __init__(self, db_path: str):
         self.db_path = str(db_path)
@@ -186,7 +195,7 @@ class CatalogRepository:
     def get_batch(self, batch_id: int):
         return self.conn.execute("SELECT * FROM change_batches WHERE id=?", (batch_id,)).fetchone()
 
-    def rollback_batch(self, batch_id: int) -> int:
+    def rollback_batch(self, batch_id: int, force: bool = False) -> int:
         """Revierte atómicamente un batch; devuelve el id del batch de rollback."""
         # M1: todo (lectura incluida) dentro de BEGIN IMMEDIATE para cerrar la
         # ventana TOCTOU entre comprobar rolled_back_at y escribir el rollback.
@@ -200,6 +209,34 @@ class CatalogRepository:
             entries = self.conn.execute(
                 "SELECT * FROM price_history WHERE batch_id=? ORDER BY id DESC",
                 (batch_id,)).fetchall()
+            if not force:
+                final_entries = {}
+                for h in entries:
+                    final_entries.setdefault(h["product_price_id"], h)
+                conflicts = []
+                for pid, h in final_entries.items():
+                    current = self.conn.execute(
+                        "SELECT * FROM product_prices WHERE id=?", (pid,)).fetchone()
+                    after = json.loads(h["after_state"]) if h["after_state"] else None
+                    if current is None:
+                        differs = h["change_type"] != "removed" and after is not None
+                    elif after is None:
+                        differs = True
+                    else:
+                        differs = (
+                            _d(current["final_price"]) != _d(after.get("final_price"))
+                            or _d(current["current_price"]) != _d(after.get("current_price"))
+                            or bool(current["active_in_variant"])
+                            != bool(after.get("active_in_variant"))
+                        )
+                    if differs:
+                        conflicts.append({
+                            "product_price_id": pid,
+                            "expected_after": after,
+                            "current": dict(current) if current is not None else None,
+                        })
+                if conflicts:
+                    raise RollbackConflictError(conflicts)
             rb_id = self.create_batch("rollback", f"Rollback del batch {batch_id}",
                                       {"rolled_back_batch_id": batch_id})
             for h in entries:
