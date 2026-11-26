@@ -36,11 +36,27 @@ def launch_webview_app(
     """Inicia la ventana nativa de escritorio en Edge WebView2."""
     import webview
 
+    try:
+        importlib.import_module("clr")
+    except Exception:
+        pass
+
+    edge_ready = threading.Event()
+
     def _prewarm_edge():
         try:
             importlib.import_module("webview.platforms.edgechromium")
         except Exception:
             pass
+        finally:
+            edge_ready.set()
+
+    def _prewarm_bootstrap():
+        for name in ("autocarta.doctor", "autocarta.exporter.icc_profiles", "autocarta.licensing"):
+            try:
+                importlib.import_module(name)
+            except Exception:
+                pass
 
     def _prewarm_photoshop():
         if not getattr(webview, "__file__", None):
@@ -56,7 +72,8 @@ def launch_webview_app(
         name="autocarta-startup-edge",
         daemon=True,
     ).start()
-    time.sleep(0.001)
+    if not edge_ready.wait(timeout=10):
+        raise RuntimeError("No se pudo preparar Edge WebView2 para iniciar AutoCarta")
     from autocarta import branding
     from autocarta.webview_bridge import AutoCartaBridge
 
@@ -69,6 +86,23 @@ def launch_webview_app(
     )
     brand_cfg = branding.load_branding(bridge.workspace_dir)
     win_title = title or f"{brand_cfg.get('app_name', 'AutoCarta')} — {brand_cfg.get('client_name', 'Grupo Café Plaza')}"
+
+    def _prewarm_manifests():
+        try:
+            bridge._manifests()
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_prewarm_bootstrap,
+        name="autocarta-startup-bootstrap",
+        daemon=True,
+    ).start()
+    threading.Thread(
+        target=_prewarm_manifests,
+        name="autocarta-startup-manifests",
+        daemon=True,
+    ).start()
 
     window = webview.create_window(
         win_title,

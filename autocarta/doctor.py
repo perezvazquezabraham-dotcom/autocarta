@@ -15,7 +15,6 @@ escrituras son el log y el zip dentro del workspace o la ruta pedida.
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import platform
@@ -23,6 +22,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +37,9 @@ WEBVIEW2_CLIENT_KEY = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 _DEFAULT_FONTS = ("Futura-75Bold", "Futura-65Medium")
 _INVISIBLE_FONTS = {"AdobeInvisFont"}
 _AUTHENTICODE_CACHE: dict[tuple[str, int], tuple[str, str]] = {}
+_MANIFEST_LOCK = threading.RLock()
+_MANIFEST_FILES: dict[str, tuple] = {}
+_MANIFEST_INDEX: dict[str, tuple] = {}
 
 
 def _check(name, status, detail, **data):
@@ -75,15 +78,30 @@ def _load_config(workspace_dir, settings=None):
 
 
 def _check_os():
-    system = platform.system()
-    machine = platform.machine()
-    detail = "%s %s (%s), Python %s" % (system, platform.release(), machine,
-                                        platform.python_version())
+    if sys.platform == "win32":
+        system = "Windows"
+        machine = (os.environ.get("PROCESSOR_ARCHITEW6432")
+                   or os.environ.get("PROCESSOR_ARCHITECTURE")
+                   or ("AMD64" if sys.maxsize > 2**32 else "x86"))
+        machine = "AMD64" if machine.lower() in ("amd64", "x86_64") else machine.upper()
+        try:
+            version = sys.getwindowsversion()
+            release = "11" if version.build >= 22000 else str(version.major)
+            windows_version = "%d.%d.%d" % (version.major, version.minor, version.build)
+        except Exception:
+            release = platform.release()
+            windows_version = platform.version()
+    else:
+        system = platform.system()
+        machine = platform.machine()
+        release = platform.release()
+        windows_version = platform.version()
+    detail = "%s %s (%s), Python %s" % (system, release, machine, platform.python_version())
     status = "ok" if system == "Windows" and machine in ("AMD64", "x86_64") else "warning"
     if status != "ok":
         detail += " — AutoCarta Portable esta disenado para Windows 64-bit"
     return _check("os", status, detail, system=system, machine=machine,
-                  windows_version=platform.version(), python=sys.version)
+                  windows_version=windows_version, python=sys.version)
 
 
 def _check_disk(workspace_dir):
@@ -153,22 +171,99 @@ def _check_sqlite(workspace_dir, db_path, masters_root):
         conn.close()
 
 
-def _compiled_manifests(workspace_dir):
+def _drive_path_keys(raw: str, data) -> tuple[str, ...]:
+    if not any(marker in raw for marker in (":/", ":\\", r"\u003a", r"\u003A")):
+        return ()
+    return tuple(key for key, value in _walk_strings(data)
+                 if workspace.DRIVE_PATH_RE.search(value))
+
+
+def _load_manifest(path: str, key=None):
+    absolute = os.path.abspath(str(path))
+    if key is None:
+        try:
+            st = os.stat(absolute)
+            key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = (None, None)
+    with _MANIFEST_LOCK:
+        cached = _MANIFEST_FILES.get(absolute)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2], cached[3]
+        try:
+            with open(absolute, encoding="utf-8") as fh:
+                raw = fh.read()
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("el manifiesto debe ser un objeto JSON")
+            error = None
+            local_paths = _drive_path_keys(raw, data)
+        except (OSError, ValueError) as exc:
+            data = None
+            error = repr(exc)
+            local_paths = ()
+        result = (data, error, local_paths)
+        _MANIFEST_FILES[absolute] = (key, *result)
+        return result
+
+
+def _invalidate_manifest(path: str) -> None:
+    with _MANIFEST_LOCK:
+        _MANIFEST_FILES.pop(os.path.abspath(str(path)), None)
+        _MANIFEST_INDEX.clear()
+
+
+def _compiled_manifest_data(workspace_dir):
     ws = os.path.abspath(str(workspace_dir))
-    return sorted(glob.glob(os.path.join(ws, "compiled", "**", "manifest.json"),
-                            recursive=True))
+    root = os.path.join(ws, "compiled")
+    directories = []
+    manifests = []
+    pending = [root]
+    while pending:
+        base = pending.pop()
+        try:
+            st = os.stat(base)
+            directories.append((base, st.st_mtime_ns))
+        except OSError:
+            continue
+        try:
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.name == "manifest.json":
+                            st = entry.stat(follow_symlinks=False)
+                            manifests.append((entry.path, (st.st_mtime_ns, st.st_size)))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    signature = (tuple(sorted(directories)), tuple(sorted(manifests)))
+    with _MANIFEST_LOCK:
+        cached = _MANIFEST_INDEX.get(ws)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        entries = []
+        for path, key in sorted(manifests):
+            data, error, local_paths = _load_manifest(path, key)
+            entries.append({"path": path, "data": data, "error": error,
+                            "local_paths": local_paths})
+        _MANIFEST_INDEX[ws] = (signature, entries)
+        return entries
+
+
+def _compiled_manifests(workspace_dir):
+    return [entry["path"] for entry in _compiled_manifest_data(workspace_dir)]
 
 
 def _check_fonts(workspace_dir):
     from .inspector import fonts_check
     used = set()
-    for man_path in _compiled_manifests(workspace_dir):
-        try:
-            with open(man_path, encoding="utf-8") as fh:
-                data = json.load(fh)
+    for entry in _compiled_manifest_data(workspace_dir):
+        data = entry["data"]
+        if data is not None:
             used.update((data.get("fonts_used") or {}).keys())
-        except (OSError, ValueError):
-            continue
     used -= _INVISIBLE_FONTS
     if not used:
         try:
@@ -286,24 +381,20 @@ def _check_webview2():
 
 
 def _check_compiled_portability(workspace_dir):
-    manifests = _compiled_manifests(workspace_dir)
-    if not manifests:
+    entries = _compiled_manifest_data(workspace_dir)
+    if not entries:
         return _check("compiled_portability", "info", "Sin paquetes compilados en compiled/")
     problems = []
     pages_checked = 0
-    for man_path in manifests:
+    for entry in entries:
+        man_path = entry["path"]
         rel = os.path.relpath(man_path, os.path.abspath(str(workspace_dir)))
-        try:
-            with open(man_path, encoding="utf-8") as fh:
-                raw = fh.read()
-            data = json.loads(raw)
-        except (OSError, ValueError) as exc:
-            problems.append("%s: ilegible (%r)" % (rel, exc))
+        data = entry["data"]
+        if entry["error"] is not None:
+            problems.append("%s: ilegible (%s)" % (rel, entry["error"]))
             continue
-        if workspace.DRIVE_PATH_RE.search(raw) or "\\u" in raw or "\\/" in raw:
-            for key, val in _walk_strings(data):
-                if workspace.DRIVE_PATH_RE.search(val):
-                    problems.append("%s: ruta local en '%s'" % (rel, key))
+        for key in entry["local_paths"]:
+            problems.append("%s: ruta local en '%s'" % (rel, key))
         for page in data.get("pages") or []:
             bg = page.get("background") or ""
             pages_checked += 1
@@ -312,11 +403,11 @@ def _check_compiled_portability(workspace_dir):
             elif not os.path.isfile(os.path.join(os.path.dirname(man_path), bg)):
                 problems.append("%s pag %s: fondo faltante '%s'" % (rel, page.get("name"), bg))
     status = "error" if problems else "ok"
-    detail = "%d manifests, %d paginas con fondo relativo presente" % (len(manifests), pages_checked)
+    detail = "%d manifests, %d paginas con fondo relativo presente" % (len(entries), pages_checked)
     if problems:
         detail = "; ".join(problems[:8])
     return _check("compiled_portability", status, detail,
-                  manifests=len(manifests), pages_checked=pages_checked, problems=problems)
+                  manifests=len(entries), pages_checked=pages_checked, problems=problems)
 
 
 def _authenticode_batch(paths: list[str]) -> dict[str, tuple[str, str]]:

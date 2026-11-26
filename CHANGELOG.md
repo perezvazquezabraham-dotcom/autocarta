@@ -9,6 +9,17 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.9.0 — 2026-11-26 · Arranque < 1 s, Hoja de Cálculo ordenada con Vista Previa en vivo, Enlazados en popup por variante y modo mover fluido con Ctrl+Z real
+
+- **Hoja de Cálculo ordenada por página real (`onboarding.py`, `webview_bridge.py`, `app.js`):** rechaza grupos de capas con precios como nombre de sección, ordena siempre numéricamente (`Pag 1 → Pag 2 → ... → Pag 10` + `visual_order`) y agrupa por página real.
+- **«Enlazados» filtrado a la variante activa en popup limpio (`globals_link.py`, `index.html`, `styles.css`, `app.js`):** deja de mezclar variantes distintas y muestra un modal compacto sin muros de nombres `.tif`/`.psb`.
+- **DPI real del archivo maestro (`webview_bridge.py`, `app.js`):** muestra el DPI real del maestro (`300 DPI`) y modo de color reales en `#pageSpecsLabel` en lugar del `109 DPI` de la miniatura de vista previa.
+- **Modo edición/mover precios en Vista Previa arreglado y fluido a 60 FPS (`links_model.py`, `preview_engine.py`, `webview_bridge.py`, `photoshop_exporter.py`, `standalone_exporter.py`, `app.js`, `index.html`, `styles.css`):** historial `Ctrl+Z` / `Ctrl+Y` propio para posiciones (con botones Deshacer/Rehacer en el HUD), arrastre GPU con `translate3d` + `requestAnimationFrame`, caché de página en `preview_engine` (-37% a -46% por render), selección compuesta `(group_id, slot_id)`, flechas en modo «Bloque completo», «Restaurar bloque» ante cualquier cambio, exclusión de capas ocultas, espaciado esparso unificado, guías calibradas y `layout_moves` conectados a Photoshop editable.
+- **Vista Previa en vivo acoplable dentro de la Hoja de Cálculo (`index.html`, `styles.css`, `app.js`):** panel lateral derecho colapsable (`#btnToggleSheetPreview`) que sigue la celda y variante enfocadas, se actualiza al instante tras editar con debounce y sin parpadeos, y consume 0 renders cuando está oculto.
+- **Optimización de arranque en 2 rondas (`desktop_main.py`, `webview_app/__init__.py`, `webview_bridge.py`, `doctor.py`, `safety.py`):** imports perezosos en el puente (`192.7 → 9.8 ms`), cachés de manifiestos/miniaturas y Doctor sin WMI (`get_bootstrap`: `528.0 → 57.2 ms`), precarga en paralelo de Edge y fingerprint MOTW; `Crear → bootstrap` bajó de `1,824.4 ms` a **`971.2 ms`** (-46.8%).
+
+---
+
 ## 1.8.3 — 2026-11-26 · Corrige bloqueo en «Iniciando AutoCarta…» al abrir proyectos con platillos
 
 - **Arreglo en `renderPreviewTable()` (`app.js`):** corrige reasignación ilegal sobre `const pageRows` (`TypeError: Assignment to constant variable`) que rompía `openProjectFromHome()` antes de reemplazar el encabezado «Iniciando AutoCarta…» y renderizar la vista previa al abrir proyectos con páginas compiladas.

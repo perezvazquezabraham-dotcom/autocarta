@@ -120,6 +120,10 @@
         </div>
 
         <div class="io-group">
+          <button type="button" id="btnToggleSheetPreview" class="tool-btn sheet-proof-toggle" title="Mostrar u ocultar la vista previa de la celda seleccionada" aria-controls="sheetProofPanel" aria-pressed="false">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M9.7 3.2V12.8" stroke="currentColor" stroke-width="1.4"/></svg>
+            <span>Vista previa</span>
+          </button>
           <button type="button" id="btnOpenAuditSheet" class="secondary-btn" title="Revisa tu hoja contra las cartas antes de exportar">
             <svg viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.2" stroke="currentColor" stroke-width="1.4"/><path d="M10.2 10.2L13.6 13.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M5 7.2L6.4 8.6L9.2 5.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>Revisar carta</span>
@@ -372,12 +376,29 @@
         <div id="selectionSummaryInline" class="selection-inline"></div>
       </div>
 
-      <!-- Rejilla tipo Excel con separadores de sección A..G y columna Actual bloqueada -->
-      <div class="sheet-grid-wrap" id="sheetGridWrap">
-        <table class="sheet-table" id="sheetTable" aria-label="Hoja de cálculo de precios">
-          <thead id="sheetTableHead"></thead>
-          <tbody id="sheetTableBody"></tbody>
-        </table>
+      <div class="sheet-main-split" id="sheetMainSplit">
+        <div class="sheet-grid-wrap" id="sheetGridWrap">
+          <table class="sheet-table" id="sheetTable" aria-label="Hoja de cálculo de precios">
+            <thead id="sheetTableHead"></thead>
+            <tbody id="sheetTableBody"></tbody>
+          </table>
+        </div>
+
+        <aside id="sheetProofPanel" class="sheet-proof-panel" aria-labelledby="sheetProofMeta" hidden>
+          <div class="sheet-proof-head">
+            <span id="sheetProofMeta" class="sheet-proof-meta">Selecciona un platillo</span>
+            <button type="button" id="btnSheetProofExpand" class="sheet-proof-expand" disabled>Abrir completa</button>
+            <button type="button" id="btnSheetProofClose" class="sheet-proof-close" title="Cerrar vista previa" aria-label="Cerrar vista previa">×</button>
+          </div>
+          <div class="sheet-proof-body">
+            <img id="sheetProofImage" class="sheet-proof-image" alt="Página de la carta vinculada a la celda seleccionada" draggable="false" hidden />
+            <div id="sheetProofEmpty" class="sheet-proof-empty">Selecciona un platillo vinculado para ver su página en vivo</div>
+            <div id="sheetProofLoader" class="sheet-proof-loader" role="status" aria-live="polite" hidden>
+              <span class="spinner" aria-hidden="true"></span>
+              <span>Actualizando…</span>
+            </div>
+          </div>
+        </aside>
       </div>
 
       <!-- Pie de estadísticas de selección (sin redundar Redondeo MVC) -->

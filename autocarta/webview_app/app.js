@@ -81,6 +81,7 @@
     sheetColWidths: {},
     sheetRowHeights: {},
     sheetZoom: 1,
+    sheetProofOpen: false,
 
     // Controles Pro + Pantalla de Inicio (proyectos recientes)
     overflowFlags: {}, // product_price_id -> item de desbordamiento
@@ -113,10 +114,14 @@
       state.sheetRowHeights = raw.rows && typeof raw.rows === "object" ? raw.rows : {};
       const z = Number(raw.zoom);
       state.sheetZoom = Number.isFinite(z) ? Math.max(0.8, Math.min(1.35, z)) : 1;
+      state.sheetProofOpen = typeof raw.sheetProofOpen === "boolean"
+        ? raw.sheetProofOpen
+        : window.innerWidth >= 1360;
     } catch (_e) {
       state.sheetColWidths = {};
       state.sheetRowHeights = {};
       state.sheetZoom = 1;
+      state.sheetProofOpen = window.innerWidth >= 1360;
     }
   }
 
@@ -126,12 +131,16 @@
         cols: state.sheetColWidths,
         rows: state.sheetRowHeights,
         zoom: state.sheetZoom,
+        sheetProofOpen: state.sheetProofOpen,
       }));
     } catch (_e) { /* almacenamiento no disponible */ }
   }
 
   // ---------- Async sequencing (descarta respuestas obsoletas) ----------
   let proofSeq = 0;
+  let sheetProofSeq = 0;
+  let sheetProofTimer = null;
+  let lastSheetProofKey = "";
   let linksSeq = 0;
   let templatePagesSeq = 0;
   let contextSeq = 0;
@@ -785,6 +794,7 @@
     triggerDirectionalSlide(nextView === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
     if (nextView === "sheet") {
       await loadMultiCategorySheet();
+      scheduleSheetProof(140);
     } else {
       renderPreviewTable();
       await renderLiveProof();
@@ -3839,6 +3849,7 @@
     order.sort(compareSheetRows);
     state.sheetRows = order;
     renderSheetGrid();
+    if (typeof scheduleSheetProof === "function") scheduleSheetProof(140);
   }
 
   function rowMatchesSheetFilter(row) {
@@ -3925,6 +3936,172 @@
       }
     }
     return null;
+  }
+
+  function sheetProofMetaForSelection() {
+    const cats = state.categories || [];
+    const selected = state.selStart;
+    const selectedCol = selected ? Number(selected.c) : NaN;
+    const cat = Number.isInteger(selectedCol) && selectedCol >= 0
+      ? cats[selectedCol]
+      : state.activeCategory;
+    const validMeta = (meta, catCode) => {
+      if (!meta || !catCode || meta.template_id === null || meta.template_id === undefined || !meta.page_slug) {
+        return null;
+      }
+      return { ...meta, catCode, menu: meta.menu_type || state.activeMenu };
+    };
+    const exactMeta = (row, catCode) => row && catCode
+      ? validMeta((row.metaByCat || {})[catCode], catCode)
+      : null;
+
+    if (selected) {
+      const r = Number(selected.r);
+      const row = Number.isInteger(r) && r >= 0 ? state.sheetRows[r] : null;
+      if (!row) return null;
+      const exact = exactMeta(row, cat && cat.code);
+      if (exact) return { row, meta: exact };
+      const fallback = sheetJumpMetaForRow(row);
+      const meta = fallback ? validMeta(fallback, fallback.catCode) : null;
+      return meta ? { row, meta } : null;
+    }
+
+    const firstCat = cat || cats[0];
+    for (const row of state.sheetRows || []) {
+      if (!rowMatchesSheetFilter(row)) continue;
+      const meta = exactMeta(row, firstCat && firstCat.code);
+      if (meta) return { row, meta };
+    }
+    return null;
+  }
+
+  function syncSheetProofPanel() {
+    const open = !!state.sheetProofOpen;
+    const panel = $("sheetProofPanel");
+    const split = $("sheetMainSplit");
+    const toggle = $("btnToggleSheetPreview");
+    if (panel) panel.hidden = !open;
+    if (split) split.classList.toggle("is-proof-open", open);
+    if (toggle) {
+      toggle.classList.toggle("is-toggled", open);
+      toggle.setAttribute("aria-pressed", open ? "true" : "false");
+    }
+    if (!open) {
+      sheetProofSeq += 1;
+      clearTimeout(sheetProofTimer);
+      sheetProofTimer = null;
+      const loader = $("sheetProofLoader");
+      if (loader) loader.hidden = true;
+    }
+  }
+
+  function setSheetProofOpen(open) {
+    state.sheetProofOpen = !!open;
+    syncSheetProofPanel();
+    saveSheetLayout();
+    if (open) scheduleSheetProof(0);
+  }
+
+  function scheduleSheetProof(delayMs = 150, force = false) {
+    clearTimeout(sheetProofTimer);
+    sheetProofTimer = null;
+    const seq = ++sheetProofSeq;
+    const loader = $("sheetProofLoader");
+    if (state.view !== "sheet" || !state.sheetProofOpen) {
+      if (loader) loader.hidden = true;
+      return;
+    }
+    sheetProofTimer = setTimeout(() => {
+      if (seq !== sheetProofSeq) return;
+      sheetProofTimer = null;
+      renderSheetProof(force);
+    }, Math.max(0, Number(delayMs) || 0));
+  }
+
+  async function renderSheetProof(force = false) {
+    const image = $("sheetProofImage");
+    const loader = $("sheetProofLoader");
+    const empty = $("sheetProofEmpty");
+    const metaLabel = $("sheetProofMeta");
+    const expand = $("btnSheetProofExpand");
+    if (state.view !== "sheet" || !state.sheetProofOpen) {
+      sheetProofSeq += 1;
+      clearTimeout(sheetProofTimer);
+      sheetProofTimer = null;
+      if (loader) loader.hidden = true;
+      return;
+    }
+
+    const selection = sheetProofMetaForSelection();
+    if (!selection) {
+      sheetProofSeq += 1;
+      clearTimeout(sheetProofTimer);
+      sheetProofTimer = null;
+      lastSheetProofKey = "";
+      if (loader) loader.hidden = true;
+      if (image) image.hidden = true;
+      if (empty) {
+        empty.hidden = false;
+        empty.textContent = "Selecciona un platillo vinculado para ver su página en vivo";
+      }
+      if (metaLabel) metaLabel.textContent = "Sin vínculo";
+      if (expand) expand.disabled = true;
+      return;
+    }
+
+    const { meta } = selection;
+    const pageLabel = formatSheetPageBtn(meta.page_name)
+      || String(meta.page_slug || "").replace(/^pag\s*(\d+)$/i, "Pag $1")
+      || "Vista previa";
+    if (metaLabel) metaLabel.textContent = `${pageLabel} · ${meta.catCode}`;
+    if (empty) empty.hidden = true;
+    if (expand) expand.disabled = false;
+
+    const icc = state.activeIcc || null;
+    const key = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc]);
+    if (!force && key === lastSheetProofKey) {
+      if (image) image.hidden = false;
+      return;
+    }
+
+    const seq = ++sheetProofSeq;
+    clearTimeout(sheetProofTimer);
+    sheetProofTimer = null;
+    if (loader) loader.hidden = true;
+    const loaderTimer = setTimeout(() => {
+      if (seq === sheetProofSeq && state.view === "sheet" && state.sheetProofOpen && loader) {
+        loader.hidden = false;
+      }
+    }, 140);
+    sheetProofTimer = loaderTimer;
+
+    try {
+      const res = await api("render_preview", meta.template_id, meta.catCode, meta.page_slug, false, icc, false);
+      if (seq !== sheetProofSeq || state.view !== "sheet" || !state.sheetProofOpen) return;
+      if (res && res.ok && (res.image_data_uri || res.data_uri)) {
+        image.src = res.image_data_uri || res.data_uri;
+        image.hidden = false;
+        empty.hidden = true;
+        lastSheetProofKey = key;
+      } else {
+        lastSheetProofKey = "";
+        image.hidden = true;
+        empty.hidden = false;
+        empty.textContent = (res && res.error) || "No se pudo mostrar esta página";
+        toast(empty.textContent, true, "sheet_proof");
+      }
+    } catch (error) {
+      if (seq !== sheetProofSeq || state.view !== "sheet" || !state.sheetProofOpen) return;
+      lastSheetProofKey = "";
+      image.hidden = true;
+      empty.hidden = false;
+      empty.textContent = (error && error.message) || "No se pudo mostrar esta página";
+      toast(empty.textContent, true, "sheet_proof");
+    } finally {
+      clearTimeout(loaderTimer);
+      if (sheetProofTimer === loaderTimer) sheetProofTimer = null;
+      if (seq === sheetProofSeq && state.view === "sheet" && state.sheetProofOpen && loader) loader.hidden = true;
+    }
   }
 
   function compareSheetRows(a, b) {
@@ -4373,14 +4550,14 @@
   }
 
   // ---------- Zoom de la Hoja de Cálculo ----------
-  function setSheetZoom(next) {
+  function setSheetZoom(next, persist = true) {
     const clamped = Math.max(0.8, Math.min(1.35, Math.round(next * 100) / 100));
     state.sheetZoom = clamped;
     const table = $("sheetTable");
     if (table) table.style.setProperty("--sheet-z", String(clamped));
     const label = $("sheetZoomLabel");
     if (label) label.textContent = `${Math.round(clamped * 100)}%`;
-    saveSheetLayout();
+    if (persist) saveSheetLayout();
   }
 
   let isSelectingSheet = false;
@@ -4507,6 +4684,7 @@
   }
 
   function updateSheetSelectionVisuals() {
+    scheduleSheetProof(140);
     document.querySelectorAll("#sheetTableBody td.cell-selected").forEach((el) => el.classList.remove("cell-selected"));
     state.selectedCells = [];
     if (!state.selStart || !state.selEnd) return;
@@ -4608,6 +4786,7 @@
     }
     await refreshActiveContext();
     updateSheetSelectionVisuals();
+    scheduleSheetProof(180, true);
     toast(`${updates.length} ${updates.length === 1 ? "precio pegado" : "precios pegados"} desde Excel`);
     return true;
   }
@@ -4634,6 +4813,7 @@
     }
 
     let finished = false;
+    let priceChanged = false;
     const finish = async (commit, moveNextRow = false, moveNextCol = false) => {
       if (finished) return;
       finished = true;
@@ -4643,6 +4823,7 @@
         const res = await api("edit_cell", ppid, val, state.roundingRule);
         if (res.ok) {
           entry.active_price = res.new_price;
+          priceChanged = true;
           toast(`Guardado: ${formatMoney(res.new_price)}`, false, "cell_save");
         } else {
           toast(res.error || "Fórmula o número inválido", true, "cell_save");
@@ -4660,6 +4841,7 @@
       state.selStart = target;
       state.selEnd = { ...target };
       updateSheetSelectionVisuals();
+      if (priceChanged) scheduleSheetProof(60, true);
       if (moveNextRow && target.r !== r) {
         const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${target.r}"][data-c="${c}"]`);
         if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -4982,6 +5164,7 @@
       const changed = results.reduce((acc, n) => acc + n, 0);
       renderSheetGrid();
       updateSheetSelectionVisuals();
+      if (changed) scheduleSheetProof(180, true);
       loadOverflowFlags();
       if (changed) toast(`Restauradas ${changed} celda(s) a su precio base`, false, "cell_reset");
     });
@@ -5044,6 +5227,7 @@
       toast(`Rellenado hacia abajo en ${applied} celda(s)`, false, "fill_down");
       renderSheetGrid();
       updateSheetSelectionVisuals();
+      scheduleSheetProof(180, true);
       loadOverflowFlags();
     };
 
@@ -5071,6 +5255,7 @@
     if (res.ok && res.rolled_back) {
       toast(`Lote #${res.rolled_back} revertido`);
       await refreshActiveContext();
+      if (state.view === "sheet") scheduleSheetProof(180, true);
     } else {
       toast(res.message || res.error || "Sin cambios para revertir");
     }
@@ -5081,6 +5266,7 @@
     if (res.ok && res.redone) {
       toast(`Lote #${res.redone} rehecho`);
       await refreshActiveContext();
+      if (state.view === "sheet") scheduleSheetProof(180, true);
     } else {
       toast(res.message || res.error || "Sin cambios para rehacer");
     }
@@ -8823,6 +9009,16 @@
       btn.addEventListener("click", () => switchView(btn.dataset.switchView));
     });
 
+    $("btnToggleSheetPreview").addEventListener("click", () => setSheetProofOpen(!state.sheetProofOpen));
+    $("btnSheetProofClose").addEventListener("click", () => setSheetProofOpen(false));
+    $("btnSheetProofExpand").addEventListener("click", () => {
+      const selection = sheetProofMetaForSelection();
+      if (selection) jumpFromSheetToDish(selection.row, selection.meta);
+    });
+    window.addEventListener("resize", () => {
+      if (state.sheetProofOpen && window.innerWidth < 1200) setSheetProofOpen(false);
+    });
+
     // Brand selector
     $("brandSelect").addEventListener("change", (e) => selectBrand(e.target.value, false));
 
@@ -8831,7 +9027,8 @@
       state.activeIcc = e.target.value;
       $("expIccSelect").value = state.activeIcc;
       updateIccPickerSelection();
-      await renderLiveProof();
+      if (state.view === "preview") await renderLiveProof();
+      else scheduleSheetProof(60);
       scheduleUiStateSave();
     });
     if ($("btnIccPicker")) {
@@ -9318,6 +9515,7 @@
         if (changed) {
           renderSheetGrid();
           updateSheetSelectionVisuals();
+          scheduleSheetProof(180, true);
           loadOverflowFlags();
           toast(`Redondeo MVC aplicado a ${changed} celda(s)`, false, "rounding");
           return;
@@ -9340,14 +9538,17 @@
       $("formulaInput").focus();
       $("formulaInput").select();
       $("formulaInput").dispatchEvent(new Event("input"));
+      scheduleSheetProof(180);
     });
     $("btnPlus").addEventListener("click", () => {
       $("formulaInput").value = "+5";
       $("formulaInput").focus();
+      scheduleSheetProof(180);
     });
     $("btnMinus").addEventListener("click", () => {
       $("formulaInput").value = "-5";
       $("formulaInput").focus();
+      scheduleSheetProof(180);
     });
     $("btnAutosuma").addEventListener("click", () => {
       if (!state.selectedCells.length) {
@@ -9356,6 +9557,7 @@
       }
       const sum = state.selectedCells.reduce((acc, c) => acc + (parseNumeric(c.entry && c.entry.active_price) || 0), 0);
       toast(`Suma de la selección: ${formatMoney(sum)}`);
+      scheduleSheetProof(180);
     });
 
     $("formulaInput").addEventListener("keydown", async (e) => {
@@ -9375,6 +9577,7 @@
             if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
           }
         }
+        if (ok) scheduleSheetProof(single ? 60 : 180, true);
       }
     });
 
@@ -9421,6 +9624,7 @@
         state.sheetFilter = chip.dataset.sheetFilter || "all";
         document.querySelectorAll("[data-sheet-filter]").forEach((b) => b.classList.toggle("is-active", b === chip));
         renderSheetGrid();
+        scheduleSheetProof(140);
       });
     });
 
@@ -9812,7 +10016,8 @@
 
   // ---------- Init ----------
   loadSheetLayout();
-  setSheetZoom(state.sheetZoom);
+  syncSheetProofPanel();
+  setSheetZoom(state.sheetZoom, false);
   initNativeDrop();
 
   window.__acRequestCloseConfirm = () => { openModal("closeConfirmModal"); };

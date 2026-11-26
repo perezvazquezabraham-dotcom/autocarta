@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import shutil
+import stat
 import sys
 
 from autocarta.safety import WorkspaceAlreadyOpenError, acquire_workspace_lock
@@ -21,6 +23,13 @@ DOTNET_DOWNLOAD_URL = "https://dotnet.microsoft.com/es-es/download/dotnet-framew
 WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/es-es/microsoft-edge/webview2/"
 WEBVIEW2_KEY = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 _UNBLOCK_EXTS = (".dll", ".pyd", ".exe")
+_MOTW_CACHE_VERSION = 2
+_MOTW_CRITICAL_FILES = (
+    "Python.Runtime.dll",
+    "pythonw.exe",
+    "python312.dll",
+    os.path.join("Lib", "site-packages", "pythonnet", "runtime", "Python.Runtime.dll"),
+)
 
 
 def base_dir() -> str:
@@ -93,6 +102,104 @@ def _fatal(msg: str) -> None:
     print(msg, file=sys.stderr)
 
 
+def _motw_cache_path(root: str) -> str:
+    import hashlib
+    import tempfile
+
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    key = hashlib.sha256(os.path.normcase(os.path.abspath(root)).encode("utf-8")).hexdigest()
+    return os.path.join(base, "AutoCarta", "motw_cache", key + ".json")
+
+
+def _motw_critical_blocked(root: str) -> bool:
+    for relative in _MOTW_CRITICAL_FILES:
+        try:
+            if os.path.exists(os.path.join(root, relative) + ":Zone.Identifier"):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _motw_cache_valid(root: str) -> bool:
+    try:
+        with open(_motw_cache_path(root), encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if payload.get("version") != _MOTW_CACHE_VERSION:
+            return False
+        directories = payload.get("directories")
+        files = payload.get("files")
+        if not isinstance(directories, list) or not directories or not isinstance(files, list):
+            return False
+        if payload.get("directory_count") != len(directories) or payload.get("file_count") != len(files):
+            return False
+        checks = []
+        for item in directories:
+            if not isinstance(item, list) or len(item) != 2:
+                return False
+            relative, expected_mtime = item
+            if relative == ".":
+                path = root
+            else:
+                parts = str(relative).replace("/", "\\").split("\\")
+                if os.path.isabs(str(relative)) or ".." in parts:
+                    return False
+                path = os.path.join(root, str(relative))
+            checks.append((path, int(expected_mtime), None, True))
+        for item in files:
+            if not isinstance(item, list) or len(item) != 3:
+                return False
+            relative, expected_mtime, expected_size = item
+            parts = str(relative).replace("/", "\\").split("\\")
+            if os.path.isabs(str(relative)) or ".." in parts:
+                return False
+            checks.append((os.path.join(root, str(relative)), int(expected_mtime),
+                           int(expected_size), False))
+
+        def matches(check):
+            try:
+                st = os.stat(check[0])
+                if check[3]:
+                    return stat.S_ISDIR(st.st_mode) and st.st_mtime_ns == check[1]
+                return (stat.S_ISREG(st.st_mode) and st.st_mtime_ns == check[1]
+                        and st.st_size == check[2])
+            except OSError:
+                return False
+
+        if len(checks) < 64:
+            return all(matches(check) for check in checks)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            return all(pool.map(matches, checks))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _save_motw_cache(root: str, directories: list[tuple[str, int]],
+                     files: list[tuple[str, int, int]]) -> None:
+    payload = {
+        "version": _MOTW_CACHE_VERSION,
+        "directory_count": len(directories),
+        "file_count": len(files),
+        "max_directory_mtime_ns": max((mtime for _, mtime in directories), default=0),
+        "directories": [[relative, mtime] for relative, mtime in directories],
+        "files": [[relative, mtime, size] for relative, mtime, size in files],
+    }
+    path = _motw_cache_path(root)
+    tmp = path + ".%s.tmp" % os.getpid()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def unblock_runtime_dlls(roots=None) -> int:
     """Elimina el flujo Mark-of-the-Web (:Zone.Identifier) de DLLs/PYDs en Windows.
 
@@ -113,6 +220,11 @@ def unblock_runtime_dlls(roots=None) -> int:
         if aroot in seen or not os.path.isdir(aroot):
             continue
         seen.add(aroot)
+        if not _motw_critical_blocked(aroot) and _motw_cache_valid(aroot):
+            continue
+        directories = []
+        files = []
+        complete = True
         try:
             pending = [aroot]
             while pending:
@@ -133,12 +245,26 @@ def unblock_runtime_dlls(roots=None) -> int:
                                     unblocked += 1
                                 except OSError:
                                     pass
+                                try:
+                                    st = os.stat(entry.path)
+                                    files.append((os.path.relpath(entry.path, aroot),
+                                                  st.st_mtime_ns, st.st_size))
+                                except OSError:
+                                    complete = False
                             except OSError:
-                                continue
+                                complete = False
+                    try:
+                        directories.append((os.path.relpath(base, aroot), os.stat(base).st_mtime_ns))
+                    except OSError:
+                        complete = False
                 except OSError:
-                    continue
+                    complete = False
         except OSError:
-            continue
+            complete = False
+        if complete:
+            directories.sort()
+            files.sort()
+            _save_motw_cache(aroot, directories, files)
     return unblocked
 
 

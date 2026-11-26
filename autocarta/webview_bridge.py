@@ -11,34 +11,97 @@ compiladas).
 """
 from __future__ import annotations
 
-import inspect
-import json
+import importlib
 import logging
 import os
-import re
-import shutil
-import sqlite3
 import sys
 import threading
 import time
 import unicodedata
-import uuid
-from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from functools import wraps
-from pathlib import Path
 
-from autocarta import (branding, doctor, links_model, portion_edit, preview_engine,
-                       project_archive, safety, spreadsheet, workspace)
-from autocarta.db.repository import CatalogRepository
-from autocarta.exporter import icc_profiles as IP
-from autocarta.exporter import standalone_exporter as SE
-from autocarta.inspector import fonts_check
 from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
 
 logger = logging.getLogger("autocarta.bridge")
 _LINKS_HISTORY_LIMIT = 50
+
+
+class _LazyModule:
+    __slots__ = ("_module_name", "_global_name")
+
+    def __init__(self, module_name: str, global_name: str):
+        self._module_name = module_name
+        self._global_name = global_name
+
+    def __getattr__(self, attribute):
+        module = importlib.import_module(self._module_name)
+        globals()[self._global_name] = module
+        return getattr(module, attribute)
+
+    def __setattr__(self, attribute, value):
+        if attribute in ("_module_name", "_global_name"):
+            object.__setattr__(self, attribute, value)
+            return
+        module = importlib.import_module(self._module_name)
+        globals()[self._global_name] = module
+        setattr(module, attribute, value)
+
+
+branding = _LazyModule("autocarta.branding", "branding")
+doctor = _LazyModule("autocarta.doctor", "doctor")
+json = _LazyModule("json", "json")
+re = _LazyModule("re", "re")
+sqlite3 = _LazyModule("sqlite3", "sqlite3")
+links_model = _LazyModule("autocarta.links_model", "links_model")
+portion_edit = _LazyModule("autocarta.portion_edit", "portion_edit")
+preview_engine = _LazyModule("autocarta.preview_engine", "preview_engine")
+project_archive = _LazyModule("autocarta.project_archive", "project_archive")
+safety = _LazyModule("autocarta.safety", "safety")
+spreadsheet = _LazyModule("autocarta.spreadsheet", "spreadsheet")
+workspace = _LazyModule("autocarta.workspace", "workspace")
+IP = _LazyModule("autocarta.exporter.icc_profiles", "IP")
+SE = _LazyModule("autocarta.exporter.standalone_exporter", "SE")
+fonts_check = _LazyModule("autocarta.inspector.fonts_check", "fonts_check")
+
+
+def __getattr__(name):
+    if name == "CatalogRepository":
+        from autocarta.db.repository import CatalogRepository as repository
+
+        globals()[name] = repository
+        return repository
+    raise AttributeError(name)
+
+
+def _external_cache_dir(workspace_dir: str, name: str):
+    import tempfile
+
+    workspace = os.path.normcase(os.path.realpath(str(workspace_dir)))
+    local = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    candidates = [
+        os.path.join(local, "AutoCarta", name),
+        os.path.join(tempfile.gettempdir(), "AutoCarta_" + name),
+    ]
+    for candidate in candidates:
+        candidate = os.path.abspath(candidate)
+        try:
+            if os.path.commonpath((workspace, os.path.normcase(os.path.realpath(candidate)))) == workspace:
+                continue
+            os.makedirs(candidate, exist_ok=True)
+            with tempfile.TemporaryFile(dir=candidate):
+                pass
+            return candidate
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _sqlite_readonly(path: str):
+    from pathlib import Path
+
+    return sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)
 
 
 def _guard(func):
@@ -81,11 +144,8 @@ def _slug(text) -> str:
     return "_".join(_norm(text).replace("-", " ").split()) or "carta"
 
 
-_WIN_BAD_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-
-
 def _sanitize_filename(name: str, default: str = "carta") -> str:
-    text = _WIN_BAD_FILENAME.sub("_", str(name or "").strip()).strip(" .")
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "").strip()).strip(" .")
     return text or default
 
 
@@ -352,7 +412,7 @@ class AutoCartaBridge:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
-            src = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True)
+            src = _sqlite_readonly(self.db_path)
             dst = sqlite3.connect(tmp)
             try:
                 src.backup(dst)
@@ -365,7 +425,7 @@ class AutoCartaBridge:
 
     def _restore_session_checkpoint(self, src_path: str) -> None:
         """Restaura el checkpoint sobre la BD activa sin tocar procesos ajenos."""
-        src = sqlite3.connect(Path(src_path).as_uri() + "?mode=ro", uri=True)
+        src = _sqlite_readonly(src_path)
         dst = sqlite3.connect(self.db_path)
         try:
             src.backup(dst)
@@ -381,9 +441,13 @@ class AutoCartaBridge:
                     pass
 
     def _repo(self) -> CatalogRepository:
+        from autocarta.db.repository import CatalogRepository
+
         return CatalogRepository(self.db_path)
 
     def _read_repo(self) -> CatalogRepository:
+        from autocarta.db.repository import CatalogRepository
+
         if self.db_path == ":memory:" or not os.path.isfile(self.db_path):
             return self._repo()
         return CatalogRepository.open_readonly(self.db_path)
@@ -580,13 +644,34 @@ class AutoCartaBridge:
         if not bg_path:
             return None
         try:
-            mtime = int(os.path.getmtime(bg_path))
+            st = os.stat(bg_path)
         except OSError:
             return None
-        cache_key = (bg_path, mtime)
+        cache_key = (bg_path, st.st_mtime_ns, st.st_size)
         cached = self._thumb_cache.get(cache_key)
         if cached:
             return cached
+
+        disk_path = None
+        cache_dir = _external_cache_dir(self.workspace_dir, "thumb_cache")
+        if cache_dir:
+            import hashlib
+
+            digest = hashlib.sha256(os.path.normcase(bg_path).encode("utf-8")).hexdigest()
+            disk_path = os.path.join(cache_dir, "%s_%s_%s.jpg" % (
+                digest, st.st_mtime_ns, st.st_size))
+            try:
+                with open(disk_path, "rb") as fh:
+                    jpeg = fh.read()
+                if jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"):
+                    import base64
+
+                    uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+                    self._thumb_cache[cache_key] = uri
+                    return uri
+            except OSError:
+                pass
+
         try:
             import base64
             import io
@@ -613,8 +698,22 @@ class AutoCartaBridge:
                 thumb = thumb.convert("RGB")
             buf = io.BytesIO()
             thumb.save(buf, format="JPEG", quality=80, optimize=True)
-            uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            jpeg = buf.getvalue()
+            uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
             self._thumb_cache[cache_key] = uri
+            if disk_path:
+                import uuid
+
+                tmp = disk_path + ".%s.tmp" % uuid.uuid4().hex
+                try:
+                    with open(tmp, "wb") as fh:
+                        fh.write(jpeg)
+                    os.replace(tmp, disk_path)
+                except OSError:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
             return uri
         except Exception:
             return None
@@ -767,9 +866,8 @@ class AutoCartaBridge:
             resolved = next((os.path.abspath(c) for c in candidates if os.path.isfile(c)), None)
             if not resolved or resolved in seen:
                 return
-            try:
-                data = preview_engine._CACHE.manifest(resolved)
-            except (OSError, ValueError):
+            data, error, _local_paths = doctor._load_manifest(resolved)
+            if error is not None:
                 return
             seen.add(resolved)
             entries.append({"path": resolved, "manifest": data})
@@ -786,7 +884,14 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
-        if os.path.isdir(self.compiled_root):
+        default_root = os.path.abspath(os.path.join(self.workspace_dir, "compiled"))
+        if os.path.normcase(os.path.abspath(self.compiled_root)) == os.path.normcase(default_root):
+            for cached in doctor._compiled_manifest_data(self.workspace_dir):
+                path = cached["path"]
+                if path not in seen and cached["data"] is not None:
+                    seen.add(path)
+                    entries.append({"path": path, "manifest": cached["data"]})
+        elif os.path.isdir(self.compiled_root):
             for base, dirs, files in os.walk(self.compiled_root):
                 dirs.sort()
                 if "manifest.json" in files:
@@ -844,16 +949,14 @@ class AutoCartaBridge:
             ]
             resolved = next((os.path.abspath(p) for p in candidates if os.path.isfile(p)), None)
             if resolved:
-                try:
-                    data = preview_engine._CACHE.manifest(resolved)
+                data, error, _local_paths = doctor._load_manifest(resolved)
+                if error is None:
                     m_tid = (data.get("template") or {}).get("id")
                     if m_tid == tid:
                         return resolved, data
                     if (row is not None and m_tid not in active_tids
                             and self._manifest_matches_row_by_name(data, row)):
                         return resolved, self._rebind_manifest_tid(data, tid)
-                except (OSError, ValueError):
-                    pass
         entries = self._manifests()
         for entry in entries:
             if (entry["manifest"].get("template") or {}).get("id") == tid:
@@ -902,6 +1005,7 @@ class AutoCartaBridge:
     def _invalidate_preview_cache(self, manifest_path: str) -> None:
         try:
             path = os.path.abspath(str(manifest_path))
+            doctor._invalidate_manifest(path)
             cache = preview_engine._CACHE
             with cache._lock:
                 cache._manifests = {k: v for k, v in cache._manifests.items() if k[0] != path}
@@ -1112,7 +1216,7 @@ class AutoCartaBridge:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         path = os.path.join(out_dir, "%s_%s.sqlite" % (stamp, _slug(label)))
         tmp = path + ".tmp"
-        src = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True)
+        src = _sqlite_readonly(self.db_path)
         dst = sqlite3.connect(tmp)
         try:
             src.backup(dst)
@@ -2271,6 +2375,8 @@ class AutoCartaBridge:
     @staticmethod
     def _enrich_link_group(group, slot_info, manifest=None, page=None):
         """Da geometria por linea a una liga recien construida del manifest."""
+        from dataclasses import replace
+
         bg_info = (page or {}).get("background_info") or {}
         try:
             pscale = float(bg_info.get("preview_scale") or 1.0)
@@ -2399,6 +2505,8 @@ class AutoCartaBridge:
         del history["undo"][:-_LINKS_HISTORY_LIMIT]
 
     def _effective_link_groups(self, template_id, page_slug):
+        from dataclasses import replace
+
         manifest, page = self._link_page_info(template_id, page_slug)
         tid = int((manifest.get("template") or {}).get("id") or template_id)
         slug = str(page.get("slug") or page.get("name") or page_slug)
@@ -2542,6 +2650,8 @@ class AutoCartaBridge:
                         delta_x_px: float = 0.0, delta_y_px: float = 0.0,
                         move_price_with_x: bool = True) -> dict:
         """Mueve plato y precio juntos; ``delta_x_price`` liga la columna."""
+        from dataclasses import replace
+
         _manifest, _page, groups, _slot_info = self._effective_link_groups(
             template_id, page_slug)
         group = self._link_group_by_id(groups, group_id)
@@ -3094,6 +3204,9 @@ class AutoCartaBridge:
                        icc_profile: str = "Coated FOGRA39",
                        output_dir: str | None = None,
                        output_file: str | None = None) -> dict:
+        import inspect
+        import shutil
+
         gate = self._check_license_gate()
         if gate is not None:
             return gate
@@ -4349,6 +4462,8 @@ class AutoCartaBridge:
 
     @_guard
     def save_named_snapshot(self, name: str, note: str = "") -> dict:
+        import uuid
+
         clean_name = str(name or "").strip()
         if not clean_name:
             return {"ok": False, "error": "Escribe un nombre para la versión"}
@@ -4357,7 +4472,7 @@ class AutoCartaBridge:
         fname = f"{snap_id}_{_slug(clean_name)[:40]}.sqlite"
         dest = os.path.join(sdir, fname)
         tmp = dest + ".tmp"
-        src = sqlite3.connect(Path(self.db_path).as_uri() + "?mode=ro", uri=True)
+        src = _sqlite_readonly(self.db_path)
         dst = sqlite3.connect(tmp)
         try:
             src.backup(dst)
@@ -4418,7 +4533,7 @@ class AutoCartaBridge:
         if not os.path.isfile(src_path):
             return {"ok": False, "error": "Archivo de versión faltante"}
         # Verificar integridad antes de restaurar
-        chk_conn = sqlite3.connect(Path(src_path).as_uri() + "?mode=ro", uri=True)
+        chk_conn = _sqlite_readonly(src_path)
         try:
             chk = chk_conn.execute("PRAGMA integrity_check").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
@@ -4427,7 +4542,7 @@ class AutoCartaBridge:
             chk_conn.close()
         # Respaldo automático antes de sobrescribir la BD activa
         backup_path = self._backup_db("pre_restore_" + sid)
-        src = sqlite3.connect(Path(src_path).as_uri() + "?mode=ro", uri=True)
+        src = _sqlite_readonly(src_path)
         dst = sqlite3.connect(self.db_path)
         try:
             src.backup(dst)
@@ -5134,6 +5249,8 @@ class AutoCartaBridge:
                                menu: str | None = None, dry_run: bool = True,
                                all_sheets: bool = True,
                                package_price_col=None, family_col=None) -> dict:
+        import inspect
+
         from autocarta import onboarding
         menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
         kwargs = dict(sheet_name=sheet_name, menu_type=menu_arg, dry_run=bool(dry_run))
@@ -5177,6 +5294,8 @@ class AutoCartaBridge:
     @_guard
     def start_design_analysis(self, file_paths) -> dict:
         """Lanza análisis en segundo plano de 1..N archivos PSD/PSB/TIF/AI."""
+        import uuid
+
         if isinstance(file_paths, str):
             file_paths = [file_paths]
         paths = [os.path.abspath(str(p)) for p in (file_paths or []) if str(p or "").strip()]
