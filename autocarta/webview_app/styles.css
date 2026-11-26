@@ -2565,15 +2565,11 @@ body.links-active .specimen-img {
   inset: 0;
   z-index: 40;
   background: rgba(23, 33, 29, 0.36);
-  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
-  animation: fadeIn 140ms var(--ease-out);
 }
-@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
-
 .modal-card {
   width: 100%;
   max-width: 540px;
@@ -2585,13 +2581,8 @@ body.links-active .specimen-img {
   border-radius: 16px;
   box-shadow: var(--shadow-modal);
   overflow: hidden;
-  animation: modalPop 180ms var(--ease-out);
 }
 .modal-wide { max-width: 680px; }
-@keyframes modalPop {
-  from { opacity: 0; transform: translateY(8px) scale(0.985); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
-}
 
 .modal-head {
   padding: 18px 22px 14px;
@@ -4695,7 +4686,6 @@ body[data-reduced-motion="true"] *::after {
 .license-gate-backdrop {
   z-index: 120;
   background: rgba(24, 29, 25, 0.78);
-  backdrop-filter: blur(6px);
 }
 .license-gate-card {
   max-width: 480px;

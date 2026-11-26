@@ -62,7 +62,7 @@ def test_app_js_syntax():
 def test_variant_template_filtering_never_leaks_other_variants(app_js):
     script = """
 const assert = require("node:assert/strict");
-""" + function_source(app_js, "pickTemplatesForContext") + """
+    """ + function_source(app_js, "templatesForCategory") + "\n" + function_source(app_js, "pickTemplatesForContext") + """
 const state = {
   activeBrand: { id: 1 },
   activeCategory: { id: 1, code: "UG" },

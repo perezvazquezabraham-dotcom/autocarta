@@ -131,6 +131,8 @@
   // ---------- Async sequencing (descarta respuestas obsoletas) ----------
   let proofSeq = 0;
   let linksSeq = 0;
+  let templatePagesSeq = 0;
+  let contextSeq = 0;
   let guidesSeq = 0;
   let preflightSeq = 0;
   let uiStateTimer = null;
@@ -793,7 +795,7 @@
   }
 
   async function openProjectArchive() {
-    const p = await api("pick_project_file");
+    const p = await withNativePicker("pick_project_file");
     if (!p || !p.ok || !p.path) return;
     const res = await api("import_project_file", p.path);
     if (!res || !res.ok) {
@@ -811,7 +813,7 @@
       return;
     }
     const suggested = `${brandName || brandCode}.autocarta`;
-    const p = await api("pick_save_project_file", suggested);
+    const p = await withNativePicker("pick_save_project_file", suggested);
     if (!p || !p.ok || !p.path) return;
     const res = await api("export_project_file", brandCode, p.path);
     if (res && res.ok) toast("Proyecto guardado (.autocarta)");
@@ -1155,7 +1157,13 @@
         contextChanged = true;
       }
     }
-    if (contextChanged) await refreshActiveContext();
+    if (contextChanged) {
+      reconcileTemplateContext(true);
+      renderCategoryPills();
+      renderExportCategoryOptions();
+      renderMenuPills();
+      await refreshActiveContext();
+    }
 
     if (ui.page_slug) {
       const page = state.pages.find((p) => p.slug === ui.page_slug);
@@ -1420,13 +1428,15 @@
     exitLinksMode();
     const brand = state.brands.find((b) => b.code === brandCode) || state.brands[0];
     if (!brand) return;
+    const previousCategoryCode = state.activeCategory && state.activeCategory.code;
     state.activeBrand = brand;
     $("brandSelect").value = brand.code;
 
     // SOLO categorías de esta marca (nunca mezclar categorías de otra marca)
     const byBrand = (state.bootstrap && state.bootstrap.categories_by_brand) || {};
     state.categories = byBrand[String(brand.id)] || [];
-    state.activeCategory = state.categories[0] || null;
+    state.activeCategory = state.categories.find((cat) => cat.code === previousCategoryCode)
+      || state.categories[0] || null;
 
     renderCategoryPills();
     renderExportCategoryOptions();
@@ -1441,6 +1451,7 @@
     if (!preserveMenu || !menus.includes(state.activeMenu)) {
       state.activeMenu = menus[0] || "desayunos";
     }
+    reconcileTemplateContext(true);
     renderMenuPills();
     populateDesignDefaults();
     renderManageList();
@@ -1608,14 +1619,47 @@
     scheduleUiStateSave();
   }
 
-  function pickTemplatesForContext(menuOverride = null, catOverride = null) {
-    if (!state.activeBrand) return [];
-    const brandTpls = state.templates.filter((t) => t.brand_id === state.activeBrand.id);
-    const cat = catOverride || state.activeCategory;
+  function templatesForCategory(cat, brand = state.activeBrand) {
+    if (!brand) return [];
+    const brandTpls = state.templates.filter((t) => t.brand_id === brand.id);
+    if (!cat || cat.id == null) return brandTpls;
     const hasVariantScoped = brandTpls.some((t) => t.variant_id !== null && t.variant_id !== undefined);
-    const variantTpls = hasVariantScoped && cat && cat.id != null
+    return hasVariantScoped
       ? brandTpls.filter((t) => t.variant_id === cat.id || t.variant_id === null || t.variant_id === undefined)
       : brandTpls;
+  }
+
+  function reconcileTemplateContext(preserveMenu = false) {
+    if (!state.activeBrand || !state.categories.length) return false;
+    let changed = false;
+    if (!templatesForCategory(state.activeCategory).length) {
+      const currentCode = state.activeCategory && state.activeCategory.code;
+      const nextCat = state.categories.find((cat) => cat.code === currentCode
+        && templatesForCategory(cat).length)
+        || state.categories.find((cat) => templatesForCategory(cat).length)
+        || state.categories[0] || null;
+      if (nextCat !== state.activeCategory) {
+        state.activeCategory = nextCat;
+        changed = true;
+      }
+    }
+    const categoryTpls = templatesForCategory(state.activeCategory);
+    const templateMenus = sortMenus([...new Set(categoryTpls.map((t) => t.menu_type).filter(Boolean))]);
+    const currentMenu = state.activeMenu;
+    const keepMenu = preserveMenu && state.menus.includes(currentMenu)
+      && (!categoryTpls.length || categoryTpls.some((t) => String(t.menu_type || "").toLowerCase() === String(currentMenu || "").toLowerCase()));
+    const nextMenu = keepMenu ? currentMenu : templateMenus[0] || state.menus[0] || null;
+    if (nextMenu !== state.activeMenu) {
+      state.activeMenu = nextMenu;
+      changed = true;
+    }
+    return changed;
+  }
+
+  function pickTemplatesForContext(menuOverride = null, catOverride = null) {
+    if (!state.activeBrand) return [];
+    const cat = catOverride || state.activeCategory;
+    const variantTpls = templatesForCategory(cat);
     const menu = (menuOverride !== null ? menuOverride : state.activeMenu || "").toLowerCase();
     const menuTpls = menu
       ? variantTpls.filter((t) => (t.menu_type || "").toLowerCase() === menu)
@@ -1632,17 +1676,20 @@
 
   async function refreshActiveContext({ rowsRes = null, preservePageNum = null } = {}) {
     if (!state.activeBrand || !state.activeCategory) return;
+    const seq = ++contextSeq;
 
     // 1. Cargar filas de la categoría activa + complementos enlazados + ortografía en paralelo
     const [loadedRows, loadedGlobals] = await Promise.all([
       rowsRes ? Promise.resolve(rowsRes) : api("list_sheet_rows", state.activeBrand.code, state.activeCategory.code, state.activeMenu, null, null),
       api("list_global_complements", state.activeBrand.code, state.activeCategory.code, state.activeMenu),
     ]);
+    if (seq !== contextSeq) return;
     let globalsRes = loadedGlobals;
     if (!globalsRes || (!globalsRes.ok && /Método no disponible/.test(String(globalsRes.error || "")))) {
       const alt = await api("get_global_complements", state.activeBrand.code, state.activeCategory.code, state.activeMenu);
       if (alt && alt.ok) globalsRes = alt;
     }
+    if (seq !== contextSeq) return;
 
     state.previewRows = loadedRows.ok ? (loadedRows.rows || []) : [];
 
@@ -1674,10 +1721,12 @@
     } else {
       state.spellFlags = {};
     }
+    if (seq !== contextSeq) return;
 
     // 2. Plantilla compilada y páginas
     state.activeTemplate = pickTemplateForContext();
     await loadTemplatePages(preservePageNum);
+    if (seq !== contextSeq) return;
 
     // 3. Render vista activa
     if (state.view === "preview") {
@@ -1783,6 +1832,7 @@
 
   // ---------- Template Pages & Live Proof ----------
   async function loadTemplatePages(pageNum = null) {
+    const seq = ++templatePagesSeq;
     state.pages = [];
     state.activePage = null;
     state.activeTemplate = null;
@@ -1808,6 +1858,7 @@
     }
 
     const pageResults = await Promise.all(tpls.map((t) => api("get_template_pages", t.id)));
+    if (seq !== templatePagesSeq) return;
     const combined = [];
     pageResults.forEach((res, idx) => {
       if (res.ok && Array.isArray(res.pages)) {
@@ -4982,8 +5033,54 @@
   }
 
   // ---------- Modals ----------
-  function openModal(id) { $(id).hidden = false; }
-  function closeModal(id) { $(id).hidden = true; }
+  function canCloseModal(modal) {
+    if (!modal) return false;
+    const licLocked = modal.id === "licenseGateModal"
+      && state.license && state.license.required && !state.license.active;
+    return !licLocked
+      && !(state.isImporting && modal.id === "importModal")
+      && !(state.isExporting && modal.id === "exportModal")
+      && !(state.fontModalBusy && modal.id === "fontReplaceModal");
+  }
+
+  function openModal(id) {
+    const modal = $(id);
+    if (!modal) return;
+    modal._closeToken = (modal._closeToken || 0) + 1;
+    const card = modal.querySelector(".modal-card");
+    if (card) {
+      card.style.opacity = "";
+      card.style.transform = "";
+    }
+    if (!modal.hidden) return;
+    document.querySelectorAll(".modal-backdrop:not([hidden])").forEach((other) => {
+      if (other !== modal) other.hidden = true;
+    });
+    modal.hidden = false;
+  }
+
+  function closeModal(id) {
+    const modal = $(id);
+    if (!modal) return;
+    modal._closeToken = (modal._closeToken || 0) + 1;
+    modal.hidden = true;
+    const card = modal.querySelector(".modal-card");
+    if (card) {
+      card.style.opacity = "";
+      card.style.transform = "";
+    }
+  }
+
+  async function withNativePicker(method, ...args) {
+    const modal = Array.from(document.querySelectorAll(".modal-backdrop:not([hidden])"))
+      .find((entry) => canCloseModal(entry));
+    if (modal) modal.hidden = true;
+    try {
+      return await api(method, ...args);
+    } finally {
+      if (modal && !document.querySelector(".modal-backdrop:not([hidden])")) modal.hidden = false;
+    }
+  }
 
   function setExportBusy(busy) {
     state.isExporting = !!busy;
@@ -6088,7 +6185,7 @@
     es.error = "";
     es.success = "";
     renderAudit();
-    const res = await api("pick_excel_for_sync", target.brandCode, target.variantName);
+    const res = await withNativePicker("pick_excel_for_sync", target.brandCode, target.variantName);
     es.busy = false;
     if (res && res.cancelled) {
       renderAudit();
@@ -6682,7 +6779,7 @@
     let customFilename = null;
     let openFolder = true;
     if (singleFile) {
-      const pickedFile = await api("pick_save_export_file", `${baseName}.${singleExt}`, singleExt);
+      const pickedFile = await withNativePicker("pick_save_export_file", `${baseName}.${singleExt}`, singleExt);
       if (pickedFile && pickedFile.ok && pickedFile.path) {
         chosenOutputFile = pickedFile.path;
         openFolder = false;
@@ -6694,7 +6791,7 @@
         }
       }
     } else {
-      const picked = await api("pick_folder");
+      const picked = await withNativePicker("pick_folder");
       if (picked && picked.ok && picked.path) {
         chosenOutputDir = picked.path;
         customFilename = baseName;
@@ -7101,13 +7198,19 @@
     state.wizardStep = 1;
     state.manageReturnMode = "wizard";
     openModal("importModal");
-    populateDesignDefaults();
-    renderExtraCats();
-    renderDesignFileList();
-    renderDesignMenuTable();
-    renderMiniGrid();
-    if ($("designImportResult")) $("designImportResult").hidden = true;
-    updateImportChrome();
+    try {
+      populateDesignDefaults();
+      renderExtraCats();
+      renderDesignFileList();
+      renderDesignMenuTable();
+      renderMiniGrid();
+      if ($("designImportResult")) $("designImportResult").hidden = true;
+      updateImportChrome();
+    } catch (err) {
+      closeModal("importModal");
+      toast("No se pudo abrir el asistente de importación", true);
+      console.error(err);
+    }
   }
 
   function openImportQuick(tab = "xlsx") {
@@ -7118,11 +7221,17 @@
     state.importView = "quick";
     state.manageReturnMode = "quick";
     openModal("importModal");
-    populateDesignDefaults();
-    setPriceTab(tab === "paste" ? "paste" : "xlsx");
-    renderMiniGrid();
-    if ($("designImportResult")) $("designImportResult").hidden = true;
-    updateImportChrome();
+    try {
+      populateDesignDefaults();
+      setPriceTab(tab === "paste" ? "paste" : "xlsx");
+      renderMiniGrid();
+      if ($("designImportResult")) $("designImportResult").hidden = true;
+      updateImportChrome();
+    } catch (err) {
+      closeModal("importModal");
+      toast("No se pudo abrir la actualización de precios", true);
+      console.error(err);
+    }
   }
 
   function openManageView() {
@@ -7146,6 +7255,8 @@
   function closeImportModalAnimated() {
     const modal = $("importModal");
     if (!modal || modal.hidden) return Promise.resolve();
+    const closeToken = (modal._closeToken || 0) + 1;
+    modal._closeToken = closeToken;
     const card = modal.querySelector(".modal-card");
     const M = motionLib();
     if (!card || !M || prefersReducedMotion()) {
@@ -7158,6 +7269,10 @@
       const finish = () => {
         if (settled) return;
         settled = true;
+        if (modal._closeToken !== closeToken) {
+          resolve();
+          return;
+        }
         modal.hidden = true;
         card.style.opacity = "";
         card.style.transform = "";
@@ -7427,7 +7542,7 @@
   }
 
   async function chooseXlsxFile() {
-    const res = await api("pick_excel_file");
+    const res = await withNativePicker("pick_excel_file");
     if (!res || !res.ok || !res.path) return;
     state.autoDetectedXlsxList = [];
     await setPickedXlsxFile(res.path);
@@ -7999,7 +8114,7 @@
   }
 
   async function pickProjectFolder() {
-    const picked = await api("pick_project_folder");
+    const picked = await withNativePicker("pick_project_folder");
     if (!picked || !picked.ok || !picked.path) return;
     const scan = await api("scan_project_folder", picked.path);
     if (!scan || !scan.ok || !Array.isArray(scan.designs) || !scan.designs.length) {
@@ -8030,7 +8145,7 @@
   }
 
   async function pickDesignFiles() {
-    const res = await api("pick_design_files");
+    const res = await withNativePicker("pick_design_files");
     const paths = res && res.ok
       ? (Array.isArray(res.paths) && res.paths.length ? res.paths : (res.path ? [res.path] : []))
       : [];
@@ -8541,13 +8656,10 @@
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
-    // Modales críticos: solo se cierran con × / Cancelar (nunca por clic fuera)
-    const noBackdropClose = new Set(["importModal", "exportModal", "closeConfirmModal", "fontReplaceModal", "licenseGateModal"]);
+    // Cualquier modal recupera el cierre con clic fuera si no está escribiendo.
     document.querySelectorAll(".modal-backdrop").forEach((bd) => {
       bd.addEventListener("click", (e) => {
-        if (e.target !== bd) return;
-        if (noBackdropClose.has(bd.id)) return;
-        bd.hidden = true;
+        if (e.target === bd && canCloseModal(bd)) closeModal(bd.id);
       });
     });
 
@@ -8934,13 +9046,7 @@
         }
         const modal = document.querySelector(".modal-backdrop:not([hidden])");
         if (modal) {
-          const licLocked = modal.id === "licenseGateModal"
-            && state.license && state.license.required && !state.license.active;
-          const busy = licLocked
-            || (state.isImporting && modal.id === "importModal")
-            || (state.isExporting && modal.id === "exportModal")
-            || (state.fontModalBusy && modal.id === "fontReplaceModal");
-          if (!busy) modal.hidden = true;
+          if (canCloseModal(modal)) closeModal(modal.id);
           e.preventDefault();
           return;
         }
@@ -9108,7 +9214,7 @@
       if (e.key === "Enter") { e.preventDefault(); saveSnapshotVersion(); }
     });
     $("btnRebindMasters").addEventListener("click", async () => {
-      const f = await api("pick_folder");
+      const f = await withNativePicker("pick_folder");
       if (!f.ok || !f.path) return;
       const res = await api("rebind_masters_folder", f.path);
       if (res.ok) { toast("Carpeta de diseños vinculada"); openDoctorModal(); }
@@ -9116,7 +9222,7 @@
     });
     if ($("btnPickPhotoshopExe")) {
       $("btnPickPhotoshopExe").addEventListener("click", async () => {
-        const f = await api("pick_photoshop_exe");
+        const f = await withNativePicker("pick_photoshop_exe");
         if (!f.ok || !f.path) return;
         const res = await api("set_photoshop_exe", f.path);
         if (res.ok) {

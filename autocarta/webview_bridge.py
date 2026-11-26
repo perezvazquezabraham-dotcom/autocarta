@@ -288,6 +288,7 @@ class AutoCartaBridge:
         self._allow_close = False
         self._session_dirty = False
         self._analysis_lock = threading.Lock()
+        self._dialog_lock = threading.Lock()
         self._analysis_jobs = {}
         self._bg_compile_guard = threading.Lock()
         self._bg_compile_locks = {}
@@ -4532,7 +4533,6 @@ class AutoCartaBridge:
             if dialog is None:
                 return {"ok": False, "error": "pywebview sin selector de carpetas"}
             kwargs = {"directory": dir_arg} if dir_arg else {}
-            result = win.create_file_dialog(dialog, **kwargs)
         else:
             is_save = kind == "save_file"
             dialog = getattr(webview, "SAVE_DIALOG" if is_save else "OPEN_DIALOG", None)
@@ -4554,6 +4554,14 @@ class AutoCartaBridge:
                 }
             if dir_arg:
                 kwargs["directory"] = dir_arg
+        lock = getattr(self, "_dialog_lock", None)
+        if lock is None:
+            lock = self._dialog_lock = threading.Lock()
+        with lock:
+            try:
+                win.show()
+            except Exception:
+                pass
             result = win.create_file_dialog(dialog, **kwargs)
         if not result:
             return {"ok": False, "error": "Seleccion cancelada"}

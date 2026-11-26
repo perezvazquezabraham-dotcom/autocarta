@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.8.1 — 2026-11-25 · Vista previa estable tras importar y modales recuperables sin desenfoque en WebView2
+
+- **Carga de vista previa a prueba de respuestas viejas (`app.js`):** descarta páginas y contexto obsoletos para que una importación o cambio rápido no borre la carta recién cargada; selecciona automáticamente la variante y el menú que sí tienen plantilla.
+- **Modales sin congelamiento (`app.js`, `styles.css`):** elimina el desenfoque y la animación de entrada de los fondos modales, permite cerrar con clic fuera o Escape cuando no hay escritura, y recupera el cierre si falla el armado del asistente.
+- **Selectores nativos seguros (`app.js`, `webview_bridge.py`):** oculta el modal antes de abrir el selector, lo restaura al terminar, muestra la ventana y serializa los diálogos para evitar que queden detrás del fondo borroso.
+
+---
+
 ## 1.8.0 — 2026-11-25 · Blindaje comercial pre-venta: licencias Ed25519 v2 obligatorias, candado de instancia única, escape Excel y rollback seguro + prueba en blanco del ZIP
 
 - **Licencias Ed25519 v2 obligatorias (`licensing.py`):** desactiva por defecto las claves heredadas v1 (`_ALLOW_V1 = False`), rechazando claves HMAC falsificables (`AC-PERM-...`) y exigiendo firma asimétrica Ed25519 (`AC2-...`).
