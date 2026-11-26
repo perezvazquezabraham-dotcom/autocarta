@@ -126,7 +126,13 @@ cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 
 Hoy hay tres `.zip` distintos y dos se llaman casi igual. No vuelvas a hacer eso.
 
-**Versionado obligatorio. Todo build lleva versión.**
+**No empaquetar `.zip` automáticamente (solo bajo aviso).**
+
+- **Nunca** corras `build_portable_psf.py` ni generes un `.zip` de entrega por defecto al terminar un arreglo o mejora.
+- El dueño **avisa explícitamente** cuándo quiere empaquetar una versión en `.zip`.
+- En cambios cotidianos basta con subir `VERSION` + `autocarta/__init__.py` + `CHANGELOG.md`, commitear y actualizar la app local (`01_AUTOCARTA_APP` con `update_local_app.py`).
+
+**Versionado obligatorio. Todo build y entrega lleva versión.**
 
 - `VERSION` en la raíz del repo, con SemVer: `1.3.0`.
 - Sube **minor** por función nueva, **patch** por corrección. **Nunca reutilices un número.**
