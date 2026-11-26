@@ -225,3 +225,76 @@ def test_context_switching_and_preview_rows_are_template_scoped(app_js):
     assert "state.selectedSlotId =" in jump
     assert 'scrollIntoView({ behavior: "smooth", block: "center" })' in jump
     assert "renderLinksOverlay();" in jump
+
+
+def test_render_preview_table_sorts_rows_without_const_reassignment(app_js):
+    """Regresión v1.8.3: renderPreviewTable no debe lanzar TypeError al ordenar pageRows."""
+    script = (
+        """
+const assert = require("node:assert/strict");
+const makeEl = () => ({
+  innerHTML: "",
+  textContent: "",
+  className: "",
+  hidden: false,
+  dataset: {},
+  children: [],
+  appendChild(child) { this.children.push(child); return child; },
+  addEventListener() {},
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+});
+const elements = {
+  previewTableBody: makeEl(),
+  previewPriceColHeader: makeEl(),
+  activePageHeading: makeEl(),
+  editorStats: makeEl(),
+};
+const $ = (id) => elements[id] || makeEl();
+const document = { createElement: () => makeEl() };
+const state = {
+  activeBrand: { id: 1, code: "MIVIEJOP" },
+  activeCategory: { id: 1, code: "U.G", name: "U.G" },
+  activeMenu: "desayunos",
+  activeTemplate: { id: 28 },
+  activePage: { name: "Pag 1", slug: "pag1" },
+  excludedGlobalIds: new Set(),
+  spellFlags: {},
+  selectedProductId: null,
+  previewRows: [
+    { product_id: 2, product_price_id: 20, template_id: 28, page_name: "Pag 1", section: "Desayunos", display_name: "Chilaquiles", active_price: 120, base_price: 120, visual_order: 2, row_index: 2 },
+    { product_id: 1, product_price_id: 10, template_id: 28, page_name: "Pag 1", section: "Desayunos", display_name: "Huevos al gusto", active_price: 95, base_price: 90, visual_order: 1, row_index: 1 },
+  ],
+};
+let lastPreviewCtxSig = "";
+const prefersReducedMotion = () => true;
+const emptyMenuMessage = () => "Sin carta";
+const escapeHtml = (s) => String(s ?? "");
+const parseNumeric = (v) => Number(v);
+const formatMoney = (v) => "$" + v;
+const highlightTypoWords = (name) => name;
+const portionEditTriggerHtml = () => "";
+const priceLabelText = () => "";
+const overflowBadgeHtml = () => "";
+const bindSelectionRowHover = () => {};
+const applySelectionRow = () => {};
+const selectProductRow = () => {};
+"""
+        + function_source(app_js, "normalizedPageName")
+        + "\n"
+        + function_source(app_js, "renderPreviewTable")
+        + """
+renderPreviewTable();
+assert.equal(elements.activePageHeading.textContent, "Desayunos");
+assert.equal(elements.previewTableBody.children.length, 2);
+assert.equal(elements.previewTableBody.children[0].dataset.pid, "1");
+assert.equal(elements.previewTableBody.children[1].dataset.pid, "2");
+console.log(JSON.stringify({
+  heading: elements.activePageHeading.textContent,
+  pids: elements.previewTableBody.children.map((c) => c.dataset.pid),
+}));
+"""
+    )
+    assert run_node(script) == {"heading": "Desayunos", "pids": ["1", "2"]}
+    assert "function startInitialBootstrap()" in app_js
+    assert 'window.addEventListener("unhandledrejection"' in app_js

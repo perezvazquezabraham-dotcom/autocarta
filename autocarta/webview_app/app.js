@@ -979,54 +979,64 @@
   async function openProjectFromHome(proj) {
     if (!proj || !proj.brand_code) return;
     applyAppView("preview");
-    await selectBrand(proj.brand_code, true);
+    try {
+      await selectBrand(proj.brand_code, true);
 
-    let contextChanged = false;
-    if (proj.last_category) {
-      const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(proj.last_category).toLowerCase());
-      if (cat && (!state.activeCategory || state.activeCategory.code !== cat.code)) {
-        state.activeCategory = cat;
-        renderCategoryPills();
-        if ($("expCategorySelect")) $("expCategorySelect").value = cat.code;
-        contextChanged = true;
-      }
-    }
-    if (proj.last_menu) {
-      const m = state.menus.find((x) => String(x).toLowerCase() === String(proj.last_menu).toLowerCase());
-      if (m && state.activeMenu !== m) {
-        state.activeMenu = m;
-        renderMenuPills(false);
-        contextChanged = true;
-      }
-    }
-    if (contextChanged) await refreshActiveContext();
-
-    if (proj.last_page_slug) {
-      const page = state.pages.find((p) => p.slug === proj.last_page_slug);
-      if (page) {
-        state.activePage = page;
-        if (page.template_id) {
-          state.activeTemplate = state.templates.find((t) => t.id === page.template_id) || state.activeTemplate;
+      let contextChanged = false;
+      if (proj.last_category) {
+        const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(proj.last_category).toLowerCase());
+        if (cat && (!state.activeCategory || state.activeCategory.code !== cat.code)) {
+          state.activeCategory = cat;
+          renderCategoryPills();
+          if ($("expCategorySelect")) $("expCategorySelect").value = cat.code;
+          contextChanged = true;
         }
-        renderPagePaginator();
-        renderPreviewTable();
-        await renderLiveProof();
       }
-    }
+      if (proj.last_menu) {
+        const m = state.menus.find((x) => String(x).toLowerCase() === String(proj.last_menu).toLowerCase());
+        if (m && state.activeMenu !== m) {
+          state.activeMenu = m;
+          renderMenuPills(false);
+          contextChanged = true;
+        }
+      }
+      if (contextChanged) await refreshActiveContext();
 
-    requestAnimationFrame(() => {
-      syncLiquidPillTabs(false);
-      syncLiquidMenuTabs(false);
-    });
-    const M = motionLib();
-    if (M && !prefersReducedMotion() && $("previewWorkspace")) {
-      M.animate(
-        $("previewWorkspace"),
-        { opacity: [0.35, 1], y: [8, 0] },
-        { type: "spring", visualDuration: 0.34, bounce: 0 }
-      );
+      if (proj.last_page_slug) {
+        const page = state.pages.find((p) => p.slug === proj.last_page_slug);
+        if (page) {
+          state.activePage = page;
+          if (page.template_id) {
+            state.activeTemplate = state.templates.find((t) => t.id === page.template_id) || state.activeTemplate;
+          }
+          renderPagePaginator();
+          renderPreviewTable();
+          await renderLiveProof();
+        }
+      }
+
+      requestAnimationFrame(() => {
+        syncLiquidPillTabs(false);
+        syncLiquidMenuTabs(false);
+      });
+      const M = motionLib();
+      if (M && !prefersReducedMotion() && $("previewWorkspace")) {
+        M.animate(
+          $("previewWorkspace"),
+          { opacity: [0.35, 1], y: [8, 0] },
+          { type: "spring", visualDuration: 0.34, bounce: 0 }
+        );
+      }
+      scheduleUiStateSave();
+    } catch (err) {
+      console.error("Error abriendo proyecto desde Inicio:", err);
+      if ($("previewLoader")) $("previewLoader").hidden = true;
+      const heading = $("activePageHeading");
+      if (heading && /Iniciando/i.test(heading.textContent || "")) {
+        heading.textContent = "Error al abrir la carta";
+      }
+      toast(`No se pudo abrir el proyecto: ${err && err.message ? err.message : err}`, true, "open_project_err");
     }
-    scheduleUiStateSave();
   }
 
   // ---------- Bootstrap ----------
@@ -3263,7 +3273,7 @@
     // Filtrar filas: excluir complementos enlazados y ordenar en el orden visual exacto de la página (arriba → abajo)
     const nonGlobal = state.previewRows.filter((r) => !state.excludedGlobalIds.has(r.product_id));
     const activePageName = normalizedPageName(state.activePage.name);
-    const pageRows = nonGlobal.filter((r) => {
+    let pageRows = nonGlobal.filter((r) => {
       const samePage = r.page_name && normalizedPageName(r.page_name) === activePageName;
       const sameTemplate = r.template_id === null || r.template_id === undefined
         || !state.activeTemplate
@@ -9421,12 +9431,45 @@
     return undefined;
   });
 
+  let initialBootStarted = false;
+  function startInitialBootstrap() {
+    if (initialBootStarted || state.hasCompletedInitialBoot) return;
+    initialBootStarted = true;
+    loadBootstrap().catch((err) => {
+      initialBootStarted = false;
+      console.error("Error iniciando AutoCarta:", err);
+      if ($("previewLoader")) $("previewLoader").hidden = true;
+      const heading = $("activePageHeading");
+      if (heading && /Iniciando/i.test(heading.textContent || "")) {
+        heading.textContent = "Error al iniciar AutoCarta";
+      }
+      toast(`Error al iniciar AutoCarta: ${err && err.message ? err.message : err}`, true, "boot_err");
+    });
+  }
+
+  function handleUnexpectedUiError(detail) {
+    if ($("previewLoader")) $("previewLoader").hidden = true;
+    const heading = $("activePageHeading");
+    if (heading && /Iniciando/i.test(heading.textContent || "")) {
+      heading.textContent = "Error al cargar la vista";
+    }
+    toast(`Error inesperado en la interfaz: ${detail}`, true, "ui_runtime_err");
+  }
+  window.addEventListener("error", (e) => {
+    if (e && e.message) handleUnexpectedUiError(e.message);
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    const reason = e && e.reason;
+    const msg = reason && reason.message ? reason.message : String(reason || "Error desconocido");
+    handleUnexpectedUiError(msg);
+  });
+
   bindEvents();
   initPreviewSplitter();
   setupLiquidObservers();
-  window.addEventListener("pywebviewready", () => { loadBootstrap(); });
+  window.addEventListener("pywebviewready", () => { startInitialBootstrap(); });
   // Fallback si ya estaba listo al cargar DOM
   if (hasBridge()) {
-    loadBootstrap();
+    startInitialBootstrap();
   }
 })();

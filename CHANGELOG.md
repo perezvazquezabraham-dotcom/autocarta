@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.8.3 — 2026-11-26 · Corrige bloqueo en «Iniciando AutoCarta…» al abrir proyectos con platillos
+
+- **Arreglo en `renderPreviewTable()` (`app.js`):** corrige reasignación ilegal sobre `const pageRows` (`TypeError: Assignment to constant variable`) que rompía `openProjectFromHome()` antes de reemplazar el encabezado «Iniciando AutoCarta…» y renderizar la vista previa al abrir proyectos con páginas compiladas.
+- **Protección contra cuelgues silenciosos al iniciar (`app.js`):** añade guardia de arranque único (`startInitialBootstrap()`), captura de errores en `openProjectFromHome()` y listeners globales `error` / `unhandledrejection` para mostrar un aviso claro en español y quitar el estado de carga si ocurre un fallo inesperado.
+
+---
+
 ## 1.8.2 — 2026-11-25 · Recuperación automática de vistas compiladas tras restaurar checkpoint / reimportar (sin perder cartas U.G)
 
 - **Revinculación segura de manifiestos huérfanos (`webview_bridge.py`):** si un `manifest.json` en `compiled/` quedó con un `template.id` huérfano tras borrar/reimportar y luego restaurar un checkpoint de SQLite (como ocurrió con las 4 cartas `U.G` de Mi Viejo Pueblito), `get_bootstrap()` y `_find_manifest()` ahora lo revinculan de forma segura por nombre de archivo exacto siempre que el ID viejo no pertenezca a otra plantilla activa, restaurando las 4 cartas de `U.G` al instante sin recompilar.
