@@ -2542,6 +2542,19 @@ body.links-active .specimen-img {
 }
 
 /* Fila separadora de sección a todo lo ancho (A..G combinada) */
+.sheet-table tbody tr.sheet-section-row[data-page-section] td {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.sheet-table tbody tr.sheet-section-row[data-page-section]:hover td {
+  background: var(--accent-soft, rgba(16, 185, 129, 0.12));
+}
+.sheet-table thead th.col-cat-sheet {
+  cursor: pointer;
+}
+.sheet-table thead th.col-cat-sheet:hover {
+  background: var(--brand-primary-tint);
+}
 .sheet-table tbody tr.sheet-section-row td {
   height: 32px;
   padding: 0 12px;

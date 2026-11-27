@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.9.2 — 2026-11-26 · Selección rápida por página/columna, botón % directo, Espacio sin fugas a fx y Ctrl+Z fiable en Hoja de Cálculo
+
+- **Selección tipo Excel en Hoja de Cálculo (`app.js`, `styles.css`):** clic en cualquier separador **`Pag X`** selecciona toda la página (Shift+clic amplía); clic en cualquier encabezado de variante (**`C · U.G`**, **`D · U.P`**, **`E · Inglés`**, **`F · Zacatlán`**) selecciona toda esa columna (Shift+clic selecciona varias columnas).
+- **Botón `% Porcentaje` (y `+` / `-`) sin estorbos (`app.js`):** al pulsar `%` inserta `+%` con el cursor justo en medio para escribir el número directo (`15` → `+15%`, `-8` → `-8%`); igual para `+` y `-`.
+- **Espacio en Vista Previa de Hoja sin ensuciar `fx` (`app.js`):** al mantener Espacio sobre el panel de vista previa se quita el foco de `fx` y se mueve el lienzo sin meter espacios en la barra de fórmulas.
+- **`Ctrl+Z` / `Ctrl+Y` en Hoja de Cálculo (`app.js`):** tras aplicar una fórmula o lote se libera el foco de `fx` y `Ctrl+Z` / `Ctrl+Y` revierten/rehacen el lote inmediatamente incluso si el foco seguía en la barra de fórmulas sin texto pendiente.
+
+---
+
 ## 1.9.1 — 2026-11-26 · Blindaje definitivo de manifiestos en disco (precios en lote en U.G), limpieza de duplicados y zoom/pan/paginador en la Vista Previa de la Hoja
 
 - **Blindaje estructural de `manifest.json` en disco (`webview_bridge.py`, `preview_engine.py`, `standalone_exporter.py`):** al detectar un manifiesto huérfano o con `template.id` / `variant_id` desfasado tras restaurar un respaldo, ahora se reescribe atómicamente en disco (`os.replace`) al iniciar (`get_bootstrap`) y al abrir (`_find_manifest`), y tanto Vista Previa como Exportación 0-PSD siempre usan los IDs reales de SQLite como fuente de verdad. Con esto los cambios de precios en lote en `U.G` se reflejan al instante en vista previa y exportación.

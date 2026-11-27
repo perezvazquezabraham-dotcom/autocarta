@@ -163,6 +163,7 @@
   let preflightSeq = 0;
   let uiStateTimer = null;
   let analysisPollToken = 0;
+  let formulaInputUserEdited = false;
 
   // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
   const quickPreviewInfoSeen = new Set();
@@ -4224,19 +4225,40 @@
     let dragging = false;
     let dragStartX = 0;
     let dragStartY = 0;
+    let sheetProofHovered = false;
+    const panel = $("sheetProofPanel");
+    if (panel) {
+      panel.addEventListener("mouseenter", () => { sheetProofHovered = true; });
+      panel.addEventListener("mouseleave", () => { sheetProofHovered = false; });
+      panel.addEventListener("mousedown", () => {
+        const active = document.activeElement;
+        if (active && (active.id === "formulaInput" || active.id === "sheetSearch")) {
+          active.blur();
+        }
+      });
+    }
     const releaseSpacePan = () => {
       state.sheetProofSpaceHeld = false;
       viewport.classList.remove("is-space-pan");
       if (!dragging) viewport.classList.remove("is-dragging");
     };
     window.addEventListener("keydown", (event) => {
-      if (event.code !== "Space" || state.view !== "sheet") return;
-      const tag = document.activeElement && document.activeElement.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.code !== "Space" || state.view !== "sheet" || !state.sheetProofOpen) return;
+      const active = document.activeElement;
+      const tag = active && active.tagName;
+      const inSheetPreview = sheetProofHovered || (panel && active && panel.contains(active));
+      const inFormulaBar = active && active.id === "formulaInput";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (inSheetPreview || (inFormulaBar && !formulaInputUserEdited)) {
+          active.blur();
+        } else {
+          return;
+        }
+      }
       event.preventDefault();
       state.sheetProofSpaceHeld = true;
       viewport.classList.add("is-space-pan");
-    });
+    }, true);
     window.addEventListener("keyup", (event) => {
       if (event.code === "Space") releaseSpacePan();
     });
@@ -4498,7 +4520,7 @@
         ? `<button type="button" class="col-hdr-btn is-danger" data-col-hdr-delete="${escapeHtml(c.code)}" title="Eliminar columna" aria-label="Eliminar columna">×</button>`
         : "";
       const actions = `<span class="col-hdr-actions"><button type="button" class="col-hdr-btn" data-col-hdr-rename="${escapeHtml(c.code)}" title="Renombrar columna" aria-label="Renombrar columna"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10.9 2.6l2.5 2.5M3.2 10.3l7.7-7.7 1.8 1.8-7.7 7.7-2.4.6.6-2.4z" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${delBtn}</span>`;
-      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}${actions}<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="${escapeHtml(key)}"></span></th>`;
+      headHtml += `<th class="col-cat-sheet ${isAct ? "col-active-cat" : ""}" data-col-key="${escapeHtml(key)}" data-col-idx="${i}" title="Clic para seleccionar toda la columna (Shift+clic para varias)"${colWidthStyle(key)}>${letter} · ${escapeHtml(c.name || c.code)}${actions}<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="${escapeHtml(key)}"></span></th>`;
     });
     const varLetter = colLetter(2 + cats.length);
     headHtml += `<th class="col-var-sheet" data-col-key="var"${colWidthStyle("var")}>${varLetter} · Variación<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="var"></span></th></tr>`;
@@ -4520,15 +4542,32 @@
       return;
     }
 
+    const sectionRanges = new Map();
+    visibleRows.forEach(({ row, rIdx }) => {
+      const targetMeta = sheetJumpMetaForRow(row);
+      const pageSection = targetMeta ? formatSheetPageBtn(targetMeta.page_name) : "Sin vínculo";
+      const cur = sectionRanges.get(pageSection);
+      if (!cur) sectionRanges.set(pageSection, { firstR: rIdx, lastR: rIdx });
+      else cur.lastR = rIdx;
+    });
+
     visibleRows.forEach(({ row, rIdx }) => {
       const targetMeta = sheetJumpMetaForRow(row);
       const pageBtnLabel = targetMeta ? formatSheetPageBtn(targetMeta.page_name) : "";
       const pageSection = targetMeta ? pageBtnLabel : "Sin vínculo";
       if (pageSection !== lastSection) {
         lastSection = pageSection;
+        const range = sectionRanges.get(pageSection);
         const secTr = document.createElement("tr");
         secTr.className = "sheet-section-row";
+        secTr.dataset.pageSection = pageSection;
+        secTr.title = `Clic para seleccionar toda ${pageSection} (Shift+clic para ampliar)`;
         secTr.innerHTML = `<td colspan="${totalCols}">${escapeHtml(pageSection)}</td>`;
+        if (range) {
+          secTr.addEventListener("click", (ev) => {
+            selectSheetPageSection(range.firstR, range.lastR, ev.shiftKey);
+          });
+        }
         tbody.appendChild(secTr);
       }
 
@@ -4723,7 +4762,55 @@
     });
   }
 
+  function selectSheetColumn(colIdx, extend = false) {
+    if (!state.categories.length || colIdx < 0 || colIdx >= state.categories.length) return;
+    const visibleIndices = [];
+    state.sheetRows.forEach((row, idx) => {
+      if (rowMatchesSheetFilter(row)) visibleIndices.push(idx);
+    });
+    if (!visibleIndices.length) return;
+    const firstR = visibleIndices[0];
+    const lastR = visibleIndices[visibleIndices.length - 1];
+    const anchorC = extend && state.selStart && Number.isInteger(state.selStart.c)
+      ? state.selStart.c
+      : colIdx;
+    state.selStart = { r: firstR, c: anchorC };
+    state.selEnd = { r: lastR, c: colIdx };
+    state.sheetProofPageOverride = null;
+    if (document.activeElement && document.activeElement.id === "formulaInput") {
+      document.activeElement.blur();
+    }
+    updateSheetSelectionVisuals();
+    scheduleSheetProof(60);
+  }
+
+  function selectSheetPageSection(firstR, lastR, extend = false) {
+    if (!state.categories.length || !state.sheetRows.length) return;
+    const maxC = state.categories.length - 1;
+    let startR = firstR;
+    let endR = lastR;
+    if (extend && state.selStart && state.selEnd) {
+      startR = Math.min(state.selStart.r, state.selEnd.r, firstR);
+      endR = Math.max(state.selStart.r, state.selEnd.r, lastR);
+    }
+    state.selStart = { r: startR, c: 0 };
+    state.selEnd = { r: endR, c: maxC };
+    state.sheetProofPageOverride = null;
+    if (document.activeElement && document.activeElement.id === "formulaInput") {
+      document.activeElement.blur();
+    }
+    updateSheetSelectionVisuals();
+    scheduleSheetProof(60);
+  }
+
   function bindColumnHeaderActions(thead) {
+    thead.querySelectorAll("th.col-cat-sheet[data-col-idx]").forEach((th) => {
+      th.addEventListener("click", (e) => {
+        if (e.target.closest(".col-hdr-btn, .col-resize-handle, .col-hdr-inline-input")) return;
+        const colIdx = Number(th.dataset.colIdx);
+        if (Number.isInteger(colIdx)) selectSheetColumn(colIdx, e.shiftKey);
+      });
+    });
     thead.querySelectorAll("[data-col-hdr-rename]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -9877,22 +9964,24 @@
     $("btnUndo").addEventListener("click", runUndo);
     $("btnRedo").addEventListener("click", runRedo);
 
+    const focusFormulaOperator = (prefix, suffix = "") => {
+      const input = $("formulaInput");
+      if (!input) return;
+      input.value = `${prefix}${suffix}`;
+      formulaInputUserEdited = true;
+      input.focus();
+      input.setSelectionRange(prefix.length, prefix.length);
+      input.dispatchEvent(new Event("input"));
+    };
+
     $("btnPercent").addEventListener("click", () => {
-      $("formulaInput").value = "+10%";
-      $("formulaInput").focus();
-      $("formulaInput").select();
-      $("formulaInput").dispatchEvent(new Event("input"));
-      scheduleSheetProof(180);
+      focusFormulaOperator("+", "%");
     });
     $("btnPlus").addEventListener("click", () => {
-      $("formulaInput").value = "+5";
-      $("formulaInput").focus();
-      scheduleSheetProof(180);
+      focusFormulaOperator("+");
     });
     $("btnMinus").addEventListener("click", () => {
-      $("formulaInput").value = "-5";
-      $("formulaInput").focus();
-      scheduleSheetProof(180);
+      focusFormulaOperator("-");
     });
     $("btnAutosuma").addEventListener("click", () => {
       if (!state.selectedCells.length) {
@@ -9907,7 +9996,11 @@
     $("btnApplyFormula").addEventListener("click", async () => {
       if (!$("formulaInput").value.trim()) return;
       const ok = await applyFormulaToSelection($("formulaInput").value.trim());
-      if (ok) scheduleSheetProof(0, true);
+      if (ok) {
+        formulaInputUserEdited = false;
+        $("formulaInput").blur();
+        scheduleSheetProof(0, true);
+      }
     });
 
     $("formulaInput").addEventListener("keydown", async (e) => {
@@ -9917,6 +10010,10 @@
         const single = state.selectedCells.length === 1;
         const start = state.selStart ? { ...state.selStart } : null;
         const ok = await applyFormulaToSelection(expr);
+        if (ok) {
+          formulaInputUserEdited = false;
+          $("formulaInput").blur();
+        }
         if (ok && single && start) {
           const nextR = nextVisibleSheetRow(start.r);
           if (nextR !== -1) {
@@ -9928,12 +10025,27 @@
           }
         }
         if (ok) scheduleSheetProof(single ? 60 : 180, true);
+      } else if (e.key === "Escape") {
+        formulaInputUserEdited = false;
+        $("formulaInput").blur();
       }
+    });
+    $("formulaInput").addEventListener("blur", () => {
+      formulaInputUserEdited = false;
     });
 
     // Vista previa en vivo del resultado antes de Enter (P2-2)
     let formulaPreviewTimer = null;
     $("formulaInput").addEventListener("input", () => {
+      const input = $("formulaInput");
+      let rawVal = input.value;
+      const normalized = rawVal.replace(/^\+\s*-/, "-").replace(/%+$/, (m) => (m.length > 1 ? "%" : m));
+      if (normalized !== rawVal) {
+        const pos = Math.max(0, (input.selectionStart || normalized.length) - (rawVal.length - normalized.length));
+        input.value = normalized;
+        try { input.setSelectionRange(pos, pos); } catch (_e) {}
+      }
+      formulaInputUserEdited = true;
       clearTimeout(formulaPreviewTimer);
       const badge = $("formulaPreviewBadge");
       const expr = $("formulaInput").value.trim();
@@ -10019,15 +10131,22 @@
       if (await handleLinkHistoryShortcut(e)) return;
       if (!(e.ctrlKey || e.metaKey)) return;
       const el = document.activeElement;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) return;
+      const isTextControl = !!(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+      const allowSheetUndoFromFormula = state.view === "sheet"
+        && el
+        && el.id === "formulaInput"
+        && !formulaInputUserEdited;
+      if (isTextControl && !allowSheetUndoFromFormula) return;
       const k = String(e.key || "").toLowerCase();
       if (k === "z" && !e.shiftKey) {
         e.preventDefault();
+        if (allowSheetUndoFromFormula) el.blur();
         await runUndo();
         return;
       }
       if (k === "y" || (k === "z" && e.shiftKey)) {
         e.preventDefault();
+        if (allowSheetUndoFromFormula) el.blur();
         await runRedo();
       }
     }, true);

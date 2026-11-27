@@ -621,3 +621,55 @@ const state = { sheetProofGuides: true };
 })().catch((error) => { console.error(error); process.exit(1); });
 """
     assert run_node(script) == {"guides": True}
+
+
+def test_sheet_column_and_page_section_selection_and_ux_shortcuts(app_js):
+    script = """
+const assert = require("node:assert/strict");
+""" + "\n".join(function_source(app_js, name) for name in (
+        "selectSheetColumn",
+        "selectSheetPageSection",
+    )) + """
+const state = {
+  categories: [{ code: "U.G" }, { code: "U.P" }, { code: "Inglés" }],
+  sheetRows: [
+    { id: 1, visible: true },
+    { id: 2, visible: true },
+    { id: 3, visible: true },
+    { id: 4, visible: true },
+  ],
+  selStart: null,
+  selEnd: null,
+  sheetProofPageOverride: { page_slug: "pag9" },
+};
+let visuals = 0;
+let proofs = 0;
+let blurred = 0;
+const document = { activeElement: { id: "formulaInput", blur() { blurred += 1; } } };
+const rowMatchesSheetFilter = (row) => row.visible !== false;
+const updateSheetSelectionVisuals = () => { visuals += 1; };
+const scheduleSheetProof = () => { proofs += 1; };
+
+selectSheetColumn(1, false);
+assert.deepEqual(state.selStart, { r: 0, c: 1 });
+assert.deepEqual(state.selEnd, { r: 3, c: 1 });
+assert.equal(state.sheetProofPageOverride, null);
+assert.equal(blurred, 1);
+
+selectSheetColumn(2, true);
+assert.deepEqual(state.selStart, { r: 0, c: 1 });
+assert.deepEqual(state.selEnd, { r: 3, c: 2 });
+
+selectSheetPageSection(1, 2, false);
+assert.deepEqual(state.selStart, { r: 1, c: 0 });
+assert.deepEqual(state.selEnd, { r: 2, c: 2 });
+
+selectSheetPageSection(3, 3, true);
+assert.deepEqual(state.selStart, { r: 1, c: 0 });
+assert.deepEqual(state.selEnd, { r: 3, c: 2 });
+console.log(JSON.stringify({ visuals, proofs, blurred }));
+"""
+    assert run_node(script) == {"visuals": 4, "proofs": 4, "blurred": 4}
+    assert 'focusFormulaOperator("+", "%")' in app_js
+    assert "allowSheetUndoFromFormula" in app_js
+    assert "sheetProofHovered" in app_js
