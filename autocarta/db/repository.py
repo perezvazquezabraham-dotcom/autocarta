@@ -56,12 +56,12 @@ class RollbackConflictError(ValueError):
 
 
 class CatalogRepository:
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, *, check_same_thread: bool = True):
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             parent = os.path.dirname(os.path.abspath(self.db_path))
             os.makedirs(parent, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=check_same_thread)
         self.conn.row_factory = sqlite3.Row
         init_db(self.conn)
 
@@ -69,11 +69,12 @@ class CatalogRepository:
         self.conn.close()
 
     @classmethod
-    def open_readonly(cls, db_path: str) -> "CatalogRepository":
+    def open_readonly(cls, db_path: str, *, check_same_thread: bool = True) -> "CatalogRepository":
         """Conexión de solo lectura (para previews que no deben escribir)."""
         self = cls.__new__(cls)
         self.db_path = str(db_path)
-        self.conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        self.conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True,
+                                    check_same_thread=check_same_thread)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
         return self
@@ -370,33 +371,94 @@ class CatalogRepository:
                                  dry_run=dry_run, source_type="bulk_fixed",
                                  description=f"Ajuste masivo {delta_amount:+g} MXN")
 
-    def set_manual_price(self, product_price_id: int, new_price, note: str = "",
-                         rounding_rule: str = DEFAULT_RULE) -> dict:
-        r = self.conn.execute("SELECT * FROM product_prices WHERE id=?",
-                              (product_price_id,)).fetchone()
-        if r is None:
-            raise ValueError(f"product_price inexistente: {product_price_id}")
-        old = _d(r["final_price"])
-        final = round_price(new_price, rounding_rule)
-        change_type = _change_type(old, final)
+    def apply_manual_prices(self, updates: list[dict], note: str = "",
+                            rounding_rule: str = DEFAULT_RULE,
+                            source_type: str = "manual",
+                            metadata: dict | None = None,
+                            record_unchanged: bool = False) -> dict:
+        """Aplica precios ya evaluados en un lote transaccional y auditable."""
+        if not updates:
+            return {"batch_id": None, "results": []}
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            batch_id = self.create_batch("manual", note or "Edición manual de precio",
-                                         {"product_price_id": product_price_id,
-                                          "requested_price": str(to_decimal(new_price)),
-                                          "rounding_rule": rounding_rule})
-            before = dict(r)
-            self.update_price(product_price_id, final_price=final)
-            after = dict(self.conn.execute(
-                "SELECT * FROM product_prices WHERE id=?", (product_price_id,)).fetchone())
-            self.record_history(batch_id, product_price_id, before, after, change_type)
+            pending = []
+            for update in updates:
+                if update.get("product_price_id") is not None:
+                    price_id = int(update["product_price_id"])
+                    row = self.conn.execute(
+                        "SELECT * FROM product_prices WHERE id=?", (price_id,)).fetchone()
+                else:
+                    row = self.conn.execute(
+                        "SELECT * FROM product_prices WHERE product_id=? AND variant_id=?"
+                        " AND price_label=?",
+                        (int(update["product_id"]), int(update["variant_id"]),
+                         str(update.get("price_label") or "default"))).fetchone()
+                if row is None:
+                    raise ValueError("product_price inexistente: %s" %
+                                     update.get("product_price_id", update.get("product_id")))
+                resolver = update.get("price_resolver")
+                requested = resolver(row) if resolver is not None else update.get("new_price")
+                if requested is None:
+                    raise ValueError("precio vacio")
+                final = round_price(requested, rounding_rule)
+                if final < 0:
+                    raise ValueError("el precio no puede ser negativo")
+                old = _d(row["final_price"])
+                before = dict(row)
+                after = dict(row)
+                is_changed = old != final
+                if is_changed or record_unchanged:
+                    after["final_price"] = str(final)
+                    after["updated_at"] = _now()
+                pending.append((before, after, old, final, is_changed))
+
+            changed = pending if record_unchanged else [item for item in pending if item[4]]
+            batch_id = None
+            if changed:
+                batch_meta = dict(metadata or {})
+                batch_meta.update({"rounding_rule": rounding_rule,
+                                   "product_price_ids": [item[1]["id"] for item in changed]})
+                batch_id = self.create_batch(source_type, note or "Edición manual de precio",
+                                             batch_meta)
+                for before, after, old, final, _is_changed in changed:
+                    self.conn.execute(
+                        "UPDATE product_prices SET final_price=?, updated_at=? WHERE id=?",
+                        (after["final_price"], after["updated_at"], after["id"]))
+                    self.record_history(batch_id, after["id"], before, after,
+                                        _change_type(old, final))
+
+            results = []
+            for before, after, old, final, is_changed in pending:
+                results.append({
+                    "product_price_id": int(after["id"]),
+                    "product_id": int(after["product_id"]),
+                    "variant_id": int(after["variant_id"]),
+                    "price_label": str(after["price_label"]),
+                    "old_price": None if old is None else str(old),
+                    "new_price": str(final),
+                    "change_type": _change_type(old, final),
+                    "changed": bool(is_changed),
+                    "row": after,
+                })
             self.conn.commit()
         except Exception:
             self.conn.rollback()
             raise
-        return {"batch_id": batch_id, "product_price_id": product_price_id,
-                "old_price": None if old is None else str(old),
-                "new_price": str(final), "change_type": change_type}
+        return {"batch_id": batch_id, "results": results}
+
+    def set_manual_price(self, product_price_id: int, new_price, note: str = "",
+                         rounding_rule: str = DEFAULT_RULE) -> dict:
+        report = self.apply_manual_prices(
+            [{"product_price_id": int(product_price_id), "new_price": new_price}],
+            note=note, rounding_rule=rounding_rule,
+            metadata={"product_price_id": int(product_price_id),
+                      "requested_price": str(to_decimal(new_price))},
+            record_unchanged=True)
+        result = report["results"][0]
+        return {"batch_id": report["batch_id"],
+                "product_price_id": result["product_price_id"],
+                "old_price": result["old_price"], "new_price": result["new_price"],
+                "change_type": result["change_type"]}
 
     # ------------------------------------------------------------------ #
     # Resumen                                                             #

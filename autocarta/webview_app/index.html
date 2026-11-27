@@ -8,20 +8,6 @@
 </head>
 <body data-view="preview">
   <div id="app" class="app-shell">
-    <!-- Filtros SVG offline para Liquid Tabs (sin display:none para WebView2/Chromium) -->
-    <svg class="liquid-svg-defs" aria-hidden="true" focusable="false">
-      <defs>
-        <filter id="acLiquidFolderGoo" x="-12%" y="-18%" width="124%" height="145%" color-interpolation-filters="sRGB">
-          <feGaussianBlur in="SourceGraphic" stdDeviation="4.2" result="blur" />
-          <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 19 -7.5" />
-        </filter>
-        <filter id="acLiquidPillGoo" x="-14%" y="-25%" width="128%" height="150%" color-interpolation-filters="sRGB">
-          <feGaussianBlur in="SourceGraphic" stdDeviation="4" result="blur" />
-          <feColorMatrix in="blur" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 18 -7" />
-        </filter>
-      </defs>
-    </svg>
-
     <!-- ================================================================
          FRANJA SUPERIOR 1: Proximidad Gestalt (Logo | AutoCarta | [Marca + Categorías]) | Modos
          ================================================================ -->
@@ -48,13 +34,8 @@
       <div class="topbar-right editor-only">
         <button type="button" id="btnTopSaveProject" class="secondary-btn topbar-save-btn"
                 title="Guarda tu proyecto editable (.autocarta) donde elijas, separado de las exportaciones">Guardar proyecto</button>
-        <div id="viewSegmented" class="view-segmented liquid-pill-tabs" role="tablist" aria-label="Modo de trabajo">
-          <div class="liquid-pill-surface" aria-hidden="true">
-            <div class="liquid-pill-goo">
-              <span class="liquid-pill-blob is-trail"></span>
-              <span class="liquid-pill-blob is-lead"></span>
-            </div>
-          </div>
+        <div id="viewSegmented" class="view-segmented" role="tablist" aria-label="Modo de trabajo">
+          <span class="tab-indicator" aria-hidden="true"></span>
           <button type="button" class="seg-btn is-active" data-switch-view="preview" role="tab" aria-selected="true">
             <svg viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M8 2.5V13.5" stroke="currentColor" stroke-width="1.4"/></svg>
             <span>Vista Previa</span>
@@ -89,7 +70,7 @@
           <span>Fuentes</span>
           <span id="fontReplaceDot" class="font-access-dot" hidden></span>
         </button>
-        <span class="shortcut-hint">Alt+Rueda: Zoom · Espacio+Clic: Mover</span>
+        <span class="shortcut-hint">Alt/Ctrl+Rueda: Zoom · Espacio+Clic: Mover</span>
         <span id="pageSpecsLabel" class="spec-meta">21.5 × 30 cm · 300 DPI · CMYK</span>
       </div>
 
@@ -265,7 +246,7 @@
                 <select id="iccSelect" class="native-select icc-select" hidden></select>
               </div>
 
-              <button type="button" id="btnZoomReset" class="zoom-pill" title="Zoom (Alt + Rueda para acercar/alejar, Espacio + Arrastrar para mover; clic para restablecer 100%)">100%</button>
+              <button type="button" id="btnZoomReset" class="zoom-pill" title="Zoom (Alt/Ctrl + Rueda para acercar/alejar, Espacio + Arrastrar para mover; clic para restablecer 100%)">100%</button>
             </div>
 
             <div class="capsule-right-group">
@@ -383,6 +364,7 @@
       <div class="sheet-main-split" id="sheetMainSplit">
         <div class="sheet-grid-wrap" id="sheetGridWrap">
           <table class="sheet-table" id="sheetTable" aria-label="Hoja de cálculo de precios">
+            <colgroup id="sheetTableCols"></colgroup>
             <thead id="sheetTableHead"></thead>
             <tbody id="sheetTableBody"></tbody>
           </table>
@@ -415,7 +397,7 @@
           </div>
           <div id="sheetProofViewport" class="sheet-proof-body sheet-proof-viewport" tabindex="0" title="Alt o Ctrl + rueda para zoom · Arrastra para mover cuando hay zoom · Espacio + arrastrar">
             <div id="sheetProofCanvas" class="sheet-proof-canvas">
-              <div class="sheet-proof-paper">
+              <div id="sheetProofPaper" class="sheet-proof-paper">
                 <img id="sheetProofImage" class="sheet-proof-image" alt="Página de la carta vinculada a la celda seleccionada" draggable="false" hidden />
                 <div id="sheetProofGuidesOverlay" class="guides-overlay sheet-proof-guides-overlay" hidden></div>
               </div>

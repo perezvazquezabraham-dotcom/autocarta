@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.11.0 — 2026-11-26 · Fluidez a 60 FPS en Hoja y Vista Previa, caché granular <2 ms y 12/12 cartas PSD externas sin fantasmas
+
+- **Detección universal en 12/12 cartas PSD externas (`blueprint/tokens.py`, `blueprint/matcher.py`, `onboarding.py`):** fusiona precios con centavos en capas separadas (`$8` + `.50`), reconoce platillos sin negrita (`WorkSans-Regular`), respeta tarjetas/bloques para evitar desfases, detecta secciones por tipografía relativa (`37/37`), elimina `70 → 0` platillos fantasma (logos, horarios, contacto, cargos mínimos y relleno) y deja de mutilar `DOUBLE` en nombres como `DOUBLE CHEESE / DOUBLE BURGER`; logra `169/169` precios y `137/137` platillos en el corpus externo sin regresiones en MVC/MVP.
+- **Exportación Photoshop compatible con PSDs de Canva (`engines/jsx/batch_update.jsx`):** `resolveContainersAndLeaf` recorre todos los grupos hermanos con el mismo nombre (p. ej. múltiples carpetas `"Group"`) en orden determinista bottom-to-top; verificado en Adobe Photoshop 2024 real (`verification.ok=true`, `0` cambios de visibilidad, `0` caídas a `MyriadPro-Regular`).
+- **Backend rápido y caché granular de Vista Previa (`db/schema.py`, `db/repository.py`, `webview_bridge.py`, `preview_engine.py`):** esquema SQLite memoizado por proceso, `edit_cell(..., light=True)` en `0.46–3.25 ms`, `apply_cell_updates` para fórmulas en 1 sola transacción reversible con 1 `Ctrl+Z`, caché de imagen JPEG final (`1.5–2.0 ms` en hit sin cambios), `Orig.` inmutable (`1.16–1.43 ms`) e invalidación por página/variante con recomposición local (`15.7–19.9 ms` editar + refrescar).
+- **Hoja de Cálculo, resize, animaciones y Vista Previa a 60 FPS (`webview_app/index.html`, `styles.css`, `app.js`):** edición optimista in-place en Hoja (`~10 ms` sin reconstruir la tabla ni 2º rebuild por desbordamientos), `<colgroup>` + `requestAnimationFrame` en resize de columnas/filas/divisores (persistiendo `localStorage` solo al soltar), adiós al filtro SVG Goo y `backdrop-filter: blur` sobre el canvas, zoom al cursor GPU (`translate3d`) con `Ctrl+Rueda`/pinza y `Alt+Rueda`, swap atómico con `img.decode()`, caché cliente de `Orig.` y encuadre estable en Modo Mover.
+
+---
+
 ## 1.10.0 — 2026-11-26 · Botón «Unificar idioma» en Hoja de Cálculo + detección exacta de trípticos PSD sin nombres de logo
 
 - **«Unificar idioma» en Hoja de Cálculo (`db/unify_variants.py`, `webview_bridge.py`, `index.html`, `styles.css`, `app.js`):** nuevo botón y modal limpio para unir en una sola fila platillos de cartas en otro idioma (p. ej. `Inglés` ↔ `U.G`/`U.P`/`Zacatlán`) mediante emparejamiento geométrico offline por página, posición vertical, columna, gramaje, precio base y palabras cognadas, con ajuste manual en 1 clic, protección contra destinos repetidos y preservando intacto el texto en inglés de la carta original.

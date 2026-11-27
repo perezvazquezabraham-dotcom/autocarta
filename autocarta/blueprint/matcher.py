@@ -67,6 +67,81 @@ _GENERIC_CORE = {
     "porcion", "orden", "menu",
 }
 
+_NON_DISH_COMPACT_RE = re.compile(
+    r"^(?:menu|specialmenu|foodmenu|mainmenu|takeawaymenu|foodname\d*|"
+    r"businessfor20years|proudlyfamilyowned|deliciousalldayeveryday|"
+    r"fungrydiner|theramenroadie|freedelivery|freehomedelivery|open24hours|"
+    r"contactus|minimumchargeoncreditcards.*|findaboutus|ordernow|"
+    r"waitingforyou|qualityhomecookedfood|modcafe.*|est\d+|delivery|"
+    r"italian|restaurant|italianrestaurant|hotburger)$",
+    re.IGNORECASE,
+)
+_SECTION_TEXT_RE = re.compile(
+    r"^(?:starters?|mains?|drinks?|appetizers?|salads?|main courses?|"
+    r"side dishes?|seafood|pizza|pasta|sides|large group servings|"
+    r"regular servings|lovely desserts|kids? meals?|cook on the grill|"
+    r"soft drinks|kids specials|burgers?|chicken|combos our best deals|"
+    r"bbq chicken|burgers combo set|desserts?|breads?|soups?|"
+    r"special (?:burgers?|deserts?|desserts?|drinks?))$",
+    re.IGNORECASE,
+)
+_TITLE_GROUP_RE = re.compile(
+    r"^(?:title|sub\s*title|title[\s-]*name)(?:\s*\d+)?$", re.IGNORECASE)
+_NON_SECTION_GROUP_RE = re.compile(
+    r"^(?:\d+|menu\s*\d+|contact(?:\s*\d+|\s*text)?|main text|text|texto|"
+    r"logo|branding|front side|back side|in[\s-]*side|out[\s-]*side)$",
+    re.IGNORECASE,
+)
+
+
+def _compact_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", strip_accents(str(text or "")).lower())
+
+
+def is_non_dish_text(text: str) -> bool:
+    """Texto de marca, contacto, promocion o relleno; nunca es un platillo."""
+    clean = _clean_text(text)
+    compact = _compact_text(clean)
+    if not compact:
+        return True
+    if _NON_DISH_COMPACT_RE.fullmatch(compact):
+        return True
+    if re.search(r"https?://|www\.|[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
+                 r"\b[a-z0-9-]+\.(?:com|net|org|site|info|biz)\b",
+                 clean, re.IGNORECASE):
+        return True
+    if re.fullmatch(r"\+?\d[\d\s().-]{6,}\d", clean):
+        return True
+    return bool(re.match(r"^\d+\s+main\s+st\b|^\d+\s+.*\b(?:city|state)\b",
+                         clean, re.IGNORECASE))
+
+
+def is_placeholder_text(text: str) -> bool:
+    return bool(re.fullmatch(r"foodname\d*", _compact_text(text), re.IGNORECASE))
+
+
+def is_section_heading_text(text: str, path: str = "", *,
+                            allow_group_match: bool = False) -> bool:
+    """Seccion real por vocabulario, grupo Title o encabezado de grupo."""
+    clean = _clean_text(text)
+    if not clean or is_non_dish_text(clean):
+        return False
+    norm = normalize_name(clean)
+    parts = [_clean_text(p) for p in str(path or "").split(" / ")]
+    title_group = any(_TITLE_GROUP_RE.fullmatch(p) for p in parts[1:-1])
+    if not title_group and any(_NON_SECTION_GROUP_RE.fullmatch(p) for p in parts[1:-1]):
+        return False
+    if _SECTION_TEXT_RE.fullmatch(norm) or title_group:
+        return True
+    compact = _compact_text(clean)
+    return allow_group_match and any(
+        compact == _compact_text(p) and not _GENERIC_GROUP_RE.fullmatch(p)
+        for p in parts[1:-1])
+
+
+def _clean_text(text: str) -> str:
+    return " ".join(str(text or "").replace("\xa0", " ").split())
+
 
 # --------------------------------------------------------------------------- #
 # Normalizacion y similitud de nombres                                         #
@@ -393,11 +468,110 @@ def line_records(layer: dict) -> list:
     return recs
 
 
-def _is_heading_layer(layer: dict, recs: list) -> bool:
+def _document_body_size(records: list) -> float:
+    sizes = []
+    for r in records:
+        text = _clean_text(r.get("text"))
+        font = str(r.get("font") or "")
+        if not r.get("size") or not re.search(r"[a-zA-Z]", text):
+            continue
+        if extract_price_tokens(text) or is_non_dish_text(text):
+            continue
+        if len(text) > 64 or len(text.split()) >= 9 \
+                or re.search(r"lorem ipsum|consectetur|adipiscing", text, re.IGNORECASE):
+            continue
+        if re.search(r"light|italic|oblique", font, re.IGNORECASE) and not r.get("bold"):
+            continue
+        sizes.append(float(r["size"]))
+    sizes.sort()
+    return sizes[len(sizes) // 2] if sizes else 0.0
+
+
+def _price_boxes(layers: list) -> list:
+    out = []
+    for layer in layers:
+        text = str((layer.get("text") or {}).get("text") or "")
+        if extract_price_tokens(text) and layer.get("bbox"):
+            out.append(layer["bbox"])
+    return out
+
+
+def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
+                      price_boxes: list | None = None) -> bool:
     nonempty = [r for r in recs if r["text"].strip()]
     if not nonempty or len(nonempty) > 2:
         return False
+    text = _clean_text(" ".join(r["text"] for r in nonempty))
+    if not re.search(r"[a-zA-Z]", text) or extract_price_tokens(text):
+        return False
+    if is_non_dish_text(text):
+        return True
+    path = str(layer.get("path") or "")
+    parts = [_clean_text(p) for p in path.split(" / ")]
+    compact = _compact_text(text)
+    group_header = any(compact == _compact_text(p) and not _GENERIC_GROUP_RE.fullmatch(p)
+                       for p in parts[1:-1])
+    title_group = any(_TITLE_GROUP_RE.fullmatch(p) for p in parts[1:-1])
+    section_text = is_section_heading_text(text, path, allow_group_match=True)
+    styled = any(r.get("bold") or re.search(
+        r"italic|oblique|solid|black|heavy|semibold|extrabold",
+        str(r.get("font") or ""), re.IGNORECASE) for r in nonempty)
+    max_size = max(float(r.get("size") or 0) for r in nonempty)
+    box = layer.get("bbox") or {}
+    near_price = False
+    if price_boxes is not None:
+        for pb in price_boxes:
+            gap = max(float(pb.get("left", 0)) - float(box.get("right", 0)),
+                      float(box.get("left", 0)) - float(pb.get("right", 0)), 0.0)
+            if _overlap_y(box, pb) > 0 and gap <= 3000.0:
+                near_price = True
+                break
+    if group_header and not near_price:
+        return True
+    if title_group and section_text:
+        return True
+    if body_size:
+        ratio = max_size / body_size
+        if section_text and (ratio >= 1.18 or not near_price):
+            return True
+        if styled and ratio >= 1.80 and len(text.split()) <= 8:
+            return True
+        if ratio >= 3.0 and len(text.split()) <= 2:
+            return True
     return all(r["bold"] and r["size"] >= 80 for r in nonempty)
+
+
+def _plain_titles(recs: list) -> list:
+    """Nombres regulares de una tarjeta; excluye descripciones claras."""
+    titles = []
+    for r in recs:
+        txt = r["text"].split("\t")[0].strip()
+        font = str(r.get("font") or "").lower()
+        if not txt or not re.search(r"[a-zA-Z]", txt) or is_non_dish_text(txt):
+            continue
+        if re.search(r"light|italic|oblique", font) and "bold" not in font:
+            continue
+        if extract_price_tokens(txt) or normalize_name(txt) in ("precio", "precios"):
+            continue
+        if len(txt) > 64 or len(txt.split()) > 9 or txt[0].islower() \
+                or txt.rstrip().endswith((".", ";", ":")):
+            continue
+        if re.match(r"^(?:fried|grilled|served|topped|with|con|creamy|spicy|"
+                    r"classic|layers|romaine|tomatoes|mixed greens|a classic)\b",
+                    txt, re.IGNORECASE) and ("," in txt or len(txt.split()) >= 6):
+            continue
+        if titles and r["i"] == titles[-1]["last_i"] + 1 \
+                and r["font"] == titles[-1]["font"] \
+                and abs(r["size"] - titles[-1]["size"]) < 1.0 \
+                and titles[-1]["text"].endswith(("|", "/", "&")):
+            titles[-1]["text"] += " " + txt
+            titles[-1]["last_i"] = r["i"]
+            titles[-1]["e"] = r["e"]
+            continue
+        titles.append({"i": r["i"], "last_i": r["i"], "s": r["s"], "e": r["e"],
+                       "text": txt, "y": r["y"], "size": r["size"],
+                       "font": r["font"], "regular": True})
+    return titles
 
 
 def _titles_of(recs: list) -> list:
@@ -413,7 +587,7 @@ def _titles_of(recs: list) -> list:
             if titles and txt and not r["bold"] and len(titles[-1]["desc"]) < 2:
                 titles[-1]["desc"].append(txt)
             continue
-        if normalize_name(txt) in ("precio", "precios"):
+        if normalize_name(txt) in ("precio", "precios") or is_non_dish_text(txt):
             continue
         if not re.search(r"[a-zA-Z]", txt):
             continue
@@ -425,6 +599,8 @@ def _titles_of(recs: list) -> list:
                        "y": r["y"], "size": r["size"], "desc": []})
     if not titles:
         titles = _bullet_titles(recs)
+    if not titles:
+        titles = _plain_titles(recs)
     return titles
 
 
@@ -618,19 +794,79 @@ def build_file_blueprint(file_entry: dict, catalog: dict, menu_type: str,
             "stats": _stats(slots)}
 
 
+def _specific_parent(path: str) -> str:
+    parent = parent_group(path)
+    last = parent.rsplit(" / ", 1)[-1] if parent else ""
+    if not parent or _GENERIC_GROUP_RE.fullmatch(last) \
+            or _NON_SECTION_GROUP_RE.fullmatch(last) or _PAGE_RE.match(last):
+        return ""
+    return parent
+
+
+def _standalone_card_pairs(price_layers: list, name_layers: list) -> dict:
+    """Pareja precios/tarjetas por columna y desplazamiento vertical estable."""
+    prices = [pv for pv in price_layers if len(pv["tokens"]) == 1
+              and not pv["recs"][pv["tokens"][0]["line_index"]]["text"]
+              .replace(pv["tokens"][0]["token"], "").strip(" \t")]
+    names = [nv for nv in name_layers if len(nv["titles"]) == 1]
+    columns = []
+    for pv in sorted(prices, key=lambda v: float(v["layer"]["bbox"].get("left", 0))):
+        left = float(pv["layer"]["bbox"].get("left", 0))
+        column = next((c for c in columns
+                       if abs(left - float(c[0]["layer"]["bbox"].get("left", 0))) <= 160),
+                      None)
+        if column is None:
+            columns.append([pv])
+        else:
+            column.append(pv)
+
+    assigned = [[] for _ in columns]
+    for nv in names:
+        nb = nv["layer"]["bbox"]
+        best = None
+        for ci, column in enumerate(columns):
+            for pv in column:
+                pb = pv["layer"]["bbox"]
+                gap = max(float(nb.get("left", 0)) - float(pb.get("right", 0)),
+                          float(pb.get("left", 0)) - float(nb.get("right", 0)), 0.0)
+                same_parent = _specific_parent(pv["layer"].get("path") or "") and \
+                    _specific_parent(pv["layer"].get("path") or "") == \
+                    _specific_parent(nv["layer"].get("path") or "")
+                name_left_of_price = float(nb.get("right", 0)) <= float(pb.get("left", 0)) + 60
+                if not (same_parent or gap <= 60.0 or (name_left_of_price and gap <= 600.0)):
+                    continue
+                score = (0 if same_parent else 1, gap)
+                if best is None or score < best[0]:
+                    best = (score, ci)
+        if best is not None:
+            assigned[best[1]].append(nv)
+
+    paired = {}
+    for column, candidates in zip(columns, assigned):
+        if len(column) < 2 or len(candidates) != len(column):
+            continue
+        ps = sorted(column, key=lambda v: v["recs"][v["tokens"][0]["line_index"]]["y"])
+        ns = sorted(candidates, key=lambda v: v["titles"][0]["y"])
+        # En una columna de tarjetas completas, el orden vertical es mas fiable
+        # que una distancia fija: cubre bloques con separaciones distintas.
+        for pv, nv in zip(ps, ns):
+            paired[(pv["layer"]["index"], pv["tokens"][0]["start"])] = nv
+    return paired
+
+
 def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
                 warnings: list, dup_pairs: list) -> list:
     info = {}
-    for l in layers:
-        recs = line_records(l)
+    records = [(l, line_records(l)) for l in layers]
+    body_size = _document_body_size([r for _l, recs in records for r in recs])
+    price_boxes = _price_boxes(layers)
+    for l, recs in records:
         text = (l.get("text") or {}).get("text") or ""
         toks = extract_price_tokens(text)
-        headings = []
-        if _is_heading_layer(l, recs):
-            headings = [r["text"].strip() for r in recs if r["text"].strip()]
+        heading = _is_heading_layer(l, recs, body_size, price_boxes)
+        headings = [r["text"].strip() for r in recs if r["text"].strip()] if heading else []
         info[l["index"]] = {"layer": l, "recs": recs, "tokens": toks,
-                            "titles": [] if toks or _is_heading_layer(l, recs)
-                            else _titles_of(recs),
+                            "titles": [] if toks or heading else _titles_of(recs),
                             "headings": headings,
                             "pure": is_pure_price_column(text) if toks else False}
     heading_layers = [v for v in info.values() if v["headings"]]
@@ -656,8 +892,19 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
 
     slots = []
     groups = {}
+    card_pairs = _standalone_card_pairs(price_layers, name_layers)
     for pv in price_layers:
         l = pv["layer"]
+        card_nv = card_pairs.get((l["index"], pv["tokens"][0]["start"]))
+        if card_nv is not None:
+            title = card_nv["titles"][0]
+            slots.append(_make_slot(
+                pv, pv["tokens"][0], title["text"], card_nv["layer"]["path"], False,
+                _headings_for(page, card_nv["layer"], heading_layers, pv,
+                              extra=_subgroup_headings(card_nv["layer"])),
+                None, catalog, menu_type, title_y=title["y"],
+                description=" ".join(title.get("desc") or [])))
+            continue
         inline = [t for t in pv["tokens"]
                   if pv["recs"][t["line_index"]]["text"].replace(t["token"], "").strip(" \t")]
         if inline and not pv["pure"]:
@@ -793,7 +1040,8 @@ def _subgroup_headings(layer: dict) -> list:
     parts = [p.strip() for p in (layer.get("path") or "").split(" / ")]
     out = []
     for seg in parts[1:-1]:
-        if _GENERIC_GROUP_RE.match(seg) or seg.lower() in _NEW_MARKERS:
+        if _GENERIC_GROUP_RE.match(seg) or _NON_SECTION_GROUP_RE.fullmatch(seg) \
+                or seg.lower() in _NEW_MARKERS:
             continue
         out.append(seg)
     return out

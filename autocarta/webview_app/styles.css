@@ -107,8 +107,7 @@ button {
   transition: background-color 140ms var(--ease-out),
               border-color 140ms var(--ease-out),
               color 140ms var(--ease-out),
-              transform 110ms var(--ease-out),
-              box-shadow 140ms var(--ease-out);
+              transform 110ms var(--ease-out);
 }
 button:active:not(:disabled) {
   transform: scale(0.97);
@@ -322,16 +321,7 @@ body[data-view="home"] .sheet-only { display: none !important; }
   box-shadow: inset 0 0 0 1px rgba(67, 105, 91, 0.24);
 }
 
-/* SVG defs ocultos (sin display:none para que Chromium/WebView2 evalúe filtros) */
-.liquid-svg-defs {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  pointer-events: none;
-}
-
-/* Segmented view switcher — PinUI Liquid Pill Tabs (Verde Plaza unificado) */
+/* Pestañas minimalistas: solo transform y opacity, sin filtros SVG */
 .view-segmented {
   position: relative;
   display: inline-flex;
@@ -342,31 +332,22 @@ body[data-view="home"] .sheet-only { display: none !important; }
   gap: 2px;
   isolation: isolate;
 }
-.liquid-pill-surface {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  overflow: hidden;
-  pointer-events: none;
-  z-index: 1;
-}
-.liquid-pill-goo {
-  position: absolute;
-  inset: 0;
-  filter: url(#acLiquidPillGoo);
-}
-.liquid-pill-blob {
+.tab-indicator {
   position: absolute;
   top: 3px;
   left: 0;
   height: 28px;
-  width: 0;
+  width: 100%;
   border-radius: var(--radius-pill);
   background: var(--brand-primary);
   opacity: 0;
-  will-change: transform, width;
+  transform: translate3d(0, 0, 0) scaleX(0);
+  transform-origin: left center;
+  pointer-events: none;
+  z-index: 1;
+  transition: transform 260ms var(--ease-out), opacity 160ms var(--ease-out);
 }
-.view-segmented.has-liquid-ready .liquid-pill-blob {
+.view-segmented.has-liquid-ready .tab-indicator {
   opacity: 1;
 }
 .seg-btn {
@@ -464,46 +445,23 @@ body[data-view="home"] .sheet-only { display: none !important; }
   z-index: 0;
 }
 .menu-pills.is-single .liquid-folder-strip { display: none; }
-.liquid-folder-surface {
+.menu-tab-indicator {
   position: absolute;
-  inset: 0 -2px -2px -2px;
-  border-radius: 11px 11px 0 0;
-  overflow: hidden;
+  top: 2px;
+  left: 0;
+  bottom: 1px;
+  width: 100%;
+  border-radius: 10px 10px 0 0;
+  background: var(--brand-primary-tint);
+  box-shadow: inset 0 0 0 1px rgba(67, 105, 91, 0.18);
+  opacity: 0;
+  transform: translate3d(0, 0, 0) scaleX(0);
+  transform-origin: left center;
   pointer-events: none;
   z-index: 1;
-  filter: drop-shadow(0 -1px 2px rgba(23, 33, 29, 0.045));
+  transition: transform 240ms var(--ease-out), opacity 140ms var(--ease-out);
 }
-.liquid-folder-goo {
-  position: absolute;
-  inset: 0;
-  filter: url(#acLiquidFolderGoo);
-}
-.liquid-folder-base {
-  position: absolute;
-  left: -10px;
-  right: -10px;
-  bottom: -6px;
-  height: 9px;
-  background: var(--surface-canvas);
-}
-.liquid-folder-blob,
-.liquid-folder-blob-trail {
-  position: absolute;
-  top: 0;
-  left: 0;
-  bottom: -6px;
-  width: 0;
-  border-radius: 12px 12px 0 0;
-  background: var(--surface-canvas);
-  opacity: 0;
-  will-change: transform, width;
-  transition: opacity 80ms linear;
-}
-.liquid-folder-blob-trail {
-  top: 7px;
-}
-.menu-pills.has-liquid-ready .liquid-folder-blob,
-.menu-pills.has-liquid-ready .liquid-folder-blob-trail {
+.menu-pills.has-liquid-ready .menu-tab-indicator {
   opacity: 1;
 }
 .liquid-folder-underline {
@@ -511,13 +469,15 @@ body[data-view="home"] .sheet-only { display: none !important; }
   bottom: 5px;
   left: 0;
   height: 2.5px;
-  width: 0;
+  width: 100%;
   border-radius: 999px;
   background: var(--brand-primary);
   pointer-events: none;
   z-index: 3;
   opacity: 0;
-  will-change: transform, width;
+  transform: translate3d(0, 0, 0) scaleX(0);
+  transform-origin: left center;
+  transition: transform 240ms var(--ease-out), opacity 140ms var(--ease-out);
 }
 .menu-pills.has-liquid-ready .liquid-folder-underline {
   opacity: 1;
@@ -769,9 +729,6 @@ body[data-view="home"] .sheet-only { display: none !important; }
   min-height: 0;
   overflow: hidden;
 }
-.workspace-preview.is-resetting-split {
-  transition: grid-template-columns 220ms var(--ease-out);
-}
 
 .editor-pane {
   display: flex;
@@ -816,9 +773,7 @@ body[data-view="home"] .sheet-only { display: none !important; }
   opacity: 0.48;
   pointer-events: none;
   transition: opacity 150ms var(--ease-out),
-              background-color 150ms var(--ease-out),
-              height 160ms var(--ease-out),
-              box-shadow 160ms var(--ease-out);
+              background-color 150ms var(--ease-out);
 }
 .workspace-splitter:hover,
 .workspace-splitter:focus-visible,
@@ -1074,8 +1029,7 @@ body.is-resizing-split .preview-table-wrap {
   background: #EAEFE9;
   color: #3D594E;
   transition: background-color 240ms var(--ease-out),
-              color 240ms var(--ease-out),
-              border-radius 180ms var(--ease-out);
+              color 240ms var(--ease-out);
 }
 .row-idx {
   font-family: var(--font-body);
@@ -1097,8 +1051,7 @@ body.is-resizing-split .preview-table-wrap {
   border-radius: 7px;
   background: rgba(242, 239, 232, 0.72);
   overflow: hidden;
-  transition: background-color 220ms var(--ease-out),
-              border-radius 180ms var(--ease-out);
+  transition: background-color 220ms var(--ease-out);
 }
 .psel-label.is-hover {
   background: rgba(233, 229, 220, 0.92);
@@ -1328,9 +1281,8 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
 }
 
 .floating-capsule {
-  background: rgba(251, 250, 247, 0.92);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.72);
+  background: rgba(251, 250, 247, 0.96);
+  border: 1px solid rgba(120, 128, 121, 0.24);
   box-shadow: var(--shadow-capsule);
   border-radius: var(--radius-pill);
   display: inline-flex;
@@ -1749,7 +1701,6 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   border-radius: 3px;
   background: rgba(67, 105, 91, 0.14);
   pointer-events: none;
-  will-change: transform;
 }
 .link-drag-ghost.is-price {
   border-color: var(--brand-accent);
@@ -1850,9 +1801,16 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   max-width: 100%;
   padding: 12px;
   transform-origin: center center;
-  transition: transform 140ms var(--ease-out);
+  transition: transform 120ms ease-out;
 }
-.specimen-frame.is-dragging { transition: none; }
+.specimen-frame.is-dragging,
+.proofing-pane.is-interacting .specimen-frame {
+  transition: none;
+}
+.proofing-pane.is-panning .specimen-frame,
+.proofing-pane.is-zooming .specimen-frame {
+  will-change: transform;
+}
 
 .crop-mark {
   position: absolute;
@@ -1892,9 +1850,6 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   user-select: none;
   -webkit-user-drag: none;
   transition: none;
-}
-body.links-active .specimen-img {
-  max-height: calc(100vh - 300px);
 }
 
 .proofing-hd-note {
@@ -2324,6 +2279,14 @@ body.links-active .specimen-img {
   align-items: center;
   justify-content: center;
   transform-origin: center center;
+  transition: transform 120ms ease-out;
+}
+.sheet-proof-viewport.is-interacting .sheet-proof-canvas,
+.sheet-proof-viewport.is-dragging .sheet-proof-canvas {
+  transition: none;
+}
+.sheet-proof-viewport.is-panning .sheet-proof-canvas,
+.sheet-proof-viewport.is-zooming .sheet-proof-canvas {
   will-change: transform;
 }
 .sheet-proof-paper {
@@ -2515,6 +2478,9 @@ body.links-active .specimen-img {
   font-variant-numeric: tabular-nums lining-nums;
   user-select: none;
 }
+.sheet-table tbody.is-uniform-resize tr:not(.sheet-section-row) {
+  height: var(--sheet-row-h) !important;
+}
 .sheet-table tbody td.col-num {
   width: 52px;
   min-width: 44px;
@@ -2635,7 +2601,7 @@ body.links-active .specimen-img {
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
-  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out);
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
 }
 .sheet-page-jump-btn:hover {
   background: var(--brand-primary-tint);
@@ -2658,30 +2624,56 @@ body.links-active .specimen-img {
   text-transform: none;
 }
 
-/* Tiradores de redimensionado estilo Excel */
+/* Tiradores invisibles de 10px; la línea solo aparece al pasar o arrastrar */
 .sheet-table thead th .col-resize-handle {
   position: absolute;
   top: 0;
-  right: -3px;
+  right: -5px;
   bottom: 0;
-  width: 6px;
+  width: 10px;
   cursor: col-resize;
   z-index: 4;
+  touch-action: none;
 }
-.sheet-table thead th .col-resize-handle:hover {
-  background: rgba(67, 105, 91, 0.24);
+.sheet-table thead th .col-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 4px;
+  width: 1px;
+  background: var(--brand-primary);
+  opacity: 0;
+  transition: opacity 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+.sheet-table thead th .col-resize-handle:hover::after,
+body.is-resizing .sheet-table .col-resize-handle::after {
+  opacity: 0.65;
 }
 .sheet-table tbody td.col-num .row-resize-handle {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -2px;
-  height: 5px;
+  bottom: -5px;
+  height: 10px;
   cursor: row-resize;
   z-index: 2;
+  touch-action: none;
 }
-.sheet-table tbody td.col-num .row-resize-handle:hover {
-  background: rgba(67, 105, 91, 0.24);
+.sheet-table tbody td.col-num .row-resize-handle::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  height: 1px;
+  background: var(--brand-primary);
+  opacity: 0;
+  transition: opacity 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+.sheet-table tbody td.col-num .row-resize-handle:hover::after,
+body.is-resizing .sheet-table .row-resize-handle::after {
+  opacity: 0.65;
 }
 
 /* Borrar producto en dos clics */
@@ -3201,7 +3193,7 @@ body.links-active .specimen-img {
   width: 35%;
   background: var(--brand-primary);
   border-radius: var(--radius-pill);
-  transition: width 240ms var(--ease-out);
+  transition: none;
 }
 .modal-divider { border: none; border-top: 1px solid var(--border-hairline); margin: 4px 0; }
 .export-xlsx-strip {
@@ -4297,7 +4289,7 @@ body[data-reduced-motion="true"] *::after {
   box-shadow: 0 2px 6px rgba(23, 33, 29, 0.12);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 160ms var(--ease-out), background 160ms var(--ease-out);
+  transition: opacity 160ms var(--ease-out), background-color 160ms var(--ease-out);
 }
 .home-card-archive svg { width: 14px; height: 14px; }
 .home-project-wrap:hover .home-card-archive,
@@ -4335,7 +4327,7 @@ body[data-reduced-motion="true"] *::after {
   box-shadow: 0 2px 6px rgba(23, 33, 29, 0.12);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 160ms var(--ease-out), background 160ms var(--ease-out), color 160ms var(--ease-out);
+  transition: opacity 160ms var(--ease-out), background-color 160ms var(--ease-out), color 160ms var(--ease-out);
 }
 .home-card-delete svg { width: 13px; height: 13px; }
 .home-card-delete .del-label { display: none; }
@@ -4384,8 +4376,7 @@ body[data-reduced-motion="true"] *::after {
   overflow: hidden;
   width: 100%;
   cursor: pointer;
-  will-change: transform;
-  transition: border-color 180ms var(--ease-out), box-shadow 200ms var(--ease-out);
+  transition: border-color 180ms var(--ease-out);
 }
 .home-project-card:active:not(:disabled) {
   transform: none;
@@ -4462,9 +4453,8 @@ body[data-reduced-motion="true"] *::after {
   right: 10px;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
-  background: rgba(251, 250, 247, 0.90);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.72);
+  background: rgba(251, 250, 247, 0.96);
+  border: 1px solid rgba(120, 128, 121, 0.24);
   font-family: var(--font-header);
   font-size: 10px;
   font-weight: 700;
@@ -4701,7 +4691,7 @@ body[data-reduced-motion="true"] *::after {
   border: 1.5px dashed var(--border-strong);
   border-radius: var(--radius-md);
   background: var(--surface-canvas);
-  transition: padding 180ms ease;
+  transition: none;
 }
 .wizard-upload-hero.is-compact { padding: 18px 20px; }
 .wizard-primary-action {
@@ -5586,7 +5576,7 @@ body[data-reduced-motion="true"] *::after {
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
+  transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out), color 120ms var(--ease-out);
 }
 .portion-chip-btn:hover {
   background: var(--brand-primary-tint);

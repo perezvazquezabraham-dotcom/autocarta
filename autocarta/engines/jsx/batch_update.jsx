@@ -151,32 +151,49 @@ function childSetByName(container, name) {
     return null;
 }
 
+// Devuelve TODOS los LayerSet hijos con ese nombre en orden bottom-to-top
+// (coincide con el orden ascendente de layer_index en archivos PSD/Canva con
+// varios grupos hermanos llamados igual, p. ej. "Group").
+function childSetsByName(container, name) {
+    var out = [], i, it;
+    for (i = container.layers.length - 1; i >= 0; i--) {
+        it = container.layers[i];
+        if (it.typename === "LayerSet" && it.name === name) { out.push(it); }
+    }
+    return out;
+}
+
 // Navega "Pag 2 / Grupo 28 / $113..." por TODA la jerarquia de LayerSets.
 // Tolera " / " dentro del nombre de una capa (p. ej. "IND $270 / HAZLO PAQUETE")
-// o de un grupo: avanza mientras exista un LayerSet hijo y conserva el resto
-// unido con " / " como nombre exacto de la capa hoja.
-function resolveContainerAndLeaf(doc, layerPath) {
-    var parts = String(layerPath).split(" / "), cur = doc, i = 0, nextSet, merged;
-    while (i < parts.length - 1) {
-        nextSet = childSetByName(cur, parts[i]);
-        if (nextSet) {
-            cur = nextSet;
-            i++;
-            continue;
-        }
-        if (i + 1 < parts.length - 1) {
-            merged = childSetByName(cur, parts[i] + " / " + parts[i + 1]);
-            if (merged) {
-                cur = merged;
-                i += 2;
-                continue;
+// o de un grupo, y tambien varios grupos hermanos con el mismo nombre.
+function resolveContainersAndLeaf(doc, layerPath) {
+    var parts = String(layerPath).split(" / "), out = [];
+    function walk(cur, idx) {
+        if (idx < parts.length - 1) {
+            var direct = childSetsByName(cur, parts[idx]);
+            if (direct.length > 0) {
+                for (var d = 0; d < direct.length; d++) { walk(direct[d], idx + 1); }
+                return;
+            }
+            if (idx + 1 < parts.length - 1) {
+                var merged = childSetsByName(cur, parts[idx] + " / " + parts[idx + 1]);
+                if (merged.length > 0) {
+                    for (var m = 0; m < merged.length; m++) { walk(merged[m], idx + 2); }
+                    return;
+                }
             }
         }
-        break;
+        var leafParts = [], k;
+        for (k = idx; k < parts.length; k++) { leafParts.push(parts[k]); }
+        out.push({ container: cur, leaf: leafParts.join(" / ") });
     }
-    var leafParts = [], k;
-    for (k = i; k < parts.length; k++) { leafParts.push(parts[k]); }
-    return { container: cur, leaf: leafParts.join(" / ") };
+    walk(doc, 0);
+    return out;
+}
+
+function resolveContainerAndLeaf(doc, layerPath) {
+    var all = resolveContainersAndLeaf(doc, layerPath);
+    return all.length > 0 ? all[0] : null;
 }
 
 function resolvePathContainer(doc, layerPath) {
@@ -185,12 +202,15 @@ function resolvePathContainer(doc, layerPath) {
 }
 
 function findLayerByPath(doc, layerPath) {
-    var r = resolveContainerAndLeaf(doc, layerPath);
-    if (!r || !r.container) { return null; }
-    var container = r.container, leaf = r.leaf;
-    for (var i = 0; i < container.layers.length; i++) {
-        var it = container.layers[i];
-        if (it.typename !== "LayerSet" && it.name === leaf) { return it; }
+    var all = resolveContainersAndLeaf(doc, layerPath), cIdx, i, container, leaf, it;
+    for (cIdx = 0; cIdx < all.length; cIdx++) {
+        container = all[cIdx].container;
+        leaf = all[cIdx].leaf;
+        if (!container) { continue; }
+        for (i = 0; i < container.layers.length; i++) {
+            it = container.layers[i];
+            if (it.typename !== "LayerSet" && it.name === leaf) { return it; }
+        }
     }
     return null;
 }
@@ -207,24 +227,32 @@ function layerInArray(arr, layer) {
 // ascendente de layer_index, asi que el duplicado k-esimo del job corresponde
 // al k-esimo match contando desde el fondo.
 function findLayerByPathAndText(doc, layerPath, matchText, used) {
-    var r = resolveContainerAndLeaf(doc, layerPath);
-    if (!r || !r.container) { return null; }
-    var container = r.container, leaf = r.leaf;
+    var all = resolveContainersAndLeaf(doc, layerPath);
+    if (!all.length) { return null; }
     var want = normText(matchText), alt = stripTrailingCR(want);
-    var i, it, c;
-    for (i = container.layers.length - 1; i >= 0; i--) {
-        it = container.layers[i];
-        if (it.typename === "LayerSet" || it.name !== leaf || it.kind !== LayerKind.TEXT) { continue; }
-        if (used && layerInArray(used, it)) { continue; }
-        c = "";
-        try { c = normText(it.textItem.contents); } catch (e) {}
-        if (c === want || c === alt) { return it; }
+    var cIdx, i, it, c, container, leaf;
+    for (cIdx = 0; cIdx < all.length; cIdx++) {
+        container = all[cIdx].container;
+        leaf = all[cIdx].leaf;
+        if (!container) { continue; }
+        for (i = container.layers.length - 1; i >= 0; i--) {
+            it = container.layers[i];
+            if (it.typename === "LayerSet" || it.name !== leaf || it.kind !== LayerKind.TEXT) { continue; }
+            if (used && layerInArray(used, it)) { continue; }
+            c = "";
+            try { c = normText(it.textItem.contents); } catch (e) {}
+            if (c === want || c === alt) { return it; }
+        }
     }
-    // fallback: busqueda por texto unico dentro del contenedor de la ruta
-    var found = findTextLayers(container, want, []);
+    // fallback: busqueda por texto unico dentro de los contenedores de la ruta
     var avail = [];
-    for (i = 0; i < found.length; i++) {
-        if (!used || !layerInArray(used, found[i])) { avail.push(found[i]); }
+    for (cIdx = 0; cIdx < all.length; cIdx++) {
+        container = all[cIdx].container;
+        if (!container) { continue; }
+        var found = findTextLayers(container, want, []);
+        for (i = 0; i < found.length; i++) {
+            if (!used || !layerInArray(used, found[i])) { avail.push(found[i]); }
+        }
     }
     if (avail.length === 1) { return avail[0]; }
     return null;

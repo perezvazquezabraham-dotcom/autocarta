@@ -150,15 +150,15 @@ def test_real_trifold_psd_import_uses_printed_names_and_prices():
         shutil.copy2(TRIFOLD_PSD, psd)
         analysis = onboarding.analyze_design_file(str(psd))
         assert analysis["ok"], analysis
-        assert analysis["dishes_count"] == 16
-        assert analysis["prices_count"] == 16
+        assert analysis["dishes_count"] == 15
+        assert analysis["prices_count"] == 15
 
         db = work / "catalog.sqlite"
         result = onboarding.import_new_design_file(
             str(psd), str(db), brand_name="Casa Prueba", category_name="General",
         )
         assert result["ok"], result
-        assert len(result["dishes"]) == 16
+        assert len(result["dishes"]) == 15
         detected = {dish["name"]: dish["price"] for dish in result["dishes"]
                     if dish["price"] is not None}
         assert detected == {
@@ -166,13 +166,14 @@ def test_real_trifold_psd_import_uses_printed_names_and_prices():
             "AUTHENTIC GRILL": "13", "BBQ MEAT": "12", "BEST TASTE": "11",
             "BROWNE": "14", "BEST CHEESE CAKE": "10", "CARROT CAKE": "13",
             "CHOCOLATE": "12", "APPLE PE": "11", "WATER": "14", "BEER": "10",
-            "COCK TAIL": "13", "TONC": "12", "BEER 0.0": "11", "DRINKS": "11",
+            "COCK TAIL": "13", "TONC": "12", "BEER 0.0": "11",
         }
         assert "FAMILY" not in detected
+        assert "DRINKS" not in detected
         conn = sqlite3.connect(db)
         try:
-            assert conn.execute("SELECT COUNT(*) FROM product_prices").fetchone()[0] == 16
-            assert conn.execute("SELECT COUNT(*) FROM blueprint_slots").fetchone()[0] == 16
+            assert conn.execute("SELECT COUNT(*) FROM product_prices").fetchone()[0] == 15
+            assert conn.execute("SELECT COUNT(*) FROM blueprint_slots").fetchone()[0] == 15
         finally:
             conn.close()
     finally:

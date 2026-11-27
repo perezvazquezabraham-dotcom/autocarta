@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from functools import wraps
@@ -102,6 +103,9 @@ def _sqlite_readonly(path: str):
     from pathlib import Path
 
     return sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)
+
+
+_UNSET = object()
 
 
 def _guard(func):
@@ -378,6 +382,16 @@ class AutoCartaBridge:
         self._bg_compile_inflight = set()
         self._import_progress = {"active": False, "current": 0, "total": 0, "file": "", "message": ""}
         self._thumb_cache = {}
+        self._manifest_cache = {}
+        # En pytest se cierra por llamada: Windows no puede borrar temporales
+        # con SQLite abierto. La app sí mantiene las conexiones calientes.
+        self._hot_connections = "PYTEST_CURRENT_TEST" not in os.environ
+        self._edit_repo = None
+        self._edit_repo_identity = None
+        self._edit_repo_lock = threading.RLock()
+        self._preview_repo = None
+        self._preview_repo_identity = None
+        self._preview_repo_lock = threading.RLock()
         self._session_checkpoint_path = None
         self._snapshot_session_start()
         try:
@@ -387,6 +401,8 @@ class AutoCartaBridge:
                 _pb.set_configured_photoshop_exe(cfg_ps)
         except Exception:
             pass
+        if self._hot_connections and os.path.isfile(self.db_path):
+            self._edit_repository()
 
     # ------------------------------------------------------------------ #
     # Helpers                                                             #
@@ -443,6 +459,8 @@ class AutoCartaBridge:
     def _repo(self) -> CatalogRepository:
         from autocarta.db.repository import CatalogRepository
 
+        if getattr(self, "_hot_connections", False) and self.db_path != ":memory:":
+            self._edit_repository()
         return CatalogRepository(self.db_path)
 
     def _read_repo(self) -> CatalogRepository:
@@ -451,6 +469,110 @@ class AutoCartaBridge:
         if self.db_path == ":memory:" or not os.path.isfile(self.db_path):
             return self._repo()
         return CatalogRepository.open_readonly(self.db_path)
+
+    def _db_identity(self) -> tuple:
+        if self.db_path == ":memory:":
+            return (self.db_path,)
+        try:
+            st = os.stat(self.db_path)
+            return (os.path.realpath(self.db_path), st.st_dev, st.st_ino)
+        except OSError:
+            return (os.path.realpath(self.db_path), None, None)
+
+    def _edit_repository(self) -> CatalogRepository:
+        from autocarta.db.repository import CatalogRepository
+
+        if not getattr(self, "_hot_connections", False):
+            return CatalogRepository(self.db_path)
+        identity = self._db_identity()
+        with self._edit_repo_lock:
+            if self._edit_repo is None or self._edit_repo_identity != identity:
+                if self._edit_repo is not None:
+                    self._edit_repo.close()
+                self._edit_repo = CatalogRepository(
+                    self.db_path, check_same_thread=False)
+                self._edit_repo.conn.execute("PRAGMA wal_autocheckpoint=0")
+                # Prepara las páginas del historial para que la primera edición
+                # no pague la asignación de disco; no deja filas ni cambia IDs.
+                try:
+                    conn = self._edit_repo.conn
+                    seq = dict(conn.execute(
+                        "SELECT name,seq FROM sqlite_sequence WHERE name IN"
+                        " ('change_batches','price_history')"))
+                    price_id = conn.execute("SELECT id FROM product_prices LIMIT 1").fetchone()
+                    conn.execute("BEGIN IMMEDIATE")
+                    if price_id is not None:
+                        batch_id = conn.execute(
+                            "INSERT INTO change_batches(source_type,description,created_at)"
+                            " VALUES('warmup','warmup','1970-01-01T00:00:00+00:00')").lastrowid
+                        conn.execute(
+                            "INSERT INTO price_history(batch_id,product_price_id,change_type,created_at)"
+                            " VALUES(?,?,'unchanged','1970-01-01T00:00:00+00:00')",
+                            (batch_id, price_id[0]))
+                        conn.execute("DELETE FROM price_history WHERE batch_id=?", (batch_id,))
+                        conn.execute("DELETE FROM change_batches WHERE id=?", (batch_id,))
+                        for name in ("change_batches", "price_history"):
+                            if name in seq:
+                                conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?",
+                                             (seq[name], name))
+                            else:
+                                conn.execute("DELETE FROM sqlite_sequence WHERE name=?", (name,))
+                    conn.commit()
+                except Exception:
+                    self._edit_repo.conn.rollback()
+                self._edit_repo_identity = identity
+            return self._edit_repo
+
+    def _preview_repository(self) -> CatalogRepository:
+        from autocarta.db.repository import CatalogRepository
+
+        if not getattr(self, "_hot_connections", False):
+            return self._read_repo()
+        identity = self._db_identity()
+        with self._preview_repo_lock:
+            if self._preview_repo is None or self._preview_repo_identity != identity:
+                if self._preview_repo is not None:
+                    self._preview_repo.close()
+                self._preview_repo = CatalogRepository.open_readonly(
+                    self.db_path, check_same_thread=False)
+                self._preview_repo_identity = identity
+            return self._preview_repo
+
+    @contextmanager
+    def _edit_connection(self):
+        lock = getattr(self, "_edit_repo_lock", None)
+        if lock is None:
+            lock = self._edit_repo_lock = threading.RLock()
+        with lock:
+            repo = self._edit_repository()
+            try:
+                yield repo
+            finally:
+                if not getattr(self, "_hot_connections", False):
+                    repo.close()
+
+    @contextmanager
+    def _preview_connection(self):
+        lock = getattr(self, "_preview_repo_lock", None)
+        if lock is None:
+            lock = self._preview_repo_lock = threading.RLock()
+        with lock:
+            repo = self._preview_repository()
+            try:
+                yield repo
+            finally:
+                if not getattr(self, "_hot_connections", False):
+                    repo.close()
+
+    def close(self) -> None:
+        with self._edit_repo_lock:
+            if self._edit_repo is not None:
+                self._edit_repo.close()
+                self._edit_repo = None
+        with self._preview_repo_lock:
+            if self._preview_repo is not None:
+                self._preview_repo.close()
+                self._preview_repo = None
 
     def _brand(self, repo, code):
         needle = _norm(code)
@@ -963,13 +1085,24 @@ class AutoCartaBridge:
         self._invalidate_preview_cache(path)
         return rebound
 
-    def _find_manifest(self, template_id):
+    def _find_manifest(self, template_id, repo=None, row=None):
         tid = int(template_id)
-        repo = self._read_repo()
-        row = None
+        cache_key = (tid, os.path.realpath(self.db_path))
+        cached = getattr(self, "_manifest_cache", {}).get(cache_key)
+        owns_repo = repo is None
+        if owns_repo:
+            repo = self._read_repo()
         active_tids: set[int] = set()
         try:
-            row = self._template_row(repo, tid)
+            if row is None:
+                row = self._template_row(repo, tid)
+            if cached is not None:
+                meta_json, row_vid, path, file_sig, data = cached
+                if (meta_json == row["metadata_json"] and row_vid == row["variant_id"]
+                        and os.path.isfile(path)):
+                    st = os.stat(path)
+                    if file_sig == (st.st_mtime_ns, st.st_size):
+                        return path, data
             active_tids = {
                 int(r["id"])
                 for r in repo.conn.execute("SELECT id FROM templates").fetchall()
@@ -982,8 +1115,22 @@ class AutoCartaBridge:
         except Exception:
             raw = None
         finally:
-            repo.close()
+            if owns_repo:
+                repo.close()
         row_vid = (row["variant_id"] if (row is not None and "variant_id" in row.keys()) else None)
+
+        def remember(path, data):
+            if row is not None:
+                try:
+                    st = os.stat(path)
+                    if not hasattr(self, "_manifest_cache"):
+                        self._manifest_cache = {}
+                    self._manifest_cache[cache_key] = (
+                        row["metadata_json"], row_vid, path, (st.st_mtime_ns, st.st_size), data)
+                except OSError:
+                    pass
+            return path, data
+
         if raw:
             candidates = [str(raw)] if os.path.isabs(str(raw)) else [
                 os.path.join(self.compiled_root, str(raw)),
@@ -995,29 +1142,32 @@ class AutoCartaBridge:
                 if error is None:
                     m_tid = self._manifest_template_id(data)
                     if m_tid == tid:
-                        return resolved, data
+                        return remember(resolved, data)
                     if (row is not None and m_tid not in active_tids
                             and self._manifest_matches_row_by_name(data, row)):
-                        return resolved, self._persist_rebound_manifest(
+                        rebound = self._persist_rebound_manifest(
                             resolved, data, tid, variant_id=row_vid)
+                        return remember(resolved, rebound)
         entries = self._manifests()
         for entry in entries:
             if self._manifest_template_id(entry["manifest"]) == tid:
                 if row_vid is not None:
                     cur_vid = (entry["manifest"].get("template") or {}).get("variant_id")
                     if cur_vid != int(row_vid):
-                        return entry["path"], self._persist_rebound_manifest(
+                        rebound = self._persist_rebound_manifest(
                             entry["path"], entry["manifest"], tid,
                             variant_id=row_vid)
-                return entry["path"], entry["manifest"]
+                        return remember(entry["path"], rebound)
+                return remember(entry["path"], entry["manifest"])
         if row is not None:
             for entry in entries:
                 m_tid = self._manifest_template_id(entry["manifest"])
                 if (m_tid not in active_tids
                         and self._manifest_matches_row_by_name(entry["manifest"], row)):
-                    return entry["path"], self._persist_rebound_manifest(
+                    rebound = self._persist_rebound_manifest(
                         entry["path"], entry["manifest"], tid,
                         variant_id=row_vid)
+                    return remember(entry["path"], rebound)
         return None, None
 
     def _manifest_needs_page_compile(self, manifest: dict, page_slug: str) -> bool:
@@ -1057,11 +1207,19 @@ class AutoCartaBridge:
         try:
             path = os.path.abspath(str(manifest_path))
             doctor._invalidate_manifest(path)
+            self._manifest_cache = {
+                key: value for key, value in getattr(self, "_manifest_cache", {}).items()
+                if os.path.realpath(value[2]) != os.path.realpath(path)}
             cache = preview_engine._CACHE
             with cache._lock:
                 cache._manifests = {k: v for k, v in cache._manifests.items() if k[0] != path}
                 cache._applied_pages = {
                     k: v for k, v in cache._applied_pages.items() if k[0][0] != path}
+                compiled_dir = os.path.realpath(os.path.dirname(path))
+                cache._renders = type(cache._renders)(
+                    (k, v) for k, v in cache._renders.items() if k[0] != compiled_dir)
+                cache._canvases = type(cache._canvases)(
+                    (k, v) for k, v in cache._canvases.items() if k[0] != compiled_dir)
         except Exception:
             pass
 
@@ -1796,37 +1954,115 @@ class AutoCartaBridge:
         return result
 
     @_guard
-    def edit_cell(self, product_price_id: int, value_or_formula, rule: str | None = None) -> dict:
-        repo = self._repo()
-        try:
-            row = repo.conn.execute(
-                "SELECT pp.final_price, pp.current_price, pp.variant_id, v.code AS variant_code"
-                " FROM product_prices pp JOIN variants v ON v.id=pp.variant_id"
-                " WHERE pp.id=?", (int(product_price_id),)).fetchone()
-            if row is None:
-                return {"ok": False, "error": "precio inexistente: %s" % product_price_id}
-            base = _decimal(row["final_price"]) or _decimal(row["current_price"])
-            new_price = _evaluate(value_or_formula, base)
-            if new_price < 0:
-                raise ValueError("el precio no puede ser negativo")
+    def edit_cell(self, product_id, variant_id=None, raw_value=_UNSET, light=False) -> dict:
+        # Forma nueva: (product_id, variant_id, raw_value, light=False).
+        # La forma anterior (product_price_id, valor, regla) sigue para la UI.
+        legacy = raw_value is _UNSET or not isinstance(variant_id, int)
+        if legacy:
+            price_id = int(product_id)
+            value = variant_id
+            rule = raw_value if raw_value is not _UNSET else None
             rule = rule or "none"
             if rule not in RULES:
                 raise ValueError("regla de redondeo desconocida: %s" % rule)
-            result = repo.set_manual_price(int(product_price_id), new_price,
-                                           note="Edicion manual desde hoja de precios",
-                                           rounding_rule=rule)
-            page_map = self._page_map(repo, repo.conn.execute(
-                "SELECT brand_id FROM products WHERE id=(SELECT product_id FROM"
-                " product_prices WHERE id=?)", (int(product_price_id),)).fetchone()["brand_id"],
-                None, variant_id=int(row["variant_id"]))
-            updated = self._row_by_id(repo, product_price_id, page_map)
-            self._session_dirty = True
-            return {"ok": True, "batch_id": result["batch_id"],
-                    "product_price_id": int(product_price_id),
-                    "old_price": result["old_price"], "new_price": result["new_price"],
-                    "change_type": result["change_type"], "row": updated}
-        finally:
-            repo.close()
+            update = {"product_price_id": price_id}
+        else:
+            price_id = None
+            value = raw_value
+            rule = "none"
+            update = {"product_id": int(product_id), "variant_id": int(variant_id)}
+
+        def resolve(row):
+            base = _decimal(row["final_price"]) or _decimal(row["current_price"])
+            if base is None:
+                raise ValueError("precio vacio")
+            return _evaluate(value, base)
+
+        update["price_resolver"] = resolve
+        with self._edit_connection() as repo:
+            report = repo.apply_manual_prices(
+                [update], note="Edicion manual desde hoja de precios",
+                rounding_rule=rule, source_type="manual",
+                metadata={"light": bool(light)}, record_unchanged=legacy)
+            result = report["results"][0]
+            old_price = result["old_price"]
+            new_price = result["new_price"]
+            payload = {
+                "ok": True,
+                "product_id": result["product_id"],
+                "variant_id": result["variant_id"],
+                "price_cents": int(_decimal(new_price) * 100),
+                "formatted": _fmt_price(new_price),
+                "old_price_cents": (None if old_price is None
+                                    else int(_decimal(old_price) * 100)),
+                "old_formatted": None if old_price is None else _fmt_price(old_price),
+                "changed": result["changed"],
+                "batch_id": report["batch_id"],
+            }
+            if legacy:
+                payload.update({"product_price_id": result["product_price_id"],
+                                "old_price": old_price, "new_price": new_price,
+                                "change_type": result["change_type"]})
+            if not light:
+                brand_id = repo.conn.execute(
+                    "SELECT brand_id FROM products WHERE id=?", (result["product_id"],)
+                ).fetchone()["brand_id"]
+                page_map = self._page_map(repo, brand_id, None,
+                                          variant_id=result["variant_id"])
+                payload["row"] = self._row_by_id(repo, result["product_price_id"], page_map)
+            if result["changed"]:
+                self._session_dirty = True
+            return payload
+
+    @_guard
+    def apply_cell_updates(self, updates, note="Fórmula Hoja") -> dict:
+        prepared = []
+        for item in updates or []:
+            ppid = item.get("product_price_id")
+            if ppid is not None and str(ppid).strip() != "":
+                target = {"product_price_id": int(ppid)}
+            else:
+                target = {
+                    "product_id": int(item["product_id"]),
+                    "variant_id": int(item["variant_id"]),
+                }
+            if item.get("price_cents") is not None:
+                cents = _decimal(item["price_cents"])
+                if cents != cents.to_integral_value():
+                    raise ValueError("price_cents debe ser un entero")
+                update = {**target, "new_price": cents / 100}
+            else:
+                value = item.get("raw_value")
+                if value is None:
+                    raise ValueError("raw_value o price_cents requerido")
+
+                def resolve(row, raw=value):
+                    base = _decimal(row["final_price"]) or _decimal(row["current_price"])
+                    if base is None:
+                        raise ValueError("precio vacio")
+                    return _evaluate(raw, base)
+
+                update = {**target, "price_resolver": resolve}
+            prepared.append(update)
+
+        with self._edit_connection() as repo:
+            report = repo.apply_manual_prices(
+                prepared, note=note or "Fórmula Hoja", rounding_rule="none",
+                source_type="sheet_formula")
+            results = [{
+                "product_price_id": item["product_price_id"],
+                "product_id": item["product_id"],
+                "variant_id": item["variant_id"],
+                "price_cents": int(_decimal(item["new_price"]) * 100),
+                "formatted": _fmt_price(item["new_price"]),
+                "old_price_cents": (None if item["old_price"] is None
+                                    else int(_decimal(item["old_price"]) * 100)),
+                "changed": item["changed"],
+            } for item in report["results"]]
+            if any(item["changed"] for item in report["results"]):
+                self._session_dirty = True
+            return {"ok": True, "batch_id": report["batch_id"],
+                    "updated_count": len(results), "results": results}
 
     def _bulk_rows(self, repo, price_ids):
         ids = []
@@ -2346,24 +2582,22 @@ class AutoCartaBridge:
                        highlight_changes: bool = False,
                        icc_profile: str | None = None,
                        show_original: bool = False) -> dict:
-        path, manifest = self._find_manifest(template_id)
-        if path is None:
-            return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
-        repo = self._read_repo()
-        try:
+        with self._preview_connection() as repo:
             tpl = self._template_row(repo, template_id)
+            path, manifest = self._find_manifest(template_id, repo=repo, row=tpl)
+            if path is None:
+                return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
             variant = self._variant(repo, tpl["brand_id"], category_code)
             if variant is None:
                 return {"ok": False, "error": "categoria inexistente: %s" % category_code}
             variant_id = variant["id"]
-        finally:
-            repo.close()
         self._ensure_page_preview_background(
             int(template_id), str(page_slug), path, manifest)
         return preview_engine.render_page_preview(
             path, self.db_path, variant_id, page_slug,
             highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
-            show_original=bool(show_original), template_id_override=int(template_id))
+            show_original=bool(show_original), template_id_override=int(template_id),
+            db_conn=repo.conn if getattr(self, "_hot_connections", False) else None)
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:

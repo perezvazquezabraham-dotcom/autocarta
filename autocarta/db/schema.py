@@ -8,6 +8,30 @@ preparadas (vacías) para la Fase 2.
 
 from __future__ import annotations
 
+import os
+import threading
+
+
+_SCHEMA_LOCK = threading.RLock()
+_SCHEMA_READY: dict[str, tuple] = {}
+
+
+def _schema_identity(conn) -> tuple | None:
+    """Identidad estable del archivo; no cambia al editar precios ni historial."""
+    path = next((row[2] for row in conn.execute("PRAGMA database_list")
+                 if row[1] == "main"), None)
+    if not path or path == ":memory:":
+        return None
+    path = os.path.realpath(os.path.abspath(path))
+    try:
+        st = os.stat(path)
+        schema_cookie = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        return (path, st.st_dev, st.st_ino, schema_cookie, user_version)
+    except OSError:
+        return (path, None, None, None, None)
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS brands (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,8 +189,18 @@ def init_db(conn) -> None:
     """
     from .migrations import migrate
 
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(SCHEMA_SQL)
-    conn.commit()
-    migrate(conn)
+    identity = _schema_identity(conn)
+    with _SCHEMA_LOCK:
+        if identity is not None and _SCHEMA_READY.get(identity[0]) == identity:
+            # Ambas son por conexión; WAL/DDL/migraciones ya quedaron listos.
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            return
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(SCHEMA_SQL)
+        conn.commit()
+        migrate(conn)
+        if identity is not None:
+            _SCHEMA_READY[identity[0]] = _schema_identity(conn) or identity

@@ -171,6 +171,15 @@
   let uiStateTimer = null;
   let analysisPollToken = 0;
   let formulaInputUserEdited = false;
+  let overflowSeq = 0;
+  let overflowTimer = null;
+  let liveProofTimer = null;
+  let zoomFrame = 0;
+  let sheetProofZoomFrame = 0;
+  const proofImageCache = new Map();
+  const PROOF_IMAGE_CACHE_LIMIT = 24;
+  const PROOF_IMAGE_CACHE_MAX_CHARS = 48000000;
+  let proofImageCacheChars = 0;
 
   // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
   const quickPreviewInfoSeen = new Set();
@@ -195,7 +204,6 @@
   const PSEL_SNAP_S = 0.32;   // duración snap PinUI
   const PSEL_CONTACT_S = PSEL_SNAP_S * 0.55;
   const rowMotionMap = new WeakMap();
-  const activeLiquidAnims = { pill: [], menu: [] };
   const liquidState = {
     pill: { x: null, w: null, wrapW: 0 },
     menu: { x: null, w: null, ux: null, uw: null, navW: 0 },
@@ -255,94 +263,50 @@
     const wrap = $("viewSegmented");
     if (!wrap) return;
     const activeBtn = wrap.querySelector(".seg-btn.is-active");
-    const lead = wrap.querySelector(".liquid-pill-blob.is-lead");
-    const trail = wrap.querySelector(".liquid-pill-blob.is-trail");
-    if (!activeBtn || !lead || !trail) return;
+    const indicator = wrap.querySelector(".tab-indicator");
+    if (!activeBtn || !indicator) return;
     const w = activeBtn.offsetWidth;
     const x = activeBtn.offsetLeft;
-    if (!w) return;
+    const wrapW = wrap.clientWidth;
+    if (!w || !wrapW) return;
 
-    const prev = liquidState.pill;
-    const M = motionLib();
-    const instant = !animate || prefersReducedMotion() || prev.x === null || !M;
-
-    activeLiquidAnims.pill.forEach(stopAnim);
-    activeLiquidAnims.pill = [];
+    const instant = !animate || prefersReducedMotion() || liquidState.pill.x === null;
+    indicator.style.transition = instant ? "none" : "";
+    indicator.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w / wrapW})`;
     wrap.classList.add("has-liquid-ready");
-
-    if (instant) {
-      lead.style.width = `${w}px`;
-      lead.style.transform = `translateX(${x}px)`;
-      trail.style.width = `${w}px`;
-      trail.style.transform = `translateX(${x}px)`;
-    } else {
-      const fromLeadX = currentTranslateX(lead, prev.x);
-      const fromTrailX = currentTranslateX(trail, prev.x);
-      const fromLeadW = lead.getBoundingClientRect().width || prev.w;
-      const fromTrailW = trail.getBoundingClientRect().width || prev.w;
-      // Física spring real de PinUI Liquid Tabs (doble gota lead + trail dentro del filtro goo)
-      activeLiquidAnims.pill.push(
-        M.animate(lead, { x: [fromLeadX, x], width: [`${fromLeadW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.24, bounce: 0.16 }),
-        M.animate(trail, { x: [fromTrailX, x], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.31, bounce: 0.06, delay: 0.025 })
-      );
-    }
-    prev.x = x;
-    prev.w = w;
-    prev.wrapW = wrap.offsetWidth;
+    liquidState.pill.x = x;
+    liquidState.pill.w = w;
+    liquidState.pill.wrapW = wrapW;
   }
 
   function syncLiquidMenuTabs(animate = true) {
     const nav = $("menuPills");
     if (!nav) return;
     const activeBtn = nav.querySelector(".menu-pill.is-active");
-    const blob = nav.querySelector(".liquid-folder-blob");
-    const trail = nav.querySelector(".liquid-folder-blob-trail");
+    const indicator = nav.querySelector(".menu-tab-indicator");
     const underline = nav.querySelector(".liquid-folder-underline");
-    if (!activeBtn || !blob || !trail || !underline) return;
+    if (!activeBtn || !indicator || !underline) return;
     const navRect = nav.getBoundingClientRect();
     const btnRect = activeBtn.getBoundingClientRect();
     const w = btnRect.width;
     const x = btnRect.left - navRect.left;
-    if (!w) return;
+    const navW = navRect.width;
+    if (!w || !navW) return;
 
-    const bx = x + 2; // compensa el inset horizontal -2px de .liquid-folder-surface
+    const bx = x;
     const uw = Math.max(22, Math.min(54, Math.round(w * 0.50)));
     const ux = x + (w - uw) / 2;
-
-    const prev = liquidState.menu;
-    const M = motionLib();
-    const instant = !animate || prefersReducedMotion() || prev.x === null || !M;
-
-    activeLiquidAnims.menu.forEach(stopAnim);
-    activeLiquidAnims.menu = [];
+    const instant = !animate || prefersReducedMotion() || liquidState.menu.x === null;
+    indicator.style.transition = instant ? "none" : "";
+    underline.style.transition = instant ? "none" : "";
+    indicator.style.transform = `translate3d(${bx}px, 0, 0) scaleX(${w / navW})`;
+    underline.style.transform = `translate3d(${ux}px, 0, 0) scaleX(${uw / navW})`;
     nav.classList.add("has-liquid-ready");
-
-    if (instant) {
-      blob.style.width = `${w}px`;
-      blob.style.transform = `translateX(${bx}px)`;
-      trail.style.width = `${w}px`;
-      trail.style.transform = `translateX(${bx}px)`;
-      underline.style.width = `${uw}px`;
-      underline.style.transform = `translateX(${ux}px)`;
-    } else {
-      const fromBlobX = currentTranslateX(blob, prev.x);
-      const fromTrailX = currentTranslateX(trail, prev.x);
-      const fromBlobW = blob.getBoundingClientRect().width || prev.w;
-      const fromTrailW = trail.getBoundingClientRect().width || prev.w;
-      const fromUx = currentTranslateX(underline, prev.ux);
-      const fromUw = underline.getBoundingClientRect().width || prev.uw;
-      // Física spring PinUI Liquid Tabs (mitad de duración para cambio ágil)
-      activeLiquidAnims.menu.push(
-        M.animate(blob, { x: [fromBlobX, bx], width: [`${fromBlobW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.275, bounce: 0.14 }),
-        M.animate(trail, { x: [fromTrailX, bx], width: [`${fromTrailW}px`, `${w}px`] }, { type: "spring", visualDuration: 0.34, bounce: 0.05, delay: 0.022 }),
-        M.animate(underline, { x: [fromUx, ux], width: [`${fromUw}px`, `${uw}px`] }, { type: "spring", visualDuration: 0.275, bounce: 0.14 })
-      );
-    }
-    prev.x = bx;
-    prev.w = w;
-    prev.ux = ux;
-    prev.uw = uw;
-    prev.navW = navRect.width;
+    liquidState.menu.x = bx;
+    liquidState.menu.w = w;
+    liquidState.menu.ux = ux;
+    liquidState.menu.uw = uw;
+    liquidState.menu.navW = navW;
   }
 
   // ---------- Divisor horizontal arrastrable (Vista Previa personalizable) ----------
@@ -351,11 +315,11 @@
   const MIN_PROOFING_PX = 280;
   const SPLIT_STORAGE_KEY = "autocarta_preview_split_pct";
 
-  function clampPreviewSplitPct(rawPct) {
+  function clampPreviewSplitPct(rawPct, rect = null) {
     let pct = Number(rawPct);
     if (!Number.isFinite(pct)) pct = DEFAULT_PREVIEW_SPLIT_PCT;
     const ws = $("previewWorkspace");
-    const totalW = ws ? ws.getBoundingClientRect().width : window.innerWidth;
+    const totalW = rect ? rect.width : (ws ? ws.getBoundingClientRect().width : window.innerWidth);
     let minPct = 22;
     let maxPct = 78;
     if (totalW > MIN_EDITOR_PX + MIN_PROOFING_PX + 20) {
@@ -365,11 +329,17 @@
     return Math.max(minPct, Math.min(maxPct, pct));
   }
 
-  function applyPreviewSplit(rawPct, animate = false) {
+  function persistPreviewSplit() {
+    try {
+      window.localStorage.setItem(SPLIT_STORAGE_KEY, String(state.previewSplitPct));
+    } catch (_) {}
+  }
+
+  function applyPreviewSplit(rawPct, animate = false, persist = true, rect = null) {
     const ws = $("previewWorkspace");
     const splitter = $("previewSplitter");
     if (!ws) return;
-    const pct = clampPreviewSplitPct(rawPct);
+    const pct = clampPreviewSplitPct(rawPct, rect);
     state.previewSplitPct = Number(pct.toFixed(2));
     if (animate && !prefersReducedMotion()) {
       ws.classList.add("is-resetting-split");
@@ -379,9 +349,7 @@
     if (splitter) {
       splitter.setAttribute("aria-valuenow", String(Math.round(state.previewSplitPct)));
     }
-    try {
-      window.localStorage.setItem(SPLIT_STORAGE_KEY, String(state.previewSplitPct));
-    } catch (_) {}
+    if (persist) persistPreviewSplit();
   }
 
   function initPreviewSplitter() {
@@ -392,51 +360,66 @@
     // Restauración instantánea sin parpadeo antes de que llegue get_bootstrap
     try {
       const cached = window.localStorage.getItem(SPLIT_STORAGE_KEY);
-      if (cached !== null) applyPreviewSplit(parseFloat(cached), false);
+      if (cached !== null) applyPreviewSplit(parseFloat(cached), false, false);
     } catch (_) {}
 
     let dragging = false;
+    let dragRect = null;
+    let pendingClientX = null;
+    let dragFrame = 0;
 
-    const updateFromClientX = (clientX) => {
-      const rect = ws.getBoundingClientRect();
-      if (!rect.width) return;
-      const pct = ((clientX - rect.left) / rect.width) * 100;
-      applyPreviewSplit(pct, false);
+    const flushMove = () => {
+      dragFrame = 0;
+      if (!dragging || pendingClientX === null || !dragRect || !dragRect.width) return;
+      const pct = ((pendingClientX - dragRect.left) / dragRect.width) * 100;
+      pendingClientX = null;
+      applyPreviewSplit(pct, false, false, dragRect);
     };
 
-    const endDrag = () => {
+    const queueMove = (clientX) => {
+      pendingClientX = clientX;
+      if (!dragFrame) dragFrame = requestAnimationFrame(flushMove);
+    };
+
+    const endDrag = (persist = false) => {
       if (!dragging) return;
+      flushMove();
       dragging = false;
+      dragRect = null;
+      pendingClientX = null;
       splitter.classList.remove("is-dragging");
       document.body.classList.remove("is-resizing-split");
-      scheduleUiStateSave();
+      if (persist) {
+        persistPreviewSplit();
+        scheduleUiStateSave();
+      }
     };
 
     splitter.addEventListener("pointerdown", (ev) => {
       if (ev.button !== 0) return;
       ev.preventDefault();
       dragging = true;
+      dragRect = ws.getBoundingClientRect();
       splitter.classList.add("is-dragging");
       document.body.classList.add("is-resizing-split");
       if (splitter.setPointerCapture) {
         try { splitter.setPointerCapture(ev.pointerId); } catch (_) {}
       }
-      updateFromClientX(ev.clientX);
+      queueMove(ev.clientX);
     });
 
     splitter.addEventListener("pointermove", (ev) => {
-      if (!dragging) return;
-      updateFromClientX(ev.clientX);
+      if (dragging) queueMove(ev.clientX);
     });
 
     splitter.addEventListener("pointerup", (ev) => {
       if (splitter.releasePointerCapture) {
         try { splitter.releasePointerCapture(ev.pointerId); } catch (_) {}
       }
-      endDrag();
+      endDrag(true);
     });
-    splitter.addEventListener("pointercancel", endDrag);
-    window.addEventListener("blur", endDrag);
+    splitter.addEventListener("pointercancel", () => endDrag(false));
+    window.addEventListener("blur", () => endDrag(false));
 
     // Doble clic: restablece proporción por defecto (47% / 53%)
     splitter.addEventListener("dblclick", (ev) => {
@@ -464,7 +447,7 @@
 
     // Re-clamp seguro si cambia el tamaño de la ventana de Windows
     window.addEventListener("resize", () => {
-      applyPreviewSplit(state.previewSplitPct, false);
+      applyPreviewSplit(state.previewSplitPct, false, false);
     });
   }
 
@@ -674,6 +657,35 @@
     return !!(window.pywebview && window.pywebview.api);
   }
 
+  function proofImageKey(templateId, pageKey, icc, original) {
+    return JSON.stringify([templateId, pageKey, icc || null, !!original]);
+  }
+
+  function rememberProofImage(key, url) {
+    if (!key || !url) return;
+    if (proofImageCache.has(key)) {
+      proofImageCacheChars -= String(proofImageCache.get(key) || "").length;
+      proofImageCache.delete(key);
+    }
+    proofImageCache.set(key, url);
+    proofImageCacheChars += String(url).length;
+    while (proofImageCache.size > PROOF_IMAGE_CACHE_LIMIT
+      || proofImageCacheChars > PROOF_IMAGE_CACHE_MAX_CHARS) {
+      const oldest = proofImageCache.keys().next().value;
+      if (oldest === undefined) break;
+      proofImageCacheChars -= String(proofImageCache.get(oldest) || "").length;
+      proofImageCache.delete(oldest);
+    }
+  }
+
+  function cachedProofImage(key) {
+    if (!proofImageCache.has(key)) return null;
+    const url = proofImageCache.get(key);
+    proofImageCache.delete(key);
+    proofImageCache.set(key, url);
+    return url;
+  }
+
   async function api(method, ...args) {
     if (!hasBridge()) {
       return { ok: false, error: "Sin conexión pywebview (modo solo lectura)." };
@@ -683,7 +695,17 @@
       return { ok: false, error: `Método no disponible en puente: ${method}` };
     }
     try {
-      return await fn(...args);
+      const res = await fn(...args);
+      if (method === "render_preview" && res && res.ok) {
+        const url = res.image_data_uri || res.data_uri;
+        if (url) {
+          rememberProofImage(
+            proofImageKey(args[0], `${args[1]}:${args[2]}`, args[4], args[5] === true),
+            url
+          );
+        }
+      }
+      return res;
     } catch (err) {
       return { ok: false, error: String(err && err.message ? err.message : err) };
     }
@@ -798,23 +820,25 @@
       b.setAttribute("aria-selected", active ? "true" : "false");
     });
     if (nextView === "preview" || nextView === "sheet") {
-      liquidState.pill.x = null;
       requestAnimationFrame(() => {
-        syncLiquidPillTabs(false);
+        syncLiquidPillTabs(true);
         requestAnimationFrame(() => {
-          syncLiquidPillTabs(false);
           syncLiquidMenuTabs(false);
         });
       });
     }
   }
 
-  async function switchView(nextView) {
+  async function switchView(nextView, opts = {}) {
     if (!["preview", "sheet"].includes(nextView) || nextView === state.view) return;
     const dir = nextView === "sheet" ? 1 : -1;
     exitLinksMode();
     applyAppView(nextView);
     triggerDirectionalSlide(nextView === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
+    if (opts.skipRender) {
+      scheduleUiStateSave();
+      return;
+    }
     if (nextView === "sheet") {
       await loadMultiCategorySheet();
       scheduleSheetProof(140);
@@ -1282,22 +1306,73 @@
     return `<span class="overflow-badge ${isErr ? "is-err" : "is-warn"}" title="${escapeHtml(reason)}">Desborde</span>`;
   }
 
-  async function loadOverflowFlags() {
-    if (!state.activeBrand || !state.activeCategory) {
-      state.overflowFlags = {};
+  function overflowBadgeElement(item) {
+    const isErr = String(item.severity || "").toLowerCase() === "error";
+    const badge = document.createElement("span");
+    badge.className = `overflow-badge ${isErr ? "is-err" : "is-warn"}`;
+    badge.title = item.reason || "Posible desbordamiento tipográfico";
+    badge.textContent = "Desborde";
+    return badge;
+  }
+
+  function applyOverflowFlagsInPlace() {
+    if (state.view === "preview") {
+      document.querySelectorAll("#previewTableBody tr[data-pid]").forEach((tr) => {
+        const row = state.previewRows.find((entry) => String(entry.product_id) === String(tr.dataset.pid));
+        const line = tr.querySelector(".dish-line");
+        if (!row || !line) return;
+        line.querySelectorAll(".overflow-badge").forEach((badge) => badge.remove());
+        const item = state.overflowFlags[row.product_price_id];
+        if (item) line.appendChild(overflowBadgeElement(item));
+      });
       return;
     }
-    const res = await api(
-      "check_price_overflows",
-      state.activeBrand.code,
-      state.activeCategory.code,
-      state.activeMenu
-    );
-    state.overflowFlags = res && res.ok ? (res.by_product_price_id || {}) : {};
-    const active = document.activeElement;
-    if (active && (active.classList.contains("price-input") || active.classList.contains("sheet-inline-input"))) return;
-    if (state.view === "preview") renderPreviewTable();
-    else renderSheetGrid();
+    document.querySelectorAll("#sheetTableBody tr[data-pid]").forEach((tr) => {
+      const row = state.sheetRows.find((entry) => String(entry.product_id) === String(tr.dataset.pid));
+      if (!row) return;
+      const flex = tr.querySelector(".dish-flex-row");
+      if (flex) {
+        flex.querySelectorAll(".overflow-badge").forEach((badge) => badge.remove());
+        const flagged = state.categories
+          .map((cat) => row.pricesByCat[cat.code])
+          .find((entry) => entry && state.overflowFlags[entry.product_price_id]);
+        if (flagged) flex.appendChild(overflowBadgeElement(state.overflowFlags[flagged.product_price_id]));
+      }
+      tr.querySelectorAll("td.cell-editable[data-ppid]").forEach((td) => {
+        td.classList.toggle("has-overflow", !!state.overflowFlags[td.dataset.ppid]);
+      });
+    });
+  }
+
+  function loadOverflowFlags() {
+    const seq = ++overflowSeq;
+    clearTimeout(overflowTimer);
+    overflowTimer = null;
+    if (!state.activeBrand || !state.activeCategory) {
+      state.overflowFlags = {};
+      applyOverflowFlagsInPlace();
+      return;
+    }
+    const brandCode = state.activeBrand.code;
+    const categoryCode = state.activeCategory.code;
+    const menu = state.activeMenu;
+    overflowTimer = setTimeout(async () => {
+      overflowTimer = null;
+      try {
+        const res = await api("check_price_overflows", brandCode, categoryCode, menu);
+        if (seq !== overflowSeq || !state.activeBrand || !state.activeCategory
+          || state.activeBrand.code !== brandCode
+          || state.activeCategory.code !== categoryCode || state.activeMenu !== menu) return;
+        state.overflowFlags = res && res.ok ? (res.by_product_price_id || {}) : {};
+        const active = document.activeElement;
+        if (active && (active.classList.contains("price-input") || active.classList.contains("sheet-inline-input"))) return;
+        applyOverflowFlagsInPlace();
+      } catch (_) {
+        if (seq !== overflowSeq) return;
+        state.overflowFlags = {};
+        applyOverflowFlagsInPlace();
+      }
+    }, 120);
   }
 
   function shortIccLabel(name) {
@@ -1557,13 +1632,7 @@
       nav.classList.remove("has-liquid-ready");
       nav.innerHTML = `
         <div class="liquid-folder-strip" aria-hidden="true"></div>
-        <div class="liquid-folder-surface" aria-hidden="true">
-          <div class="liquid-folder-goo">
-            <div class="liquid-folder-base"></div>
-            <div class="liquid-folder-blob-trail"></div>
-            <div class="liquid-folder-blob"></div>
-          </div>
-        </div>
+        <span class="menu-tab-indicator" aria-hidden="true"></span>
         <span class="liquid-folder-underline" aria-hidden="true"></span>
         <div class="liquid-folder-row" role="tablist" aria-label="Menús de la marca"></div>
       `;
@@ -1721,7 +1790,7 @@
     return list[0] || null;
   }
 
-  async function refreshActiveContext({ rowsRes = null, preservePageNum = null } = {}) {
+  async function refreshActiveContext({ rowsRes = null, preservePageNum = null, skipRender = false } = {}) {
     if (!state.activeBrand || !state.activeCategory) return;
     const seq = ++contextSeq;
 
@@ -1775,16 +1844,18 @@
     await loadTemplatePages(preservePageNum);
     if (seq !== contextSeq) return;
 
-    // 3. Render vista activa
-    if (state.view === "preview") {
-      renderPreviewTable();
-      await renderLiveProof();
-    } else {
-      await loadMultiCategorySheet();
+    // 3. Render vista activa (el salto desde Hoja selecciona la página antes)
+    if (!skipRender) {
+      if (state.view === "preview") {
+        renderPreviewTable();
+        await renderLiveProof();
+      } else {
+        await loadMultiCategorySheet();
+      }
     }
 
     // 4. Badges de desbordamiento en segundo plano (no bloquea el render)
-    loadOverflowFlags();
+    if (!skipRender) loadOverflowFlags();
     refreshFontOverview();
   }
 
@@ -2224,8 +2295,32 @@
     await compilePageViews();
   }
 
+  async function preloadProofImage(url) {
+    if (typeof Image === "undefined") return;
+    const tmp = new Image();
+    tmp.src = url;
+    if (typeof tmp.decode === "function") await tmp.decode().catch(() => {});
+  }
+
+  async function swapProofImageAtomically(img, url, isCurrent, onCommit) {
+    await preloadProofImage(url);
+    if (!isCurrent()) return false;
+    await new Promise((resolve) => {
+      const apply = () => {
+        if (!isCurrent()) { resolve(); return; }
+        img.src = url;
+        if (onCommit) onCommit();
+        resolve();
+      };
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
+      else apply();
+    });
+    return true;
+  }
+
   async function renderLiveProof(opts = {}) {
     const seq = ++proofSeq;
+    const guideSeq = state.guidesEnabled ? ++guidesSeq : 0;
     const img = $("previewImage");
     const loader = $("previewLoader");
     const empty = $("previewEmpty");
@@ -2246,6 +2341,12 @@
       if ($("btnQuickPreviewInfo")) $("btnQuickPreviewInfo").hidden = true;
       return;
     }
+
+    const renderTemplateId = state.activeTemplate.id;
+    const renderPageSlug = state.activePage.slug;
+    const isCurrentProof = () => seq === proofSeq
+      && !!state.activeTemplate && String(state.activeTemplate.id) === String(renderTemplateId)
+      && !!state.activePage && String(state.activePage.slug) === String(renderPageSlug);
 
     // Mantiene visible la imagen anterior; el loader solo aparece si tarda >120 ms.
     empty.hidden = true;
@@ -2268,7 +2369,13 @@
     } else {
       args.push(false, state.activeIcc);
     }
-    const res = await api("render_preview", ...args);
+    const guidesRequest = state.guidesEnabled
+      ? api("get_guides", state.activeTemplate.id, state.activePage.slug)
+      : Promise.resolve(null);
+    const [res, guidesRes] = await Promise.all([
+      api("render_preview", ...args),
+      guidesRequest,
+    ]);
     if (loaderTimer) clearTimeout(loaderTimer);
     if (seq !== proofSeq) return;
 
@@ -2276,7 +2383,14 @@
 
     const fontWarnEl = $("previewFontWarn");
     if (res.ok && (res.image_data_uri || res.data_uri)) {
-      img.src = res.image_data_uri || res.data_uri;
+      const url = res.image_data_uri || res.data_uri;
+      const applied = await swapProofImageAtomically(
+        img,
+        url,
+        () => isCurrentProof(),
+        () => { if (state.guidesEnabled && guideSeq === guidesSeq) renderGuidesOverlay($("guidesOverlay"), guidesRes); }
+      );
+      if (!applied) return;
       img.hidden = false;
       const rawFwarns = Array.isArray(res.font_warnings) ? res.font_warnings.filter(Boolean) : [];
       const previewNote = typeof res.preview_note === "string" ? res.preview_note : "";
@@ -2325,9 +2439,6 @@
       if (res.error) toast(res.error, true);
     }
 
-    if (state.guidesEnabled) {
-      await loadAndRenderGuides();
-    }
     if (!opts || !opts.skipReloadLinks) await loadAndRenderLinks();
   }
 
@@ -2647,6 +2758,30 @@
     }
   }
 
+  function syncLinksOverlaySelection() {
+    const overlay = $("linksOverlay");
+    if (!overlay) return;
+    let selectedHit = null;
+    overlay.querySelectorAll(".link-row-hit").forEach((hit) => {
+      const isSel = String(hit.dataset.groupId) === String(state.selectedGroupId)
+        && String(hit.dataset.slotId) === String(state.selectedSlotId);
+      hit.classList.toggle("is-selected", isSel);
+      if (isSel) selectedHit = hit;
+    });
+    overlay.querySelectorAll(".link-baseline-guide").forEach((line) => line.remove());
+    if (selectedHit) {
+      const group = state.linkGroups.find((entry) => String(entry.group_id) === String(selectedHit.dataset.groupId));
+      const pair = group && (group.pairs || []).find((entry) => String(entry.slot_id) === String(selectedHit.dataset.slotId));
+      if (pair && typeof pair.baseline_y === "number") {
+        const line = document.createElement("div");
+        line.className = "link-baseline-guide";
+        line.style.top = `${pair.baseline_y * 100}%`;
+        overlay.appendChild(line);
+      }
+    }
+    syncLinkHudState();
+  }
+
   function syncPreviewTableSelection() {
     const pid = state.selectedProductId;
     document.querySelectorAll("#previewTableBody tr[data-pid]").forEach((tr) => {
@@ -2660,7 +2795,7 @@
     state.selectedProductId = pair ? pair.product_id : null;
     if (group) state.selectedGroupId = group.group_id;
     syncPreviewTableSelection();
-    renderLinksOverlay();
+    syncLinksOverlaySelection();
   }
 
   function selectProductRow(productId, groupId = null) {
@@ -2679,7 +2814,7 @@
     state.selectedSlotId = found ? found.pair.slot_id : null;
     if (found) state.selectedGroupId = found.group.group_id;
     syncPreviewTableSelection();
-    renderLinksOverlay();
+    syncLinksOverlaySelection();
   }
 
   function syncLinkHudState() {
@@ -3344,20 +3479,11 @@
     }
   }
 
-  async function loadAndRenderGuides() {
-    const seq = ++guidesSeq;
-    const overlay = $("guidesOverlay");
-    if (!state.guidesEnabled || !state.activeTemplate || !state.activePage) {
-      if (seq === guidesSeq) {
-        overlay.hidden = true;
-        overlay.innerHTML = "";
-      }
-      return;
-    }
-    const res = await api("get_guides", state.activeTemplate.id, state.activePage.slug);
-    if (seq !== guidesSeq) return;
-    if (!res.ok) {
+  function renderGuidesOverlay(overlay, res) {
+    if (!overlay) return;
+    if (!res || !res.ok) {
       overlay.hidden = true;
+      overlay.innerHTML = "";
       return;
     }
     overlay.innerHTML = "";
@@ -3382,6 +3508,22 @@
       }
     }
     overlay.hidden = false;
+  }
+
+  async function loadAndRenderGuides() {
+    const seq = ++guidesSeq;
+    const overlay = $("guidesOverlay");
+    if (!state.guidesEnabled || !state.activeTemplate || !state.activePage) {
+      if (seq === guidesSeq) renderGuidesOverlay(overlay, null);
+      return;
+    }
+    try {
+      const res = await api("get_guides", state.activeTemplate.id, state.activePage.slug);
+      if (seq !== guidesSeq) return;
+      renderGuidesOverlay(overlay, res);
+    } catch (_) {
+      if (seq === guidesSeq) renderGuidesOverlay(overlay, null);
+    }
   }
 
   // ---------- Preview Left Table (solo categoría activa, sin complementos repetidos) ----------
@@ -3600,6 +3742,14 @@
     });
   }
 
+  function scheduleLiveProofRefresh() {
+    clearTimeout(liveProofTimer);
+    liveProofTimer = setTimeout(() => {
+      liveProofTimer = null;
+      if (state.view === "preview") renderLiveProof({ skipReloadLinks: true });
+    }, 40);
+  }
+
   function renderPreviewTable() {
     const tbody = $("previewTableBody");
     tbody.innerHTML = "";
@@ -3758,14 +3908,14 @@
             input.value = formatMoney(row.active_price);
             return;
           }
-          const res = await api("edit_cell", row.product_price_id, rawStr, state.roundingRule);
+          const res = await api("edit_cell", row.product_price_id, rawStr, state.roundingRule, true);
           if (res.ok) {
             row.active_price = res.new_price;
             input.value = formatMoney(res.new_price);
             input.classList.add("is-edited", "is-flash");
             setTimeout(() => input.classList.remove("is-flash"), 750);
             updateLastEditBar(row, res.old_price, res.new_price);
-            await renderLiveProof();
+            scheduleLiveProofRefresh();
             loadOverflowFlags();
           } else {
             toast(res.error || "Precio inválido", true);
@@ -4079,10 +4229,32 @@
     if (guides) guides.disabled = !(context && context.meta);
   }
 
+  function normalizeWheelDelta(event, axis) {
+    const raw = Number(event[axis] || 0);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? (window.innerHeight || 800) : 1;
+    return raw * unit;
+  }
+
+  function clampSheetProofPan() {
+    const viewport = $("sheetProofViewport");
+    const paper = $("sheetProofPaper");
+    if (!viewport || !paper) return;
+    const viewW = viewport.clientWidth;
+    const viewH = viewport.clientHeight;
+    if (!viewW || !viewH) return;
+    const paperW = (paper.offsetWidth || viewW) * state.sheetProofZoom;
+    const paperH = (paper.offsetHeight || viewH) * state.sheetProofZoom;
+    const maxX = Math.max(0, (paperW - viewW) / 2 + Math.min(viewW * 0.25, paperW * 0.25));
+    const maxY = Math.max(0, (paperH - viewH) / 2 + Math.min(viewH * 0.25, paperH * 0.25));
+    state.sheetProofPanX = Math.max(-maxX, Math.min(maxX, state.sheetProofPanX));
+    state.sheetProofPanY = Math.max(-maxY, Math.min(maxY, state.sheetProofPanY));
+  }
+
   function applySheetProofTransform() {
     const canvas = $("sheetProofCanvas");
     const viewport = $("sheetProofViewport");
     if (canvas) {
+      if (typeof clampSheetProofPan === "function") clampSheetProofPan();
       canvas.style.transform = `translate3d(${state.sheetProofPanX}px, ${state.sheetProofPanY}px, 0) scale(${state.sheetProofZoom})`;
     }
     if (viewport) viewport.classList.toggle("is-can-pan", state.sheetProofZoom > 1);
@@ -4092,7 +4264,16 @@
     if (range) range.value = String(state.sheetProofZoom);
   }
 
-  function setSheetProofZoom(next, focalClientX = null, focalClientY = null) {
+  function scheduleSheetProofTransform() {
+    if (!sheetProofZoomFrame) {
+      sheetProofZoomFrame = requestAnimationFrame(() => {
+        sheetProofZoomFrame = 0;
+        applySheetProofTransform();
+      });
+    }
+  }
+
+  function setSheetProofZoom(next, focalClientX = null, focalClientY = null, defer = false) {
     const previous = state.sheetProofZoom || 1;
     const clamped = Math.max(0.5, Math.min(3.5, Math.round(Number(next) * 100) / 100));
     if (!Number.isFinite(clamped)) return;
@@ -4111,7 +4292,8 @@
       state.sheetProofPanY = 0;
     }
     state.sheetProofZoom = clamped;
-    applySheetProofTransform();
+    if (defer) scheduleSheetProofTransform();
+    else applySheetProofTransform();
   }
 
   async function loadSheetProofGuides(meta) {
@@ -4160,6 +4342,38 @@
     }
   }
 
+  function renderSheetProofGuides(res) {
+    const overlay = $("sheetProofGuidesOverlay");
+    if (!overlay) return;
+    if (!res || !res.ok) {
+      overlay.hidden = true;
+      overlay.innerHTML = "";
+      return;
+    }
+    overlay.innerHTML = "";
+    const verticals = res.vertical_guides || res.columns || [];
+    const horizontals = res.horizontal_guides || res.baselines || [];
+    for (const guide of verticals) {
+      const pct = typeof guide === "number" ? guide * 100 : (guide.x_norm ?? guide.norm ?? 0) * 100;
+      if (pct > 0 && pct < 100) {
+        const line = document.createElement("div");
+        line.className = "guide-v";
+        line.style.left = `${pct}%`;
+        overlay.appendChild(line);
+      }
+    }
+    for (const guide of horizontals) {
+      const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.norm ?? 0) * 100;
+      if (pct > 0 && pct < 100) {
+        const line = document.createElement("div");
+        line.className = "guide-h";
+        line.style.top = `${pct}%`;
+        overlay.appendChild(line);
+      }
+    }
+    overlay.hidden = false;
+  }
+
   function initSheetProofControls() {
     applySheetProofWidth(state.sheetProofWidth, false);
     applySheetProofTransform();
@@ -4168,38 +4382,50 @@
     const split = $("sheetMainSplit");
     if (splitter && split) {
       let resizing = false;
-      const updateWidth = (clientX) => {
-        const rect = split.getBoundingClientRect();
-        if (rect.width) applySheetProofWidth(rect.right - clientX, false);
+      let splitRect = null;
+      let pendingClientX = null;
+      let resizeFrame = 0;
+      const flushWidth = () => {
+        resizeFrame = 0;
+        if (!resizing || pendingClientX === null || !splitRect || !splitRect.width) return;
+        applySheetProofWidth(splitRect.right - pendingClientX, false);
+        pendingClientX = null;
       };
-      const endResize = () => {
+      const queueWidth = (clientX) => {
+        pendingClientX = clientX;
+        if (!resizeFrame) resizeFrame = requestAnimationFrame(flushWidth);
+      };
+      const endResize = (persist = false) => {
         if (!resizing) return;
+        flushWidth();
         resizing = false;
+        splitRect = null;
         splitter.classList.remove("is-dragging");
         document.body.classList.remove("is-resizing-split");
-        saveSheetLayout();
+        if (persist) saveSheetLayout();
       };
       splitter.addEventListener("pointerdown", (event) => {
         if (event.button !== 0) return;
         event.preventDefault();
         resizing = true;
+        splitRect = split.getBoundingClientRect();
         splitter.classList.add("is-dragging");
         document.body.classList.add("is-resizing-split");
         if (splitter.setPointerCapture) {
           try { splitter.setPointerCapture(event.pointerId); } catch (_error) {}
         }
-        updateWidth(event.clientX);
+        queueWidth(event.clientX);
       });
       splitter.addEventListener("pointermove", (event) => {
-        if (resizing) updateWidth(event.clientX);
+        if (resizing) queueWidth(event.clientX);
       });
       splitter.addEventListener("pointerup", (event) => {
         if (splitter.releasePointerCapture) {
           try { splitter.releasePointerCapture(event.pointerId); } catch (_error) {}
         }
-        endResize();
+        endResize(true);
       });
-      splitter.addEventListener("pointercancel", endResize);
+      splitter.addEventListener("pointercancel", () => endResize(false));
       splitter.addEventListener("dblclick", (event) => {
         event.preventDefault();
         applySheetProofWidth(360);
@@ -4217,20 +4443,41 @@
           applySheetProofWidth(360);
         }
       });
-      window.addEventListener("blur", endResize);
+      window.addEventListener("blur", () => endResize(false));
     }
 
-    $("btnSheetProofZoomOut").addEventListener("click", () => setSheetProofZoom(state.sheetProofZoom - 0.25));
-    $("btnSheetProofZoomIn").addEventListener("click", () => setSheetProofZoom(state.sheetProofZoom + 0.25));
-    $("btnSheetProofZoomReset").addEventListener("click", () => setSheetProofZoom(1));
-    $("sheetProofZoomRange").addEventListener("input", (event) => setSheetProofZoom(Number(event.target.value)));
+    $("btnSheetProofZoomOut").addEventListener("click", () => { clearSheetProofInteraction(); setSheetProofZoom(state.sheetProofZoom - 0.25); });
+    $("btnSheetProofZoomIn").addEventListener("click", () => { clearSheetProofInteraction(); setSheetProofZoom(state.sheetProofZoom + 0.25); });
+    $("btnSheetProofZoomReset").addEventListener("click", () => { clearSheetProofInteraction(); setSheetProofZoom(1); });
+    $("sheetProofZoomRange").addEventListener("input", (event) => {
+      pulseSheetProofInteraction("is-zooming");
+      setSheetProofZoom(Number(event.target.value), null, null, true);
+    });
 
     const viewport = $("sheetProofViewport");
+    let sheetInteractTimer = null;
+    const clearSheetProofInteraction = () => {
+      clearTimeout(sheetInteractTimer);
+      sheetInteractTimer = null;
+      viewport.classList.remove("is-interacting", "is-panning", "is-zooming");
+    };
+    const pulseSheetProofInteraction = (kind) => {
+      viewport.classList.remove("is-panning", "is-zooming");
+      viewport.classList.add("is-interacting", kind);
+      clearTimeout(sheetInteractTimer);
+      sheetInteractTimer = setTimeout(() => {
+        viewport.classList.remove("is-interacting", kind);
+        sheetInteractTimer = null;
+      }, 180);
+    };
     viewport.addEventListener("wheel", (event) => {
       if (!event.altKey && !event.ctrlKey) return;
       event.preventDefault();
-      const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
-      setSheetProofZoom(state.sheetProofZoom * factor, event.clientX, event.clientY);
+      const delta = normalizeWheelDelta(event, "deltaY");
+      if (!delta) return;
+      const factor = Math.exp(-delta * 0.0025);
+      pulseSheetProofInteraction("is-zooming");
+      setSheetProofZoom(state.sheetProofZoom * factor, event.clientX, event.clientY, true);
     }, { passive: false });
 
     let dragging = false;
@@ -4278,23 +4525,28 @@
       stopPan();
     });
     viewport.addEventListener("mousedown", (event) => {
-      if (event.button !== 0 || !(state.sheetProofZoom > 1 || state.sheetProofSpaceHeld)) return;
+      const canPan = event.button === 1 || (event.button === 0 && (state.sheetProofZoom > 1 || state.sheetProofSpaceHeld));
+      if (!canPan) return;
       event.preventDefault();
       dragging = true;
       dragStartX = event.clientX - state.sheetProofPanX;
       dragStartY = event.clientY - state.sheetProofPanY;
-      viewport.classList.add("is-dragging");
+      viewport.classList.add("is-dragging", "is-panning", "is-interacting");
+    });
+    viewport.addEventListener("auxclick", (event) => {
+      if (event.button === 1) event.preventDefault();
     });
     window.addEventListener("mousemove", (event) => {
       if (!dragging) return;
       state.sheetProofPanX = event.clientX - dragStartX;
       state.sheetProofPanY = event.clientY - dragStartY;
-      applySheetProofTransform();
+      scheduleSheetProofTransform();
     });
     function stopPan() {
       if (!dragging) return;
       dragging = false;
-      viewport.classList.remove("is-dragging");
+      applySheetProofTransform();
+      viewport.classList.remove("is-dragging", "is-panning", "is-interacting");
     }
     window.addEventListener("mouseup", stopPan);
     document.addEventListener("mouseleave", stopPan);
@@ -4309,9 +4561,7 @@
     $("btnSheetProofPrevPage").addEventListener("click", () => stepPage(-1));
     $("btnSheetProofNextPage").addEventListener("click", () => stepPage(1));
     $("btnSheetProofOrig").addEventListener("click", () => {
-      state.sheetProofShowOriginal = !state.sheetProofShowOriginal;
-      $("btnSheetProofOrig").setAttribute("aria-pressed", String(state.sheetProofShowOriginal));
-      renderSheetProof(true);
+      setSheetProofOriginal(!state.sheetProofShowOriginal);
     });
     $("btnSheetProofGuides").addEventListener("click", () => {
       state.sheetProofGuides = !state.sheetProofGuides;
@@ -4433,9 +4683,9 @@
       loadSheetProofGuides(meta);
       return;
     }
-    loadSheetProofGuides(meta);
 
     const seq = ++sheetProofSeq;
+    const guideSeq = state.sheetProofGuides ? ++sheetProofGuidesSeq : 0;
     clearTimeout(sheetProofTimer);
     sheetProofTimer = null;
     if (loader) loader.hidden = true;
@@ -4447,13 +4697,36 @@
     sheetProofTimer = loaderTimer;
 
     try {
-      const res = await api("render_preview", meta.template_id, meta.catCode, meta.page_slug, false, icc, !!state.sheetProofShowOriginal);
+      const guidesRequest = state.sheetProofGuides
+        ? api("get_guides", meta.template_id, meta.page_slug)
+        : Promise.resolve(null);
+      const [res, guidesRes] = await Promise.all([
+        api("render_preview", meta.template_id, meta.catCode, meta.page_slug, false, icc, !!state.sheetProofShowOriginal),
+        guidesRequest,
+      ]);
       if (seq !== sheetProofSeq || state.view !== "sheet" || !state.sheetProofOpen) return;
       if (res && res.ok && (res.image_data_uri || res.data_uri)) {
-        image.src = res.image_data_uri || res.data_uri;
-        image.hidden = false;
-        empty.hidden = true;
-        lastSheetProofKey = key;
+        const url = res.image_data_uri || res.data_uri;
+        if (typeof Image !== "undefined") {
+          const tmp = new Image();
+          tmp.src = url;
+          if (typeof tmp.decode === "function") await tmp.decode().catch(() => {});
+        }
+        if (seq !== sheetProofSeq || state.view !== "sheet" || !state.sheetProofOpen) return;
+        await new Promise((resolve) => {
+          const apply = () => {
+            if (seq !== sheetProofSeq || state.view !== "sheet" || !state.sheetProofOpen) { resolve(); return; }
+            image.src = url;
+            image.hidden = false;
+            empty.hidden = true;
+            lastSheetProofKey = key;
+            if (state.sheetProofGuides && guideSeq === sheetProofGuidesSeq) renderSheetProofGuides(guidesRes);
+            else loadSheetProofGuides(null);
+            resolve();
+          };
+          if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
+          else apply();
+        });
       } else {
         lastSheetProofKey = "";
         image.hidden = true;
@@ -4500,6 +4773,23 @@
     return String(a.price_label || "").localeCompare(String(b.price_label || ""), "es");
   }
 
+  function syncSheetColgroup() {
+    const cols = $("sheetTableCols");
+    if (!cols) return;
+    const keys = ["num", "dish", "locked", ...state.categories.map((cat) => `cat:${cat.code}`), "var"];
+    const signature = JSON.stringify(keys.map((key) => [key, Number(state.sheetColWidths[key]) || 0]));
+    if (cols.dataset.signature === signature) return;
+    cols.dataset.signature = signature;
+    cols.innerHTML = "";
+    keys.forEach((key) => {
+      const col = document.createElement("col");
+      col.dataset.colKey = key;
+      const width = Number(state.sheetColWidths[key]);
+      if (width > 0) col.style.width = `${width}px`;
+      cols.appendChild(col);
+    });
+  }
+
   function renderSheetGrid() {
     const wrap = $("sheetGridWrap");
     const scrollTop = wrap ? wrap.scrollTop : 0;
@@ -4511,6 +4801,7 @@
     const totalCols = 3 + cats.length + 1; // # | A Platillo | B Actual | C..N cats | Variación
 
     if (table) table.style.setProperty("--sheet-z", String(state.sheetZoom));
+    if (typeof syncSheetColgroup === "function") syncSheetColgroup();
 
     const colWidthStyle = (key) => {
       const w = Number(state.sheetColWidths[key]);
@@ -4665,6 +4956,11 @@
           e.stopPropagation();
           if (e.shiftKey) {
             state.sheetRowHeights = {};
+            const tbody = $("sheetTableBody");
+            if (tbody) {
+              tbody.classList.remove("is-uniform-resize");
+              tbody.style.removeProperty("--sheet-row-h");
+            }
             document.querySelectorAll("#sheetTableBody tr").forEach((row) => {
               if (!row.classList.contains("sheet-section-row")) row.style.height = "";
             });
@@ -4691,7 +4987,10 @@
   async function jumpFromSheetToDish(row, targetMeta) {
     if (!row || !targetMeta || !targetMeta.page_name) return;
     exitLinksMode();
-    if (state.view !== "preview") await switchView("preview");
+    if (state.view !== "preview") {
+      // Antes renderizaba aquí: await switchView("preview")
+      await switchView("preview", { skipRender: true });
+    }
 
     let contextChanged = false;
     const targetCat = state.categories.find((cat) => cat.code === targetMeta.catCode);
@@ -4710,7 +5009,7 @@
       renderMenuPills(true);
       contextChanged = true;
     }
-    if (contextChanged) await refreshActiveContext();
+    if (contextChanged) await refreshActiveContext({ skipRender: true });
 
     const targetName = normalizedPageName(targetMeta.page_name);
     const targetSlug = String(targetMeta.page_slug || "").toLowerCase();
@@ -4734,6 +5033,7 @@
     renderPagePaginator();
     renderPreviewTable();
     await renderLiveProof();
+    loadOverflowFlags();
 
     const candidates = state.linkGroups
       .flatMap((group) => (group.pairs || []).map((entry) => ({ group, pair: entry })));
@@ -4756,6 +5056,11 @@
     scheduleUiStateSave();
   }
 
+  function sheetColumnElement(key) {
+    const cols = $("sheetTableCols");
+    return cols ? Array.from(cols.children).find((col) => col.dataset.colKey === key) || null : null;
+  }
+
   function wireColumnResizeHandles(thead) {
     thead.querySelectorAll(".col-resize-handle").forEach((handle) => {
       handle.addEventListener("mousedown", (e) => startColumnResize(e, handle));
@@ -4766,7 +5071,9 @@
         if (!key) return;
         delete state.sheetColWidths[key];
         const th = handle.closest("th");
+        const col = sheetColumnElement(key);
         if (th) th.style.width = "";
+        if (col) col.style.width = "";
         saveSheetLayout();
         toast("Ancho de columna restaurado");
       });
@@ -4896,25 +5203,39 @@
     const startW = th.getBoundingClientRect().width;
     const minW = key === "num" ? 44 : 60;
     const maxW = key === "num" ? 140 : 520;
+    const col = sheetColumnElement(key);
+    let pendingW = startW;
+    let frame = 0;
 
-    const onMove = (ev) => {
-      const w = Math.round(Math.max(minW, Math.min(maxW, startW + ev.clientX - startX)));
-      th.style.width = `${w}px`;
-      state.sheetColWidths[key] = w;
+    const flush = () => {
+      frame = 0;
+      state.sheetColWidths[key] = pendingW;
+      if (col) col.style.width = `${pendingW}px`;
+      else th.style.width = `${pendingW}px`;
     };
+    const queue = () => { if (!frame) frame = requestAnimationFrame(flush); };
     const cleanup = () => {
+      if (frame) cancelAnimationFrame(frame);
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
       window.removeEventListener("blur", onCancel);
+      document.body.classList.remove("is-resizing");
+    };
+    const onMove = (ev) => {
+      pendingW = Math.round(Math.max(minW, Math.min(maxW, startW + ev.clientX - startX)));
+      queue();
     };
     const onUp = () => {
+      flush();
       cleanup();
       saveSheetLayout();
     };
     const onCancel = () => {
+      flush();
       cleanup();
       saveSheetLayout();
     };
+    document.body.classList.add("is-resizing");
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onCancel);
@@ -4929,32 +5250,54 @@
     const startY = e.clientY;
     const startH = tr.getBoundingClientRect().height;
     const applyAll = !!e.shiftKey;
+    const tbody = $("sheetTableBody");
+    let pendingH = startH;
+    let frame = 0;
 
-    const onMove = (ev) => {
-      const h = Math.round(Math.max(28, Math.min(260, startH + ev.clientY - startY)));
+    if (applyAll && tbody) tbody.classList.add("is-uniform-resize");
+    const flush = () => {
+      frame = 0;
       if (applyAll) {
-        document.querySelectorAll("#sheetTableBody tr").forEach((row) => {
-          if (!row.classList.contains("sheet-section-row")) row.style.height = `${h}px`;
-        });
-        state.sheetRowHeights["*"] = h;
+        state.sheetRowHeights["*"] = pendingH;
+        if (tbody) tbody.style.setProperty("--sheet-row-h", `${pendingH}px`);
       } else {
-        tr.style.height = `${h}px`;
-        state.sheetRowHeights[key] = h;
+        tr.style.height = `${pendingH}px`;
+        state.sheetRowHeights[key] = pendingH;
       }
     };
+    const settle = () => {
+      flush();
+      if (applyAll && tbody) {
+        tbody.querySelectorAll("tr").forEach((row) => {
+          if (!row.classList.contains("sheet-section-row")) row.style.height = `${pendingH}px`;
+        });
+        tbody.classList.remove("is-uniform-resize");
+        tbody.style.removeProperty("--sheet-row-h");
+      }
+    };
+    const queue = () => { if (!frame) frame = requestAnimationFrame(flush); };
     const cleanup = () => {
+      if (frame) cancelAnimationFrame(frame);
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
       window.removeEventListener("blur", onCancel);
+      document.body.classList.remove("is-resizing");
+    };
+    const onMove = (ev) => {
+      pendingH = Math.round(Math.max(28, Math.min(260, startH + ev.clientY - startY)));
+      queue();
     };
     const onUp = () => {
+      settle();
       cleanup();
       saveSheetLayout();
     };
     const onCancel = () => {
+      settle();
       cleanup();
       saveSheetLayout();
     };
+    document.body.classList.add("is-resizing");
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onCancel);
@@ -5230,6 +5573,43 @@
     return true;
   }
 
+  function patchSheetCellInPlace(td, r, c, value) {
+    const row = state.sheetRows[r];
+    const cat = state.categories[c];
+    const entry = row && cat ? row.pricesByCat[cat.code] : null;
+    if (!entry) return;
+    entry.active_price = value;
+    td.textContent = formatMoney(value);
+    const base = parseNumeric(entry.base_price);
+    const current = parseNumeric(value);
+    td.classList.toggle("cell-edited", current !== null && base !== null && current !== base);
+    const tr = td.closest("tr");
+    const variation = tr && tr.querySelector(".col-var-cell");
+    if (variation) variation.innerHTML = variationPillHtml(computeRowVariationPct(row, sheetPrimaryCatCode()));
+  }
+
+  function restoreSheetCellInPlace(td, r, c) {
+    const row = state.sheetRows[r];
+    const cat = state.categories[c];
+    const entry = row && cat ? row.pricesByCat[cat.code] : null;
+    if (!entry) return;
+    td.textContent = formatMoney(entry.active_price);
+    const base = parseNumeric(entry.base_price);
+    const current = parseNumeric(entry.active_price);
+    td.classList.toggle("cell-edited", current !== null && base !== null && current !== base);
+  }
+
+  function editedPriceFromResponse(res, fallback) {
+    if (res && res.price_cents !== null && res.price_cents !== undefined
+      && Number.isFinite(Number(res.price_cents))) return Number(res.price_cents) / 100;
+    if (res && res.new_price !== undefined && res.new_price !== null) return res.new_price;
+    if (res && res.formatted) {
+      const formatted = parseNumeric(res.formatted);
+      if (formatted !== null) return formatted;
+    }
+    return fallback;
+  }
+
   function startInlineSheetEdit(td, initialChar = null) {
     const ppid = Number(td.dataset.ppid || 0);
     if (!ppid || td.classList.contains("cell-editing")) return;
@@ -5252,24 +5632,14 @@
     }
 
     let finished = false;
-    let priceChanged = false;
     const finish = async (commit, moveNextRow = false, moveNextCol = false) => {
       if (finished) return;
       finished = true;
       const val = input.value.trim();
+      const nextValue = parseNumeric(val);
+      const changed = !!(commit && val && (nextValue !== origVal || nextValue === null));
       td.classList.remove("cell-editing");
-      if (commit && val && parseNumeric(val) !== origVal) {
-        const res = await api("edit_cell", ppid, val, state.roundingRule);
-        if (res.ok) {
-          entry.active_price = res.new_price;
-          priceChanged = true;
-          toast(`Guardado: ${formatMoney(res.new_price)}`, false, "cell_save");
-        } else {
-          toast(res.error || "Fórmula o número inválido", true, "cell_save");
-        }
-      }
-      renderSheetGrid();
-      loadOverflowFlags();
+
       let target = { r, c };
       if (moveNextRow) {
         const nextR = nextVisibleSheetRow(r);
@@ -5277,13 +5647,51 @@
       } else if (moveNextCol && c + 1 < state.categories.length) {
         target = { r, c: c + 1 };
       }
+
+      if (!changed) {
+        restoreSheetCellInPlace(td, r, c);
+        state.selStart = target;
+        state.selEnd = { ...target };
+        updateSheetSelectionVisuals();
+        if (moveNextRow && target.r !== r) {
+          const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${target.r}"][data-c="${c}"]`);
+          if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+        return;
+      }
+
+      const previousValue = entry.active_price;
+      const editSeq = (td._sheetEditSeq || 0) + 1;
+      td._sheetEditSeq = editSeq;
+      if (nextValue !== null) patchSheetCellInPlace(td, r, c, nextValue);
       state.selStart = target;
       state.selEnd = { ...target };
       updateSheetSelectionVisuals();
-      if (priceChanged) scheduleSheetProof(60, true);
       if (moveNextRow && target.r !== r) {
         const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${target.r}"][data-c="${c}"]`);
         if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+
+      try {
+        const res = await api("edit_cell", ppid, val, state.roundingRule, true);
+        if (editSeq !== td._sheetEditSeq) return;
+        if (res && res.ok) {
+          const savedValue = editedPriceFromResponse(res, nextValue);
+          patchSheetCellInPlace(td, r, c, savedValue);
+          updateSheetSelectionVisuals();
+          toast(`Guardado: ${formatMoney(savedValue)}`, false, "cell_save");
+          scheduleSheetProof(60, true);
+          loadOverflowFlags();
+        } else {
+          patchSheetCellInPlace(td, r, c, previousValue);
+          updateSheetSelectionVisuals();
+          toast((res && res.error) || "Fórmula o número inválido", true, "cell_save");
+        }
+      } catch (error) {
+        if (editSeq !== td._sheetEditSeq) return;
+        patchSheetCellInPlace(td, r, c, previousValue);
+        updateSheetSelectionVisuals();
+        toast((error && error.message) || "No se pudo guardar el precio", true, "cell_save");
       }
     };
 
@@ -5495,6 +5903,14 @@
     return Math.round(result * 100) / 100;
   }
 
+  function patchSheetCellsInPlace(cells) {
+    if (typeof document === "undefined") return;
+    cells.forEach((cell) => {
+      const td = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${cell.r}"][data-c="${cell.c}"]`);
+      if (td) patchSheetCellInPlace(td, cell.r, cell.c, cell.entry.active_price);
+    });
+  }
+
   async function applyFormulaToSelection(expr) {
     if (!state.selectedCells.length) {
       toast("Selecciona una o más celdas editables primero", true);
@@ -5505,8 +5921,21 @@
     const bridge = bridgeApi();
 
     if (sheetFormulaHasRefs(expr)) {
-      let okCount = 0;
-      let lastError = null;
+      const updates = [];
+      const planned = new Map();
+      const appliedFallback = new Set();
+      const categories = Array.isArray(state.categories) ? state.categories : [];
+      const priceFromResponse = typeof editedPriceFromResponse === "function"
+        ? editedPriceFromResponse
+        : (item, fallback) => {
+          if (item && item.price_cents !== null && item.price_cents !== undefined) return Number(item.price_cents) / 100;
+          if (item && item.new_price !== undefined && item.new_price !== null) return item.new_price;
+          if (item && item.formatted) {
+            const formatted = parseNumeric(item.formatted);
+            if (formatted !== null) return formatted;
+          }
+          return fallback;
+        };
       for (const cell of cells) {
         let value;
         try {
@@ -5515,25 +5944,54 @@
           toast(err.message || "Fórmula inválida", true, "formula_refs");
           return false;
         }
-        const res = await api("edit_cell", cell.product_price_id, String(value), state.roundingRule);
-        if (res.ok) {
-          cell.entry.active_price = res.new_price;
-          okCount += 1;
-        } else {
-          lastError = res.error || lastError;
+        const cat = categories[cell.c];
+        updates.push({
+          product_id: cell.row ? cell.row.product_id : null,
+          variant_id: cat && cat.id !== undefined ? cat.id : null,
+          product_price_id: cell.product_price_id,
+          raw_value: String(value),
+        });
+        planned.set(cell.product_price_id, value);
+      }
+
+      let res;
+      const usedBatch = !!(bridge && typeof bridge.apply_cell_updates === "function");
+      if (usedBatch) {
+        res = await api("apply_cell_updates", updates, `Fórmula ${expr}`);
+      } else {
+        let lastError = null;
+        for (const cell of cells) {
+          const item = await api("edit_cell", cell.product_price_id, String(planned.get(cell.product_price_id)), state.roundingRule);
+          if (item && item.ok) {
+            planned.set(cell.product_price_id, priceFromResponse(item, planned.get(cell.product_price_id)));
+            appliedFallback.add(cell.product_price_id);
+          } else lastError = (item && item.error) || lastError;
         }
+        res = { ok: appliedFallback.size > 0, error: lastError };
       }
-      if (okCount) {
-        $("formulaPreviewBadge").hidden = true;
-        toast(`Aplicado a ${okCount} celda(s)`);
-        renderSheetGrid();
-        updateSheetSelectionVisuals();
-        scheduleSheetProof(80, true);
-        loadOverflowFlags();
-        return true;
+      if (!res || !res.ok) {
+        toast((res && res.error) || "No se pudo aplicar la fórmula", true);
+        return false;
       }
-      toast(lastError || "No se pudo aplicar la fórmula", true);
-      return false;
+      const items = Array.isArray(res.results) ? res.results : (Array.isArray(res.items) ? res.items : []);
+      cells.forEach((cell, cellIndex) => {
+        if (!usedBatch && !appliedFallback.has(cell.product_price_id)) return;
+        const cat = categories[cell.c];
+        const item = items.find((entry) => String(entry.product_price_id) === String(cell.product_price_id))
+          || items.find((entry) => cat && cat.id !== undefined
+            && String(entry.product_id) === String(cell.row && cell.row.product_id)
+            && String(entry.variant_id) === String(cat.id))
+          || items[cellIndex];
+        const fallback = planned.get(cell.product_price_id);
+        cell.entry.active_price = item ? priceFromResponse(item, fallback) : fallback;
+      });
+      if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
+      $("formulaPreviewBadge").hidden = true;
+      toast(`Aplicado a ${cells.length} celda(s) en un solo lote`);
+      updateSheetSelectionVisuals();
+      scheduleSheetProof(80, true);
+      loadOverflowFlags();
+      return true;
     }
 
     if (bridge && typeof bridge.bulk_edit_cells === "function") {
@@ -5543,7 +6001,7 @@
         $("formulaPreviewBadge").hidden = true;
         const applied = bulkRes.applied != null ? bulkRes.applied : ids.length;
         toast(`Aplicado a ${applied} celda(s) en un solo lote`);
-        renderSheetGrid();
+        if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
         updateSheetSelectionVisuals();
         scheduleSheetProof(80, true);
         loadOverflowFlags();
@@ -5565,7 +6023,7 @@
     if (okCount) {
       $("formulaPreviewBadge").hidden = true;
       toast(`Aplicado a ${okCount} celda(s)`);
-      renderSheetGrid();
+      if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
       updateSheetSelectionVisuals();
       scheduleSheetProof(80, true);
       loadOverflowFlags();
@@ -6016,7 +6474,7 @@
   let proofInteractTimer = null;
   let proofInteractHeld = false;
 
-  function setProofInteracting(held) {
+  function setProofInteracting(held, kind = "is-panning") {
     proofInteractHeld = Boolean(held);
     const pane = document.querySelector(".proofing-pane");
     if (!pane) return;
@@ -6025,28 +6483,38 @@
         clearTimeout(proofInteractTimer);
         proofInteractTimer = null;
       }
-      pane.classList.add("is-interacting");
-    } else if (!proofInteractTimer) {
-      pane.classList.remove("is-interacting");
+      pane.classList.remove("is-panning", "is-zooming");
+      pane.classList.add("is-interacting", kind);
+    } else {
+      if (proofInteractTimer) clearTimeout(proofInteractTimer);
+      proofInteractTimer = null;
+      pane.classList.remove("is-interacting", "is-panning", "is-zooming");
     }
   }
 
-  function pulseProofInteracting(holdMs = 650) {
+  function pulseProofInteracting(holdMs = 650, kind = "is-panning") {
     const pane = document.querySelector(".proofing-pane");
     if (!pane) return;
-    pane.classList.add("is-interacting");
+    pane.classList.remove("is-panning", "is-zooming");
+    pane.classList.add("is-interacting", kind);
     if (proofInteractTimer) clearTimeout(proofInteractTimer);
     proofInteractTimer = setTimeout(() => {
       proofInteractTimer = null;
-      if (!proofInteractHeld) pane.classList.remove("is-interacting");
+      if (!proofInteractHeld) pane.classList.remove("is-interacting", kind);
     }, holdMs);
   }
 
   function clampPan() {
     const stage = $("proofingStage");
-    if (!stage) return;
-    const maxPanX = Math.max(120, stage.clientWidth * 0.65 * state.zoom);
-    const maxPanY = Math.max(180, stage.clientHeight * 0.75 * state.zoom);
+    const paper = $("specimenPaper");
+    if (!stage || !paper) return;
+    const viewW = stage.clientWidth;
+    const viewH = stage.clientHeight;
+    if (!viewW || !viewH) return;
+    const paperW = (paper.offsetWidth || viewW) * state.zoom;
+    const paperH = (paper.offsetHeight || viewH) * state.zoom;
+    const maxPanX = Math.max(0, (paperW - viewW) / 2 + Math.min(viewW * 0.25, paperW * 0.25));
+    const maxPanY = Math.max(0, (paperH - viewH) / 2 + Math.min(viewH * 0.25, paperH * 0.25));
     state.panX = Math.max(-maxPanX, Math.min(maxPanX, state.panX));
     state.panY = Math.max(-maxPanY, Math.min(maxPanY, state.panY));
   }
@@ -6055,11 +6523,20 @@
     const frame = $("specimenFrame");
     if (!frame) return;
     clampPan();
-    frame.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
+    frame.style.transform = `translate3d(${state.panX}px, ${state.panY}px, 0) scale(${state.zoom})`;
     $("btnZoomReset").textContent = `${Math.round(state.zoom * 100)}%`;
   }
 
-  function setZoom(next, focalClientX = null, focalClientY = null) {
+  function scheduleZoomTransform() {
+    if (!zoomFrame) {
+      zoomFrame = requestAnimationFrame(() => {
+        zoomFrame = 0;
+        applyZoomTransform();
+      });
+    }
+  }
+
+  function setZoom(next, focalClientX = null, focalClientY = null, defer = false) {
     const prev = state.zoom;
     const clamped = Math.max(0.5, Math.min(3.5, Math.round(next * 100) / 100));
     if (clamped === prev) return;
@@ -6076,7 +6553,8 @@
       state.panY = 0;
     }
     state.zoom = clamped;
-    applyZoomTransform();
+    if (defer) scheduleZoomTransform();
+    else applyZoomTransform();
   }
 
   // ---------- Modals ----------
@@ -8323,7 +8801,7 @@
     await loadSnapshotsList();
   }
 
-  // ---------- Comparador antes/después ----------
+  // ---------- Comparador antes/después con caché local acotada ----------
   async function setShowOriginal(on) {
     const next = !!on;
     if (state.showOriginal === next) return;
@@ -8332,7 +8810,47 @@
     if (pill) pill.hidden = !next;
     const btn = $("btnCompareOriginal");
     if (btn) btn.classList.toggle("is-active", next);
-    if (state.view === "preview") await renderLiveProof();
+    if (state.view !== "preview" || !state.activeTemplate || !state.activePage) return;
+    const key = proofImageKey(state.activeTemplate.id, state.activePage.slug, state.activeIcc, next);
+    const cached = cachedProofImage(key);
+    const img = $("previewImage");
+    if (cached && img) {
+      proofSeq += 1;
+      img.src = cached;
+      img.hidden = false;
+      const empty = $("previewEmpty");
+      if (empty) empty.hidden = true;
+      return;
+    }
+    await renderLiveProof();
+  }
+
+  function setSheetProofOriginal(on) {
+    const next = !!on;
+    if (state.sheetProofShowOriginal === next) return;
+    state.sheetProofShowOriginal = next;
+    const btn = $("btnSheetProofOrig");
+    if (btn) btn.setAttribute("aria-pressed", String(next));
+    const context = sheetProofContextForSelection();
+    const meta = context && context.meta;
+    const image = $("sheetProofImage");
+    if (meta && image) {
+      const icc = state.activeIcc || null;
+      const cached = cachedProofImage(proofImageKey(meta.template_id, `${meta.catCode}:${meta.page_slug}`, icc, next));
+      if (cached) {
+        sheetProofSeq += 1;
+        sheetProofGuidesSeq += 1;
+        clearTimeout(sheetProofTimer);
+        sheetProofTimer = null;
+        image.src = cached;
+        image.hidden = false;
+        const empty = $("sheetProofEmpty");
+        if (empty) empty.hidden = true;
+        lastSheetProofKey = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc, next]);
+        return;
+      }
+    }
+    renderSheetProof(true);
   }
 
 
@@ -9778,9 +10296,10 @@
       if (e.key === "Escape") closeIccPicker();
     });
 
-    // Zoom estilo Photoshop: clic en 100% restablece; Alt + Rueda acerca hacia el cursor;
-    // Rueda normal mueve la cámara arriba/abajo (Shift + Rueda izquierda/derecha); Espacio + Clic mueve libre.
+    // Zoom estilo Photoshop: Ctrl/Alt + rueda (incluido pinza) acerca hacia el cursor;
+    // rueda normal mueve la cámara y Espacio/clic central arrastra sin transición.
     $("btnZoomReset").addEventListener("click", () => {
+      setProofInteracting(false);
       state.panX = 0;
       state.panY = 0;
       setZoom(1.0);
@@ -9789,18 +10308,22 @@
     const stage = $("proofingStage");
     stage.addEventListener("wheel", (e) => {
       e.preventDefault();
-      pulseProofInteracting(650);
-      if (e.altKey) {
-        const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-        setZoom(state.zoom * factor, e.clientX, e.clientY);
-      } else if (e.shiftKey) {
-        state.panX -= e.deltaY * 0.7;
-        applyZoomTransform();
-      } else {
-        state.panY -= e.deltaY * 0.7;
-        state.panX -= e.deltaX * 0.7;
-        applyZoomTransform();
+      if (e.ctrlKey || e.altKey) {
+        const delta = normalizeWheelDelta(e, "deltaY");
+        if (!delta) return;
+        pulseProofInteracting(180, "is-zooming");
+        setZoom(state.zoom * Math.exp(-delta * 0.0025), e.clientX, e.clientY, true);
+        return;
       }
+      pulseProofInteracting(180, "is-panning");
+      if (e.shiftKey) {
+        state.panX -= normalizeWheelDelta(e, "deltaY");
+        state.panY -= normalizeWheelDelta(e, "deltaX");
+      } else {
+        state.panY -= normalizeWheelDelta(e, "deltaY");
+        state.panX -= normalizeWheelDelta(e, "deltaX");
+      }
+      scheduleZoomTransform();
     }, { passive: false });
 
     window.addEventListener("keydown", (e) => {
@@ -9827,7 +10350,8 @@
     let dragStartX = 0;
     let dragStartY = 0;
     stage.addEventListener("mousedown", (e) => {
-      if (e.button !== 0 || !state.spaceHeld) return;
+      const canPan = e.button === 1 || (e.button === 0 && (state.spaceHeld || state.zoom > 1));
+      if (!canPan || (e.button === 0 && e.target.closest(".link-row-hit, .link-price-x-handle, .link-spacing-handle"))) return;
       e.preventDefault();
       dragging = true;
       dragStartX = e.clientX - state.panX;
@@ -9836,15 +10360,19 @@
       $("specimenFrame").classList.add("is-dragging");
       setProofInteracting(true);
     });
+    stage.addEventListener("auxclick", (e) => {
+      if (e.button === 1) e.preventDefault();
+    });
     window.addEventListener("mousemove", (e) => {
       if (!dragging) return;
       state.panX = e.clientX - dragStartX;
       state.panY = e.clientY - dragStartY;
-      applyZoomTransform();
+      scheduleZoomTransform();
     });
     const stopPan = () => {
       if (!dragging) return;
       dragging = false;
+      applyZoomTransform();
       stage.classList.remove("is-dragging");
       $("specimenFrame").classList.remove("is-dragging");
       if (!state.spaceHeld) setProofInteracting(false);

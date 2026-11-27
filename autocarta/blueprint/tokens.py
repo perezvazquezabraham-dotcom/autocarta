@@ -124,6 +124,100 @@ def extract_price_tokens(text: str, pure_column: bool | None = None) -> list:
     return out
 
 
+_DECIMAL_FRAGMENT_RE = re.compile(r"^\s*[.,](\d{2})\s*$")
+_INTEGER_AMOUNT_RE = re.compile(r"^(?:\d{1,3}(?:,\d{3})+|\d+)$")
+
+
+def associate_split_decimal_tokens(layers: list, line_records: dict | None = None) -> dict:
+    """Asocia ``$8`` con una capa ``.50`` realmente adyacente.
+
+    La clave es ``(layer_index, token_start)``.  No modifica textos ni offsets:
+    el slot fisico sigue apuntando al entero y la deteccion guarda el importe
+    logico completo.  Una linea con varios precios es ambigua y no se fusiona.
+    """
+    fragments = []
+    for layer in layers or []:
+        text = str((layer.get("text") or {}).get("text") or "")
+        match = _DECIMAL_FRAGMENT_RE.fullmatch(text)
+        bbox = layer.get("bbox") or {}
+        if not match or not bbox:
+            continue
+        height = max(1.0, float(bbox.get("bottom", 0)) - float(bbox.get("top", 0)))
+        fragments.append({
+            "layer": layer,
+            "cents": match.group(1),
+            "cy": 0.5 * (float(bbox.get("top", 0)) + float(bbox.get("bottom", 0))),
+            "height": height,
+        })
+
+    candidates = []
+    for layer in layers or []:
+        text = str((layer.get("text") or {}).get("text") or "")
+        tokens = extract_price_tokens(text)
+        if not tokens:
+            continue
+        bbox = layer.get("bbox") or {}
+        if not bbox:
+            continue
+        per_line = {}
+        for token in tokens:
+            per_line[token["line_index"]] = per_line.get(token["line_index"], 0) + 1
+        height = max(1.0, float(bbox.get("bottom", 0)) - float(bbox.get("top", 0)))
+        recs = (line_records or {}).get(layer.get("index")) or []
+        for token in tokens:
+            amount = token["amount_str"]
+            if per_line[token["line_index"]] != 1 or not _INTEGER_AMOUNT_RE.fullmatch(amount):
+                continue
+            if token["line_index"] < len(recs):
+                rec = recs[token["line_index"]]
+                py = float(rec.get("y") or 0.0)
+                size = max(1.0, float(rec.get("size") or height))
+                line_top, line_bottom = py - size, py + 0.25 * size
+            else:
+                py = 0.5 * (float(bbox.get("top", 0)) + float(bbox.get("bottom", 0)))
+                line_top, line_bottom = float(bbox.get("top", 0)), float(bbox.get("bottom", 0))
+            for fragment in fragments:
+                other = fragment["layer"]
+                if other.get("index") == layer.get("index"):
+                    continue
+                page = str(layer.get("path") or "").split(" / ")[0]
+                other_page = str(other.get("path") or "").split(" / ")[0]
+                if page and other_page and page != other_page:
+                    continue
+                ob = other["bbox"]
+                gap = float(ob.get("left", 0)) - float(bbox.get("right", 0))
+                dy = max(line_top - float(ob.get("bottom", 0)),
+                         float(ob.get("top", 0)) - line_bottom, 0.0)
+                tolerance = max(8.0, 0.35 * min(height, fragment["height"]))
+                if gap < -tolerance or gap > max(24.0, 0.8 * height) or dy > tolerance:
+                    continue
+                same_parent = str(layer.get("path") or "").rsplit(" / ", 1)[0] == \
+                    str(other.get("path") or "").rsplit(" / ", 1)[0]
+                candidates.append((
+                    (0 if same_parent else 1, abs(gap) + dy,
+                     int(layer.get("index") or 0), int(other.get("index") or 0)),
+                    layer, token, fragment,
+                ))
+
+    out = {}
+    used_tokens, used_fragments = set(), set()
+    for _score, layer, token, fragment in sorted(candidates, key=lambda item: item[0]):
+        tkey = (layer.get("index"), token["start"])
+        fkey = fragment["layer"].get("index")
+        if tkey in used_tokens or fkey in used_fragments:
+            continue
+        used_tokens.add(tkey)
+        used_fragments.add(fkey)
+        out[tkey] = {
+            "amount": token["amount_str"] + "." + fragment["cents"],
+            "decimal_layer_index": fragment["layer"].get("index"),
+            "decimal_layer_path": fragment["layer"].get("path"),
+            "decimal_text": (fragment["layer"].get("text") or {}).get("text"),
+            "decimal_bbox": dict(fragment["layer"].get("bbox") or {}),
+        }
+    return out
+
+
 def _token(m: re.Match, text: str, lines: list, has_currency: bool) -> dict:
     gd = m.groupdict()
     if gd.get("amount") is not None:

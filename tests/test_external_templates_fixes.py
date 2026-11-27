@@ -118,7 +118,7 @@ def test_external_psd_suffix_prices_detection():
 
     info_trifold = onboarding.analyze_design_file(trifold_psd)
     assert info_trifold["ok"] is True, info_trifold
-    assert info_trifold["prices_count"] >= 16, info_trifold
+    assert info_trifold["prices_count"] == 15, info_trifold
 
 
 # --------------------------------------------------------------------------- #

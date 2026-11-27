@@ -33,7 +33,9 @@ from PIL import Image
 from autocarta.bilingual_glossary import bilingual_similarity
 from autocarta.blueprint import matcher as _matcher
 from autocarta.blueprint.store import (_BOOL_FIELDS, _JSON_FIELDS, _SLOT_FIELDS)
-from autocarta.blueprint.tokens import extract_price_tokens, split_lines
+from autocarta.blueprint.tokens import (
+    associate_split_decimal_tokens, extract_price_tokens, split_lines,
+)
 from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
 from autocarta.engines import illustrator_bridge
@@ -52,11 +54,17 @@ _GENERIC_GROUP_RE = re.compile(
     r"decoraci[oó]n|elementos|im[aá]genes|fotos)\s*\d*$",
     re.IGNORECASE,
 )
+_SECTION_PATH_SKIP_RE = re.compile(
+    r"^(?:\d+|menu\s*\d+|contact(?:\s*\d+|\s*text)?|title|"
+    r"sub\s*title(?:\s*\d+)?|main\s+text|text|front\s+side|back\s+side|"
+    r"in[\s-]*side|out[\s-]*side)$",
+    re.IGNORECASE,
+)
 _JUNK_LABEL_WORDS = frozenset({
     "ind", "paq", "pza", "pzas", "pz", "precio", "precios",
     "mxn", "ml", "gr", "g", "kg", "oz", "lt", "l", "cc",
     "chico", "chica", "mediano", "mediana", "grande", "individual",
-    "paquete", "copa", "botella", "sencillo", "sencilla", "doble",
+    "paquete", "copa", "botella", "sencillo", "sencilla", "doble", "double",
     "small", "sml", "medium", "large", "lrg",
 })
 _MATCH_THRESHOLD = 0.82
@@ -102,12 +110,20 @@ _ALL_LABEL_WORDS_RE = re.compile(
     r"botella|bot|bottle|sencillo|sencilla|single|doble|double)\b\.?",
     re.IGNORECASE,
 )
+_NAME_LABEL_WORDS_RE = re.compile(
+    r"\b(?:hazlo\s+paquete|chico|chica|small|sml|mediano|mediana|medium|"
+    r"grande|grde|large|lrg|individual|ind|paquete|paq|copa|glass|"
+    r"botella|bot|bottle|sencillo|sencilla|single)\b\.?",
+    re.IGNORECASE,
+)
 
 
 def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
     """Filtra basura tipica de disenos reales (lineas de puros precios o IND/PAQ)."""
     clean = _clean(text)
     if not clean:
+        return True
+    if _matcher.is_non_dish_text(clean):
         return True
     if re.search(r"lorem\s+ipsum|consectetur|adipiscing", clean, re.IGNORECASE):
         return True
@@ -707,37 +723,60 @@ def _layer_active(layer: dict, groups: list, page_root) -> bool:
 
 def _heading_info(layers: list) -> list:
     out = []
+    records = []
     for l in layers:
         try:
-            recs = _matcher.line_records(l)
+            records.append((l, _matcher.line_records(l)))
         except Exception:
             continue
-        if not _matcher._is_heading_layer(l, recs):
+    body_size = _matcher._document_body_size([r for _l, recs in records for r in recs])
+    price_boxes = _matcher._price_boxes(layers)
+    for l, recs in records:
+        if not _matcher._is_heading_layer(l, recs, body_size, price_boxes):
             continue
-        for r in recs:
-            txt = _clean(r.get("text"))
-            if txt and not _is_junk_text(txt, for_heading=True):
-                out.append({"text": txt, "bbox": l.get("bbox") or {}})
+        txt = _clean(" ".join(r.get("text") for r in recs if r.get("text")))
+        if txt and not _is_junk_text(txt, for_heading=True) \
+                and _matcher.is_section_heading_text(
+                    txt, l.get("path") or "", allow_group_match=True):
+            out.append({"text": txt, "bbox": l.get("bbox") or {}})
     return out
 
 
 def _section_for(path: str, bbox: dict, headings: list, page_name: str) -> str:
+    box = bbox or {}
+    top = float(box.get("top", 0) or 0)
+    candidates = []
+    box_cy = 0.5 * (top + float(box.get("bottom", top) or top))
+    for h in headings:
+        hb = h.get("bbox") or {}
+        if not hb:
+            continue
+        bottom = float(hb.get("bottom", 0) or 0)
+        height = max(1.0, bottom - float(hb.get("top", 0) or 0))
+        center = 0.5 * (float(hb.get("top", 0) or 0) + bottom)
+        if bottom > top + max(60.0, 0.6 * height) or center > box_cy + 10:
+            continue
+        overlap = max(0.0, min(float(hb.get("right", 0)), float(box.get("right", 0)))
+                      - max(float(hb.get("left", 0)), float(box.get("left", 0))))
+        gap = max(float(hb.get("left", 0)) - float(box.get("right", 0)),
+                  float(box.get("left", 0)) - float(hb.get("right", 0)), 0.0)
+        width = max(1.0, float(hb.get("right", 0)) - float(hb.get("left", 0)))
+        if overlap <= 0 and gap > max(120.0, width):
+            continue
+        candidates.append((bottom, overlap, gap, h))
+    if candidates:
+        nearest = max(item[0] for item in candidates)
+        best = min((item for item in candidates if item[0] >= nearest - 80.0),
+                   key=lambda item: (-item[1], item[2]))[3]
+        return best["text"]
     parts = [_clean(p) for p in (path or "").split(" / ")]
     for seg in parts[1:-1]:
         if (seg and not _GENERIC_GROUP_RE.match(seg)
+                and not _SECTION_PATH_SKIP_RE.fullmatch(seg)
+                and not _NON_DISH_PATH_SEG_RE.fullmatch(seg)
                 and not _is_junk_text(seg, for_heading=True)):
             return seg
-    best = None
-    top = (bbox or {}).get("top", 0)
-    for h in headings:
-        hb = h["bbox"]
-        if not hb or hb.get("bottom", 0) > top + 10:
-            continue
-        ox = max(0, min(hb.get("right", 0), (bbox or {}).get("right", 0))
-                 - max(hb.get("left", 0), (bbox or {}).get("left", 0)))
-        if ox > 0 and (best is None or hb.get("bottom", 0) > best["bbox"].get("bottom", 0)):
-            best = h
-    return best["text"] if best else _page_root_label(page_name)
+    return _page_root_label(page_name)
 
 
 def _save_template_and_slots(conn, template: dict, slots: list) -> int:
@@ -1298,7 +1337,7 @@ def _slot_manifest_dict(slot: dict) -> dict:
         "id", "slot_key", "page_name", "layer_index", "layer_path", "layer_name",
         "layer_visible", "is_inline", "line_index", "token_start", "token_end",
         "amount_start", "amount_end", "prefix", "original_token", "original_amount",
-        "suffix", "expected_line_context", "layer_text_sha256", "product_id",
+        "detected_amount", "suffix", "expected_line_context", "layer_text_sha256", "product_id",
         "price_label", "confidence", "status", "matched_dish_text", "dish_layer_path",
     )
     return {k: slot.get(k) for k in keep}
@@ -2598,6 +2637,10 @@ def _detect_price_label(text: str) -> str | None:
     matches = []
     for label, pat in _PRICE_LABEL_PATTERNS:
         for m in pat.finditer(clean):
+            if label == "doble" and _clean(clean[:m.start()]) \
+                    and not _is_junk_text(_clean(clean[:m.start()])):
+                # ``DOUBLE BURGER`` es nombre; ``DOBLE`` junto al precio es tamano.
+                continue
             matches.append((m.start(), label))
     if matches:
         matches.sort(key=lambda x: x[0])
@@ -2608,7 +2651,9 @@ def _detect_price_label(text: str) -> str | None:
 def _strip_price_labels(text: str) -> str:
     if not text:
         return ""
-    stripped = _ALL_LABEL_WORDS_RE.sub(" ", str(text))
+    # ``DOUBLE`` puede ser parte del nombre ("DOUBLE CHEESE").  Solo se
+    # elimina como etiqueta cuando el renglon completo es una porcion.
+    stripped = _NAME_LABEL_WORDS_RE.sub(" ", str(text))
     # Quita parentesis vacios '()' pero conserva parentesis balanceados como '(240 g)' o '(2 Pz)'
     stripped = re.sub(r"\(\s*\)", " ", stripped)
     stripped = re.sub(r"^[\s/:,\-|.)]+|[\s/:,\-|(]+$", "", stripped)
@@ -2686,7 +2731,15 @@ def _resolve_multi_price_line_dish(layer: dict, line_index: int, seg_before_0: s
 
 _BRANDING_PATH_SEG_RE = re.compile(r"^(?:logo|logotipo|brand(?:ing)?|marca)$", re.IGNORECASE)
 _NON_DISH_PATH_SEG_RE = re.compile(
-    r"^(?:title|sub\s*title(?:\s*\d+)?|info|phone|address|call(?:\s*copy)?|social\s*network)$",
+    r"^(?:title|sub\s*title(?:\s*\d+)?|main\s+text|text|info|phone|address|"
+    r"call(?:\s*copy)?|social\s*network|contact(?:\s*\d+|\s*text)?|"
+    r"free[\s-]*delivery|delivery|special[\s-]*offer(?:[\s-]*text)?)$",
+    re.IGNORECASE,
+)
+_NON_PRICE_PATH_SEG_RE = re.compile(
+    r"^(?:title|sub\s*title(?:\s*\d+)?|main\s+text|phone|address|"
+    r"call(?:\s*copy)?|social\s*network|contact(?:\s*\d+|\s*text)?|"
+    r"free[\s-]*delivery|delivery|special[\s-]*offer(?:[\s-]*text)?)$",
     re.IGNORECASE,
 )
 
@@ -2762,7 +2815,8 @@ def _group_name_from_path(path: str) -> str:
             continue
         if re.match(r"^precios?(?:\s|$)", seg, re.IGNORECASE):
             continue
-        if _is_non_dish_layer_path(seg):
+        if _is_non_dish_layer_path(seg) or _matcher.is_non_dish_text(seg) \
+                or _matcher.is_section_heading_text(seg, path):
             continue
         return seg
     return ""
@@ -2904,7 +2958,7 @@ def _resolve_single_price_slot_dish_and_label(
             if _decorative_heading(other, o_recs):
                 continue
             o_clean = _strip_price_labels(_clean(o_text))
-            if not o_clean or _is_junk_text(o_clean):
+            if not o_clean or _is_junk_text(o_clean) or o_clean.lower() in heading_texts:
                 continue
             if _looks_like_note_line(o_clean):
                 note_seen = True
@@ -2999,12 +3053,12 @@ def _is_price_only_line(text: str) -> bool:
     return not re.sub(r"[\$€+\d.,\s]", "", clean)
 
 
-def _decorative_heading(layer: dict, recs: list) -> bool:
-    """Cabecera decorativa: letra muy grande frente al cuerpo del menu."""
+def _decorative_heading(layer: dict, recs: list, body_size: float | None = None) -> bool:
+    """Cabecera decorativa: tamano relativo al cuerpo del menu."""
     nonempty = [r for r in recs if r["text"].strip()]
     if not nonempty:
         return True
-    if len(nonempty) <= 2 and _matcher._is_heading_layer(layer, recs):
+    if len(nonempty) <= 2 and _matcher._is_heading_layer(layer, recs, body_size):
         return True
     return max(float(r.get("size") or 0) for r in nonempty) >= 100.0
 
@@ -3034,6 +3088,9 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
     any_bold = any(_BOLD_FONT_RE.search(f) for f in fonts)
     any_regular = any(not _BOLD_FONT_RE.search(f) for f in fonts)
     has_weight_hierarchy = any_bold and any_regular
+    has_body_hierarchy = any(
+        not re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts
+    ) and any(re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts)
     out = []
     for r in nonempty:
         line = _clean(r["text"])
@@ -3043,10 +3100,13 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
         font = str(r.get("font") or "")
         bold = bool(_BOLD_FONT_RE.search(font)) or bool(r.get("bold"))
         clear_title = False
-        if has_size_hierarchy or has_weight_hierarchy:
+        if has_size_hierarchy or has_weight_hierarchy or has_body_hierarchy:
             title_by_size = has_size_hierarchy and max_size > 0 and size >= max_size * 0.88
             title_by_weight = has_weight_hierarchy and bold
-            if not (title_by_size or title_by_weight):
+            title_by_body = has_body_hierarchy and not re.search(
+                r"light|italic|oblique", font, re.IGNORECASE) \
+                and max_size > 0 and size >= max_size * 0.88
+            if not (title_by_size or title_by_weight or title_by_body):
                 continue
             clear_title = True
         elif med and size < med * 0.7:
@@ -3123,13 +3183,20 @@ def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tupl
     """
     price_layers = []
     name_layers = []
+    records = {}
+    for layer in active:
+        try:
+            records[layer.get("index")] = _matcher.line_records(layer)
+        except Exception:
+            continue
+    body_size = _matcher._document_body_size(
+        [r for recs in records.values() for r in recs])
     for layer in active:
         text = ((layer.get("text") or {}).get("text") or "")
         if not text.strip():
             continue
-        try:
-            recs = _matcher.line_records(layer)
-        except Exception:
+        recs = records.get(layer.get("index")) or []
+        if not recs:
             continue
         nonempty = [r for r in recs if r["text"].strip()]
         if not nonempty:
@@ -3138,7 +3205,7 @@ def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tupl
         if price_lines and len(price_lines) >= 0.7 * len(nonempty):
             price_layers.append((layer, price_lines))
             continue
-        if extract_price_tokens(text) or _decorative_heading(layer, recs):
+        if extract_price_tokens(text) or _decorative_heading(layer, recs, body_size):
             continue
         names = _name_like_lines(layer)
         if len(names) >= 2:
@@ -3239,6 +3306,65 @@ def _slot_is_hidden_overflow(slot: dict, layer: dict) -> bool:
         _is_price_only_line(r["text"]) for r in nonempty)
 
 
+def _is_decorative_copy_price(layer: dict, active: list[dict]) -> bool:
+    """Precio visible duplicado en un grupo ``copy`` de la misma columna."""
+    parent = _matcher.parent_group(layer.get("path") or "")
+    if not re.search(r"\bcopy(?:\s*\d+)?$", parent.rsplit(" / ", 1)[-1], re.IGNORECASE):
+        return False
+    text = str((layer.get("text") or {}).get("text") or "")
+    tokens = extract_price_tokens(text)
+    if len(tokens) != 1 or not _is_price_only_line(text):
+        return False
+    box = layer.get("bbox") or {}
+    height = max(1.0, float(box.get("bottom", 0)) - float(box.get("top", 0)))
+    page = _first_segment(layer)
+    for other in active:
+        if other.get("index") == layer.get("index") or _first_segment(other) != page:
+            continue
+        other_text = str((other.get("text") or {}).get("text") or "")
+        other_tokens = extract_price_tokens(other_text)
+        if len(other_tokens) != 1 or not _is_price_only_line(other_text):
+            continue
+        if other_tokens[0]["amount_str"] != tokens[0]["amount_str"]:
+            continue
+        ob = other.get("bbox") or {}
+        if abs(float(ob.get("left", 0)) - float(box.get("left", 0))) > max(80.0, height * 2):
+            continue
+        gap = float(box.get("top", 0)) - float(ob.get("bottom", 0))
+        if 0 <= gap <= max(160.0, height * 4):
+            return True
+    return False
+
+
+def _slot_price_value(slot: dict):
+    return _price_value(slot.get("detected_amount") or slot.get("original_amount"))
+
+
+def _slot_section_bbox(slot: dict, layer_by_idx: dict) -> dict:
+    boxes = [(slot.get("bbox_json") or {}).get("layer_bbox") or {}]
+    dish_path = slot.get("dish_layer_path") or ""
+    dish = next((l for l in layer_by_idx.values() if l.get("path") == dish_path), None)
+    if dish and dish.get("bbox"):
+        boxes.append(dish["bbox"])
+    if len(boxes) == 1:
+        return boxes[0]
+    return {
+        "left": min(float(b.get("left", 0) or 0) for b in boxes),
+        "right": max(float(b.get("right", 0) or 0) for b in boxes),
+        "top": min(float(b.get("top", 0) or 0) for b in boxes),
+        "bottom": max(float(b.get("bottom", 0) or 0) for b in boxes),
+    }
+
+
+def _placeholder_price_slot(slot: dict, layer: dict, active: list[dict]) -> bool:
+    if _matcher.is_placeholder_text(slot.get("matched_dish_text")):
+        return True
+    parent = _matcher.parent_group(layer.get("path") or "")
+    return any(_matcher.parent_group(other.get("path") or "") == parent
+               and _matcher.is_placeholder_text((other.get("text") or {}).get("text"))
+               for other in active if other.get("index") != layer.get("index"))
+
+
 def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         category_name: str) -> tuple[list, list, list]:
     """Extrae (detections, sections, warnings) resolviendo lineas multi-precio."""
@@ -3246,14 +3372,25 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
     detections: list = []
     sections: list = []
     warnings: list = []
+    all_active, seen = [], set()
+    for _name, page_layers, page_root in pages:
+        for layer in page_layers:
+            if layer.get("index") not in seen and _layer_active(layer, groups, page_root):
+                all_active.append(layer)
+                seen.add(layer.get("index"))
+    global_headings = _heading_info(all_active)
+    paginated = any(_PAGE_RE.match(_first_segment(layer)) for layer in all_active)
 
     for page_name, page_layers, page_root in pages:
         active = [l for l in page_layers if _layer_active(l, groups, page_root)]
         if not active:
             continue
         layer_by_idx = {l.get("index"): l for l in active}
-        headings = _heading_info(active)
-        for h in headings:
+        local_headings = _heading_info(active)
+        headings = list(local_headings)
+        if not paginated and not headings:
+            headings = list(global_headings)
+        for h in local_headings:
             sections.append({"page": page_name, "name": h["text"]})
         cat = {"products": [], "brand_id": 0, "variant_id": 0,
                "brand_code": "NEW", "variant_code": category_name}
@@ -3262,6 +3399,38 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                                      page_warnings, [])
         slots.extend(_augment_missing_price_slots(slots, active, cat, menu_type))
         warnings.extend(page_warnings)
+        records = {l.get("index"): _matcher.line_records(l) for l in active}
+        split_decimals = associate_split_decimal_tokens(active, records)
+        for slot in slots:
+            split = split_decimals.get((slot.get("layer_index"), slot.get("token_start")))
+            if split:
+                slot["detected_amount"] = split["amount"]
+                slot.setdefault("bbox_json", {})["split_decimal"] = split
+        if split_decimals:
+            warnings.append(
+                f"{page_name}: {len(split_decimals)} precios con centavos en capas separadas; "
+                "requieren confirmacion antes de editar.")
+        used_paths = set()
+        decorative_copy_groups = set()
+        for slot in slots:
+            layer = layer_by_idx.get(slot.get("layer_index")) or {}
+            layer_text = str((layer.get("text") or {}).get("text") or "")
+            path_parts = [_clean(p) for p in (layer.get("path") or "").split(" / ")]
+            if _matcher.is_non_dish_text(layer_text) or any(
+                    _NON_PRICE_PATH_SEG_RE.fullmatch(p) for p in path_parts[1:-1]):
+                slot["status"] = "ignored"
+                slot["product_id"] = None
+                slot["unmatched_reason"] = "precio de contacto, promocion o relleno"
+                used_paths.add(slot.get("layer_path"))
+                continue
+            if not _is_decorative_copy_price(layer, active):
+                continue
+            slot["status"] = "ignored"
+            slot["product_id"] = None
+            slot["unmatched_reason"] = "precio decorativo duplicado en un grupo copy"
+            used_paths.add(slot.get("layer_path"))
+            used_paths.add(slot.get("dish_layer_path"))
+            decorative_copy_groups.add(_matcher.parent_group(layer.get("path") or ""))
         parallel_pairs = _parallel_price_name_pairs(active)
         for slot in slots:
             pair = parallel_pairs.get(
@@ -3270,7 +3439,6 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
             if pair:
                 slot["matched_dish_text"] = pair[0]
                 slot["dish_layer_path"] = pair[1]
-        used_paths = set()
 
         # Agrupar slots activos por (layer_index, line_index) para detectar multi-precio en linea
         by_line: OrderedDict = OrderedDict()
@@ -3336,10 +3504,9 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         "page": page_name,
                         "section": _section_for(
                             slot.get("layer_path") or slot.get("dish_layer_path"),
-                            (slot.get("bbox_json") or {}).get("layer_bbox") or {},
-                            headings, page_name),
+                            _slot_section_bbox(slot, layer_by_idx), headings, page_name),
                         "name": dish,
-                        "price": _price_value(slot.get("original_amount")),
+                        "price": _slot_price_value(slot),
                         "price_label": lbl,
                         "slot": slot,
                         "multi_line": True,
@@ -3347,6 +3514,23 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
             else:
                 slot = line_slots[0]
                 layer = layer_by_idx.get(l_idx) or {}
+                if _placeholder_price_slot(slot, layer, active):
+                    slot["matched_dish_text"] = ""
+                    slot["price_label"] = _clean(slot.get("price_label")) or "default"
+                    used_paths.add(slot.get("layer_path"))
+                    detections.append({
+                        "page": page_name,
+                        "section": _section_for(
+                            slot.get("layer_path") or "", _slot_section_bbox(slot, layer_by_idx),
+                            headings, page_name),
+                        "name": "",
+                        "price": _slot_price_value(slot),
+                        "price_label": slot["price_label"],
+                        "slot": slot,
+                        "multi_line": False,
+                        "placeholder": True,
+                    })
+                    continue
                 dish, dish_path, plabel = _resolve_single_price_slot_dish_and_label(
                     slot, layer, active, layer_by_idx, headings
                 )
@@ -3362,25 +3546,29 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                     "page": page_name,
                     "section": _section_for(
                         slot.get("layer_path") or slot.get("dish_layer_path"),
-                        (slot.get("bbox_json") or {}).get("layer_bbox") or {},
-                        headings, page_name),
+                        _slot_section_bbox(slot, layer_by_idx), headings, page_name),
                     "name": dish,
-                    "price": _price_value(slot.get("original_amount")),
+                    "price": _slot_price_value(slot),
                     "price_label": plabel,
                     "slot": slot,
                     "multi_line": False,
                 })
 
         # PLANILLAS SIN PRECIOS: capturar titulos de seccion/platillo igualmente.
+        page_body_size = _matcher._document_body_size(
+            [r for recs in records.values() for r in recs])
+        page_price_boxes = _matcher._price_boxes(active)
         for l in active:
             if (l.get("path") in used_paths or not l.get("text")
-                    or _is_branding_layer_path(l.get("path") or "")):
+                    or _is_branding_layer_path(l.get("path") or "")
+                    or _is_non_dish_layer_path(l.get("path") or "")
+                    or _matcher.parent_group(l.get("path") or "") in decorative_copy_groups):
                 continue
             try:
                 recs = _matcher.line_records(l)
             except Exception:
                 continue
-            if _matcher._is_heading_layer(l, recs):
+            if _matcher._is_heading_layer(l, recs, page_body_size, page_price_boxes):
                 continue
             nonempty = [r for r in recs if r["text"].strip()]
             if nonempty and _looks_like_note_line(nonempty[0]["text"]):
@@ -3400,7 +3588,7 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
     # Normalizar price_label por producto: si un platillo tiene solo 1 precio, conserva "default" exacto.
     by_product: OrderedDict = OrderedDict()
     for det in detections:
-        if det["price"] is None:
+        if det["price"] is None or det.get("placeholder"):
             continue
         pkey = (det["section"], _matcher.normalize_name(det["name"]))
         by_product.setdefault(pkey, []).append(det)
@@ -3515,6 +3703,8 @@ def analyze_design_file(file_path) -> dict:
 
     unique_dishes = OrderedDict()
     for det in detections:
+        if det.get("placeholder"):
+            continue
         key = (det["section"], _matcher.normalize_name(det["name"]))
         unique_dishes.setdefault(key, []).append(det)
 
@@ -3860,7 +4050,8 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         slot["matched_dish_text"] = det["name"]
                         slot["product_id"] = src_pid
                         slot["price_label"] = src_plabel
-                        slot["status"] = "auto_matched"
+                        slot["status"] = "needs_confirmation" if (
+                            slot.get("bbox_json") or {}).get("split_decimal") else "auto_matched"
                         sk = slot["layer_path"]
                         h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
                         n = occ.get(sk, 0)
@@ -3876,6 +4067,21 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                     })
             else:
                 for det in detections:
+                    if det.get("placeholder"):
+                        slot = dict(det["slot"]) if det["slot"] else None
+                        if slot:
+                            slot["page_name"] = det["page"]
+                            slot["matched_dish_text"] = ""
+                            slot["product_id"] = None
+                            slot["price_label"] = det.get("price_label") or "default"
+                            slot["status"] = "unmatched"
+                            sk = slot["layer_path"]
+                            h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
+                            n = occ.get(sk, 0)
+                            occ[sk] = n + 1
+                            slot["slot_key"] = "%s::%s::%d" % (det["page"], h, n)
+                            prepared.append(slot)
+                        continue
                     portion = _matcher._card_portion(det["name"])
                     prod, created = repo.get_or_create_product(
                         brand_id, menu_type, det["section"],
@@ -3904,7 +4110,8 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         slot["matched_dish_text"] = det["name"]
                         slot["product_id"] = prod["id"]
                         slot["price_label"] = plabel
-                        slot["status"] = "auto_matched"
+                        slot["status"] = "needs_confirmation" if (
+                            slot.get("bbox_json") or {}).get("split_decimal") else "auto_matched"
                         sk = slot["layer_path"]
                         h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
                         n = occ.get(sk, 0)
