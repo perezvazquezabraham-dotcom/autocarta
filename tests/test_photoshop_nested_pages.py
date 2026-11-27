@@ -131,7 +131,21 @@ class TestBatchUpdateNestedSupport(unittest.TestCase):
 
     def test_resolve_container_and_leaf_handles_slash_in_layer_name(self):
         self.assertIn("function resolveContainerAndLeaf(", self.src)
-        self.assertIn("resolveContainerAndLeaf(", _fn_body(self.src, "findLayerByPathAndText"))
+        self.assertIn("function resolveContainersAndLeaf(", self.src)
+
+        resolver = _fn_body(self.src, "resolveContainersAndLeaf")
+        self.assertIn('String(layerPath).split(" / ")', resolver)
+        self.assertIn('parts[idx] + " / " + parts[idx + 1]', resolver)
+        self.assertIn('leafParts.join(" / ")', resolver)
+        self.assertIn("d < direct.length", resolver)
+        self.assertIn("m < merged.length", resolver)
+
+        wrapper = _fn_body(self.src, "resolveContainerAndLeaf")
+        self.assertIn("resolveContainersAndLeaf(doc, layerPath)", wrapper)
+        self.assertIn(
+            "resolveContainersAndLeaf(doc, layerPath)",
+            _fn_body(self.src, "findLayerByPathAndText"),
+        )
 
     def test_zero_padded_page_names_match_slots(self):
         self.assertTrue(TC._same_page_name("Pag 1", "Pag 01"))
