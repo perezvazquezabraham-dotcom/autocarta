@@ -270,6 +270,90 @@ def _slot_visual_y(record):
     return fallback
 
 
+def _slot_visual_xy(record):
+    """(x, top_y) del slot en la pagina para ordenar secciones por bandas y columnas."""
+    bj = _bbox_json(record)
+    layer = bj.get("layer_bbox") or {}
+    x_val = None
+    for src, key in ((layer, "left"), (bj, "line_left"), (bj, "left")):
+        if src.get(key) is not None:
+            try:
+                x_val = float(src[key])
+                break
+            except (TypeError, ValueError):
+                pass
+    top_y = None
+    for src, key in ((layer, "top"), (bj, "line_top"), (bj, "line_y")):
+        if src.get(key) is not None:
+            try:
+                top_y = float(src[key])
+                break
+            except (TypeError, ValueError):
+                pass
+    if top_y is None:
+        top_y = _slot_visual_y(record)
+    return (x_val if x_val is not None else float("inf"), top_y)
+
+
+def _order_page_slots(slots):
+    """Ordena los slots de una pagina agrupando secciones sin intercalar columnas.
+
+    Si la pagina tiene 2+ secciones (ej. dos columnas lado a lado: SPECIAL BURGER
+    a la izquierda, SPECIAL DRINKS a la derecha y SPECIAL DESERTS abajo), cada
+    seccion se mantiene junta y se ordena por banda vertical (arriba -> abajo) y
+    dentro de cada banda de izquierda a derecha.  Con una sola seccion conserva
+    exactamente el orden top-to-bottom por ``_slot_visual_y``.
+    """
+    def slot_key(slot):
+        line = slot.get("line_index")
+        return (_slot_visual_y(slot),
+                float(line) if line is not None else float("inf"),
+                int(slot["slot_id"]))
+
+    grouped = {}
+    for slot in slots:
+        sec_clean = _display_section(slot.get("section"), slot.get("page_name"))
+        sec_key = _norm(sec_clean)
+        grouped.setdefault(sec_key, []).append(slot)
+
+    if len(grouped) < 2:
+        return sorted(slots, key=slot_key)
+
+    sec_blocks = []
+    for sec_key, members in grouped.items():
+        ordered_members = sorted(members, key=slot_key)
+        coords = [_slot_visual_xy(m) for m in ordered_members]
+        min_x = min(c[0] for c in coords)
+        min_top_y = min(c[1] for c in coords)
+        first_slot_id = int(ordered_members[0]["slot_id"])
+        sec_blocks.append({
+            "sec_key": sec_key,
+            "min_x": min_x,
+            "min_top_y": min_top_y,
+            "first_slot_id": first_slot_id,
+            "members": ordered_members,
+        })
+
+    sec_blocks.sort(key=lambda b: (b["min_top_y"], b["min_x"], b["first_slot_id"]))
+
+    # Agrupa bloques que inician en la misma franja horizontal (ej. columnas
+    # paralelas) para leerlos izquierda -> derecha antes de bajar a la siguiente.
+    band_tol = 120.0
+    bands = []
+    for block in sec_blocks:
+        if bands and (block["min_top_y"] - bands[-1]["anchor_y"]) <= band_tol:
+            bands[-1]["blocks"].append(block)
+        else:
+            bands.append({"anchor_y": block["min_top_y"], "blocks": [block]})
+
+    result = []
+    for band in bands:
+        band["blocks"].sort(key=lambda b: (b["min_x"], b["min_top_y"], b["first_slot_id"]))
+        for block in band["blocks"]:
+            result.extend(block["members"])
+    return result
+
+
 def _median(values):
     ordered = sorted(values)
     mid = len(ordered) // 2
@@ -1313,8 +1397,9 @@ class AutoCartaBridge:
         """
         sql = ("SELECT t.id AS template_id, t.menu_type, bs.product_id, bs.price_label,"
                " bs.page_name, bs.id AS slot_id, bs.slot_key, bs.line_index,"
-               " bs.layer_index, bs.bbox_json"
+               " bs.layer_index, bs.bbox_json, p.section"
                " FROM blueprint_slots bs JOIN templates t ON t.id=bs.template_id"
+               " LEFT JOIN products p ON p.id=bs.product_id"
                " WHERE bs.product_id IS NOT NULL AND (t.brand_id=? OR t.brand_id IS NULL)")
         params = [brand_id]
         if menu:
@@ -1333,12 +1418,7 @@ class AutoCartaBridge:
             per_page.setdefault((row["template_id"], row["page_name"]), []).append(row)
         rank = {}
         for slots in per_page.values():
-            def sort_key(slot):
-                line = slot["line_index"]
-                return (_slot_visual_y(slot),
-                        float(line) if line is not None else float("inf"),
-                        int(slot["slot_id"]))
-            for order, slot in enumerate(sorted(slots, key=sort_key), start=1):
+            for order, slot in enumerate(_order_page_slots(slots), start=1):
                 rank[int(slot["slot_id"])] = order
 
         mapping = {}

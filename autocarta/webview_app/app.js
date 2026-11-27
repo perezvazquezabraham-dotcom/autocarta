@@ -76,6 +76,7 @@
 
     // Quick filter de la hoja: all | edited | spell | overflow | unlinked
     sheetFilter: "all",
+    sheetPageFilter: "all",
 
     // Personalización de la hoja (Excel): anchos, alturas y zoom
     sheetColWidths: {},
@@ -2693,8 +2694,14 @@
         hit.style.top = `${Math.max(0, topY * 100)}%`;
         hit.style.width = `${Math.min(100, (maxX - minX) * 100)}%`;
         hit.style.height = `${Math.min(100, height * 100)}%`;
+        ["is-tl", "is-tr", "is-bl", "is-br"].forEach((pos) => {
+          const dot = document.createElement("span");
+          dot.className = `link-box-corner ${pos}`;
+          dot.setAttribute("aria-hidden", "true");
+          hit.appendChild(dot);
+        });
         hit.title = state.linksUnlocked
-          ? `${pair.display_name || "Platillo"} — Arrastra ${groupMode ? "toda la columna (platillos y precios)" : "para mover este platillo y su precio"}`
+          ? `${pair.display_name || "Platillo"} — Clic para seleccionar · Arrastra la flecha inferior izquierda para mover`
           : `${pair.display_name || "Platillo"} — Clic para enfocar`;
 
         hit.addEventListener("pointerdown", (ev) => {
@@ -2702,9 +2709,25 @@
           ev.stopPropagation();
           ev.preventDefault();
           selectLinkPair(pair, group);
-          if (!state.linksUnlocked) return;
-          startLinkDrag(ev, group, pair, state.linkMoveMode);
         });
+        if (state.linksUnlocked) {
+          const moveHandle = document.createElement("button");
+          moveHandle.type = "button";
+          moveHandle.className = "link-move-xy-handle";
+          moveHandle.dataset.slotId = String(pair.slot_id);
+          moveHandle.dataset.groupId = String(group.group_id);
+          moveHandle.title = `Mantén presionado y arrastra para mover ${groupMode ? "toda la columna" : "este platillo y su precio"} en X e Y (Shift bloquea eje)`;
+          moveHandle.setAttribute("aria-label", moveHandle.title);
+          moveHandle.innerHTML = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.6V14.4M1.6 8H14.4M8 1.6L5.8 3.8M8 1.6L10.2 3.8M8 14.4L5.8 12.2M8 14.4L10.2 12.2M1.6 8L3.8 5.8M1.6 8L3.8 10.2M14.4 8L11.8 5.8M14.4 8L11.8 10.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/></svg>';
+          moveHandle.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0 || state.spaceHeld) return;
+            ev.stopPropagation();
+            ev.preventDefault();
+            selectLinkPair(pair, group);
+            startLinkDrag(ev, group, pair, state.linkMoveMode);
+          });
+          hit.appendChild(moveHandle);
+        }
         overlay.appendChild(hit);
 
         if (isSel && typeof pair.baseline_y === "number") {
@@ -2717,7 +2740,7 @@
         // Sub-manejador dedicado: solo desplaza el precio en X
         if (state.linksUnlocked && isValidLinkBox(pBox)) {
           const priceHandle = document.createElement("div");
-          priceHandle.className = "link-price-x-handle";
+          priceHandle.className = "link-price-x-handle" + (isSel ? " is-selected" : "");
           priceHandle.dataset.slotId = String(pair.slot_id);
           priceHandle.dataset.groupId = String(group.group_id);
           priceHandle.dataset.pairKey = pair.pair_key || `${group.group_id}::${pair.slot_id}`;
@@ -2767,6 +2790,11 @@
         && String(hit.dataset.slotId) === String(state.selectedSlotId);
       hit.classList.toggle("is-selected", isSel);
       if (isSel) selectedHit = hit;
+    });
+    overlay.querySelectorAll(".link-price-x-handle").forEach((handle) => {
+      const isSel = String(handle.dataset.groupId) === String(state.selectedGroupId)
+        && String(handle.dataset.slotId) === String(state.selectedSlotId);
+      handle.classList.toggle("is-selected", isSel);
     });
     overlay.querySelectorAll(".link-baseline-guide").forEach((line) => line.remove());
     if (selectedHit) {
@@ -3805,6 +3833,7 @@
     if (unlinkedCount) statsParts.push(`<span class="stat-unlinked">• ${unlinkedCount} sin vínculo</span>`);
     $("editorStats").innerHTML = statsParts.join("");
 
+    const normSec = (s) => String(s || "").trim().toUpperCase();
     let lastSection = sections.length > 1 ? null : (sections[0] || null);
     let idx = 0;
     const ctxSig = [
@@ -3817,8 +3846,8 @@
     lastPreviewCtxSig = ctxSig;
 
     for (const row of pageRows) {
-      if (sections.length > 1 && row.section && row.section !== lastSection) {
-        lastSection = row.section;
+      if (sections.length > 1 && row.section && normSec(row.section) !== lastSection) {
+        lastSection = normSec(row.section);
         const secTr = document.createElement("tr");
         secTr.className = "is-section-row";
         secTr.innerHTML = `<td colspan="3">${escapeHtml(row.section)}</td>`;
@@ -4025,11 +4054,31 @@
 
     order.sort(compareSheetRows);
     state.sheetRows = order;
+    if (typeof syncSheetPageFilterOptions === "function") syncSheetPageFilterOptions();
     renderSheetGrid();
     if (typeof scheduleSheetProof === "function") scheduleSheetProof(140);
   }
 
+  function syncSheetPageFilterOptions() {
+    const el = $("sheetPageFilter");
+    const pages = [...new Set(state.sheetRows.map((row) => {
+      const meta = sheetJumpMetaForRow(row);
+      return meta ? formatSheetPageBtn(meta.page_name) : "Sin vínculo";
+    }))];
+    if (!pages.includes(state.sheetPageFilter || "all")) state.sheetPageFilter = "all";
+    if (!el) return;
+    el.innerHTML = `<option value="all">Todas las páginas</option>${pages.map((page) => `<option value="${escapeHtml(page)}">${escapeHtml(page)}</option>`).join("")}`;
+    el.value = state.sheetPageFilter;
+    el.classList.toggle("is-active", state.sheetPageFilter !== "all");
+  }
+
   function rowMatchesSheetFilter(row) {
+    const pageFilter = state.sheetPageFilter || "all";
+    if (pageFilter !== "all" && typeof sheetJumpMetaForRow === "function" && typeof formatSheetPageBtn === "function") {
+      const meta = sheetJumpMetaForRow(row);
+      const pageLabel = meta ? formatSheetPageBtn(meta.page_name) : "Sin vínculo";
+      if (pageLabel !== pageFilter) return false;
+    }
     const filter = state.sheetFilter || "all";
     if (filter === "all") return true;
     const entries = Object.values(row.pricesByCat || {});
@@ -4864,9 +4913,24 @@
         secTr.className = "sheet-section-row";
         secTr.dataset.pageSection = pageSection;
         secTr.title = `Clic para seleccionar toda ${pageSection} (Shift+clic para ampliar)`;
-        secTr.innerHTML = `<td colspan="${totalCols}">${escapeHtml(pageSection)}</td>`;
+        let secHtml = `<td colspan="3" class="sheet-section-label" title="Clic para seleccionar toda ${escapeHtml(pageSection)} (Shift+clic para ampliar)">${escapeHtml(pageSection)}</td>`;
+        cats.forEach((c, cIdx) => {
+          const letter = colLetter(2 + cIdx);
+          const colLabel = `${letter} · ${c.name || c.code}`;
+          secHtml += `<td class="sheet-section-col-pick" data-col-idx="${cIdx}" data-col-label="${escapeHtml(colLabel)}" title="Clic para seleccionar solo ${escapeHtml(colLabel)} en ${escapeHtml(pageSection)} (Shift+clic para ampliar)" aria-label="Seleccionar solo ${escapeHtml(colLabel)} en ${escapeHtml(pageSection)}"></td>`;
+        });
+        secHtml += `<td class="sheet-section-var-fill"></td>`;
+        secTr.innerHTML = secHtml;
         if (range) {
           secTr.addEventListener("click", (ev) => {
+            const pick = ev.target && ev.target.closest ? ev.target.closest(".sheet-section-col-pick") : null;
+            if (pick) {
+              const colIdx = Number(pick.dataset.colIdx);
+              if (Number.isInteger(colIdx)) {
+                selectSheetPageColumn(range.firstR, range.lastR, colIdx, ev.shiftKey);
+                return;
+              }
+            }
             selectSheetPageSection(range.firstR, range.lastR, ev.shiftKey);
           });
         }
@@ -5113,6 +5177,28 @@
     }
     state.selStart = { r: startR, c: 0 };
     state.selEnd = { r: endR, c: maxC };
+    state.sheetProofPageOverride = null;
+    if (document.activeElement && document.activeElement.id === "formulaInput") {
+      document.activeElement.blur();
+    }
+    updateSheetSelectionVisuals();
+    scheduleSheetProof(60);
+  }
+
+  function selectSheetPageColumn(firstR, lastR, colIdx, extend = false) {
+    if (!state.categories.length || !state.sheetRows.length || colIdx < 0 || colIdx >= state.categories.length) return;
+    let startR = firstR;
+    let endR = lastR;
+    let startC = colIdx;
+    let endC = colIdx;
+    if (extend && state.selStart && state.selEnd) {
+      startR = Math.min(state.selStart.r, state.selEnd.r, firstR);
+      endR = Math.max(state.selStart.r, state.selEnd.r, lastR);
+      startC = Math.min(state.selStart.c, state.selEnd.c, colIdx);
+      endC = Math.max(state.selStart.c, state.selEnd.c, colIdx);
+    }
+    state.selStart = { r: startR, c: startC };
+    state.selEnd = { r: endR, c: endC };
     state.sheetProofPageOverride = null;
     if (document.activeElement && document.activeElement.id === "formulaInput") {
       document.activeElement.blur();
@@ -6678,7 +6764,7 @@
       list.innerHTML = `<div class="unify-empty is-error">${escapeHtml(state.unifyVariantsError)}</div>`;
       if (summary) summary.textContent = "No se pudieron preparar las propuestas";
     } else if (!total) {
-      list.innerHTML = `<div class="unify-empty">Todos los platillos de esta variante ya están unificados en la misma fila.</div>`;
+      list.innerHTML = `<div class="unify-empty">Todos los platillos de esta variante ya están unificados en la misma fila.<p class="unify-empty-hint">No hace falta hacer nada aquí: ambas cartas ya comparten fila en la Hoja de Cálculo. Si quieres revisar otra pareja de cartas, cámbialas en los menús de arriba.</p></div>`;
       if (summary) summary.textContent = "0 sugeridos de 0 · 0 sin pareja";
     } else {
       list.innerHTML = candidates.map((item) => unifyVariantsRowHtml(item, true, targets)).join("")
@@ -10920,6 +11006,17 @@
         scheduleSheetProof(140);
       });
     });
+
+    const pageFilterEl = $("sheetPageFilter");
+    if (pageFilterEl) {
+      pageFilterEl.addEventListener("change", () => {
+        state.sheetPageFilter = pageFilterEl.value || "all";
+        pageFilterEl.classList.toggle("is-active", state.sheetPageFilter !== "all");
+        renderSheetGrid();
+        updateSheetSelectionVisuals();
+        scheduleSheetProof(140);
+      });
+    }
 
     let searchTimer = null;
     $("sheetSearch").addEventListener("input", () => {

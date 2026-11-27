@@ -275,7 +275,7 @@
           <div class="links-hud-left">
             <svg class="hud-lock-svg" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2C5.5 3.8 6.6 2.7 8 2.7C9.1 2.7 10 3.3 10.3 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <span class="links-hud-title">Modo mover</span>
-            <span class="links-hud-note">Fondo bloqueado · Solo textos y precios</span>
+            <span class="links-hud-note">Fondo bloqueado · Selecciona una caja y arrastra desde la flecha inferior izquierda</span>
           </div>
 
           <div class="links-hud-controls">
@@ -422,6 +422,9 @@
           <button type="button" class="filter-chip" data-sheet-filter="spell">Ortografía</button>
           <button type="button" class="filter-chip" data-sheet-filter="overflow">Desborde</button>
           <button type="button" class="filter-chip" data-sheet-filter="unlinked">Sin vínculo</button>
+          <select id="sheetPageFilter" class="sheet-page-filter" aria-label="Filtrar hoja por página" title="Muestra solo una página para editar o seleccionar una columna sin afectar las demás">
+            <option value="all">Todas las páginas</option>
+          </select>
         </div>
         <div class="sheet-footer-right">
           <div class="sheet-zoom" role="group" aria-label="Zoom de la hoja de cálculo">
@@ -630,21 +633,32 @@
     <div class="modal-card modal-wide unify-variants-card" role="dialog" aria-modal="true" aria-labelledby="unifyVariantsTitle">
       <div class="modal-head">
         <div>
-          <h2 id="unifyVariantsTitle" class="modal-title">Unificar platillos de otro idioma</h2>
-          <p class="modal-sub">Junta en una sola fila de la Hoja de Cálculo los platillos equivalentes sin cambiar el texto original de la carta.</p>
+          <h2 id="unifyVariantsTitle" class="modal-title">Emparejar platillos en otro idioma</h2>
+          <p class="modal-sub">¿Un mismo platillo te sale repetido en dos filas porque una carta está en inglés y otra en español? Aquí los juntas en una sola fila.</p>
         </div>
         <button type="button" class="icon-close" data-close-modal="unifyVariantsModal" aria-label="Cerrar">×</button>
       </div>
 
       <div class="modal-body unify-variants-body">
+        <div class="unify-explainer" role="note">
+          <div class="unify-explainer-example" aria-label="Ejemplo de cómo funciona">
+            <span class="unify-ex-pill is-before">Antes: 2 filas separadas (<em>Caldo Tlalpeño</em> y <em>Tlalpeño Broth</em>)</span>
+            <span class="unify-ex-arrow" aria-hidden="true">→</span>
+            <span class="unify-ex-pill is-after">Después: 1 sola fila con los precios de ambas cartas lado a lado</span>
+          </div>
+          <p class="unify-explainer-note"><strong>Tranquilo, tu diseño no cambia:</strong> cada carta conserva su idioma, texto y tipografía originales; esto solo ordena tu Hoja de Cálculo.</p>
+        </div>
+
         <div class="unify-controls">
           <div class="form-block">
-            <label class="form-label" for="unifySourceSelect">Variante a unir</label>
+            <label class="form-label" for="unifySourceSelect">Carta en otro idioma (la que se une)</label>
             <select id="unifySourceSelect" class="modal-select"></select>
+            <span class="unify-field-hint">Sus precios pasarán a la fila de tu carta principal.</span>
           </div>
           <div class="form-block">
-            <label class="form-label" for="unifyTargetSelect">Con variante base</label>
+            <label class="form-label" for="unifyTargetSelect">Carta principal (fila que se conserva)</label>
             <select id="unifyTargetSelect" class="modal-select"></select>
+            <span class="unify-field-hint">El nombre que quedará visible en la tabla.</span>
           </div>
         </div>
 
@@ -654,6 +668,13 @@
             <span>Marcar todos los sugeridos</span>
           </label>
           <span id="unifySummaryMeta" class="unify-summary-meta">0 sugeridos de 0 · 0 sin pareja</span>
+        </div>
+
+        <div class="unify-list-head" aria-hidden="true">
+          <span></span>
+          <span>Platillo a unir</span>
+          <span></span>
+          <span>Equivalente en tu carta principal</span>
         </div>
 
         <div id="unifyList" class="unify-list" aria-live="polite">

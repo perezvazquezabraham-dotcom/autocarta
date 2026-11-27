@@ -160,7 +160,8 @@ tortitas clara santa santo mezcalina xalapa puebla veracruz chipilo atlixco
 cazuela temporada estrellado estrellados pochado pochados benedictino benedictinos
 ejecutivo ejecutiva infantil combinado combinados surtido surtida triple adicional
 e u sinfonía paraíso súper francés clásica yucateca oaxaqueño oaxaqueña divorciado
-campesino campesina granjero vaquero
+campesino campesina granjero vaquero caballo maracuyá maracuya leña carbón montado
+montados florentino florentinos campestre rústico rústica
 """
 
 
@@ -363,12 +364,30 @@ def _extra_key(extra_vocab: Optional[Iterable[str]]):
     return frozenset(_strip_accents(str(w).lower()) for w in extra_vocab)
 
 
+def _catalog_key(catalog_vocab: Optional[Iterable[str]]):
+    """Tokenize full dish names into single accent-stripped words (>= 3 chars)."""
+    if not catalog_vocab:
+        return frozenset()
+    tokens = set()
+    for entry in catalog_vocab:
+        if not entry:
+            continue
+        for match in _TOKEN_RE.finditer(str(entry)):
+            token = _strip_accents(match.group(0).lower())
+            if len(token) >= 3:
+                tokens.add(token)
+    return frozenset(tokens)
+
+
 def _suggest_close(base: str, extra: frozenset, catalog: frozenset) -> list:
-    """difflib sobre el vocabulario completo (incluidos nombres del catalogo)."""
-    words = (
-        set(_DICT_STRIPPED) | set(_CORE) | set(_ENGLISH_MENU_WORDS)
-        | set(extra) | set(catalog)
-    )
+    """difflib sobre el vocabulario completo (incluidos tokens del catalogo)."""
+    words = {
+        word for word in (
+            set(_DICT_STRIPPED) | set(_CORE) | set(_ENGLISH_MENU_WORDS)
+            | set(extra) | set(catalog)
+        )
+        if word and " " not in word
+    }
     matches = difflib.get_close_matches(base, words, n=3, cutoff=0.84)
     return [word for word in matches if word != base]
 
@@ -489,7 +508,7 @@ def check_dish_name(text: str, extra_vocab: Optional[Iterable[str]] = None,
                     catalog_vocab: Optional[Iterable[str]] = None) -> dict:
     """Check a single dish name for typos and missing Spanish accents."""
     value = text if isinstance(text, str) else ("" if text is None else str(text))
-    return _check_cached(value, _extra_key(extra_vocab), _extra_key(catalog_vocab))
+    return _check_cached(value, _extra_key(extra_vocab), _catalog_key(catalog_vocab))
 
 
 def check_dish_batch(rows: list, name_key: str = "display_name",
@@ -497,7 +516,7 @@ def check_dish_batch(rows: list, name_key: str = "display_name",
                      catalog_vocab: Optional[Iterable[str]] = None) -> dict:
     """Check a batch of dish-name rows, keyed by ``name_key``."""
     extra = _extra_key(extra_vocab)
-    catalog = _extra_key(catalog_vocab)
+    catalog = _catalog_key(catalog_vocab)
     by_index = {}
     flagged_count = 0
     for index, row in enumerate(rows):

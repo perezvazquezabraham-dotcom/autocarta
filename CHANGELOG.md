@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.11.1 — 2026-11-27 · Secciones agrupadas por bloque/columna, cajas con flecha X-Y abajo-izquierda, selección 1 columna × 1 página, Unificar explicado y ortografía «a caballo»
+
+- **Secciones sin intercalar (`webview_bridge.py`, `webview_app/app.js`):** `_order_page_slots` agrupa los platillos por sección respetando bandas horizontales y orden izquierda → derecha en cartas multicolumna (ej. `SPECIAL BURGER` → `SPECIAL DRINKS` → `SPECIAL DESERTS`), evitando encabezados repetidos por fila.
+- **Cajas de Vista Previa + flecha de mover X-Y (`webview_app/app.js`, `styles.css`, `index.html`):** selección con borde punteado blanco de alto contraste y 4 puntos circulares en las esquinas; hacer clic sobre la caja solo selecciona, y mover en X/Y ocurre únicamente al mantener presionada la flecha circular de 4 direcciones abajo a la izquierda.
+- **Modal «Emparejar platillos en otro idioma» más claro (`webview_app/index.html`, `styles.css`, `app.js`):** explicación directa en español con ejemplo visual Antes → Después, aclaración de que el diseño/texto original no se toca y etiquetas comprensibles para las dos cartas.
+- **Hoja de Cálculo: 1 columna y 1 página (`webview_app/index.html`, `styles.css`, `app.js`):** cada barra separadora de página ahora tiene celdas clicables alineadas a cada columna (`selectSheetPageColumn`) para seleccionar solo esa columna en esa página, además de un selector rápido de página (`#sheetPageFilter`) junto a los filtros.
+- **Ortografía sin falsos positivos multi-palabra (`spellcheck.py`):** `_catalog_key` tokeniza el catálogo en palabras sueltas (evitando que `"A CABALLO"` o `"DE MARACUYÁ"` se auto-marquen contra su propio nombre) y suma vocabulario culinario común (`caballo`, `maracuyá`, `leña`, `carbón`, `montado`, etc.).
+
+---
+
 ## 1.11.0 — 2026-11-26 · Fluidez a 60 FPS en Hoja y Vista Previa, caché granular <2 ms y 12/12 cartas PSD externas sin fantasmas
 
 - **Detección universal en 12/12 cartas PSD externas (`blueprint/tokens.py`, `blueprint/matcher.py`, `onboarding.py`):** fusiona precios con centavos en capas separadas (`$8` + `.50`), reconoce platillos sin negrita (`WorkSans-Regular`), respeta tarjetas/bloques para evitar desfases, detecta secciones por tipografía relativa (`37/37`), elimina `70 → 0` platillos fantasma (logos, horarios, contacto, cargos mínimos y relleno) y deja de mutilar `DOUBLE` en nombres como `DOUBLE CHEESE / DOUBLE BURGER`; logra `169/169` precios y `137/137` platillos en el corpus externo sin regresiones en MVC/MVP.
