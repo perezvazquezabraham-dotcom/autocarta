@@ -129,6 +129,9 @@
             <span>Revisar carta</span>
             <span id="auditBadge" class="audit-badge" hidden>0</span>
           </button>
+          <button type="button" id="btnOpenUnifyVariants" class="secondary-btn" title="Une platillos en otro idioma con la misma fila en la Hoja de Cálculo" hidden>
+            <span>Unificar idioma</span>
+          </button>
           <button type="button" id="btnOpenImportSheet" class="secondary-btn">
             <svg viewBox="0 0 16 16" fill="none"><path d="M8 10.5V2.5M8 2.5L4.8 5.7M8 2.5L11.2 5.7M2.5 11.5V12.8C2.5 13.4 3 13.8 3.6 13.8H12.4C13 13.8 13.5 13.4 13.5 12.8V11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>Importar</span>
@@ -634,6 +637,51 @@
           <button type="button" class="secondary-btn" id="btnAuditRefresh">Volver a revisar</button>
           <button type="button" class="primary-btn" id="btnAuditSave">Guardar cambios para exportar</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================================================================
+       MODAL: UNIFICAR PLATILLOS ENTRE VARIANTES / IDIOMAS
+       ================================================================ -->
+  <div id="unifyVariantsModal" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide unify-variants-card" role="dialog" aria-modal="true" aria-labelledby="unifyVariantsTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="unifyVariantsTitle" class="modal-title">Unificar platillos de otro idioma</h2>
+          <p class="modal-sub">Junta en una sola fila de la Hoja de Cálculo los platillos equivalentes sin cambiar el texto original de la carta.</p>
+        </div>
+        <button type="button" class="icon-close" data-close-modal="unifyVariantsModal" aria-label="Cerrar">×</button>
+      </div>
+
+      <div class="modal-body unify-variants-body">
+        <div class="unify-controls">
+          <div class="form-block">
+            <label class="form-label" for="unifySourceSelect">Variante a unir</label>
+            <select id="unifySourceSelect" class="modal-select"></select>
+          </div>
+          <div class="form-block">
+            <label class="form-label" for="unifyTargetSelect">Con variante base</label>
+            <select id="unifyTargetSelect" class="modal-select"></select>
+          </div>
+        </div>
+
+        <div class="unify-list-tools">
+          <label class="unify-select-all">
+            <input type="checkbox" id="unifySelectAll" />
+            <span>Marcar todos los sugeridos</span>
+          </label>
+          <span id="unifySummaryMeta" class="unify-summary-meta">0 sugeridos de 0 · 0 sin pareja</span>
+        </div>
+
+        <div id="unifyList" class="unify-list" aria-live="polite">
+          <div class="unify-empty">Preparando las propuestas…</div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="secondary-btn" data-close-modal="unifyVariantsModal">Cancelar</button>
+        <button type="button" id="btnApplyUnifyVariants" class="primary-btn" disabled>Unificar 0 platillos</button>
       </div>
     </div>
   </div>

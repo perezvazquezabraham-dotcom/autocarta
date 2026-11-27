@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.10.0 — 2026-11-26 · Botón «Unificar idioma» en Hoja de Cálculo + detección exacta de trípticos PSD sin nombres de logo
+
+- **«Unificar idioma» en Hoja de Cálculo (`db/unify_variants.py`, `webview_bridge.py`, `index.html`, `styles.css`, `app.js`):** nuevo botón y modal limpio para unir en una sola fila platillos de cartas en otro idioma (p. ej. `Inglés` ↔ `U.G`/`U.P`/`Zacatlán`) mediante emparejamiento geométrico offline por página, posición vertical, columna, gramaje, precio base y palabras cognadas, con ajuste manual en 1 clic, protección contra destinos repetidos y preservando intacto el texto en inglés de la carta original.
+- **Reconocimiento exacto de plantillas PSD externas / trípticos (`onboarding.py`):** excluye logos y marcas (como `GRAPHICS FAMILY`) de los nombres de platillos y valida fila/columna en capas multilínea de otros grupos (respetando columnas solapadas de MVC/MVP); el tríptico `Elegant-Trifold-Menu-Design-for-Restaurant` ahora reconoce `16/16` platillos y precios reales sin nombres fantasma.
+- **Robustez de metadatos en `_find_manifest` (`webview_bridge.py`):** lectura segura de `variant_id` en diccionarios sintéticos y filas SQLite.
+
+---
+
 ## 1.9.2 — 2026-11-26 · Selección rápida por página/columna, botón % directo, Espacio sin fugas a fx y Ctrl+Z fiable en Hoja de Cálculo
 
 - **Selección tipo Excel en Hoja de Cálculo (`app.js`, `styles.css`):** clic en cualquier separador **`Pag X`** selecciona toda la página (Shift+clic amplía); clic en cualquier encabezado de variante (**`C · U.G`**, **`D · U.P`**, **`E · Inglés`**, **`F · Zacatlán`**) selecciona toda esa columna (Shift+clic selecciona varias columnas).

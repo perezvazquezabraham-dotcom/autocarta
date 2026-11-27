@@ -110,6 +110,12 @@
     dishRemovalReflow: true,
     lastAuditReport: null,
     excelSync: null,
+
+    // Unificar platillos entre variantes / idiomas
+    unifyVariants: null,
+    unifyVariantsError: "",
+    unifyLoading: false,
+    unifyApplying: false,
   };
 
   // ---------- Layout persistente de la Hoja de Cálculo ----------
@@ -161,6 +167,7 @@
   let contextSeq = 0;
   let guidesSeq = 0;
   let preflightSeq = 0;
+  let unifyVariantsSeq = 0;
   let uiStateTimer = null;
   let analysisPollToken = 0;
   let formulaInputUserEdited = false;
@@ -1498,6 +1505,8 @@
   }
 
   function renderCategoryPills() {
+    const unifyBtn = $("btnOpenUnifyVariants");
+    if (unifyBtn) unifyBtn.hidden = state.categories.length < 2;
     const nav = $("categoryPills");
     nav.innerHTML = "";
     for (const cat of state.categories) {
@@ -3805,6 +3814,8 @@
 
   // ---------- View 2: Hoja de Cálculo Multi-Categoría ----------
   async function loadMultiCategorySheet() {
+    const unifyBtn = $("btnOpenUnifyVariants");
+    if (unifyBtn) unifyBtn.hidden = state.categories.length < 2;
     if (!state.activeBrand || !state.categories.length) return;
     const query = $("sheetSearch").value.trim() || null;
 
@@ -6076,7 +6087,8 @@
     return !licLocked
       && !(state.isImporting && modal.id === "importModal")
       && !(state.isExporting && modal.id === "exportModal")
-      && !(state.fontModalBusy && modal.id === "fontReplaceModal");
+      && !(state.fontModalBusy && modal.id === "fontReplaceModal")
+      && !(state.unifyApplying && modal.id === "unifyVariantsModal");
   }
 
   function openModal(id) {
@@ -6104,6 +6116,289 @@
     if (card) {
       card.style.opacity = "";
       card.style.transform = "";
+    }
+  }
+
+  // ---------- Unificar platillos entre variantes / idiomas ----------
+  function unifyVariantPageLabel(item) {
+    const raw = item.page_name || (item.page_num !== null && item.page_num !== undefined && item.page_num !== ""
+      ? `Pag ${item.page_num}`
+      : "");
+    const match = String(raw).match(/\d+/);
+    return match ? `Pag ${match[0]}` : (raw || "Sin página");
+  }
+
+  function unifyConfidenceClass(value) {
+    const score = Number(value);
+    if (!Number.isFinite(score)) return "is-low";
+    if (score >= 80) return "is-high";
+    if (score >= 65) return "is-medium";
+    return "is-low";
+  }
+
+  function unifyVariantsRowHtml(item, isCandidate, targets) {
+    const sourceId = escapeHtml(item.source_product_id);
+    const targetId = isCandidate && item.target_product_id !== null && item.target_product_id !== undefined
+      ? String(item.target_product_id)
+      : "";
+    const checked = isCandidate && item.auto_checked === true;
+    const page = unifyVariantPageLabel(item);
+    const targetOptions = targets.map((target) => {
+      const selected = String(target.product_id) === targetId ? " selected" : "";
+      const price = target.price !== null && target.price !== undefined && target.price !== ""
+        ? ` (${escapeHtml(formatMoney(target.price))})`
+        : "";
+      return `<option value="${escapeHtml(target.product_id)}"${selected}>${escapeHtml(unifyVariantPageLabel(target))} · ${escapeHtml(target.display_name || "")}${price}</option>`;
+    }).join("");
+    const confidence = Number(item.confidence);
+    const confidenceHtml = isCandidate
+      ? `<span class="unify-confidence-badge ${unifyConfidenceClass(confidence)}">${Number.isFinite(confidence) ? Math.round(confidence) : 0}%</span>
+         <span class="unify-reasons">${escapeHtml(unifyVariantReasons(item, page))}</span>`
+      : `<span class="unify-confidence-badge is-low">Manual</span>
+         <span class="unify-reasons">Elige un destino para unirlo a mano</span>`;
+    return `<div class="unify-row${isCandidate ? "" : " is-unmatched"}" data-source-id="${sourceId}" data-suggested="${checked ? "true" : "false"}">
+      <label class="unify-approve">
+        <input type="checkbox" class="unify-check" data-source-id="${sourceId}" aria-label="Unificar ${escapeHtml(item.source_name || "")}"${checked ? " checked" : ""} />
+      </label>
+      <div class="unify-source">
+        <span class="unify-page">${escapeHtml(page)}</span>
+        <span class="unify-source-name">${escapeHtml(item.source_name || "")}</span>
+        <span class="unify-source-price">${escapeHtml(formatMoney(item.source_price))}</span>
+      </div>
+      <span class="unify-arrow" aria-hidden="true">→</span>
+      <select class="unify-target-select modal-select" data-source-id="${sourceId}" aria-label="Destino para ${escapeHtml(item.source_name || "")}">
+        <option value="">— No unificar —</option>
+        ${targetOptions}
+      </select>
+      <div class="unify-confidence">${confidenceHtml}</div>
+    </div>`;
+  }
+
+  function unifyVariantReasons(item, page) {
+    const reasons = (Array.isArray(item.reasons) ? item.reasons : [])
+      .map((reason) => String(reason || "").trim())
+      .filter((reason) => reason && reason !== String(item.page_name || "").trim() && reason !== page);
+    return reasons.join(" · ") || "Coincidencia automática";
+  }
+
+  function renderUnifyVariantsList() {
+    const list = $("unifyList");
+    if (!list) return;
+    const selectAll = $("unifySelectAll");
+    const summary = $("unifySummaryMeta");
+    const preview = state.unifyVariants || {};
+    const candidates = Array.isArray(preview.candidates) ? preview.candidates : [];
+    const unmatched = Array.isArray(preview.unmatched_source) ? preview.unmatched_source : [];
+    const targets = Array.isArray(preview.available_targets) ? preview.available_targets : [];
+    const suggested = candidates.filter((item) => item.auto_checked === true).length;
+    const total = candidates.length + unmatched.length;
+
+    if (state.unifyLoading) {
+      list.innerHTML = `<div class="unify-empty">Buscando platillos equivalentes…</div>`;
+      if (summary) summary.textContent = "Buscando propuestas…";
+    } else if (state.unifyVariantsError) {
+      list.innerHTML = `<div class="unify-empty is-error">${escapeHtml(state.unifyVariantsError)}</div>`;
+      if (summary) summary.textContent = "No se pudieron preparar las propuestas";
+    } else if (!total) {
+      list.innerHTML = `<div class="unify-empty">Todos los platillos de esta variante ya están unificados en la misma fila.</div>`;
+      if (summary) summary.textContent = "0 sugeridos de 0 · 0 sin pareja";
+    } else {
+      list.innerHTML = candidates.map((item) => unifyVariantsRowHtml(item, true, targets)).join("")
+        + unmatched.map((item) => unifyVariantsRowHtml(item, false, targets)).join("");
+      if (summary) {
+        summary.textContent = `${suggested} sugerido${suggested === 1 ? "" : "s"} de ${total} · ${unmatched.length} sin pareja`;
+      }
+    }
+    if (selectAll) selectAll.disabled = state.unifyLoading || state.unifyApplying || suggested === 0;
+    updateUnifyVariantsSelection();
+  }
+
+  function updateUnifyVariantsSelection() {
+    const list = $("unifyList");
+    const button = $("btnApplyUnifyVariants");
+    const selectAll = $("unifySelectAll");
+    if (!list) return;
+    const rows = Array.from(list.querySelectorAll(".unify-row"));
+    let selected = 0;
+    rows.forEach((row) => {
+      const check = row.querySelector(".unify-check");
+      const target = row.querySelector(".unify-target-select");
+      if (!check || !target) return;
+      if (check.checked && !target.value) check.checked = false;
+      if (check.checked && target.value) selected += 1;
+    });
+    if (button) {
+      button.disabled = state.unifyLoading || state.unifyApplying || selected === 0;
+      button.textContent = state.unifyApplying
+        ? "Unificando…"
+        : `Unificar ${selected} platillo${selected === 1 ? "" : "s"}`;
+    }
+    if (selectAll) {
+      const suggestedRows = rows.filter((row) => row.dataset.suggested === "true");
+      const checkedCount = suggestedRows.filter((row) => {
+        const check = row.querySelector(".unify-check");
+        const target = row.querySelector(".unify-target-select");
+        return check && check.checked && target && target.value;
+      }).length;
+      selectAll.checked = suggestedRows.length > 0 && checkedCount === suggestedRows.length;
+      selectAll.indeterminate = checkedCount > 0 && checkedCount < suggestedRows.length;
+      selectAll.disabled = state.unifyLoading || state.unifyApplying || suggestedRows.length === 0;
+    }
+  }
+
+  function onUnifySelectAllChange() {
+    const checked = Boolean($("unifySelectAll") && $("unifySelectAll").checked);
+    const list = $("unifyList");
+    if (!list) return;
+    list.querySelectorAll('.unify-row[data-suggested="true"]').forEach((row) => {
+      const check = row.querySelector(".unify-check");
+      const target = row.querySelector(".unify-target-select");
+      if (check && target && target.value) check.checked = checked;
+    });
+    updateUnifyVariantsSelection();
+  }
+
+  function onUnifyVariantsListChange(event) {
+    const control = event.target;
+    if (!control.classList) return;
+    const isTarget = control.classList.contains("unify-target-select");
+    const isCheck = control.classList.contains("unify-check");
+    if (!isTarget && !isCheck) return;
+    const row = control.closest(".unify-row");
+    if (!row) return;
+    const check = row.querySelector(".unify-check");
+    if (isTarget && check) check.checked = Boolean(control.value);
+    updateUnifyVariantsSelection();
+  }
+
+  function collectUnifyVariantsPairs() {
+    const list = $("unifyList");
+    if (!list) return { pairs: [], duplicate: null };
+    const preview = state.unifyVariants || {};
+    const targets = Array.isArray(preview.available_targets) ? preview.available_targets : [];
+    const seenTargets = new Set();
+    const pairs = [];
+    let duplicate = null;
+    Array.from(list.querySelectorAll(".unify-row")).forEach((row) => {
+      if (duplicate) return;
+      const check = row.querySelector(".unify-check");
+      const target = row.querySelector(".unify-target-select");
+      if (!check || !check.checked || !target || !target.value) return;
+      const sourceId = Number(row.dataset.sourceId);
+      const targetId = Number(target.value);
+      if (!Number.isFinite(sourceId) || !Number.isFinite(targetId)) return;
+      if (seenTargets.has(targetId)) {
+        const targetItem = targets.find((item) => Number(item.product_id) === targetId);
+        duplicate = { targetId, targetName: (targetItem && targetItem.display_name) || `destino ${targetId}` };
+        return;
+      }
+      seenTargets.add(targetId);
+      pairs.push({ source_product_id: sourceId, target_product_id: targetId });
+    });
+    return { pairs, duplicate };
+  }
+
+  function setUnifyVariantsBusy(busy) {
+    state.unifyApplying = !!busy;
+    ["unifySourceSelect", "unifyTargetSelect", "unifySelectAll", "btnApplyUnifyVariants"].forEach((id) => {
+      const control = $(id);
+      if (control) control.disabled = !!busy;
+    });
+    const modal = $("unifyVariantsModal");
+    if (modal) modal.querySelectorAll("input, select, button").forEach((control) => { control.disabled = !!busy; });
+    updateUnifyVariantsSelection();
+  }
+
+  async function loadUnifyVariantsPreview(autoDetect = false) {
+    if (!state.activeBrand || !state.activeMenu) return;
+    const source = $("unifySourceSelect");
+    const target = $("unifyTargetSelect");
+    if (!source || !target) return;
+    const seq = ++unifyVariantsSeq;
+    state.unifyLoading = true;
+    state.unifyVariants = null;
+    state.unifyVariantsError = "";
+    renderUnifyVariantsList();
+    const isAuto = autoDetect === true;
+    const res = await api(
+      "preview_unify_variants",
+      state.activeBrand.code,
+      state.activeMenu,
+      isAuto ? null : (source.value || null),
+      isAuto ? null : (target.value || null)
+    );
+    if (seq !== unifyVariantsSeq) return;
+    state.unifyLoading = false;
+    if (!res || !res.ok) {
+      state.unifyVariantsError = (res && res.error) || "No se pudieron cargar las propuestas.";
+      toast(state.unifyVariantsError, true);
+      renderUnifyVariantsList();
+      return;
+    }
+    if (res.source_variant && Array.from(source.options).some((o) => o.value === res.source_variant)) {
+      source.value = res.source_variant;
+    }
+    if (res.target_variant && Array.from(target.options).some((o) => o.value === res.target_variant)) {
+      target.value = res.target_variant;
+    }
+    state.unifyVariants = {
+      variants: Array.isArray(res.variants) ? res.variants : [],
+      candidates: Array.isArray(res.candidates) ? res.candidates : [],
+      unmatched_source: Array.isArray(res.unmatched_source) ? res.unmatched_source : [],
+      available_targets: Array.isArray(res.available_targets) ? res.available_targets : [],
+    };
+    renderUnifyVariantsList();
+  }
+
+  function openUnifyVariantsModal() {
+    if (!state.activeBrand || state.categories.length < 2) {
+      toast("Necesitas al menos dos variantes para unificar idiomas", true);
+      return;
+    }
+    const options = state.categories.map((cat) =>
+      `<option value="${escapeHtml(cat.code)}">${escapeHtml(cat.name || cat.code)}</option>`
+    ).join("");
+    const source = $("unifySourceSelect");
+    const target = $("unifyTargetSelect");
+    if (!source || !target) return;
+    source.innerHTML = options;
+    target.innerHTML = options;
+    const activeCode = state.activeCategory && state.activeCategory.code;
+    const sourceCode = state.categories.some((cat) => cat.code === activeCode) ? activeCode : state.categories[0].code;
+    const baseCode = state.categories.find((cat) => String(cat.code).replace(/[.\s_-]/g, "").toUpperCase() === "UG");
+    const targetCode = baseCode && baseCode.code !== sourceCode
+      ? baseCode.code
+      : state.categories.find((cat) => cat.code !== sourceCode).code;
+    source.value = sourceCode;
+    target.value = targetCode;
+    openModal("unifyVariantsModal");
+    loadUnifyVariantsPreview(true);
+  }
+
+  async function applyUnifyVariants() {
+    if (!state.activeBrand || !state.activeMenu || state.unifyApplying) return;
+    const { pairs, duplicate } = collectUnifyVariantsPairs();
+    if (duplicate) {
+      toast(`"${duplicate.targetName}" ya está elegido como destino para más de un platillo. Cambia uno de los destinos antes de unificar.`, true, "unify_duplicate_target");
+      return;
+    }
+    if (!pairs.length) {
+      toast("Marca al menos un platillo con destino para unificar", true);
+      return;
+    }
+    setUnifyVariantsBusy(true);
+    try {
+      const res = await api("apply_unify_variants", state.activeBrand.code, state.activeMenu, pairs);
+      if (!res || !res.ok) {
+        toast((res && res.error) || "No se pudieron unificar los platillos", true);
+        return;
+      }
+      closeModal("unifyVariantsModal");
+      toast(`${res.merged_count} platillos unificados en la Hoja de Cálculo`);
+      await loadMultiCategorySheet();
+      scheduleSheetProof(60, true);
+    } finally {
+      setUnifyVariantsBusy(false);
     }
   }
 
@@ -9836,6 +10131,14 @@
       });
     }
     if ($("btnResetFontOverrides")) $("btnResetFontOverrides").addEventListener("click", resetFontOverrides);
+
+    // Unificar platillos entre variantes / idiomas
+    if ($("btnOpenUnifyVariants")) $("btnOpenUnifyVariants").addEventListener("click", openUnifyVariantsModal);
+    if ($("unifySourceSelect")) $("unifySourceSelect").addEventListener("change", loadUnifyVariantsPreview);
+    if ($("unifyTargetSelect")) $("unifyTargetSelect").addEventListener("change", loadUnifyVariantsPreview);
+    if ($("unifySelectAll")) $("unifySelectAll").addEventListener("change", onUnifySelectAllChange);
+    if ($("unifyList")) $("unifyList").addEventListener("change", onUnifyVariantsListChange);
+    if ($("btnApplyUnifyVariants")) $("btnApplyUnifyVariants").addEventListener("click", applyUnifyVariants);
 
     // Importación: asistente de 3 pasos / actualización rápida de precios
     if ($("btnOpenAuditSheet")) $("btnOpenAuditSheet").addEventListener("click", openAuditModal);

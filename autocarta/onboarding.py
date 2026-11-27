@@ -2684,15 +2684,22 @@ def _resolve_multi_price_line_dish(layer: dict, line_index: int, seg_before_0: s
     return "Platillo"
 
 
+_BRANDING_PATH_SEG_RE = re.compile(r"^(?:logo|logotipo|brand(?:ing)?|marca)$", re.IGNORECASE)
 _NON_DISH_PATH_SEG_RE = re.compile(
-    r"^(?:title|sub\s*title(?:\s*\d+)?|logo|info|phone|address|call(?:\s*copy)?|social\s*network)$",
+    r"^(?:title|sub\s*title(?:\s*\d+)?|info|phone|address|call(?:\s*copy)?|social\s*network)$",
     re.IGNORECASE,
 )
 
 
+def _is_branding_layer_path(path: str) -> bool:
+    parts = [_clean(p) for p in (path or "").split(" / ")]
+    return any(_BRANDING_PATH_SEG_RE.match(seg) for seg in parts[:-1] if seg)
+
+
 def _is_non_dish_layer_path(path: str) -> bool:
     parts = [_clean(p) for p in (path or "").split(" / ")]
-    return any(_NON_DISH_PATH_SEG_RE.match(seg) for seg in parts[:-1] if seg)
+    return (_is_branding_layer_path(path)
+            or any(_NON_DISH_PATH_SEG_RE.match(seg) for seg in parts[:-1] if seg))
 
 
 _NOTE_LINE_RE = re.compile(
@@ -2815,17 +2822,40 @@ def _resolve_single_price_slot_dish_and_label(
             if dish_layer is not None:
                 d_text = ((dish_layer.get("text") or {}).get("text") or "")
                 d_nonempty = [1 for s, e in split_lines(d_text) if d_text[s:e].strip()]
-                if len(d_nonempty) >= 2:
-                    return cleaned_raw, dish_path, plabel
                 d_bbox = dish_layer.get("bbox") or {}
                 d_cy = 0.5 * (float(d_bbox.get("top") or 0.0) + float(d_bbox.get("bottom") or 0.0))
                 d_parent = _matcher.parent_group(dish_path)
-                if (
-                    not _is_non_dish_layer_path(dish_path)
-                    and cleaned_raw.lower() not in heading_texts
-                    and (d_parent == p_parent or abs(d_cy - p_cy) <= 65.0)
-                ):
+                p_recs = _matcher.line_records(layer)
+                p_y = (float(p_recs[ln_idx].get("y") or 0.0)
+                       if isinstance(ln_idx, int) and ln_idx < len(p_recs) else p_cy)
+                d_recs = _matcher.line_records(dish_layer)
+                wanted = _matcher.normalize_name(cleaned_raw)
+                matching_y = [float(r.get("y") or 0.0) for r in d_recs
+                              if wanted and _matcher.normalize_name(r.get("text")) == wanted]
+                if matching_y:
+                    d_y = min(matching_y, key=lambda y: abs(y - p_y))
+                else:
+                    d_y = float((slot.get("bbox_json") or {}).get("line_y") or d_cy)
+                same_row = abs(d_y - p_y) <= 95.0
+                d_left = float(d_bbox.get("left") or 0.0)
+                d_right = float(d_bbox.get("right") or 0.0)
+                p_right = float(p_bbox.get("right") or p_left)
+                same_column = (
+                    d_left < p_left
+                    and d_right <= p_right + 120.0
+                    and (p_left - d_right) <= 1200.0
+                )
+                if len(d_nonempty) >= 2:
+                    associated = d_parent == p_parent or (same_row and same_column)
+                else:
+                    associated = d_parent == p_parent or abs(d_cy - p_cy) <= 65.0
+                if (not _is_non_dish_layer_path(dish_path)
+                        and cleaned_raw.lower() not in heading_texts
+                        and associated):
                     return cleaned_raw, dish_path, plabel
+                # Un match multilineo lejano suele ser un logo/plantilla, no el platillo.
+                raw_dish = ""
+                dish_path = ""
             elif not _is_non_dish_layer_path(dish_path) and cleaned_raw.lower() not in heading_texts:
                 return cleaned_raw, dish_path, plabel
 
@@ -3343,7 +3373,8 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
 
         # PLANILLAS SIN PRECIOS: capturar titulos de seccion/platillo igualmente.
         for l in active:
-            if (l.get("path") in used_paths) or not l.get("text"):
+            if (l.get("path") in used_paths or not l.get("text")
+                    or _is_branding_layer_path(l.get("path") or "")):
                 continue
             try:
                 recs = _matcher.line_records(l)

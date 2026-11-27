@@ -495,6 +495,13 @@ def test_real_database_dedupe_merges_exactly_six_without_losing_prices_or_slots(
     try:
         dirty = [dict(row) for row in conn.execute("SELECT * FROM products")
                  if re.search(r"\$\s*\d", row["section"] or "")]
+        if not dirty:
+            # La BD real ya fue limpiada en producción: verificar idempotencia (0 cambios).
+            res = dedupe_price_section_products(str(db_path))
+            assert res["ok"] is True
+            assert res["merged_products"] == 0
+            assert res["cleaned_sections"] == 0
+            return
         groups = {}
         for product in dirty:
             groups.setdefault(product["canonical_name"], []).append(int(product["id"]))

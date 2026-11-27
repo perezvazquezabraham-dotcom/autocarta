@@ -983,6 +983,7 @@ class AutoCartaBridge:
             raw = None
         finally:
             repo.close()
+        row_vid = (row["variant_id"] if (row is not None and "variant_id" in row.keys()) else None)
         if raw:
             candidates = [str(raw)] if os.path.isabs(str(raw)) else [
                 os.path.join(self.compiled_root, str(raw)),
@@ -998,16 +999,16 @@ class AutoCartaBridge:
                     if (row is not None and m_tid not in active_tids
                             and self._manifest_matches_row_by_name(data, row)):
                         return resolved, self._persist_rebound_manifest(
-                            resolved, data, tid, variant_id=row["variant_id"])
+                            resolved, data, tid, variant_id=row_vid)
         entries = self._manifests()
         for entry in entries:
             if self._manifest_template_id(entry["manifest"]) == tid:
-                if row is not None and row["variant_id"] is not None:
+                if row_vid is not None:
                     cur_vid = (entry["manifest"].get("template") or {}).get("variant_id")
-                    if cur_vid != int(row["variant_id"]):
+                    if cur_vid != int(row_vid):
                         return entry["path"], self._persist_rebound_manifest(
                             entry["path"], entry["manifest"], tid,
-                            variant_id=row["variant_id"])
+                            variant_id=row_vid)
                 return entry["path"], entry["manifest"]
         if row is not None:
             for entry in entries:
@@ -1016,7 +1017,7 @@ class AutoCartaBridge:
                         and self._manifest_matches_row_by_name(entry["manifest"], row)):
                     return entry["path"], self._persist_rebound_manifest(
                         entry["path"], entry["manifest"], tid,
-                        variant_id=row["variant_id"])
+                        variant_id=row_vid)
         return None, None
 
     def _manifest_needs_page_compile(self, manifest: dict, page_slug: str) -> bool:
@@ -1578,6 +1579,28 @@ class AutoCartaBridge:
             return {"ok": True, "deleted_product_id": pid}
         finally:
             repo.close()
+
+    @_guard
+    def preview_unify_variants(self, brand_code: str, menu_type: str,
+                               source_variant_code: str | None = None,
+                               target_variant_code: str | None = None) -> dict:
+        """Sugiere unificaciones de platillos sin modificar la base de datos."""
+        from autocarta.db.unify_variants import suggest_variant_unifications
+
+        return suggest_variant_unifications(
+            self.db_path, self.compiled_root, brand_code, menu_type,
+            source_variant_code, target_variant_code,
+        )
+
+    @_guard
+    def apply_unify_variants(self, brand_code: str, menu_type: str, pairs: list) -> dict:
+        """Unifica los pares elegidos y conserva los textos de cada variante."""
+        from autocarta.db.unify_variants import apply_variant_unifications
+
+        result = apply_variant_unifications(self.db_path, pairs)
+        if result.get("merged_count", 0) > 0:
+            self._session_dirty = True
+        return result
 
     @_guard
     def rename_category(self, brand_code: str, category_code: str, new_name: str) -> dict:
