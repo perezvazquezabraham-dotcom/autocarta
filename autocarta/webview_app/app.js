@@ -3684,9 +3684,13 @@
         overlay.appendChild(line);
       }
     }
+    const seenH = new Set();
     for (const h of horizontals) {
-      const pct = typeof h === "number" ? h * 100 : (h.y_norm ?? h.norm ?? 0) * 100;
+      const pct = typeof h === "number" ? h * 100 : (h.y_norm ?? h.baseline_norm ?? h.norm ?? 0) * 100;
       if (pct > 0 && pct < 100) {
+        const key = Math.round(pct * 10);
+        if (seenH.has(key)) continue;
+        seenH.add(key);
         const line = document.createElement("div");
         line.className = "guide-h";
         line.style.top = `${pct}%`;
@@ -4561,9 +4565,13 @@
           overlay.appendChild(line);
         }
       }
+      const seenH = new Set();
       for (const guide of horizontals) {
-        const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.norm ?? 0) * 100;
+        const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.baseline_norm ?? guide.norm ?? 0) * 100;
         if (pct > 0 && pct < 100) {
+          const key = Math.round(pct * 10);
+          if (seenH.has(key)) continue;
+          seenH.add(key);
           const line = document.createElement("div");
           line.className = "guide-h";
           line.style.top = `${pct}%`;
@@ -4598,9 +4606,13 @@
         overlay.appendChild(line);
       }
     }
+    const seenH = new Set();
     for (const guide of horizontals) {
-      const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.norm ?? 0) * 100;
+      const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.baseline_norm ?? guide.norm ?? 0) * 100;
       if (pct > 0 && pct < 100) {
+        const key = Math.round(pct * 10);
+        if (seenH.has(key)) continue;
+        seenH.add(key);
         const line = document.createElement("div");
         line.className = "guide-h";
         line.style.top = `${pct}%`;

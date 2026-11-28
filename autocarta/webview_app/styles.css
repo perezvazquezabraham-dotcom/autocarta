@@ -2083,7 +2083,7 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   left: 0;
   right: 0;
   height: 1px;
-  background: rgba(67, 105, 91, 0.65);
+  background: rgba(0, 178, 255, 0.62);
 }
 
 .preview-loader {

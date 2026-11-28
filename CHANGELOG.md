@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.12.1 — 2026-11-27 · Guías horizontales reales por renglón en Vista Previa y Hoja de Cálculo
+
+- **Guías horizontales (`preview_engine.py`, `webview_app/app.js`, `styles.css`):** `get_page_guides` calcula la línea base tipográfica real de cada renglón en capas multilínea (incluso sin calibración guardada) y expone `y_norm` junto a `baseline_norm`; la Vista Previa y la vista previa de la Hoja de Cálculo ahora dibujan las guías horizontales en cian limpio (como las verticales) sin duplicar líneas en la misma altura.
+
+---
+
 ## 1.12.0 — 2026-11-27 · Emparejamiento bilingüe inteligente, buscador en Unificar, textos/legales repetidos, Revisor con edición libre y recorrido en página, porcentajes desde precio inicial y cero falsos desbordes
 
 - **Unificar idioma por palabras/traducciones + remapeo de opciones secundarias (`db/unify_variants.py`, `webview_app/index.html`, `styles.css`, `app.js`):** glosario culinario EN↔ES, normalización de raíces (`poblano`/`poblanas`, `tlayoyos`, `chalupas`, `cuetzalan`), asignación óptima 2-opt por página (evita cruces como `TLAYOYOS` ↔ `CHALUPAS`), remapeo automático de `price_label` secundario (`opcion_2` → `paquete` en `Spaghetti XEX` ↔ `Espagueti XEX`), flecha `→` centrada con el desplegable, barra de búsqueda en la lista, lupa buscadora de destino por fila y badge del menú activo.

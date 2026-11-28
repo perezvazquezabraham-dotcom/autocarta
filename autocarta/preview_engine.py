@@ -2105,15 +2105,24 @@ def get_page_guides(manifest_path: str, page_slug: str,
             font_size = 0.0
             for run in pl.get("style_runs") or []:
                 font_size = max(font_size, float(run.get("font_size") or 0.0))
+            try:
+                geom = SE._price_layer_geometry(pl, 1.0)
+            except Exception:
+                geom = None
+            baselines = (geom or {}).get("baselines") or {}
             for slot in slots:
                 line_index = int(slot.get("line_index") or 0)
                 if line_index in non_empty:
                     pos = non_empty.index(line_index)
                 else:
                     pos = min(len(non_empty) - 1, max(0, line_index)) if non_empty else 0
-                baseline = y0 + sum(float(d) for d in deltas[:pos])
-                line_dy = cal.get("line_dy_offsets") or {}
-                baseline += float(line_dy.get(line_index, line_dy.get(str(line_index), 0)) or 0)
+                baseline = baselines.get(line_index)
+                if baseline is None and non_empty:
+                    baseline = baselines.get(non_empty[pos])
+                if baseline is None:
+                    baseline = y0 + sum(float(d) for d in deltas[:pos])
+                    line_dy = cal.get("line_dy_offsets") or {}
+                    baseline += float(line_dy.get(line_index, line_dy.get(str(line_index), 0)) or 0)
                 if len(slots) == 1 or not deltas:
                     top = float(bbox.get("top") or baseline - font_size * 0.7)
                     bottom = float(bbox.get("bottom") or baseline + font_size * 0.3)
@@ -2132,6 +2141,7 @@ def get_page_guides(manifest_path: str, page_slug: str,
                     "layer_name": pl.get("layer_name"),
                     "baseline_px": round(baseline, 2),
                     "baseline_norm": round(baseline / height, 6),
+                    "y_norm": round(baseline / height, 6),
                     "midline_px": round(midline, 2),
                     "midline_norm": round(midline / height, 6),
                     "top_px": round(top, 2), "bottom_px": round(bottom, 2),

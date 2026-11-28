@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-from autocarta import globals_link, onboarding
+from autocarta import globals_link, onboarding, preview_engine as PE
 from autocarta.card_audit import merge_text_fixes_into_plan
 from autocarta.db.repository import CatalogRepository
 from autocarta.inspector import tiff_psd_inspector
@@ -128,6 +128,44 @@ def _overflow_project(tmp_path):
     }
     (comp / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return db_path, template_id, price_id, str(comp)
+
+
+def test_page_guides_returns_distinct_horizontal_baselines_and_y_norm(tmp_path):
+    layer = _price_layer("$51\r$57\r$36")
+    layer.pop("calibration")
+    layer["style_runs"][0]["font_name"] = "ArialMT"
+    layer["slots"] = [
+        {"id": index + 1, "slot_key": f"price-{index}", "line_index": index}
+        for index in range(3)
+    ]
+    manifest = {
+        "width": 320,
+        "height": 400,
+        "pages": [{
+            "name": "Pag 1",
+            "slug": "pag1",
+            "background_info": {"width": 320, "height": 400, "dpi": 300},
+            "price_layers": [layer],
+        }],
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = PE.get_page_guides(str(manifest_path), "pag1")
+
+    assert result["ok"] is True, result
+    horizontals = result["horizontal_guides"]
+    assert len(horizontals) == 3
+    assert [guide["line_index"] for guide in horizontals] == [0, 1, 2]
+    assert horizontals[0]["baseline_px"] < horizontals[1]["baseline_px"] < horizontals[2]["baseline_px"]
+    assert all(0 < guide["y_norm"] < 1 for guide in horizontals)
+    assert all(guide["y_norm"] == guide["baseline_norm"] for guide in horizontals)
+
+    app_js = APP_JS.read_text(encoding="utf-8")
+    for name in ("renderGuidesOverlay", "loadSheetProofGuides", "renderSheetProofGuides"):
+        source = function_source(app_js, name)
+        assert re.search(r"\.y_norm\s*\?\?[^\n]*\.baseline_norm", source), name
+        assert 'className = "guide-h"' in source, name
 
 
 def test_unchanged_price_never_flags_false_overflow(tmp_path, monkeypatch):
