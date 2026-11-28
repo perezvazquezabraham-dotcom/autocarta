@@ -162,6 +162,7 @@ ejecutivo ejecutiva infantil combinado combinados surtido surtida triple adicion
 e u sinfonía paraíso súper francés clásica yucateca oaxaqueño oaxaqueña divorciado
 campesino campesina granjero vaquero caballo maracuyá maracuya leña carbón montado
 montados florentino florentinos campestre rústico rústica
+azteca aztec gordita gorditas maya tolteca huasteca huasteco mixteca mixteco zapoteca zapoteco tlaxcalteca criollo criolla serrana tapatio tapatío tapatia tapatía costeño costeña regio regia sonorense chihuahuense
 """
 
 
@@ -379,17 +380,41 @@ def _catalog_key(catalog_vocab: Optional[Iterable[str]]):
     return frozenset(tokens)
 
 
+def _is_catalog_inflection_or_cognate(a: str, b: str) -> bool:
+    a, b = _strip_accents(a.lower()), _strip_accents(b.lower())
+    if not a or not b or a == b:
+        return False
+    endings = ("as", "os", "es", "s", "a", "o", "e")
+    for suffix in endings:
+        if ((a.endswith(suffix) and a[:-len(suffix)] == b)
+                or (b.endswith(suffix) and b[:-len(suffix)] == a)):
+            return True
+    all_endings = ("", *endings)
+    for suffix in all_endings:
+        root_a = a[:-len(suffix)] if suffix else a
+        if len(root_a) < 4:
+            continue
+        for other_suffix in all_endings:
+            root_b = b[:-len(other_suffix)] if other_suffix else b
+            if root_a == root_b:
+                return True
+    return False
+
+
 def _suggest_close(base: str, extra: frozenset, catalog: frozenset) -> list:
     """difflib sobre el vocabulario completo (incluidos tokens del catalogo)."""
+    known = set(_DICT_STRIPPED) | set(_CORE) | set(_ENGLISH_MENU_WORDS) | set(extra)
     words = {
-        word for word in (
-            set(_DICT_STRIPPED) | set(_CORE) | set(_ENGLISH_MENU_WORDS)
-            | set(extra) | set(catalog)
-        )
+        word for word in known | set(catalog)
         if word and " " not in word
     }
     matches = difflib.get_close_matches(base, words, n=3, cutoff=0.84)
-    return [word for word in matches if word != base]
+    return [
+        word for word in matches
+        if word != base and (
+            word in known or not _is_catalog_inflection_or_cognate(base, word)
+        )
+    ]
 
 
 def _suggest_candidates(base: str, max_dist: int):

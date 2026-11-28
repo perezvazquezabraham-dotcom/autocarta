@@ -49,6 +49,9 @@
     // Data loaded for current brand + menu
     previewRows: [],
     globals: [],
+    globalsTab: "prices",
+    globalTexts: [],
+    globalTextsLoading: false,
     excludedGlobalIds: new Set(),
     sheetRows: [], // filas consolidadas multi-categoría
     spellFlags: {}, // product_id -> spellcheck result
@@ -110,6 +113,7 @@
     removableDishesHint: "",
     dishRemovalReflow: true,
     lastAuditReport: null,
+    auditWalk: null,
     excelSync: null,
 
     // Unificar platillos entre variantes / idiomas
@@ -1943,6 +1947,7 @@
 
       const input = item.querySelector("input");
       if (input && g.editable !== false) {
+        bindNumericPriceInput(input, false);
         input.addEventListener("keydown", (e) => {
           if (e.key === "Enter") { input.blur(); }
         });
@@ -1972,6 +1977,159 @@
       }
       list.appendChild(item);
     }
+  }
+
+  function globalTextOriginalValue(group) {
+    return String(auditPick(group, ["current_text", "text", "original_text", "new_text", "content"]) || "");
+  }
+
+  function globalTextPageLabels(group) {
+    const occurrences = Array.isArray(group.occurrences) ? group.occurrences : [];
+    const labels = [];
+    for (const occurrence of occurrences) {
+      let raw = occurrence && typeof occurrence === "object"
+        ? auditPick(occurrence, ["page_label", "page", "page_name", "page_title", "pagina"])
+        : occurrence;
+      if (raw && typeof raw === "object") {
+        raw = auditPick(raw, ["page_label", "page", "page_name", "page_title", "pagina", "name"]);
+      }
+      if (raw === null || raw === undefined || raw === "") continue;
+      const number = pageNumberFromName(raw);
+      const label = number !== null ? `Pag ${number}` : String(raw);
+      if (!labels.includes(label)) labels.push(label);
+    }
+    return labels;
+  }
+
+  function globalTextPageCount(group) {
+    return (Array.isArray(group.occurrences) ? group.occurrences.length : 0)
+      || Number(group.page_count) || 0;
+  }
+
+  function renderGlobalTexts() {
+    const list = $("globalsTextsList");
+    if (!list) return;
+    if (state.globalTextsLoading) {
+      list.innerHTML = `<div class="audit-empty">Cargando textos repetidos…</div>`;
+      return;
+    }
+    if (!state.globalTexts.length) {
+      list.innerHTML = `<div class="audit-empty">No encontramos textos o legales repetidos en esta carta.</div>`;
+      return;
+    }
+    list.innerHTML = state.globalTexts.map((group) => {
+      const key = escapeHtml(group.group_key);
+      const original = Object.prototype.hasOwnProperty.call(group, "_originalText")
+        ? String(group._originalText ?? "") : globalTextOriginalValue(group);
+      const value = Object.prototype.hasOwnProperty.call(group, "text")
+        ? String(group.text ?? "") : original;
+      const edited = value !== original;
+      const categoryRaw = String(auditPick(group, ["category", "kind", "type", "group_type"]) || "").toLowerCase();
+      const category = categoryRaw.includes("prom") ? "Promo" : categoryRaw.includes("legal") ? "Legal" : "Repetido";
+      const categoryClass = category === "Promo" ? "is-promo" : category === "Legal" ? "is-legal" : "is-repeated";
+      const labels = globalTextPageLabels(group);
+      const pageCount = globalTextPageCount(group);
+      const pagesText = labels.length > 4 ? `${labels.slice(0, 4).join(", ")}…` : labels.join(", ");
+      return `
+        <div class="global-text-card">
+          <div class="global-text-head">
+            <span class="global-text-badge ${categoryClass}">${category}</span>
+            <span class="global-text-meta">Aparece en ${pageCount} ${pageCount === 1 ? "página" : "páginas"}${pagesText ? `: ${escapeHtml(pagesText)}` : ""}</span>
+          </div>
+          <textarea class="global-text-editor" data-global-text-key="${key}" placeholder="Escribe el texto que debe aparecer en todas las páginas…">${escapeHtml(value)}</textarea>
+          <div class="global-text-actions">
+            <button type="button" class="secondary-btn" data-global-text-apply="${key}">Aplicar en ${pageCount} páginas</button>
+            <button type="button" class="secondary-btn" data-global-text-restore="${key}" ${edited ? "" : "hidden"}>Restaurar</button>
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  async function loadGlobalTexts() {
+    if (!state.activeBrand || !state.activeCategory) {
+      state.globalTexts = [];
+      renderGlobalTexts();
+      return;
+    }
+    state.globalTextsLoading = true;
+    renderGlobalTexts();
+    const previous = new Map(state.globalTexts.map((group) => [group.group_key, group]));
+    try {
+      const res = await api("list_global_texts", state.activeBrand.code, state.activeCategory.code, state.activeMenu);
+      const groups = res && res.ok !== false
+        ? (Array.isArray(res.groups) ? res.groups : Array.isArray(res.texts) ? res.texts : [])
+        : [];
+      state.globalTexts = groups.map((group) => {
+        const original = globalTextOriginalValue(group);
+        const prior = previous.get(group.group_key);
+        return {
+          ...group,
+          _originalText: original,
+          text: prior && Object.prototype.hasOwnProperty.call(prior, "text") ? prior.text : original,
+        };
+      });
+      if (res && res.ok === false) toast(res.error || "No se pudieron cargar los textos repetidos", true);
+    } catch (error) {
+      state.globalTexts = [];
+      toast((error && error.message) || "No se pudieron cargar los textos repetidos", true);
+    } finally {
+      state.globalTextsLoading = false;
+      renderGlobalTexts();
+    }
+  }
+
+  function selectGlobalsTab(tab) {
+    state.globalsTab = tab === "texts" ? "texts" : "prices";
+    document.querySelectorAll("[data-globals-tab]").forEach((btn) => {
+      const active = btn.dataset.globalsTab === state.globalsTab;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    const prices = $("globalsList");
+    const texts = $("globalsTextsList");
+    if (prices) prices.hidden = state.globalsTab !== "prices";
+    if (texts) texts.hidden = state.globalsTab !== "texts";
+    if (state.globalsTab === "texts") loadGlobalTexts();
+  }
+
+  function onGlobalTextInput(e) {
+    const editor = e.target.closest("[data-global-text-key]");
+    if (!editor) return;
+    const group = state.globalTexts.find((item) => item.group_key === editor.dataset.globalTextKey);
+    if (!group) return;
+    group.text = editor.value;
+    const restore = editor.closest(".global-text-card").querySelector("[data-global-text-restore]");
+    if (restore) restore.hidden = editor.value === String(group._originalText ?? "");
+  }
+
+  async function onGlobalTextClick(e) {
+    const apply = e.target.closest("[data-global-text-apply]");
+    if (apply) {
+      const group = state.globalTexts.find((item) => item.group_key === apply.dataset.globalTextApply);
+      const editor = apply.closest(".global-text-card").querySelector(".global-text-editor");
+      if (!group || !editor) return;
+      const pageCount = globalTextPageCount(group);
+      apply.disabled = true;
+      try {
+        const res = await api("save_global_text_edit", state.activeBrand.code, group.group_key, editor.value, group.occurrences);
+        if (res && res.ok !== false) {
+          toast(`Listo: se aplicará en ${pageCount} páginas al exportar en Photoshop`);
+        } else {
+          toast((res && res.error) || "No se pudo aplicar el texto", true);
+        }
+      } catch (error) {
+        toast((error && error.message) || "No se pudo aplicar el texto", true);
+      } finally {
+        apply.disabled = false;
+      }
+      return;
+    }
+    const restore = e.target.closest("[data-global-text-restore]");
+    if (!restore) return;
+    const group = state.globalTexts.find((item) => item.group_key === restore.dataset.globalTextRestore);
+    if (!group) return;
+    group.text = String(group._originalText ?? "");
+    renderGlobalTexts();
   }
 
   function updatePageSpecsLabel(page) {
@@ -3778,6 +3936,34 @@
     }, 40);
   }
 
+  function sanitizePriceInputValue(raw, allowFormula = false) {
+    const str = String(raw ?? "");
+    if (allowFormula && str.trimStart().startsWith("=")) return str;
+    return str.replace(/[^0-9.,$+\-% ]/g, "");
+  }
+
+  function bindNumericPriceInput(input, allowFormula = false) {
+    if (!input) return;
+    input.setAttribute("inputmode", "decimal");
+    input.addEventListener("keydown", (ev) => {
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const k = ev.key;
+      if (!k || k.length > 1) return; // Backspace, Tab, Enter, Escape, Arrows...
+      if (allowFormula && (k === "=" || String(input.value || "").trimStart().startsWith("="))) return;
+      if (!/[0-9.,$+\-%]/.test(k)) {
+        ev.preventDefault();
+      }
+    });
+    input.addEventListener("input", () => {
+      const cleaned = sanitizePriceInputValue(input.value, allowFormula);
+      if (cleaned !== input.value) {
+        const pos = Math.max(0, (input.selectionStart || 0) - (input.value.length - cleaned.length));
+        input.value = cleaned;
+        try { input.setSelectionRange(pos, pos); } catch (_e) {}
+      }
+    });
+  }
+
   function renderPreviewTable() {
     const tbody = $("previewTableBody");
     tbody.innerHTML = "";
@@ -3915,6 +4101,7 @@
 
       const input = tr.querySelector(".price-input");
       if (input) {
+        bindNumericPriceInput(input, false);
         input.addEventListener("focus", () => {
           const raw = parseNumeric(row.active_price);
           if (raw !== null) input.value = String(raw);
@@ -5709,6 +5896,7 @@
     td.classList.add("cell-editing");
     td.innerHTML = `<input type="text" class="sheet-inline-input" value="${escapeHtml(seedVal)}" />`;
     const input = td.querySelector("input");
+    if (typeof bindNumericPriceInput === "function") bindNumericPriceInput(input, true);
     input.focus();
     if (initialChar === null) {
       input.select();
@@ -6005,6 +6193,8 @@
     const cells = state.selectedCells.slice();
     const ids = cells.map((c) => c.product_price_id);
     const bridge = bridgeApi();
+    const trimmedExpr = String(expr || "").trim();
+    const isRelative = /^[+\-]/.test(trimmedExpr) || /%$/.test(trimmedExpr);
 
     if (sheetFormulaHasRefs(expr)) {
       const updates = [];
@@ -6081,7 +6271,7 @@
     }
 
     if (bridge && typeof bridge.bulk_edit_cells === "function") {
-      const bulkRes = await api("bulk_edit_cells", ids, expr, state.roundingRule);
+      const bulkRes = await api("bulk_edit_cells", ids, expr, state.roundingRule, isRelative);
       if (bulkRes.ok) {
         applyBulkItemsTo(cells, bulkRes.items);
         $("formulaPreviewBadge").hidden = true;
@@ -6098,7 +6288,7 @@
     let okCount = 0;
     let lastError = null;
     for (const cell of cells) {
-      const res = await api("edit_cell", cell.product_price_id, expr, state.roundingRule);
+      const res = await api("edit_cell", cell.product_price_id, expr, state.roundingRule, false, isRelative);
       if (res.ok) {
         cell.entry.active_price = res.new_price;
         okCount += 1;
@@ -6674,6 +6864,7 @@
   function closeModal(id) {
     const modal = $(id);
     if (!modal) return;
+    if (id === "unifyVariantsModal") closeUnifyTargetPicker();
     modal._closeToken = (modal._closeToken || 0) + 1;
     modal.hidden = true;
     const card = modal.querySelector(".modal-card");
@@ -6684,6 +6875,40 @@
   }
 
   // ---------- Unificar platillos entre variantes / idiomas ----------
+  function normalizeUnifySearch(value) {
+    return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+  }
+
+  function filterUnifyVariantsList() {
+    const list = $("unifyList");
+    const input = $("unifySearchInput");
+    if (!list || !input) return;
+    const query = normalizeUnifySearch(input.value);
+    const rows = Array.from(list.querySelectorAll(".unify-row"));
+    let visible = 0;
+    rows.forEach((row) => {
+      const select = row.querySelector(".unify-target-select");
+      const selectedText = select && select.options && select.selectedIndex >= 0 && select.options[select.selectedIndex]
+        ? select.options[select.selectedIndex].textContent || ""
+        : "";
+      const searchText = `${row.dataset.search || row.dataset.baseSearch || ""} ${selectedText}`;
+      row.hidden = Boolean(query) && !normalizeUnifySearch(searchText).includes(query);
+      if (!row.hidden) visible += 1;
+    });
+    let empty = list.querySelector(".unify-search-empty");
+    if (query && rows.length && visible === 0) {
+      if (!empty) {
+        empty = document.createElement("div");
+        empty.className = "unify-search-empty";
+        empty.textContent = "Ningún platillo coincide con esa búsqueda";
+        list.appendChild(empty);
+      }
+      empty.hidden = false;
+    } else if (empty) {
+      empty.hidden = true;
+    }
+  }
+
   function unifyVariantPageLabel(item) {
     const raw = item.page_name || (item.page_num !== null && item.page_num !== undefined && item.page_num !== ""
       ? `Pag ${item.page_num}`
@@ -6714,13 +6939,19 @@
         : "";
       return `<option value="${escapeHtml(target.product_id)}"${selected}>${escapeHtml(unifyVariantPageLabel(target))} · ${escapeHtml(target.display_name || "")}${price}</option>`;
     }).join("");
+    const selectedTarget = targets.find((target) => String(target.product_id) === targetId);
+    const baseSearch = [page, item.source_name || "", formatMoney(item.source_price)].join(" ");
+    const selectedSearch = selectedTarget
+      ? `${unifyVariantPageLabel(selectedTarget)} ${selectedTarget.display_name || ""} ${formatMoney(selectedTarget.price)}`
+      : "";
+    const searchText = `${baseSearch} ${selectedSearch}`.trim();
     const confidence = Number(item.confidence);
     const confidenceHtml = isCandidate
       ? `<span class="unify-confidence-badge ${unifyConfidenceClass(confidence)}">${Number.isFinite(confidence) ? Math.round(confidence) : 0}%</span>
          <span class="unify-reasons">${escapeHtml(unifyVariantReasons(item, page))}</span>`
       : `<span class="unify-confidence-badge is-low">Manual</span>
          <span class="unify-reasons">Elige un destino para unirlo a mano</span>`;
-    return `<div class="unify-row${isCandidate ? "" : " is-unmatched"}" data-source-id="${sourceId}" data-suggested="${checked ? "true" : "false"}">
+    return `<div class="unify-row${isCandidate ? "" : " is-unmatched"}" data-source-id="${sourceId}" data-suggested="${checked ? "true" : "false"}" data-base-search="${escapeHtml(baseSearch)}" data-search="${escapeHtml(searchText)}">
       <label class="unify-approve">
         <input type="checkbox" class="unify-check" data-source-id="${sourceId}" aria-label="Unificar ${escapeHtml(item.source_name || "")}"${checked ? " checked" : ""} />
       </label>
@@ -6730,10 +6961,15 @@
         <span class="unify-source-price">${escapeHtml(formatMoney(item.source_price))}</span>
       </div>
       <span class="unify-arrow" aria-hidden="true">→</span>
-      <select class="unify-target-select modal-select" data-source-id="${sourceId}" aria-label="Destino para ${escapeHtml(item.source_name || "")}">
-        <option value="">— No unificar —</option>
-        ${targetOptions}
-      </select>
+      <div class="unify-target-wrap">
+        <select class="unify-target-select modal-select" data-source-id="${sourceId}" aria-label="Destino para ${escapeHtml(item.source_name || "")}">
+          <option value="">— No unificar —</option>
+          ${targetOptions}
+        </select>
+        <button type="button" class="unify-target-search-btn" data-unify-pick="${sourceId}" title="Buscar un platillo destino por nombre" aria-label="Buscar destino para ${escapeHtml(item.source_name || "")}" aria-controls="unifyTargetPicker" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>
+        </button>
+      </div>
       <div class="unify-confidence">${confidenceHtml}</div>
     </div>`;
   }
@@ -6748,6 +6984,7 @@
   function renderUnifyVariantsList() {
     const list = $("unifyList");
     if (!list) return;
+    if ($("unifyTargetPicker")) closeUnifyTargetPicker();
     const selectAll = $("unifySelectAll");
     const summary = $("unifySummaryMeta");
     const preview = state.unifyVariants || {};
@@ -6774,6 +7011,7 @@
       }
     }
     if (selectAll) selectAll.disabled = state.unifyLoading || state.unifyApplying || suggested === 0;
+    if ($("unifySearchInput")) filterUnifyVariantsList();
     updateUnifyVariantsSelection();
   }
 
@@ -6832,7 +7070,78 @@
     if (!row) return;
     const check = row.querySelector(".unify-check");
     if (isTarget && check) check.checked = Boolean(control.value);
+    if (isTarget && row.dataset) {
+      const selected = control.options && control.selectedIndex >= 0 ? control.options[control.selectedIndex] : null;
+      row.dataset.search = `${row.dataset.baseSearch || ""} ${selected ? selected.textContent || "" : ""}`.trim();
+    }
     updateUnifyVariantsSelection();
+    if ($("unifySearchInput")) filterUnifyVariantsList();
+  }
+
+  function closeUnifyTargetPicker() {
+    const picker = $("unifyTargetPicker");
+    if (!picker) return;
+    picker.hidden = true;
+    picker._unifyButton = null;
+    picker._unifySelect = null;
+    const input = picker.querySelector(".unify-picker-input");
+    if (input) input.value = "";
+    const options = picker.querySelector(".unify-picker-options");
+    if (options) options.innerHTML = "";
+    const list = $("unifyList");
+    if (list) list.querySelectorAll(".unify-target-search-btn").forEach((button) => button.setAttribute("aria-expanded", "false"));
+  }
+
+  function renderUnifyTargetPickerOptions() {
+    const picker = $("unifyTargetPicker");
+    if (!picker || picker.hidden) return;
+    const input = picker.querySelector(".unify-picker-input");
+    const options = picker.querySelector(".unify-picker-options");
+    const select = picker._unifySelect;
+    if (!input || !options || !select) return;
+    const query = normalizeUnifySearch(input.value);
+    const preview = state.unifyVariants || {};
+    const targets = (Array.isArray(preview.available_targets) ? preview.available_targets : []).filter((target) => {
+      const price = target.price !== null && target.price !== undefined && target.price !== "" ? formatMoney(target.price) : "";
+      return normalizeUnifySearch(`${unifyVariantPageLabel(target)} ${target.display_name || ""} ${price} ${target.price || ""}`).includes(query);
+    });
+    const targetHtml = targets.map((target) => {
+      const id = String(target.product_id);
+      const price = target.price !== null && target.price !== undefined && target.price !== ""
+        ? ` (${escapeHtml(formatMoney(target.price))})`
+        : "";
+      const selected = select.value === id ? " is-selected" : "";
+      return `<button type="button" class="unify-picker-opt${selected}" data-unify-target-id="${escapeHtml(id)}">${escapeHtml(unifyVariantPageLabel(target))} · ${escapeHtml(target.display_name || "")}${price}</button>`;
+    }).join("");
+    options.innerHTML = `<button type="button" class="unify-picker-opt${select.value ? "" : " is-selected"}" data-unify-target-id="">— No unificar —</button>${targetHtml}${targets.length ? "" : '<div class="unify-picker-empty">Ningún destino coincide con esa búsqueda</div>'}`;
+  }
+
+  function openUnifyTargetPicker(button) {
+    const picker = $("unifyTargetPicker");
+    const row = button.closest(".unify-row");
+    const select = row && row.querySelector(".unify-target-select");
+    const input = picker && picker.querySelector(".unify-picker-input");
+    if (!picker || !select || !input) return;
+    if (!picker.hidden && picker._unifyButton === button) {
+      closeUnifyTargetPicker();
+      return;
+    }
+    closeUnifyTargetPicker();
+    picker._unifyButton = button;
+    picker._unifySelect = select;
+    picker.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    input.value = "";
+    renderUnifyTargetPickerOptions();
+    const rect = button.getBoundingClientRect();
+    const width = Math.min(340, Math.max(0, window.innerWidth - 24));
+    const left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12));
+    let top = rect.bottom + 6;
+    if (top + picker.offsetHeight > window.innerHeight - 12) top = Math.max(12, rect.top - picker.offsetHeight - 6);
+    picker.style.width = `${width}px`;
+    picker.style.left = `${left}px`;
+    picker.style.top = `${top}px`;
+    input.focus();
   }
 
   function collectUnifyVariantsPairs() {
@@ -6925,6 +7234,11 @@
     const source = $("unifySourceSelect");
     const target = $("unifyTargetSelect");
     if (!source || !target) return;
+    closeUnifyTargetPicker();
+    const search = $("unifySearchInput");
+    if (search) search.value = "";
+    const badge = $("unifyMenuBadge");
+    if (badge) badge.textContent = prettyMenu(state.activeMenu);
     source.innerHTML = options;
     target.innerHTML = options;
     const activeCode = state.activeCategory && state.activeCategory.code;
@@ -7697,6 +8011,7 @@
   // ---------- Revisor de carta (antes de exportar) ----------
   let auditTab = "text";
   let auditSelected = new Set();
+  let auditCustomText = new Map();
   let dishRemovalSelected = new Set();
 
   const AUDIT_TAB_KEYS = ["text", "diff", "price", "remove", "excel_sync"];
@@ -7717,12 +8032,60 @@
     return null;
   }
 
-  function auditPageLabel(item) {
+  function auditPageValue(item) {
     const page = auditPick(item, ["page_label", "page", "page_name", "page_title", "pagina"]);
-    if (page !== null) return `Página ${page}`;
+    if (page !== null) return page;
     const idx = auditPick(item, ["page_index", "page_no", "pagina_numero"]);
-    if (idx !== null) return `Página ${Number(idx) + 1}`;
-    return "Página sin identificar";
+    return idx !== null ? Number(idx) + 1 : null;
+  }
+
+  function auditPageLabel(item) {
+    const page = auditPageValue(item);
+    return page !== null ? `Página ${page}` : "Página sin identificar";
+  }
+
+  function auditPageIdentity(item) {
+    const raw = auditPageValue(item);
+    if (raw === null) return "";
+    const number = pageNumberFromName(raw);
+    return number !== null ? `page:${number}` : `name:${normalizedPageName(raw)}`;
+  }
+
+  function auditPageForItem(item) {
+    const identity = auditPageIdentity(item);
+    if (!identity) return null;
+    return (state.pages || []).find((page) => {
+      const raw = page.name || page.slug || page.page_num || page.index;
+      if (raw === null || raw === undefined || raw === "") return false;
+      const number = typeof raw === "number" ? raw : pageNumberFromName(raw);
+      return number !== null
+        ? identity === `page:${number}`
+        : identity === `name:${normalizedPageName(raw)}`;
+    }) || null;
+  }
+
+  function auditJumpButton(tab, idx, item) {
+    if (!auditPageIdentity(item)) return "";
+    return `<button type="button" class="audit-jump-btn" data-audit-jump-tab="${tab}" data-audit-jump-idx="${idx}">Ver en página</button>`;
+  }
+
+  function auditWalkEntries(tab) {
+    const report = state.lastAuditReport || {};
+    let items = [];
+    if (tab === "text") items = Array.isArray(report.text_issues) ? report.text_issues : [];
+    else if (tab === "diff") items = Array.isArray(report.extra_in_cards) ? report.extra_in_cards : [];
+    else if (tab === "price") items = Array.isArray(report.price_risks) ? report.price_risks : [];
+    return items.map((item, idx) => ({ item, idx })).filter((entry) => auditPageIdentity(entry.item));
+  }
+
+  function auditWalkSummary(tab, item) {
+    if (tab === "text") return auditTextMessage(item);
+    const name = auditItemName(item);
+    if (tab === "price") {
+      const reason = auditPick(item, ["reason", "message", "issue", "note", "motivo"]);
+      return reason ? `${name} · ${reason}` : name;
+    }
+    return name;
   }
 
   function auditItemName(item) {
@@ -8280,22 +8643,38 @@
       const message = escapeHtml(auditTextMessage(item));
       const oldText = auditPick(item, ["old", "before", "original", "current", "texto_actual"]);
       const newText = auditPick(item, ["new", "after", "suggested", "fix", "replacement", "texto_corregido"]);
+      const canEdit = oldText !== null;
+      const currentNew = auditCustomText.has(idx) ? auditCustomText.get(idx) : (newText ?? oldText ?? "");
+      const jump = auditJumpButton("text", idx, item);
+      const actions = `${jump}${canEdit ? `<button type="button" class="audit-edit-btn" data-audit-edit-idx="${idx}">Editar a mano</button>` : ""}`;
+      const editor = canEdit ? `
+        <div class="audit-custom-wrap" ${auditCustomText.has(idx) ? "" : "hidden"}>
+          <input type="text" class="audit-custom-input" data-audit-custom-idx="${idx}" value="${escapeHtml(currentNew)}" placeholder="Escribe exactamente cómo quieres que diga…" />
+        </div>` : "";
       if (!auditIsAutoFix(item)) {
         return `
           <div class="audit-item audit-alert">
-            <div class="audit-item-head"><span class="audit-page">${page}</span><span class="audit-tag is-alert">Revisar a mano</span></div>
+            <div class="audit-item-head">
+              <div class="audit-head-main"><span class="audit-page">${page}</span><span class="audit-tag is-alert">Revisar a mano</span></div>
+              ${actions ? `<div class="audit-text-actions">${actions}</div>` : ""}
+            </div>
             <p class="audit-msg">${message}</p>
             ${oldText !== null ? `<p class="audit-diff"><span class="audit-old">${escapeHtml(oldText)}</span></p>` : ""}
+            ${editor}
           </div>`;
       }
       const checked = auditSelected.has(idx) ? "checked" : "";
       return `
         <label class="audit-item audit-fix">
-          <input type="checkbox" class="audit-check" data-audit-idx="${idx}" ${checked} />
+          <input type="checkbox" class="audit-check" data-audit-idx="${idx}" ${checked} aria-label="Aplicar corrección de texto" />
           <div class="audit-item-main">
-            <div class="audit-item-head"><span class="audit-page">${page}</span><span class="audit-tag">Se corrige solo</span></div>
+            <div class="audit-item-head">
+              <div class="audit-head-main"><span class="audit-page">${page}</span><span class="audit-tag">Se corrige solo</span></div>
+              ${actions ? `<div class="audit-text-actions">${actions}</div>` : ""}
+            </div>
             <p class="audit-msg">${message}</p>
             <p class="audit-diff"><span class="audit-old">${escapeHtml(oldText ?? "")}</span><span class="audit-arrow">→</span><span class="audit-new">${escapeHtml(newText ?? "")}</span></p>
+            ${editor}
           </div>
         </label>`;
     });
@@ -8321,8 +8700,8 @@
         }).join("")
       : `<p class="audit-hint">Nada falta en la carta.</p>`;
     const extraHtml = extra.length
-      ? extra.map((item) => `<div class="audit-item">
-            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span><span class="audit-page">${escapeHtml(auditPageLabel(item))}</span></div>
+      ? extra.map((item, idx) => `<div class="audit-item">
+            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span><span class="audit-page">${escapeHtml(auditPageLabel(item))}</span>${auditJumpButton("diff", idx, item)}</div>
           </div>`).join("")
       : `<p class="audit-hint">Nada sobra en la carta.</p>`;
     return `
@@ -8341,7 +8720,7 @@
     if (!risks.length) {
       return `<div class="audit-empty">Ningún precio necesita revisión. Todo cuadra con tu hoja.</div>`;
     }
-    const rows = risks.map((item) => {
+    const rows = risks.map((item, idx) => {
       const current = auditPick(item, ["current_price", "card_price", "in_card_price",
         "price_in_card", "old_price"]);
       const next = auditPick(item, ["new_price", "sheet_price", "excel_price",
@@ -8351,6 +8730,7 @@
         <div class="audit-item-head">
           <span class="audit-name">${escapeHtml(auditItemName(item))}</span>
           <span class="audit-page">${escapeHtml(auditPageLabel(item))}</span>
+          ${auditJumpButton("price", idx, item)}
         </div>
         <div class="audit-price-row">
           <span>En la carta: <strong>${escapeHtml(formatMoney(current))}</strong></span>
@@ -8464,6 +8844,7 @@
 
   async function runAudit() {
     auditSelected = new Set();
+    auditCustomText = new Map();
     state.lastAuditReport = null;
     const body = $("auditBody");
     if (body) body.innerHTML = `<div class="audit-empty">Revisando la carta… esto puede tardar unos segundos.</div>`;
@@ -8512,7 +8893,81 @@
     });
   }
 
+  function renderAuditWalkBar(entry, position, total) {
+    const bar = $("auditWalkBar");
+    if (!bar || !entry) return;
+    const counter = $("auditWalkCounter");
+    const summary = $("auditWalkSummary");
+    const pageLabel = state.activePage && (state.activePage.name || `Pag ${state.activePage.page_num || state.activePage.index}`)
+      || auditPageLabel(entry.item);
+    const text = `${pageLabel} · ${auditWalkSummary(state.auditWalk.tab, entry.item)}`;
+    if (counter) counter.textContent = `Error ${position} de ${total}`;
+    if (summary) {
+      summary.textContent = text;
+      summary.title = text;
+    }
+    const prev = $("btnAuditWalkPrev");
+    const next = $("btnAuditWalkNext");
+    if (prev) prev.disabled = position <= 1;
+    if (next) next.disabled = position >= total;
+    bar.hidden = false;
+  }
+
+  async function openAuditWalkAt(tab, idx) {
+    const nextTab = AUDIT_TAB_KEYS.includes(tab) ? tab : "text";
+    const entry = auditWalkEntries(nextTab).find((candidate) => candidate.idx === Number(idx));
+    if (!entry) return;
+    const targetPage = auditPageForItem(entry.item);
+    if (!targetPage) {
+      toast(`No se encontró ${auditPageLabel(entry.item).toLowerCase()} en esta carta`, true);
+      return;
+    }
+    state.auditWalk = { tab: nextTab, idx: entry.idx };
+    closeModal("auditModal");
+    if (state.view === "sheet") await switchView("preview", { skipRender: true });
+    clearLinkSelection();
+    exitLinksMode();
+    state.activePage = targetPage;
+    state.activeTemplate = state.templates.find((tpl) => tpl.id === targetPage.template_id) || state.activeTemplate;
+    renderPagePaginator();
+    renderPreviewTable();
+    await renderLiveProof();
+    scheduleUiStateSave();
+    const identity = auditPageIdentity(entry.item);
+    const pageEntries = auditWalkEntries(nextTab).filter((candidate) => auditPageIdentity(candidate.item) === identity);
+    const position = pageEntries.findIndex((candidate) => candidate.idx === entry.idx) + 1;
+    renderAuditWalkBar(entry, position, pageEntries.length);
+  }
+
+  function stepAuditWalk(delta) {
+    const walk = state.auditWalk;
+    if (!walk) return;
+    const entries = auditWalkEntries(walk.tab);
+    const current = entries.find((entry) => entry.idx === walk.idx);
+    if (!current) return;
+    const identity = auditPageIdentity(current.item);
+    const pageEntries = entries.filter((entry) => auditPageIdentity(entry.item) === identity);
+    const position = pageEntries.findIndex((entry) => entry.idx === walk.idx);
+    const next = pageEntries[position + delta];
+    if (next) openAuditWalkAt(walk.tab, next.idx);
+  }
+
+  function returnToAuditModal() {
+    const walk = state.auditWalk;
+    closeAuditWalkBar();
+    if (walk) auditTab = AUDIT_TAB_KEYS.includes(walk.tab) ? walk.tab : "text";
+    openModal("auditModal");
+    renderAudit();
+  }
+
+  function closeAuditWalkBar() {
+    const bar = $("auditWalkBar");
+    if (bar) bar.hidden = true;
+    state.auditWalk = null;
+  }
+
   function openAuditModal() {
+    closeAuditWalkBar();
     auditTab = "text";
     openModal("auditModal");
     runAudit();
@@ -8521,6 +8976,28 @@
   function selectAuditTab(tab) {
     auditTab = AUDIT_TAB_KEYS.includes(tab) ? tab : "text";
     renderAudit();
+  }
+
+  function onAuditActionClick(e) {
+    const jump = e.target.closest("[data-audit-jump-tab]");
+    if (jump) {
+      e.preventDefault();
+      openAuditWalkAt(jump.dataset.auditJumpTab, jump.dataset.auditJumpIdx);
+      return;
+    }
+    const edit = e.target.closest("[data-audit-edit-idx]");
+    if (edit) {
+      e.preventDefault();
+      const body = $("auditBody");
+      const input = body && body.querySelector(`[data-audit-custom-idx="${edit.dataset.auditEditIdx}"]`);
+      if (input) {
+        const wrap = input.closest(".audit-custom-wrap");
+        if (wrap) wrap.hidden = false;
+        input.focus();
+      }
+      return;
+    }
+    if (e.target.closest(".audit-custom-input")) e.preventDefault();
   }
 
   function onAuditBodyChange(e) {
@@ -8581,6 +9058,23 @@
   }
 
   function onAuditBodyInput(e) {
+    const customInput = e.target.closest("[data-audit-custom-idx]");
+    if (customInput) {
+      const idx = Number(customInput.dataset.auditCustomIdx);
+      const report = state.lastAuditReport;
+      const issues = report && Array.isArray(report.text_issues) ? report.text_issues : [];
+      const item = issues[idx];
+      if (!item) return;
+      const oldText = auditPick(item, ["old", "before", "original", "current", "texto_actual"]);
+      auditCustomText.set(idx, customInput.value);
+      if (customInput.value && customInput.value !== oldText) {
+        auditSelected.add(idx);
+        const check = document.querySelector(`[data-audit-idx="${idx}"]`);
+        if (check) check.checked = true;
+      }
+      syncAuditFixCount();
+      return;
+    }
     const addDesc = e.target.closest("[data-esync-add-desc]");
     if (addDesc) {
       const es = ensureExcelSync();
@@ -8606,7 +9100,13 @@
     const issues = report && Array.isArray(report.text_issues) ? report.text_issues : [];
     const picked = [];
     issues.forEach((item, idx) => {
-      if (auditIsAutoFix(item) && auditSelected.has(idx)) picked.push({ ...item });
+      const oldText = auditPick(item, ["old", "before", "original", "current", "texto_actual"]);
+      const customChanged = auditCustomText.has(idx) && auditCustomText.get(idx) !== oldText;
+      if (auditSelected.has(idx) && (auditIsAutoFix(item) || customChanged)) {
+        const fix = { ...item };
+        if (auditCustomText.has(idx)) fix.new = auditCustomText.get(idx);
+        picked.push(fix);
+      }
     });
     state.approvedTextFixes = picked;
     const pickedDishes = [];
@@ -10592,6 +11092,13 @@
 
     // Complementos enlazados
     $("btnToggleGlobals").addEventListener("click", () => openModal("globalsModal"));
+    document.querySelectorAll("[data-globals-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => selectGlobalsTab(btn.dataset.globalsTab));
+    });
+    if ($("globalsTextsList")) {
+      $("globalsTextsList").addEventListener("input", onGlobalTextInput);
+      $("globalsTextsList").addEventListener("click", onGlobalTextClick);
+    }
 
     // Modals close
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
@@ -10752,6 +11259,47 @@
     if ($("unifyTargetSelect")) $("unifyTargetSelect").addEventListener("change", loadUnifyVariantsPreview);
     if ($("unifySelectAll")) $("unifySelectAll").addEventListener("change", onUnifySelectAllChange);
     if ($("unifyList")) $("unifyList").addEventListener("change", onUnifyVariantsListChange);
+    if ($("unifySearchInput")) $("unifySearchInput").addEventListener("input", filterUnifyVariantsList);
+    if ($("unifyList")) $("unifyList").addEventListener("click", (event) => {
+      const button = event.target.closest(".unify-target-search-btn");
+      if (button) openUnifyTargetPicker(button);
+    });
+    if ($("unifyTargetPicker")) {
+      const picker = $("unifyTargetPicker");
+      picker.addEventListener("click", (event) => {
+        const option = event.target.closest("[data-unify-target-id]");
+        if (!option) return;
+        const select = picker._unifySelect;
+        if (!select) return;
+        select.value = option.dataset.unifyTargetId || "";
+        onUnifyVariantsListChange({ target: select });
+        closeUnifyTargetPicker();
+      });
+      const input = picker.querySelector(".unify-picker-input");
+      if (input) {
+        input.addEventListener("input", renderUnifyTargetPickerOptions);
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            closeUnifyTargetPicker();
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            const options = picker.querySelector(".unify-picker-options");
+            const first = options && Array.from(options.querySelectorAll("[data-unify-target-id]")).find((option) => option.dataset.unifyTargetId);
+            if (first) first.click();
+          }
+        });
+      }
+    }
+    document.addEventListener("click", (event) => {
+      const picker = $("unifyTargetPicker");
+      if (!picker || picker.hidden || picker.contains(event.target) || event.target.closest(".unify-target-search-btn")) return;
+      closeUnifyTargetPicker();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeUnifyTargetPicker();
+    });
     if ($("btnApplyUnifyVariants")) $("btnApplyUnifyVariants").addEventListener("click", applyUnifyVariants);
 
     // Importación: asistente de 3 pasos / actualización rápida de precios
@@ -10764,9 +11312,14 @@
     }
     if ($("auditBody")) $("auditBody").addEventListener("change", onAuditBodyChange);
     if ($("auditBody")) $("auditBody").addEventListener("input", onAuditBodyInput);
+    if ($("auditBody")) $("auditBody").addEventListener("click", onAuditActionClick);
     if ($("auditBody")) $("auditBody").addEventListener("click", onExcelSyncClick);
     if ($("btnAuditRefresh")) $("btnAuditRefresh").addEventListener("click", runAudit);
     if ($("btnAuditSave")) $("btnAuditSave").addEventListener("click", saveAuditFixes);
+    if ($("btnAuditWalkPrev")) $("btnAuditWalkPrev").addEventListener("click", () => stepAuditWalk(-1));
+    if ($("btnAuditWalkNext")) $("btnAuditWalkNext").addEventListener("click", () => stepAuditWalk(1));
+    if ($("btnAuditWalkBack")) $("btnAuditWalkBack").addEventListener("click", returnToAuditModal);
+    if ($("btnAuditWalkClose")) $("btnAuditWalkClose").addEventListener("click", closeAuditWalkBar);
     if ($("btnOpenImportPreview")) $("btnOpenImportPreview").addEventListener("click", () => openImportQuick("xlsx"));
     if ($("btnOpenImportSheet")) $("btnOpenImportSheet").addEventListener("click", () => openImportQuick("xlsx"));
     if ($("btnEmptyImport")) $("btnEmptyImport").addEventListener("click", openImportWizard);
@@ -10966,6 +11519,7 @@
       clearTimeout(formulaPreviewTimer);
       const badge = $("formulaPreviewBadge");
       const expr = $("formulaInput").value.trim();
+      const isRelative = /^[+\-]/.test(expr) || /%$/.test(expr);
       const bridge = bridgeApi();
       if (!expr || !state.selectedCells.length) {
         badge.hidden = true;
@@ -10987,8 +11541,10 @@
       }
       formulaPreviewTimer = setTimeout(async () => {
         const cell = state.selectedCells[0];
-        const base = parseNumeric(cell.entry && cell.entry.active_price);
-        const res = await api("preview_formula_live", expr, base, base, state.roundingRule);
+        const origBase = parseNumeric(cell.entry && cell.entry.base_price);
+        const active = parseNumeric(cell.entry && cell.entry.active_price);
+        const base = isRelative ? (origBase ?? active) : active;
+        const res = await api("preview_formula_live", expr, base, isRelative ? base : origBase, state.roundingRule);
         if (!res.ok) { badge.hidden = true; return; }
         const pct = res.delta_pct != null ? Number(res.delta_pct) : null;
         const sign = pct != null && pct >= 0 ? "+" : "";
@@ -11159,7 +11715,19 @@
         return;
       }
 
-      if (!mod && !e.altKey && (key === "F2" || /^[0-9=+\-.]$/.test(key))) {
+      if (!mod && !e.altKey && (key === "F2" || key === "%" || /^[0-9=+\-.]$/.test(key))) {
+        if (state.selectedCells.length > 1 && key !== "F2") {
+          const fInput = $("formulaInput");
+          if (fInput) {
+            e.preventDefault();
+            fInput.value = key === "%" ? "+%" : key;
+            fInput.focus();
+            const pos = key === "%" ? 1 : fInput.value.length;
+            try { fInput.setSelectionRange(pos, pos); } catch (_err) {}
+            fInput.dispatchEvent(new Event("input", { bubbles: true }));
+            return;
+          }
+        }
         const td = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${r}"][data-c="${c}"]`);
         if (td) {
           e.preventDefault();

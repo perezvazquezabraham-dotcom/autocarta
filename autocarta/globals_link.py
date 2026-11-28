@@ -9,6 +9,7 @@ esta en esta PC, se marca ``editable=False`` y se bloquea su edicion.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,12 @@ _PLUS_RE = re.compile(r"\+\s*\$")
 _PRICE_TOKEN_RE = re.compile(r"\+?\s*\$\s*[\d.,]+")
 _GLOBAL_MARK_RE = re.compile(r"\b(global|enlazad[oa]|complemento|linked)\b", re.I)
 _GLOBAL_LABELS = {"global", "complemento", "linked", "enlazado", "paquete"}
+_GLOBAL_NOTICE_RE = re.compile(
+    r"\b(?:hazlo\s+paquete|paquete|incluyen\s+iva|iva|propina|"
+    r"alimentos\s+crudos|precios\s+en|sujeto\s+a|gramaje|"
+    r"bebidas\s+alcoholicas|abuso\s+en\s+el\s+consumo)\b",
+    re.I,
+)
 _SO_KEYS = ("lnk2", "lnkE", "SoLd", "SoLE", "PlLd")
 _EXTERNAL_KINDS = ("liFE", "liFA", "lnk2", "lnkE", "external")
 _LINK_KEYS = ("linked_filename", "linked_rel_path", "linked_full_path", "linked_file")
@@ -311,6 +318,237 @@ def _change_type(old, new) -> str:
     if after < before:
         return "decreased"
     return "unchanged"
+
+
+def detect_global_texts(db_path: str, brand_code: str, category_code: str,
+                        menu_type: str | None = None,
+                        compiled_root: str | None = None) -> dict:
+    """Detecta textos repetidos o legales en capas activas de los maestros."""
+    result = {"ok": False, "groups": []}
+    try:
+        repo = CatalogRepository.open_readonly(str(db_path))
+    except Exception as exc:
+        result["error"] = str(exc)
+        return result
+
+    try:
+        from autocarta.blueprint.visibility import is_layer_active_in_page
+        from autocarta.inspector import tiff_psd_inspector as inspector
+        from autocarta import workspace
+
+        conn = repo.conn
+        brand = conn.execute(
+            "SELECT id FROM brands WHERE code=? COLLATE NOCASE"
+            " OR lower(name)=lower(?) LIMIT 1",
+            (brand_code, brand_code),
+        ).fetchone()
+        if brand is None:
+            result["error"] = "marca no encontrada: %s" % brand_code
+            return result
+        brand_id = int(brand["id"])
+        variant = conn.execute(
+            "SELECT id FROM variants WHERE brand_id=?"
+            " AND (code=? COLLATE NOCASE OR lower(name)=lower(?)) LIMIT 1",
+            (brand_id, category_code, category_code),
+        ).fetchone()
+        variant_id = int(variant["id"]) if variant else None
+        brand_uses_variants = conn.execute(
+            "SELECT 1 FROM templates WHERE brand_id=? AND variant_id IS NOT NULL LIMIT 1",
+            (brand_id,),
+        ).fetchone() is not None
+        if brand_uses_variants and variant_id is None:
+            result["error"] = "variante no encontrada: %s" % category_code
+            return result
+
+        template_sql = "SELECT * FROM templates WHERE brand_id=?"
+        params: list = [brand_id]
+        if menu_type:
+            template_sql += " AND menu_type=?"
+            params.append(menu_type)
+        if brand_uses_variants:
+            template_sql += " AND variant_id=?"
+            params.append(variant_id)
+        else:
+            template_sql += " AND variant_id IS NULL"
+        template_sql += " ORDER BY id"
+        templates = conn.execute(template_sql, params).fetchall()
+
+        db_path = os.path.abspath(str(db_path))
+        db_dir = os.path.dirname(db_path)
+        workspace_dir = (os.path.dirname(db_dir)
+                         if os.path.basename(db_dir).lower() == "data" else db_dir)
+        compiled_dir = os.path.abspath(str(compiled_root)) if compiled_root else os.path.join(
+            workspace_dir, "compiled")
+        masters_root = ""
+        config_path = os.path.join(workspace_dir, "config.json")
+        if os.path.isfile(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as handle:
+                    config = json.load(handle)
+                if isinstance(config, dict):
+                    masters_root = str(config.get("masters_root") or "").strip()
+            except (OSError, ValueError):
+                pass
+        if masters_root and not os.path.isabs(masters_root):
+            masters_root = os.path.join(workspace_dir, masters_root)
+
+        def existing_file(values) -> str | None:
+            for value in values:
+                if not value:
+                    continue
+                candidate = os.path.abspath(os.path.expanduser(str(value)))
+                if (os.path.isfile(candidate)
+                        and os.path.splitext(candidate)[1].lower() in (
+                            ".tif", ".tiff", ".psd", ".psb")):
+                    return candidate
+            return None
+
+        def relative_values(value, bases) -> list[str]:
+            if not value:
+                return []
+            raw = str(value).strip()
+            if not raw:
+                return []
+            if os.path.isabs(raw):
+                return [raw]
+            return [os.path.join(base, raw) for base in bases if base]
+
+        def source_for_template(row) -> str | None:
+            lookup_row = dict(row)
+            lookup_row["file_path"] = ""
+            resolved = workspace.resolve_template_path(lookup_row, masters_root or None)
+            direct = existing_file([resolved.get("path")])
+            if direct:
+                return direct
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            bases = [db_dir, workspace_dir, masters_root, compiled_dir]
+            values = []
+            values.extend(relative_values(row["file_path"], bases))
+            values.extend(relative_values(
+                row["rel_path"], [masters_root, workspace_dir, db_dir, compiled_dir]))
+            values.extend(relative_values(
+                row["file_name"], [masters_root, workspace_dir, db_dir, compiled_dir]))
+            values.extend(relative_values(meta.get("source_path"), bases))
+            values.extend(relative_values(meta.get("source"), bases))
+            direct = existing_file(values)
+            if direct:
+                return direct
+
+            manifest_candidates = relative_values(
+                meta.get("compiled_manifest"), [compiled_dir, db_dir, workspace_dir])
+            manifest_path = None
+            for candidate in manifest_candidates:
+                candidate = os.path.abspath(candidate)
+                if os.path.isdir(candidate):
+                    candidate = os.path.join(candidate, "manifest.json")
+                if os.path.isfile(candidate):
+                    manifest_path = candidate
+                    break
+            if not manifest_path:
+                return None
+            try:
+                with open(manifest_path, "r", encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+            except (OSError, ValueError):
+                return None
+            if not isinstance(manifest, dict):
+                return None
+            template_meta = manifest.get("template") or {}
+            source_values = [manifest.get("source")]
+            if isinstance(template_meta, dict):
+                source_values.append(template_meta.get("file_path"))
+            manifest_dir = os.path.dirname(manifest_path)
+            values = []
+            for value in source_values:
+                values.extend(relative_values(value, [manifest_dir, compiled_dir,
+                                                       workspace_dir, db_dir]))
+            return existing_file(values)
+
+        def page_name(layer: dict) -> str:
+            parts = [part.strip() for part in str(layer.get("path") or "").split(" / ")
+                     if part.strip()]
+            for part in parts:
+                if re.match(r"^pag\s*\d+", part, re.I):
+                    return part
+            return parts[0] if parts else "(sin pagina)"
+
+        inspected_cache = {}
+        grouped = {}
+        for row in templates:
+            source = source_for_template(row)
+            if not source:
+                continue
+            if source not in inspected_cache:
+                try:
+                    inspected_cache[source] = inspector.inspect_file(source)
+                except Exception:
+                    inspected_cache[source] = {}
+            inspected = inspected_cache[source] or {}
+            inspected_groups = inspected.get("groups") or []
+            layers = inspected.get("text_layers") or [
+                layer for layer in inspected.get("layers") or [] if layer.get("text")]
+            for fallback, layer in enumerate(layers):
+                if not isinstance(layer, dict) or not is_layer_active_in_page(
+                        layer, inspected_groups):
+                    continue
+                text_data = layer.get("text")
+                raw = text_data.get("text") if isinstance(text_data, dict) else text_data
+                raw = str(raw or "")
+                if not raw.strip():
+                    continue
+                name = _norm(raw)
+                if not name or not re.search(r"[a-z]", name):
+                    continue
+                words = name.split()
+                if len(words) == 1 and len(name) < 10:
+                    continue
+                page = page_name(layer)
+                group = grouped.setdefault(name, {
+                    "name": name,
+                    "text": raw,
+                    "pages": set(),
+                    "occurrences": [],
+                })
+                group["pages"].add(page)
+                group["occurrences"].append({
+                    "template_id": int(row["id"]),
+                    "page_name": page,
+                    "layer_index": layer.get("index", fallback),
+                    "layer_path": str(layer.get("path") or ""),
+                    "start": 0,
+                    "end": len(raw),
+                    "old": raw,
+                })
+
+        groups = []
+        for group in grouped.values():
+            pages = sorted(group["pages"], key=_page_label_sort_key)
+            notice = bool(_GLOBAL_NOTICE_RE.search(group["name"]))
+            if len(pages) < 2 and not notice:
+                continue
+            raw = group["text"]
+            promo = bool(re.search(r"\b(?:paquete|hazlo)\b", group["name"])
+                         or _PLUS_RE.search(raw))
+            groups.append({
+                "group_key": hashlib.sha256(group["name"].encode("utf-8")).hexdigest()[:12],
+                "text": raw,
+                "preview": re.sub(r"\s+", " ", raw).strip(),
+                "category": "promo" if promo else ("legal" if notice else "repetido"),
+                "page_count": len(pages),
+                "pages": pages,
+                "occurrences": group["occurrences"],
+            })
+        groups.sort(key=lambda item: (
+            _page_label_sort_key(item["pages"][0]), item["preview"].casefold()))
+        result.update(ok=True, groups=groups)
+    finally:
+        repo.close()
+    return result
 
 
 def detect_global_complements(db_path, brand_code, category_code, menu_type=None,

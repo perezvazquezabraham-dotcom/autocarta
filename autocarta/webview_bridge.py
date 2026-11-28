@@ -393,6 +393,11 @@ def _bbox_deltas(pairs, attr):
     return [round(tops[i] - tops[i - 1], 4) for i in range(1, len(tops))]
 
 
+def _is_relative_formula(expr) -> bool:
+    text = str(expr or "").strip()
+    return text.endswith("%") or text.startswith(("+", "-"))
+
+
 def _evaluate(value, base=None):
     """Formula via ``spreadsheet.evaluate_formula`` si existe; si no, decimal."""
     text = str(value).strip()
@@ -2034,7 +2039,7 @@ class AutoCartaBridge:
         return result
 
     @_guard
-    def edit_cell(self, product_id, variant_id=None, raw_value=_UNSET, light=False) -> dict:
+    def edit_cell(self, product_id, variant_id=None, raw_value=_UNSET, light=False, from_base=False) -> dict:
         # Forma nueva: (product_id, variant_id, raw_value, light=False).
         # La forma anterior (product_price_id, valor, regla) sigue para la UI.
         legacy = raw_value is _UNSET or not isinstance(variant_id, int)
@@ -2054,9 +2059,12 @@ class AutoCartaBridge:
 
         def resolve(row):
             base = _decimal(row["final_price"]) or _decimal(row["current_price"])
-            if base is None:
+            eval_base = base
+            if from_base and _is_relative_formula(value):
+                eval_base = _decimal(row["current_price"]) or _decimal(row["final_price"])
+            if eval_base is None:
                 raise ValueError("precio vacio")
-            return _evaluate(value, base)
+            return _evaluate(value, eval_base)
 
         update["price_resolver"] = resolve
         with self._edit_connection() as repo:
@@ -2163,7 +2171,7 @@ class AutoCartaBridge:
 
     @_guard
     def bulk_edit_cells(self, product_price_ids: list, value_or_formula,
-                        rule: str | None = None) -> dict:
+                        rule: str | None = None, from_base: bool = False) -> dict:
         if rule is not None and rule not in RULES:
             return {"ok": False, "error": "regla de redondeo desconocida: %s" % rule}
         is_round = value_or_formula is None or str(value_or_formula).strip() == "__round__"
@@ -2177,25 +2185,27 @@ class AutoCartaBridge:
                 if row is None:
                     errors.append({"product_price_id": pid, "error": "precio inexistente"})
                     continue
-                base = _decimal(row["final_price"])
-                if base is None:
-                    base = _decimal(row["current_price"])
-                if base is None:
+                prev_price = _decimal(row["final_price"]) or _decimal(row["current_price"])
+                if prev_price is None:
                     errors.append({"product_price_id": pid, "error": "precio vacio"})
                     continue
+                base = prev_price
+                eval_base = base
+                if from_base and _is_relative_formula(value_or_formula):
+                    eval_base = _decimal(row["current_price"]) or _decimal(row["final_price"])
                 try:
                     if is_round:
                         new_price = round_price(base, effective_rule)
                     else:
-                        new_price = _evaluate(value_or_formula, base)
+                        new_price = _evaluate(value_or_formula, eval_base)
                         if new_price < 0:
                             raise ValueError("el precio no puede ser negativo")
                         new_price = round_price(new_price, effective_rule)
                 except Exception as exc:
                     errors.append({"product_price_id": pid, "error": str(exc)})
                     continue
-                if new_price != base:
-                    items.append({"product_price_id": pid, "old_price": _fmt_price(base),
+                if new_price != prev_price:
+                    items.append({"product_price_id": pid, "old_price": _fmt_price(prev_price),
                                   "new_price": _fmt_price(new_price)})
             batch_id = None
             if items:
@@ -3660,10 +3670,11 @@ class AutoCartaBridge:
                 if variant is None:
                     return {"ok": False, "error": "categoria inexistente: %s" % category_code}
                 tpl_variants[int(trow["id"])] = variant
-            brand_codes = sorted({r["code"] for r in repo.conn.execute(
-                "SELECT code FROM brands WHERE id IN (%s)"
+            brand_code_by_id = {int(row["id"]): str(row["code"]) for row in repo.conn.execute(
+                "SELECT id, code FROM brands WHERE id IN (%s)"
                 % ",".join("?" for _ in tpl_rows),
-                [r["brand_id"] for r in tpl_rows])})
+                [r["brand_id"] for r in tpl_rows])}
+            brand_codes = sorted(brand_code_by_id.values())
         finally:
             repo.close()
 
@@ -3919,6 +3930,13 @@ class AutoCartaBridge:
                     seen = {(f.get("layer_index"), f.get("start"), f.get("end"),
                              f.get("old"), f.get("new")) for f in tpl_fixes}
                     for fix in portion_edit.load_portion_text_fixes(self.db_path, tid):
+                        key = (fix.get("layer_index"), fix.get("start"), fix.get("end"),
+                               fix.get("old"), fix.get("new"))
+                        if key not in seen:
+                            seen.add(key)
+                            tpl_fixes.append(fix)
+                    template_brand_code = brand_code_by_id.get(int(trow["brand_id"]), "")
+                    for fix in self._load_global_text_fixes(template_brand_code, tid):
                         key = (fix.get("layer_index"), fix.get("start"), fix.get("end"),
                                fix.get("old"), fix.get("new"))
                         if key not in seen:
@@ -5540,6 +5558,143 @@ class AutoCartaBridge:
             if _norm(key) == needle and isinstance(value, list):
                 return {str(k) for k in value}
         return set()
+
+    def _load_global_text_fixes(self, brand_code: str, template_id: int) -> list[dict]:
+        data = self._settings().get("global_text_edits") or {}
+        if not isinstance(data, dict):
+            return []
+        brand_key = next((key for key in data if _norm(key) == _norm(brand_code)),
+                         str(brand_code))
+        groups = data.get(brand_key) or {}
+        if not isinstance(groups, dict):
+            return []
+        fixes = []
+        for group_key, edit in groups.items():
+            if not isinstance(edit, dict):
+                continue
+            new_text = edit.get("new_text")
+            if not isinstance(new_text, str) or not new_text.strip():
+                continue
+            for occurrence in edit.get("occurrences") or []:
+                if not isinstance(occurrence, dict):
+                    continue
+                try:
+                    if int(occurrence.get("template_id")) != int(template_id):
+                        continue
+                    layer_index = int(occurrence["layer_index"])
+                    start = int(occurrence["start"])
+                    end = int(occurrence["end"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                old = occurrence.get("old")
+                if not isinstance(old, str) or not (0 <= start < end <= len(old)):
+                    continue
+                fixes.append({
+                    "id": f"global:{group_key}:{layer_index}:{start}",
+                    "kind": "global_text_edit",
+                    "template_id": int(template_id),
+                    "page_name": str(occurrence.get("page_name") or ""),
+                    "layer_index": layer_index,
+                    "layer_path": str(occurrence.get("layer_path") or ""),
+                    "start": start,
+                    "end": end,
+                    "old": old,
+                    "new": new_text,
+                })
+        return fixes
+
+    @_guard
+    def list_global_texts(self, brand_code: str, category_code: str,
+                          menu: str | None = None) -> dict:
+        from autocarta import globals_link
+
+        menu_arg = None if not menu or _norm(menu) in ("all", "todas", "todos") else menu
+        result = globals_link.detect_global_texts(
+            self.db_path, brand_code, category_code,
+            menu_type=menu_arg, compiled_root=self.compiled_root,
+        )
+        data = self._settings().get("global_text_edits") or {}
+        if not isinstance(data, dict):
+            data = {}
+        brand_key = next((key for key in data if _norm(key) == _norm(brand_code)),
+                         str(brand_code))
+        edits = data.get(brand_key) or {}
+        if not isinstance(edits, dict):
+            edits = {}
+        for group in result.get("groups") or []:
+            edit = edits.get(str(group.get("group_key"))) or {}
+            group["edited_text"] = edit.get("new_text") if isinstance(edit, dict) else None
+        return result
+
+    @_guard
+    def save_global_text_edit(self, brand_code: str, group_key: str, new_text: str,
+                              occurrences: list) -> dict:
+        data = self._settings()
+        all_edits = data.get("global_text_edits") or {}
+        if not isinstance(all_edits, dict):
+            all_edits = {}
+        brand_key = next((key for key in all_edits if _norm(key) == _norm(brand_code)),
+                         str(brand_code))
+        brand_edits = all_edits.get(brand_key) or {}
+        if not isinstance(brand_edits, dict):
+            brand_edits = {}
+        else:
+            brand_edits = dict(brand_edits)
+        group_key = str(group_key)
+        new_text = str(new_text or "")
+        first_old = ""
+        if isinstance(occurrences, list) and occurrences and isinstance(occurrences[0], dict):
+            first_old = str(occurrences[0].get("old") or "")
+        deleted = not new_text.strip() or new_text == first_old
+        safe_occurrences = []
+        if deleted:
+            was_saved = group_key in brand_edits
+            brand_edits.pop(group_key, None)
+        else:
+            local_path_re = re.compile(r"(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n\"']*")
+
+            def portable(value) -> str:
+                return local_path_re.sub("", str(value or ""))
+
+            safe_occurrences = []
+            for occurrence in occurrences if isinstance(occurrences, list) else []:
+                if not isinstance(occurrence, dict):
+                    continue
+                try:
+                    template_id = int(occurrence["template_id"])
+                    layer_index = int(occurrence["layer_index"])
+                    start = max(0, int(occurrence.get("start") or 0))
+                    old = portable(occurrence.get("old"))
+                    end = int(occurrence.get("end", len(old)))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if end < start:
+                    continue
+                layer_path = portable(occurrence.get("layer_path"))
+                if local_path_re.search(str(occurrence.get("layer_path") or "")):
+                    layer_path = ""
+                safe_occurrences.append({
+                    "template_id": template_id,
+                    "page_name": portable(occurrence.get("page_name")),
+                    "layer_index": layer_index,
+                    "layer_path": layer_path,
+                    "start": start,
+                    "end": end,
+                    "old": old,
+                })
+            new_text = portable(new_text)
+            brand_edits[group_key] = {
+                "new_text": new_text,
+                "occurrences": safe_occurrences,
+            }
+            was_saved = True
+        all_edits[brand_key] = brand_edits
+        self._save_settings({"global_text_edits": all_edits})
+        if was_saved:
+            self._session_dirty = True
+        return {"ok": True, "group_key": group_key, "deleted": deleted,
+                "edited_text": None if deleted else new_text,
+                "occurrence_count": len(safe_occurrences) if not deleted else 0}
 
     @_guard
     def list_global_complements(self, brand_code: str, category_code: str,

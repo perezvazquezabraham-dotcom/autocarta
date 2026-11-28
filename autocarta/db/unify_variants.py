@@ -19,6 +19,30 @@ _STOP_WORDS = {
     "with", "con", "the", "del", "para", "and", "from", "for", "de", "la",
     "el", "los", "las", "of", "al", "una", "uno", "style",
 }
+_LEXICAL_EQUIV = {
+    "bean": "frijol", "beans": "frijol", "cream": "crema", "cheese": "queso",
+    "soup": "sopa", "broth": "caldo", "chicken": "pollo", "breast": "pechuga",
+    "tuna": "atun", "salad": "ensalada", "burger": "hamburguesa",
+    "steak": "arrachera", "skirt": "arrachera", "crust": "costra",
+    "stuffed": "relleno", "roll": "rollito", "rolls": "rollito",
+    "spaghetti": "espagueti", "aztec": "azteca", "red": "rojo", "green": "verde",
+    "white": "blanco", "melted": "fundido", "pork": "cerdo", "beef": "res",
+    "shrimp": "camaron", "fish": "pescado", "egg": "huevo", "eggs": "huevo",
+    "bread": "pan", "cake": "pastel", "coffee": "cafe", "milk": "leche",
+    "orange": "naranja", "lemon": "limon", "fruit": "fruta", "pepper": "chile",
+    "onion": "cebolla", "garlic": "ajo", "rice": "arroz", "corn": "elote",
+    "avocado": "aguacate", "mushroom": "champinon", "mushrooms": "champinon",
+    "spinach": "espinaca", "pastry": "panaderia", "breakfast": "desayuno",
+    "dessert": "postre", "drink": "bebida", "drinks": "bebida",
+    "grilled": "plancha", "smoked": "ahumado", "fried": "frito",
+    "baked": "horneado", "roast": "asado", "special": "especial",
+    "traditional": "tradicional", "classic": "clasico", "french": "frances",
+    "spanish": "espanol", "greek": "griego", "italian": "italiano",
+    "mexican": "mexicano", "dry": "seco", "noodle": "fideo", "noodles": "fideo",
+    "rib": "costilla", "ribs": "costilla", "chop": "chuleta",
+    "sausage": "salchicha", "bacon": "tocino", "ham": "jamon", "turkey": "pavo",
+    "octopus": "pulpo", "squid": "calamar",
+}
 
 
 def _norm(value) -> str:
@@ -61,6 +85,19 @@ def _normalize_portion(product: dict) -> str:
 def _tokens(value) -> set[str]:
     return {word for word in _WORD_RE.findall(_norm(value))
             if len(word) >= 4 and word.isalpha() and word not in _STOP_WORDS}
+
+
+def _stem(word: str) -> str:
+    word = _norm(word)
+    if len(word) < 5:
+        return word
+    if word.endswith(("as", "os", "es")) and len(word) > 5:
+        word = word[:-2]
+    elif word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+    if len(word) >= 5 and word[-1] in "aeiou":
+        word = word[:-1]
+    return word
 
 
 def _base_price(row: dict) -> str | None:
@@ -335,13 +372,18 @@ def _prepare_products(products: list[dict], prices: dict[int, list[dict]],
         geometry["_page_key"] = (("num", geometry["page_num"])
                                  if geometry["page_num"] is not None
                                  else ("name", _norm(geometry["page_name"])))
+        tokens = _tokens(product.get("display_name"))
+        lex_keys = {_stem(word) for word in tokens}
+        lex_keys.update(_stem(_LEXICAL_EQUIV[word]) for word in tokens
+                        if word in _LEXICAL_EQUIV)
         geometry.update({
             "product_id": product_id,
             "display_name": str(product.get("display_name") or ""),
             "portion": _normalize_portion(product),
             "price": _base_price(price),
             "_price_label": str(price.get("price_label") or "default"),
-            "_tokens": _tokens(product.get("display_name")),
+            "_tokens": tokens,
+            "_lex_keys": lex_keys,
         })
         prepared.append(geometry)
     pages: dict[tuple, list[dict]] = {}
@@ -367,18 +409,18 @@ def _score_pair(source: dict, target: dict) -> tuple[int, list[str]] | None:
         rank_distance = abs(source["_visual_order"] - target["_visual_order"]) / 3.0
         y_distance = abs(source["_y"] - target["_y"]) / 0.12
         closeness = max(0.0, 1.0 - min(rank_distance, y_distance))
-        position = int(round(45 * closeness))
+        position = int(round(35 * closeness))
         score += position
-        if position >= 40:
+        if position >= 31:
             reasons.append("Misma posición")
         elif position:
             reasons.append("Posición cercana")
     if source["_x"] is not None and target["_x"] is not None and (
             (source["_x"] < 0.5) == (target["_x"] < 0.5)):
-        score += 10
+        score += 8
         reasons.append("Misma columna")
     if source["portion"] and source["portion"] == target["portion"]:
-        score += 22
+        score += 20
         reasons.append(source["portion"])
     source_price = _price_number(source["price"])
     target_price = _price_number(target["price"])
@@ -390,11 +432,18 @@ def _score_pair(source: dict, target: dict) -> tuple[int, list[str]] | None:
         elif source_price and difference / source_price <= Decimal("0.05"):
             score += 12
             reasons.append("Precio cercano")
-    shared = sorted(source["_tokens"] & target["_tokens"])
-    if shared:
-        score += min(20, 10 * len(shared))
-        reasons.append("Cognados: %s" % ", ".join(word.upper() for word in shared))
-    return min(100, score), reasons
+    exact_shared = sorted(source["_tokens"] & target["_tokens"])
+    lex_shared = sorted(source["_lex_keys"] & target["_lex_keys"])
+    lex_count = max(len(exact_shared), len(lex_shared))
+    if lex_count >= 1:
+        score += 26 if lex_count == 1 else 44 if lex_count == 2 else 55
+    if exact_shared:
+        reasons.append("Cognados: %s" % ", ".join(word.upper() for word in exact_shared))
+    elif lex_shared:
+        reasons.append("Equivalentes: %s" % ", ".join(word.upper() for word in lex_shared[:3]))
+    raw_score = score
+    source["_raw_score"] = raw_score
+    return min(100, raw_score), reasons
 
 
 def _item_sort_key(item: dict):
@@ -456,26 +505,84 @@ def suggest_variant_unifications(db_path: str, compiled_root: str | None,
         targets = _prepare_products(
             target_products, _prices_by_product(conn, target_id, target_products),
             slots, target_id, compiled_root, manifest_cache)
+        score_cache: dict[tuple[int, int], tuple[int, list[str], int]] = {}
         scored = []
         for source_item in sources:
             for target_item in targets:
                 result = _score_pair(source_item, target_item)
                 if result and result[0] > 0:
                     confidence, reasons = result
-                    scored.append((confidence, reasons, source_item, target_item))
+                    raw_score = source_item["_raw_score"]
+                    key = (source_item["product_id"], target_item["product_id"])
+                    score_cache[key] = (confidence, reasons, raw_score)
+                    scored.append((raw_score, confidence, reasons, source_item, target_item))
         scored.sort(key=lambda entry: (
-            -entry[0], _item_sort_key(entry[2]), _item_sort_key(entry[3]),
+            -entry[0], _item_sort_key(entry[3]), _item_sort_key(entry[4]),
         ))
-        used_sources: set[int] = set()
+        assignments: dict[int, int] = {}
         used_targets: set[int] = set()
-        candidates = []
-        for confidence, reasons, source_item, target_item in scored:
+        for _raw_score, _confidence, _reasons, source_item, target_item in scored:
             source_product_id = source_item["product_id"]
             target_product_id = target_item["product_id"]
-            if source_product_id in used_sources or target_product_id in used_targets:
+            if source_product_id in assignments or target_product_id in used_targets:
                 continue
-            used_sources.add(source_product_id)
+            assignments[source_product_id] = target_product_id
             used_targets.add(target_product_id)
+
+        source_by_id = {item["product_id"]: item for item in sources}
+        target_by_id = {item["product_id"]: item for item in targets}
+        assigned_by_page: dict[tuple, list[int]] = {}
+        for source_product_id in sorted(assignments, key=lambda key: _item_sort_key(source_by_id[key])):
+            page_key = source_by_id[source_product_id]["_page_key"]
+            assigned_by_page.setdefault(page_key, []).append(source_product_id)
+        free_by_page: dict[tuple, set[int]] = {}
+        for target_item in targets:
+            if target_item["product_id"] not in used_targets:
+                free_by_page.setdefault(target_item["_page_key"], set()).add(target_item["product_id"])
+
+        while True:
+            improved = False
+            for page_key, source_ids in assigned_by_page.items():
+                for index, source_product_id in enumerate(source_ids):
+                    target_product_id = assignments[source_product_id]
+                    current_score = score_cache[(source_product_id, target_product_id)][2]
+                    for other_source_id in source_ids[index + 1:]:
+                        other_target_id = assignments[other_source_id]
+                        forward = score_cache.get((source_product_id, other_target_id))
+                        backward = score_cache.get((other_source_id, target_product_id))
+                        current_total = current_score + score_cache[
+                            (other_source_id, other_target_id)][2]
+                        if forward and backward and forward[2] + backward[2] > current_total:
+                            assignments[source_product_id] = other_target_id
+                            assignments[other_source_id] = target_product_id
+                            improved = True
+                            break
+                    if improved:
+                        break
+                    free_targets = free_by_page.get(page_key, set())
+                    for free_target_id in sorted(
+                            free_targets, key=lambda key: _item_sort_key(target_by_id[key])):
+                        alternative = score_cache.get((source_product_id, free_target_id))
+                        if alternative and alternative[2] > current_score:
+                            assignments[source_product_id] = free_target_id
+                            used_targets.remove(target_product_id)
+                            used_targets.add(free_target_id)
+                            free_targets.remove(free_target_id)
+                            free_targets.add(target_product_id)
+                            improved = True
+                            break
+                    if improved:
+                        break
+                if improved:
+                    break
+            if not improved:
+                break
+
+        candidates = []
+        for source_product_id in sorted(assignments, key=lambda key: _item_sort_key(source_by_id[key])):
+            target_product_id = assignments[source_product_id]
+            source_item, target_item = source_by_id[source_product_id], target_by_id[target_product_id]
+            confidence, reasons, _raw_score = score_cache[(source_product_id, target_product_id)]
             candidates.append({
                 "source_product_id": source_product_id,
                 "source_name": source_item["display_name"],
@@ -491,8 +598,7 @@ def suggest_variant_unifications(db_path: str, compiled_root: str | None,
                 "auto_checked": confidence >= 65,
                 "reasons": reasons,
             })
-        source_by_id = {item["product_id"]: item for item in sources}
-        candidates.sort(key=lambda item: _item_sort_key(source_by_id[item["source_product_id"]]))
+        used_sources = set(assignments)
         unmatched = [{
             "source_product_id": item["product_id"],
             "source_name": item["display_name"],
@@ -545,31 +651,122 @@ def _product_reference_tables(conn: sqlite3.Connection) -> dict[str, set[str]]:
     return {table: columns for table, columns in references.items() if table in existing}
 
 
-def _move_prices(conn: sqlite3.Connection, source_id: int, target_id: int) -> int:
+def _plan_label_remap(conn: sqlite3.Connection, source_id: int,
+                      target_id: int) -> dict[str, str]:
+    source_rows = [dict(row) for row in conn.execute(
+        "SELECT * FROM product_prices WHERE product_id=? ORDER BY id", (source_id,)
+    ).fetchall()]
+    target_rows = [dict(row) for row in conn.execute(
+        "SELECT * FROM product_prices WHERE product_id=? ORDER BY id", (target_id,)
+    ).fetchall()]
+    primary_labels = {"default", "individual"}
+    target_labels = {str(row["price_label"] or "default") for row in target_rows}
+    if not source_rows or not target_labels:
+        return {}
+    occupied = {(int(row["variant_id"]), str(row["price_label"] or "default"))
+                for row in target_rows}
+    secondary_by_variant: dict[int, list] = {}
+    for row in source_rows:
+        label = str(row["price_label"] or "default")
+        if label not in primary_labels:
+            secondary_by_variant.setdefault(int(row["variant_id"]), []).append(row)
+    reserved = {(int(row["variant_id"]), str(row["price_label"] or "default"))
+                for row in source_rows
+                if str(row["price_label"] or "default") in primary_labels
+                or str(row["price_label"] or "default") in target_labels}
+    proposals: dict[str, list[str]] = {}
+    for row in source_rows:
+        old_label = str(row["price_label"] or "default")
+        if old_label in primary_labels or old_label in target_labels:
+            continue
+        variant_id = int(row["variant_id"])
+        unavailable = {label for variant, label in occupied | reserved
+                       if variant == variant_id}
+        available = target_labels - unavailable
+        price = _price_number(_base_price(row))
+        exact = []
+        if price is not None:
+            exact = [label for label in available if any(
+                str(target_row["price_label"] or "default") == label
+                and _price_number(_base_price(target_row)) == price
+                for target_row in target_rows
+            )]
+        chosen = None
+        if exact:
+            chosen = min(exact, key=lambda label: (label in primary_labels, label))
+        elif len(secondary_by_variant.get(variant_id, [])) == 1:
+            secondary = [label for label in available if label not in primary_labels]
+            if len(secondary) == 1:
+                chosen = secondary[0]
+        if chosen:
+            proposals.setdefault(old_label, []).append(chosen)
+            reserved.add((variant_id, chosen))
+    label_map = {}
+    for old_label, destinations in proposals.items():
+        source_count = sum(1 for row in source_rows
+                           if str(row["price_label"] or "default") == old_label)
+        if len(destinations) == source_count and len(set(destinations)) == 1:
+            label_map[old_label] = destinations[0]
+    return label_map
+
+
+def _move_prices(conn: sqlite3.Connection, source_id: int,
+                 target_id: int) -> tuple[int, dict[str, str]]:
+    label_map = _plan_label_remap(conn, source_id, target_id)
     moved = 0
     rows = conn.execute(
         "SELECT * FROM product_prices WHERE product_id=? ORDER BY id", (source_id,)
     ).fetchall()
     for row in rows:
+        old_label = str(row["price_label"] or "default")
+        price_label = label_map.get(old_label, old_label)
         exists = conn.execute(
             "SELECT 1 FROM product_prices WHERE product_id=? AND variant_id=?"
             " AND price_label=?",
-            (target_id, row["variant_id"], row["price_label"]),
+            (target_id, row["variant_id"], price_label),
         ).fetchone()
         if exists:
             continue
-        conn.execute("UPDATE product_prices SET product_id=? WHERE id=?",
-                     (target_id, row["id"]))
+        if price_label == old_label:
+            conn.execute("UPDATE product_prices SET product_id=? WHERE id=?",
+                         (target_id, row["id"]))
+        else:
+            conn.execute("UPDATE product_prices SET product_id=?, price_label=? WHERE id=?",
+                         (target_id, price_label, row["id"]))
         moved += 1
-    return moved
+    return moved, label_map
 
 
-def _repoint_references(conn: sqlite3.Connection, source_id: int,
-                        target_id: int) -> int:
+def _repoint_references(conn: sqlite3.Connection, source_id: int, target_id: int,
+                        label_map: dict[str, str] | None = None) -> int:
+    label_map = label_map or {}
     moved_slots = 0
     for table, columns in sorted(_product_reference_tables(conn).items()):
         quoted = _quote(table)
         if table == "price_bindings" and "product_id" in columns:
+            if label_map:
+                bindings = conn.execute(
+                    "SELECT id,template_id,price_label FROM price_bindings"
+                    " WHERE product_id=? ORDER BY id", (source_id,)
+                ).fetchall()
+                bindings.sort(key=lambda row: (
+                    str(row["price_label"] or "default") in label_map, int(row["id"])))
+                for row in bindings:
+                    old_label = str(row["price_label"] or "default")
+                    price_label = label_map.get(old_label, old_label)
+                    exists = conn.execute(
+                        "SELECT 1 FROM price_bindings WHERE product_id=?"
+                        " AND template_id=? AND price_label=?",
+                        (target_id, row["template_id"], price_label),
+                    ).fetchone()
+                    if exists:
+                        conn.execute("DELETE FROM price_bindings WHERE id=?", (row["id"],))
+                    else:
+                        conn.execute(
+                            "UPDATE price_bindings SET product_id=?,price_label=? WHERE id=?",
+                            (target_id, price_label, row["id"]),
+                        )
+                continue
             conn.execute(
                 "DELETE FROM price_bindings WHERE product_id=? AND EXISTS("
                 "SELECT 1 FROM price_bindings keeper WHERE keeper.product_id=?"
@@ -577,6 +774,16 @@ def _repoint_references(conn: sqlite3.Connection, source_id: int,
                 " AND keeper.price_label=price_bindings.price_label)",
                 (source_id, target_id),
             )
+        if table == "blueprint_slots" and label_map:
+            slots = conn.execute(
+                "SELECT id,price_label FROM blueprint_slots WHERE product_id=?", (source_id,)
+            ).fetchall()
+            for row in slots:
+                old_label = str(row["price_label"] or "default")
+                conn.execute(
+                    "UPDATE blueprint_slots SET price_label=? WHERE id=? AND product_id=?",
+                    (label_map.get(old_label, old_label), row["id"], source_id),
+                )
         for column in sorted(columns):
             cursor = conn.execute(
                 "UPDATE %s SET %s=? WHERE %s=?" % (quoted, _quote(column), _quote(column)),
@@ -624,8 +831,10 @@ def apply_variant_unifications(db_path: str, pairs: list[dict]) -> dict:
             if source is None or target is None:
                 report["skipped"] += 1
                 continue
-            report["moved_prices"] += _move_prices(conn, source_id, target_id)
-            report["moved_slots"] += _repoint_references(conn, source_id, target_id)
+            moved_prices, label_map = _move_prices(conn, source_id, target_id)
+            report["moved_prices"] += moved_prices
+            report["moved_slots"] += _repoint_references(
+                conn, source_id, target_id, label_map)
             prices = conn.execute(
                 "SELECT 1 FROM product_prices WHERE product_id=? LIMIT 1", (source_id,)
             ).fetchone()

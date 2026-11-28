@@ -3037,6 +3037,19 @@ def _resolve_single_price_slot_dish_and_label(
 
 
 _RESUME_DOTS_RE = re.compile(r"\.{3,}")
+_GROUP_INTRO_RE = re.compile(r"(?:\b(?:de|del|con|en|para)\s*:?|:\s*)$", re.I)
+_GROUP_UNIT_RE = re.compile(
+    r"\(\s*\d+(?:[.,]\d+)?\s*(?:mls?|lts?|litros?|grs?|gramos?|kgs?|oz|onzas?|cc)\b[^)]*\)",
+    re.I,
+)
+
+
+def _group_intro_prefix(text: str) -> str:
+    clean = _clean(text)
+    if (not clean or len(clean) > 45 or "..." in clean
+            or extract_price_tokens(clean) or not _GROUP_INTRO_RE.search(clean)):
+        return ""
+    return clean.rstrip().rstrip(":").strip()
 
 
 def _layer_body_font_size(layer: dict) -> float:
@@ -3092,9 +3105,14 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
         not re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts
     ) and any(re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts)
     out = []
+    group_prefix = ""
     for r in nonempty:
         line = _clean(r["text"])
         if not line or extract_price_tokens(line):
+            continue
+        intro_prefix = _group_intro_prefix(line)
+        if intro_prefix:
+            group_prefix = intro_prefix
             continue
         size = float(r.get("size") or 0)
         font = str(r.get("font") or "")
@@ -3123,6 +3141,18 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
                 continue
             if cleaned.endswith(".") and not has_portion:
                 continue
+        if group_prefix:
+            prefix_units = {re.sub(r"\s+", "", _matcher.strip_accents(u).casefold())
+                            for u in _GROUP_UNIT_RE.findall(group_prefix)}
+            line_units = {re.sub(r"\s+", "", _matcher.strip_accents(u).casefold())
+                          for u in _GROUP_UNIT_RE.findall(line)}
+            if any(unit not in prefix_units for unit in line_units):
+                group_prefix = ""
+            else:
+                prefix_words = _matcher.strip_accents(_clean(group_prefix)).casefold().split()
+                line_words = _matcher.strip_accents(_clean(line)).casefold().split()
+                if prefix_words and prefix_words[0] not in line_words:
+                    cleaned = f"{group_prefix} {cleaned}"
         out.append((int(r["i"]), cleaned, float(r.get("y") or 0.0)))
     return out
 

@@ -307,6 +307,19 @@
           </div>
         </div>
 
+        <div id="auditWalkBar" class="audit-walk-bar" hidden>
+          <div class="audit-walk-info">
+            <span class="audit-walk-badge" id="auditWalkCounter">Error 1 de 1</span>
+            <span class="audit-walk-text" id="auditWalkSummary"></span>
+          </div>
+          <div class="audit-walk-actions">
+            <button type="button" class="secondary-btn" id="btnAuditWalkPrev">← Anterior</button>
+            <button type="button" class="secondary-btn" id="btnAuditWalkNext">Siguiente →</button>
+            <button type="button" class="primary-btn" id="btnAuditWalkBack">Volver al Revisor</button>
+            <button type="button" class="icon-close" id="btnAuditWalkClose" aria-label="Cerrar recorrido">×</button>
+          </div>
+        </div>
+
         <!-- Escenario del espécimen impreso -->
         <div class="proofing-stage" id="proofingStage">
           <div class="specimen-frame" id="specimenFrame">
@@ -633,7 +646,7 @@
     <div class="modal-card modal-wide unify-variants-card" role="dialog" aria-modal="true" aria-labelledby="unifyVariantsTitle">
       <div class="modal-head">
         <div>
-          <h2 id="unifyVariantsTitle" class="modal-title">Emparejar platillos en otro idioma</h2>
+          <h2 id="unifyVariantsTitle" class="modal-title">Emparejar platillos en otro idioma <span id="unifyMenuBadge" class="unify-menu-badge"></span></h2>
           <p class="modal-sub">¿Un mismo platillo te sale repetido en dos filas porque una carta está en inglés y otra en español? Aquí los juntas en una sola fila.</p>
         </div>
         <button type="button" class="icon-close" data-close-modal="unifyVariantsModal" aria-label="Cerrar">×</button>
@@ -663,6 +676,7 @@
         </div>
 
         <div class="unify-list-tools">
+          <input type="search" id="unifySearchInput" class="unify-search-input" placeholder="Buscar platillo en esta lista (español, inglés, página o precio)…" autocomplete="off" />
           <label class="unify-select-all">
             <input type="checkbox" id="unifySelectAll" />
             <span>Marcar todos los sugeridos</span>
@@ -686,6 +700,10 @@
         <button type="button" class="secondary-btn" data-close-modal="unifyVariantsModal">Cancelar</button>
         <button type="button" id="btnApplyUnifyVariants" class="primary-btn" disabled>Unificar 0 platillos</button>
       </div>
+    </div>
+    <div id="unifyTargetPicker" class="unify-picker-pop" role="dialog" aria-label="Buscar platillo destino" hidden>
+      <input type="search" class="unify-picker-input" placeholder="Escribe para buscar (ej. chalupas, frijol, Pag 2)…" autocomplete="off" />
+      <div class="unify-picker-options"></div>
     </div>
   </div>
 
@@ -847,13 +865,18 @@
     <div class="modal-card modal-compact" role="dialog" aria-modal="true" aria-labelledby="globalsModalTitle">
       <div class="modal-head">
         <div>
-          <h2 id="globalsModalTitle" class="modal-title">Precios repetidos en varias páginas</h2>
-          <p class="modal-sub">Enlaza un precio para cambiarlo una vez y aplicarlo en todas las páginas donde aparece. Si no, cada página conserva su precio.</p>
+          <h2 id="globalsModalTitle" class="modal-title">Precios y textos repetidos</h2>
+          <p class="modal-sub">Cambia precios repetidos (+$X hazlo paquete) o textos/legales que salen en varias páginas de una sola vez.</p>
         </div>
         <button type="button" class="icon-close" data-close-modal="globalsModal" aria-label="Cerrar">×</button>
       </div>
+      <div class="globals-tabs" role="tablist">
+        <button type="button" class="audit-tab is-active" data-globals-tab="prices" role="tab" aria-selected="true">Precios repetidos</button>
+        <button type="button" class="audit-tab" data-globals-tab="texts" role="tab" aria-selected="false">Textos y legales</button>
+      </div>
       <div class="modal-body">
         <div id="globalsList" class="globals-list"></div>
+        <div id="globalsTextsList" class="globals-list" hidden></div>
       </div>
       <div class="modal-foot">
         <button type="button" class="primary-btn" data-close-modal="globalsModal">Listo</button>

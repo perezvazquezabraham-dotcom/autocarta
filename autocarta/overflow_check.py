@@ -501,7 +501,13 @@ def detect_catalog_overflows(
                 old_token, new_token, font_name=font_name, font_size=font_size
             )
             new_px = float(price_metrics["new_px"])
-            if box_w > 0 and new_px > box_w:
+            price_changed = (not old_amt_str) or (old_amt_str != new_amt_str)
+            price_grew = price_changed and (
+                not old_amt_str
+                or new_px > float(price_metrics["old_px"])
+                or price_metrics["digit_jump"] > 0
+            )
+            if price_grew and box_w > 0 and new_px > box_w:
                 price_overflow = True
                 price_fit_ratio = box_w / new_px
                 price_blocking = price_fit_ratio < 0.65

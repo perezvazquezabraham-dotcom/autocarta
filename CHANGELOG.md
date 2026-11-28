@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.12.0 — 2026-11-27 · Emparejamiento bilingüe inteligente, buscador en Unificar, textos/legales repetidos, Revisor con edición libre y recorrido en página, porcentajes desde precio inicial y cero falsos desbordes
+
+- **Unificar idioma por palabras/traducciones + remapeo de opciones secundarias (`db/unify_variants.py`, `webview_app/index.html`, `styles.css`, `app.js`):** glosario culinario EN↔ES, normalización de raíces (`poblano`/`poblanas`, `tlayoyos`, `chalupas`, `cuetzalan`), asignación óptima 2-opt por página (evita cruces como `TLAYOYOS` ↔ `CHALUPAS`), remapeo automático de `price_label` secundario (`opcion_2` → `paquete` en `Spaghetti XEX` ↔ `Espagueti XEX`), flecha `→` centrada con el desplegable, barra de búsqueda en la lista, lupa buscadora de destino por fila y badge del menú activo.
+- **Hoja de Cálculo estilo Excel (`webview_bridge.py`, `webview_app/app.js`):** los porcentajes (`+20%`, `+30%`, `+0%`) ahora se calculan sobre el precio original (`B · Actual`) sin apilarse (`+20%` seguido de `+30%` deja `+30%`, no `+56%`); al seleccionar una columna o varias celdas y empezar a teclear, el valor va directo a la barra `fx` para aplicarse a toda la selección (no solo a la 1ª celda); campos de precio bloquean letras (solo números; fórmulas con `=` siguen permitidas en la Hoja).
+- **Textos repetitivos y legales (`globals_link.py`, `webview_bridge.py`, `index.html`, `styles.css`, `app.js`):** nueva pestaña **«Textos y legales»** dentro de *Precios y textos repetidos* para editar una sola vez textos repetidos en varias páginas (como `+$X hazlo paquete` o legales al pie de MVP) y aplicarlos al exportar en Photoshop respetando visibilidad de capas.
+- **Revisor de carta mejorado (`webview_app/index.html`, `styles.css`, `app.js`):** botón **«Editar a mano»** en cada alerta de texto para escribir libremente la corrección deseada, y botón **«Ver en página»** con barra flotante (`← Anterior` / `Siguiente →` / `Volver al Revisor`) para revisar error por error sobre la Vista Previa sin perder la sesión ni regresar a Hoja de Cálculo.
+- **Ortografía, desbordes y prefijos de lista (`spellcheck.py`, `overflow_check.py`, `onboarding.py`):** agrega vocabulario regional (`azteca`, `gordita`, etc.) y evita sugerir inflexiones/cognados del catálogo (`AZTECA` → `AZTEC`, `GORDITA` ↔ `GORDITAS`); los precios sin cambios o sin crecimiento ya no marcan falso «Desborde» (p. ej. Bebidas MVC Pag 13); líneas de introducción como `JARRA (2 L) DE:` dejan de robar precios y prefijan automáticamente sus sub-bebidas.
+
+---
+
 ## 1.11.1 — 2026-11-27 · Secciones agrupadas por bloque/columna, cajas con flecha X-Y abajo-izquierda, selección 1 columna × 1 página, Unificar explicado y ortografía «a caballo»
 
 - **Secciones sin intercalar (`webview_bridge.py`, `webview_app/app.js`):** `_order_page_slots` agrupa los platillos por sección respetando bandas horizontales y orden izquierda → derecha en cartas multicolumna (ej. `SPECIAL BURGER` → `SPECIAL DRINKS` → `SPECIAL DESERTS`), evitando encabezados repetidos por fila.
