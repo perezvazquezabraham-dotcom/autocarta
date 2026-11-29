@@ -133,6 +133,56 @@ def validate_tiff_cmyk(path: str, expected_dpi: float = 300.0,
     return {"ok": not errors, "errors": errors, **info}
 
 
+_FITZ_DIRECT_CHANNELS = {
+    "/DeviceGray": 1, "/CalGray": 1, "/DeviceRGB": 3, "/CalRGB": 3,
+    "/Lab": 3, "/DeviceCMYK": 4, "/Separation": 1,
+}
+_FITZ_CS_HINT_CHANNELS = {
+    0: 1, 1: 3, 2: 4, 9: 1, 10: 3,
+    "DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4,
+    "CalGray": 1, "CalRGB": 3, "Lab": 3,
+}
+
+
+def _fitz_image_channels(doc, xref: int, cs_hint) -> int:
+    """Canales de un XObject sin decodificar ni recomprimir sus pixeles."""
+    try:
+        length_type, length = doc.xref_get_key(xref, "Length")
+        if length_type == "int" and int(length) <= 0:
+            return 0
+        cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+        if cs_type == "name":
+            return _FITZ_DIRECT_CHANNELS.get(str(cs_value), 0)
+        if cs_type == "array":
+            parts = str(cs_value).strip().strip("[]").split()
+            if parts and parts[0] == "/ICCBased" and len(parts) >= 4:
+                icc_xref = int(parts[1])
+                n_type, n_value = doc.xref_get_key(icc_xref, "N")
+                if n_type == "int":
+                    return int(n_value)
+                icc = doc.xref_stream(icc_xref)
+                if len(icc) >= 20:
+                    return {b"GRAY": 1, b"RGB ": 3, b"CMYK": 4}.get(icc[16:20], 0)
+                return 0
+            if parts and parts[0] == "/Indexed" and len(parts) >= 2:
+                return _FITZ_DIRECT_CHANNELS.get(parts[1], 0)
+    except Exception:
+        pass
+    return _FITZ_CS_HINT_CHANNELS.get(cs_hint, 0)
+
+
+def _fitz_icc_xref(doc, xref: int) -> int | None:
+    try:
+        cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+        if cs_type == "array":
+            parts = str(cs_value).strip().strip("[]").split()
+            if len(parts) >= 4 and parts[0] == "/ICCBased":
+                return int(parts[1])
+    except Exception:
+        pass
+    return None
+
+
 def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.0,
                       expected_width_px: int | None = None,
                       expected_height_px: int | None = None,
@@ -140,75 +190,90 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
     errors = []
     info = {"path": path, "expected_pages": expected_pages}
     try:
-        reader = PdfReader(path)
-    except Exception as e:
-        return {"ok": False, "path": path, "errors": ["PDF ilegible (pypdf): %s" % e]}
-    info["pages"] = len(reader.pages)
-    if len(reader.pages) != expected_pages:
-        errors.append("conteo de paginas %d != %d" % (len(reader.pages), expected_pages))
-    icc_objs = set()
-    for i, page in enumerate(reader.pages, start=1):
-        mb = [float(v) for v in page.mediabox]
-        if expected_width_px is not None and expected_height_px is not None:
-            ew, eh = expected_width_px * 72.0 / expected_dpi, expected_height_px * 72.0 / expected_dpi
-            if abs(mb[2] - ew) > 0.5 or abs(mb[3] - eh) > 0.5:
-                errors.append("pag %d: MediaBox %r != %.2fx%.2f pt (±0.5)" % (i, mb, ew, eh))
-        res = page.get("/Resources")
-        xo = res.get_object().get("/XObject") if res is not None else None
-        if not xo:
-            errors.append("pag %d: sin XObject de imagen" % i)
-            continue
-        found_cmyk = False
-        for key in xo:
-            obj = xo[key].get_object()
-            if obj.get("/Subtype") != "/Image":
-                continue
-            cs = obj.get("/ColorSpace")
-            if isinstance(cs, list) and str(cs[0]) == "/ICCBased":
-                icc_obj = cs[1].get_object()
-                icc_objs.add(cs[1].idnum if hasattr(cs[1], "idnum") else id(icc_obj))
-                n = int(icc_obj.get("/N", 0))
-                if n != 4:
-                    errors.append("pag %d: ICCBased /N %d != 4" % (i, n))
-                else:
-                    found_cmyk = True
-                if expected_icc_contains is not None:
-                    try:
-                        name = _icc_name(icc_obj.get_data())
-                    except Exception as e:
-                        errors.append("pag %d: ICC ilegible: %s" % (i, e))
-                        name = ""
-                    if not _name_ok(name, expected_icc_contains):
-                        errors.append("pag %d: ICC %r no contiene %r" % (i, name, expected_icc_contains))
-            elif str(cs) == "/DeviceCMYK":
-                found_cmyk = True
-            else:
-                errors.append("pag %d: imagen no CMYK (/ColorSpace %s)" % (i, cs))
-        if not found_cmyk:
-            errors.append("pag %d: sin imagen CMYK" % i)
-    info["icc_objects"] = len(icc_objs)
-    try:
         doc = fitz.open(path)
-        rgb_images = 0
-        for i in range(len(doc)):
-            imgs = doc[i].get_images(full=True)
-            if not imgs:
-                errors.append("pag %d: sin imagenes (fitz)" % (i + 1))
-            has4 = False
+    except Exception as fitz_error:
+        try:
+            reader = PdfReader(path)
+        except Exception as pypdf_error:
+            return {"ok": False, "path": path,
+                    "errors": ["PDF ilegible (pypdf): %s" % pypdf_error]}
+        return {"ok": False, "path": path, "expected_pages": expected_pages,
+                "pages": len(reader.pages), "icc_objects": 0, "fitz_rgb_images": 0,
+                "errors": ["fitz no pudo auditar el PDF: %s" % fitz_error]}
+    try:
+        info["pages"] = len(doc)
+        info["icc_objects"] = 0
+        info["fitz_rgb_images"] = 0
+        if len(doc) != expected_pages:
+            errors.append("conteo de paginas %d != %d" % (len(doc), expected_pages))
+        icc_objs = set()
+        channels_by_xref: dict[int, int] = {}
+        page_channels: list[list[int]] = []
+        for i, page in enumerate(doc, start=1):
+            mb_rect = page.mediabox
+            mb = [float(mb_rect.x0), float(mb_rect.y0), float(mb_rect.x1), float(mb_rect.y1)]
+            if expected_width_px is not None and expected_height_px is not None:
+                ew, eh = expected_width_px * 72.0 / expected_dpi, expected_height_px * 72.0 / expected_dpi
+                if abs(mb[2] - ew) > 0.5 or abs(mb[3] - eh) > 0.5:
+                    errors.append("pag %d: MediaBox %r != %.2fx%.2f pt (±0.5)" % (i, mb, ew, eh))
+            xo_type, xo_value = doc.xref_get_key(page.xref, "Resources/XObject")
+            has_xobjects = xo_type != "null" and str(xo_value).strip() not in ("", "<<>>")
+            if not has_xobjects:
+                errors.append("pag %d: sin XObject de imagen" % i)
+            imgs = page.get_images(full=True)
+            page_n_channels = []
+            found_cmyk = False
             for im in imgs:
-                n = doc.extract_image(im[0]).get("colorspace", 0)
-                if n in (1, 3):
-                    rgb_images += 1
-                if n == 4:
-                    has4 = True
+                xref = int(im[0])
+                if xref not in channels_by_xref:
+                    channels_by_xref[xref] = _fitz_image_channels(doc, xref, im[5])
+                channels = channels_by_xref[xref]
+                page_n_channels.append(channels)
+                if not has_xobjects:
+                    continue
+                cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+                icc_xref = _fitz_icc_xref(doc, xref)
+                if icc_xref is not None:
+                    icc_objs.add(icc_xref)
+                    n_type, n_value = doc.xref_get_key(icc_xref, "N")
+                    n = int(n_value) if n_type == "int" else 0
+                    if n != 4:
+                        errors.append("pag %d: ICCBased /N %d != 4" % (i, n))
+                    else:
+                        found_cmyk = True
+                    if expected_icc_contains is not None:
+                        try:
+                            name = _icc_name(doc.xref_stream(icc_xref))
+                        except Exception as e:
+                            errors.append("pag %d: ICC ilegible: %s" % (i, e))
+                            name = ""
+                        if not _name_ok(name, expected_icc_contains):
+                            errors.append("pag %d: ICC %r no contiene %r" % (i, name, expected_icc_contains))
+                elif cs_type == "name" and str(cs_value) == "/DeviceCMYK":
+                    found_cmyk = True
+                else:
+                    cs_display = None if cs_type == "null" else cs_value
+                    errors.append("pag %d: imagen no CMYK (/ColorSpace %s)" % (i, cs_display))
+            if has_xobjects and not found_cmyk:
+                errors.append("pag %d: sin imagen CMYK" % i)
+            page_channels.append(page_n_channels)
+        info["icc_objects"] = len(icc_objs)
+
+        rgb_images = 0
+        for i, channels_list in enumerate(page_channels, start=1):
+            if not channels_list:
+                errors.append("pag %d: sin imagenes (fitz)" % i)
+            has4 = any(n == 4 for n in channels_list)
+            rgb_images += sum(n in (1, 3) for n in channels_list)
             if not has4:
-                errors.append("pag %d: fitz sin imagen de 4 canales" % (i + 1))
+                errors.append("pag %d: fitz sin imagen de 4 canales" % i)
         info["fitz_rgb_images"] = rgb_images
         if rgb_images:
             errors.append("%d imagenes RGB/gris en el PDF (debe ser 0)" % rgb_images)
-        doc.close()
     except Exception as e:
         errors.append("fitz no pudo auditar el PDF: %s" % e)
+    finally:
+        doc.close()
     return {"ok": not errors, "errors": errors, **info}
 
 

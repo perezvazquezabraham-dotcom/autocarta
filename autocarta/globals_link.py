@@ -14,6 +14,7 @@ import json
 import os
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 from .db.repository import CatalogRepository
@@ -477,17 +478,32 @@ def detect_global_texts(db_path: str, brand_code: str, category_code: str,
                     return part
             return parts[0] if parts else "(sin pagina)"
 
-        inspected_cache = {}
-        grouped = {}
+        template_sources = []
         for row in templates:
             source = source_for_template(row)
-            if not source:
-                continue
-            if source not in inspected_cache:
+            if source:
+                template_sources.append((row, source))
+        paths = list(dict.fromkeys(source for _, source in template_sources))
+
+        def inspect_source(source):
+            try:
                 try:
-                    inspected_cache[source] = inspector.inspect_file(source)
-                except Exception:
-                    inspected_cache[source] = {}
+                    return inspector.inspect_file(source, include_linked=False)
+                except TypeError:
+                    # Compatibilidad con inspectores sustitutos de una sola ruta.
+                    return inspector.inspect_file(source)
+            except Exception:
+                return {}
+
+        inspected_cache = {}
+        if len(paths) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(paths))) as pool:
+                inspected_cache = dict(zip(paths, pool.map(inspect_source, paths)))
+        elif paths:
+            inspected_cache[paths[0]] = inspect_source(paths[0])
+
+        grouped = {}
+        for row, source in template_sources:
             inspected = inspected_cache[source] or {}
             inspected_groups = inspected.get("groups") or []
             layers = inspected.get("text_layers") or [

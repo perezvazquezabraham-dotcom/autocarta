@@ -19,6 +19,7 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from functools import wraps
@@ -471,6 +472,7 @@ class AutoCartaBridge:
         self._bg_compile_inflight = set()
         self._import_progress = {"active": False, "current": 0, "total": 0, "file": "", "message": ""}
         self._thumb_cache = {}
+        self._page_link_cache = {}
         self._manifest_cache = {}
         # En pytest se cierra por llamada: Windows no puede borrar temporales
         # con SQLite abierto. La app sí mantiene las conexiones calientes.
@@ -858,30 +860,48 @@ class AutoCartaBridge:
             st = os.stat(bg_path)
         except OSError:
             return None
-        cache_key = (bg_path, st.st_mtime_ns, st.st_size)
+        thumb_size = (340, 460)
+        cache_key = (bg_path, st.st_mtime_ns, st.st_size, thumb_size)
         cached = self._thumb_cache.get(cache_key)
         if cached:
             return cached
 
-        disk_path = None
-        cache_dir = _external_cache_dir(self.workspace_dir, "thumb_cache")
-        if cache_dir:
-            import hashlib
+        import hashlib
 
-            digest = hashlib.sha256(os.path.normcase(bg_path).encode("utf-8")).hexdigest()
-            disk_path = os.path.join(cache_dir, "%s_%s_%s.jpg" % (
-                digest, st.st_mtime_ns, st.st_size))
+        digest = hashlib.sha1(repr((
+            os.path.normcase(bg_path), st.st_mtime_ns, st.st_size, thumb_size,
+        )).encode("utf-8")).hexdigest()
+        disk_paths = []
+
+        def read_cached(path):
             try:
-                with open(disk_path, "rb") as fh:
+                with open(path, "rb") as fh:
                     jpeg = fh.read()
                 if jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9"):
                     import base64
 
-                    uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
-                    self._thumb_cache[cache_key] = uri
-                    return uri
+                    return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
             except OSError:
                 pass
+            return None
+
+        cache_dir = os.path.join(self.compiled_root, "_thumbs")
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            disk_paths.append(os.path.join(cache_dir, digest + ".jpg"))
+        except OSError:
+            pass
+        uri = read_cached(disk_paths[0]) if disk_paths else None
+        if uri is None:
+            # Conserva el cache externo anterior para instalaciones existentes.
+            cache_dir = _external_cache_dir(self.workspace_dir, "thumb_cache")
+            if cache_dir:
+                disk_path = os.path.join(cache_dir, digest + ".jpg")
+                disk_paths.append(disk_path)
+                uri = read_cached(disk_path)
+        if uri is not None:
+            self._thumb_cache[cache_key] = uri
+            return uri
 
         try:
             import base64
@@ -912,19 +932,20 @@ class AutoCartaBridge:
             jpeg = buf.getvalue()
             uri = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
             self._thumb_cache[cache_key] = uri
-            if disk_path:
+            if disk_paths:
                 import uuid
 
-                tmp = disk_path + ".%s.tmp" % uuid.uuid4().hex
-                try:
-                    with open(tmp, "wb") as fh:
-                        fh.write(jpeg)
-                    os.replace(tmp, disk_path)
-                except OSError:
+                for disk_path in disk_paths:
+                    tmp = disk_path + ".%s.tmp" % uuid.uuid4().hex
                     try:
-                        os.remove(tmp)
+                        with open(tmp, "wb") as fh:
+                            fh.write(jpeg)
+                        os.replace(tmp, disk_path)
                     except OSError:
-                        pass
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
             return uri
         except Exception:
             return None
@@ -1311,6 +1332,7 @@ class AutoCartaBridge:
 
     def _invalidate_preview_cache(self, manifest_path: str) -> None:
         try:
+            getattr(self, "_page_link_cache", {}).clear()
             path = os.path.abspath(str(manifest_path))
             doctor._invalidate_manifest(path)
             self._manifest_cache = {
@@ -1680,12 +1702,8 @@ class AutoCartaBridge:
         except Exception as exc:
             doctor_summary = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
 
-        try:
-            photoshop_available = any(
-                bool(item.get("exists"))
-                for item in safety.detect_photoshop_installations(self.workspace_dir))
-        except Exception:
-            photoshop_available = False
+        render_engine_info = self._resolve_render_engine(check_running=False)
+        photoshop_available = bool(render_engine_info.get("photoshop_available"))
 
         settings = self._settings()
         recents = self._build_recent_projects(limit=5, compiled_by_tid=compiled)
@@ -1693,7 +1711,6 @@ class AutoCartaBridge:
         opened_brand = archive_open.get("brand_code") if archive_open.get("ok") else None
         if opened_brand:
             ui_state["brand_code"] = opened_brand
-        render_engine_info = self._resolve_render_engine(check_running=False)
         logger.info(
             "get_bootstrap listo: marcas=%d plantillas=%d motor=%s",
             len(brands), len(templates), render_engine_info.get("effective_engine", "auto"),
@@ -2014,7 +2031,15 @@ class AutoCartaBridge:
                                       not in ("all", "todas", "todos") else None,
                                       variant_id=int(variant["id"]))
             try:
-                portion_counts = portion_edit.edited_counts_by_product(self.db_path)
+                has_portions = repo.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='portion_edits'"
+                ).fetchone()
+                portion_counts = {
+                    int(row["product_id"]): int(row["n"])
+                    for row in repo.conn.execute(
+                        "SELECT product_id, COUNT(*) AS n FROM portion_edits GROUP BY product_id"
+                    )
+                } if has_portions else {}
             except Exception:
                 portion_counts = {}
             needle = _norm(query)
@@ -2954,6 +2979,7 @@ class AutoCartaBridge:
         return bool(history.get("undo")), bool(history.get("redo"))
 
     def _record_link_move(self, group):
+        self._page_link_cache.clear()
         key = self._link_history_key(group.template_id, group.page_slug)
         repo = self._read_repo()
         try:
@@ -3095,16 +3121,52 @@ class AutoCartaBridge:
     @_links_locked
     def get_page_link_groups(self, template_id, page_slug: str) -> dict:
         """Ligas de una pagina con cajas normalizadas para el overlay JS."""
+        tid = int(template_id)
+        db_sig = preview_engine._db_signature(self.db_path)
+        # Las lecturas tocan el mtime del WAL; su tamaño solo crece al confirmar cambios.
+        db_sig = (*db_sig[:4], db_sig[4][1] if db_sig[4] is not None else 0)
+        history = self._links_history.get(self._link_history_key(tid, page_slug)) or {}
+
+        def make_cache_key(path):
+            if not path:
+                return None
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            return (
+                tid, str(page_slug), db_sig,
+                (os.path.realpath(path), st.st_mtime_ns, st.st_size),
+                (len(history.get("undo") or []), len(history.get("redo") or [])),
+            )
+
+        manifest_key = (tid, os.path.realpath(self.db_path))
+        manifest_cached = getattr(self, "_manifest_cache", {}).get(manifest_key)
+        path = manifest_cached[2] if manifest_cached else None
+        cache_key = make_cache_key(path)
+        if cache_key is not None:
+            cached = self._page_link_cache.get(cache_key)
+            if cached is not None:
+                return deepcopy(cached)
         manifest, page, groups, slot_info = self._effective_link_groups(
             template_id, page_slug)
-        path, _manifest = self._find_manifest(template_id)
+        manifest_cached = getattr(self, "_manifest_cache", {}).get(manifest_key)
+        path = manifest_cached[2] if manifest_cached else None
+        if path is None:
+            path, _manifest = self._find_manifest(template_id)
+        cache_key = make_cache_key(path)
         geometry = preview_engine.page_price_geometry(
             manifest, page, self.db_path, page_slug)
         dish_columns = preview_engine.page_dish_columns(
             path, manifest, page, self.db_path) if path else {}
-        return self._serialize_link_payload(
+        payload = self._serialize_link_payload(
             manifest, page, groups, slot_info, geometry, dish_columns,
             manifest_path=path)
+        if cache_key is not None:
+            if len(self._page_link_cache) >= 128:
+                self._page_link_cache.clear()
+            self._page_link_cache[cache_key] = payload
+        return deepcopy(payload)
 
     @_guard
     @_links_locked
@@ -3217,6 +3279,7 @@ class AutoCartaBridge:
         if len(destination) > _LINKS_HISTORY_LIMIT:
             del destination[:-_LINKS_HISTORY_LIMIT]
         self._links_history[key] = history
+        self._page_link_cache.clear()
         self._session_dirty = True
         payload = self.get_page_link_groups(tid, slug)
         payload["redone" if redo else "undone"] = True
@@ -4202,6 +4265,7 @@ class AutoCartaBridge:
                         else os.path.join(base, str(bg))
                 fullres_dir = None
                 fullres_manifest = None
+                fullres_is_persistent = False
                 needs_fullres = (
                     (
                         data.get("generated_by") == "autocarta.onboarding"
@@ -4217,7 +4281,26 @@ class AutoCartaBridge:
                         trow, self._settings().get("masters_root"))
                     if master.get("exists"):
                         from autocarta import onboarding as _onb
-                        fullres_dir = os.path.join(staging, "_fullres_%d" % tid)
+                        import hashlib as _hl
+                        import tempfile as _tf
+                        m_real = os.path.normcase(os.path.realpath(master["path"]))
+                        t_root = os.path.normcase(os.path.realpath(_tf.gettempdir()))
+                        use_persistent_fullres = (
+                            "pytest-of-" not in m_real
+                            and not m_real.startswith(t_root + os.sep)
+                        )
+                        if use_persistent_fullres:
+                            mode_tag = "q2400" if quick_jpg else "full300"
+                            f_hash = _hl.sha1(f"{m_real}|{mode_tag}".encode("utf-8")).hexdigest()[:20]
+                            cache_base = os.path.join(
+                                os.environ.get("LOCALAPPDATA") or _tf.gettempdir(),
+                                "AutoCarta", "cache", "fullres_v1",
+                            )
+                            fullres_dir = os.path.join(cache_base, f"tpl_{tid}_{mode_tag}_{f_hash}")
+                            fullres_is_persistent = True
+                        else:
+                            fullres_dir = os.path.join(staging, "_fullres_%d" % tid)
+                            fullres_is_persistent = False
                         try:
                             fullres_kwargs = {"max_dim": 2400, "fast_jpg": True} \
                                 if quick_jpg else {}
@@ -4227,11 +4310,11 @@ class AutoCartaBridge:
                             warnings.append("%s: exportación 300 DPI no disponible (%s)"
                                             % (trow["name"], exc))
                 export_manifest_data = fullres_manifest or data
-                if fullres_dir:
+                if fullres_dir and not fullres_is_persistent:
                     fullres_dirs.append(fullres_dir)
                 prepared.append({"trow": trow, "tid": tid,
                                  "data": export_manifest_data, "base_out": base_out,
-                                 "fullres_dir": fullres_dir})
+                                 "fullres_dir": None if fullres_is_persistent else fullres_dir})
 
             if odd_even_mode == "interleave":
                 groups, order = {}, []
@@ -4571,6 +4654,7 @@ class AutoCartaBridge:
             cache = {}
             self._audit_inspect_cache = cache
         from autocarta.inspector.tiff_psd_inspector import inspect_file
+        to_inspect: list[tuple[int, str, tuple[str, float]]] = []
         for trow in tpl_rows:
             fp = str(trow["file_path"] or "").strip()
             if not fp:
@@ -4584,12 +4668,41 @@ class AutoCartaBridge:
                 mtime = os.path.getmtime(cand)
                 ckey = (os.path.abspath(cand), mtime)
                 cached = cache.get(ckey)
-                if cached is None:
-                    cached = inspect_file(cand)
-                    cache[ckey] = cached
-                inspect_by_template[int(trow["id"])] = cached
+                if cached is not None:
+                    inspect_by_template[int(trow["id"])] = cached
+                else:
+                    to_inspect.append((int(trow["id"]), cand, ckey))
             except Exception:
                 continue
+
+        if to_inspect:
+            # Deduplicate identical files across templates and inspect in parallel without linked blobs.
+            unique_cands: dict[tuple[str, float], str] = {}
+            for _tid, cand, ckey in to_inspect:
+                unique_cands.setdefault(ckey, cand)
+
+            def _run_inspect(item):
+                ckey, cand = item
+                try:
+                    return ckey, inspect_file(cand, include_linked=False)
+                except Exception:
+                    return ckey, None
+
+            if len(unique_cands) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(6, len(unique_cands))) as pool:
+                    for ckey, data in pool.map(_run_inspect, unique_cands.items()):
+                        if data is not None:
+                            cache[ckey] = data
+            else:
+                for item in unique_cands.items():
+                    ckey, data = _run_inspect(item)
+                    if data is not None:
+                        cache[ckey] = data
+
+            for tid_i, _cand, ckey in to_inspect:
+                if ckey in cache:
+                    inspect_by_template[tid_i] = cache[ckey]
 
         result = dict(card_audit.audit_catalog_vs_cards(
             self.db_path, brand_id, variant_id, template_ids=tids,
@@ -4638,6 +4751,7 @@ class AutoCartaBridge:
             cache = {}
             self._audit_inspect_cache = cache
         from autocarta.inspector.tiff_psd_inspector import inspect_file
+        to_inspect: list[tuple[int, str, tuple[str, float]]] = []
         for trow in tpl_rows:
             fp = str(trow["file_path"] or "").strip()
             if not fp:
@@ -4651,12 +4765,41 @@ class AutoCartaBridge:
                 mtime = os.path.getmtime(cand)
                 ckey = (os.path.abspath(cand), mtime)
                 cached = cache.get(ckey)
-                if cached is None:
-                    cached = inspect_file(cand)
-                    cache[ckey] = cached
-                inspect_by_template[int(trow["id"])] = cached
+                if cached is not None:
+                    inspect_by_template[int(trow["id"])] = cached
+                else:
+                    to_inspect.append((int(trow["id"]), cand, ckey))
             except Exception:
                 continue
+
+        if to_inspect:
+            # Deduplicate identical files across templates and inspect in parallel without linked blobs.
+            unique_cands: dict[tuple[str, float], str] = {}
+            for _tid, cand, ckey in to_inspect:
+                unique_cands.setdefault(ckey, cand)
+
+            def _run_inspect(item):
+                ckey, cand = item
+                try:
+                    return ckey, inspect_file(cand, include_linked=False)
+                except Exception:
+                    return ckey, None
+
+            if len(unique_cands) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(6, len(unique_cands))) as pool:
+                    for ckey, data in pool.map(_run_inspect, unique_cands.items()):
+                        if data is not None:
+                            cache[ckey] = data
+            else:
+                for item in unique_cands.items():
+                    ckey, data = _run_inspect(item)
+                    if data is not None:
+                        cache[ckey] = data
+
+            for tid_i, _cand, ckey in to_inspect:
+                if ckey in cache:
+                    inspect_by_template[tid_i] = cache[ckey]
 
         if not inspect_by_template:
             return {"ok": True, "brand_code": brand_code_out, "dishes": [],

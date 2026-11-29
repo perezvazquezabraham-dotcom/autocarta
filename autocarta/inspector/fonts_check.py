@@ -8,12 +8,19 @@ archivos TTF/OTF/TTC para obtener el nombre PostScript (nameID 6) y la familia
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import sqlite3
 import struct
+import tempfile
+import threading
 
 _FONT_EXTS = {".ttf", ".otf", ".ttc", ".otc"}
+_FONTS_CACHE_VERSION = 1
+_FONTS_CACHE_LOCK = threading.RLock()
+_FONTS_CACHE: dict[tuple, dict] = {}
 
 
 def _decode_name(raw: bytes, platform: int, encoding: int) -> str:
@@ -121,44 +128,187 @@ def _registry_fonts() -> dict:
     return out
 
 
+_DEFAULT_PARSE_FONT_FILE = parse_font_file
+_DEFAULT_LISTDIR = os.listdir
+_DEFAULT_REGISTRY_FONTS = _registry_fonts
+
+
+def _registry_cache_signature() -> tuple:
+    if _registry_fonts is not _DEFAULT_REGISTRY_FONTS:
+        raw = json.dumps(_registry_fonts(), sort_keys=True, ensure_ascii=False,
+                         separators=(",", ":"))
+        return ("values", hashlib.sha256(raw.encode("utf-8")).hexdigest())
+    try:
+        import winreg
+    except ImportError:
+        return (None, None)
+    signature = []
+    sub = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                info = winreg.QueryInfoKey(key)
+                signature.append((int(info[1]), int(info[2])))
+        except OSError:
+            signature.append(None)
+    return tuple(signature)
+
+
+def _fonts_dirs_signature(dirs: list[str]) -> tuple:
+    signature = []
+    for directory in dirs:
+        count = max_mtime_ns = total_size = 0
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = entry.name
+                    dot = name.rfind(".")
+                    if dot < 0 or name[dot:].lower() not in _FONT_EXTS:
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    count += 1
+                    if st.st_mtime_ns > max_mtime_ns:
+                        max_mtime_ns = st.st_mtime_ns
+                    total_size += st.st_size
+        except OSError:
+            pass
+        signature.append((os.path.normcase(os.path.abspath(directory)),
+                          count, max_mtime_ns, total_size))
+    return tuple(signature)
+
+
+def _fonts_cache_path() -> str:
+    local = os.environ.get("LOCALAPPDATA")
+    base = local if local else tempfile.gettempdir()
+    return os.path.join(base, "AutoCarta", "cache", "fonts_index_v1.json")
+
+
+def _copy_fonts_result(result: dict) -> dict:
+    copied = dict(result)
+    copied["fonts"] = [dict(font) for font in result["fonts"]]
+    copied["postscript_names"] = set(result["postscript_names"])
+    copied["families"] = set(result["families"])
+    copied["registry"] = dict(result["registry"])
+    copied["directories"] = list(result["directories"])
+    return copied
+
+
+def _load_fonts_disk_cache(path: str, signature: str) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if (not isinstance(payload, dict)
+                or payload.get("version") != _FONTS_CACHE_VERSION
+                or payload.get("signature") != signature):
+            return None
+        data = payload.get("result")
+        if (not isinstance(data, dict)
+                or not isinstance(data.get("fonts"), list)
+                or not all(isinstance(font, dict) for font in data["fonts"])
+                or not isinstance(data.get("postscript_names"), list)
+                or not isinstance(data.get("families"), list)
+                or not isinstance(data.get("registry"), dict)
+                or not isinstance(data.get("directories"), list)):
+            return None
+        restored = dict(data)
+        restored["postscript_names"] = set(data["postscript_names"])
+        restored["families"] = set(data["families"])
+        return restored
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _write_fonts_disk_cache(path: str, signature: str, result: dict) -> None:
+    tmp_path = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        cached = dict(result)
+        cached["postscript_names"] = sorted(result["postscript_names"])
+        cached["families"] = sorted(result["families"])
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=os.path.dirname(path),
+            prefix="fonts_index_v1.", suffix=".tmp", delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump({"version": _FONTS_CACHE_VERSION, "signature": signature,
+                       "result": cached}, fh, ensure_ascii=False,
+                      separators=(",", ":"))
+        os.replace(tmp_path, path)
+    except (OSError, TypeError, ValueError):
+        pass
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def scan_installed_fonts() -> dict:
     dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")]
     local = os.environ.get("LOCALAPPDATA")
     if local:
         dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
-    fonts = []
-    postscript = set()
-    families = set()
-    seen_files = set()
-    for d in dirs:
-        if not os.path.isdir(d):
-            continue
-        for fn in os.listdir(d):
-            ext = os.path.splitext(fn)[1].lower()
-            if ext not in _FONT_EXTS:
+    signature = (tuple(dirs), _fonts_dirs_signature(dirs), _registry_cache_signature())
+    signature_text = json.dumps(signature, ensure_ascii=False, separators=(",", ":"))
+    ram_key = (signature, parse_font_file, os.listdir, _registry_fonts)
+    cache_path = _fonts_cache_path()
+    use_disk_cache = (
+        parse_font_file is _DEFAULT_PARSE_FONT_FILE
+        and os.listdir is _DEFAULT_LISTDIR
+        and _registry_fonts is _DEFAULT_REGISTRY_FONTS
+    )
+
+    with _FONTS_CACHE_LOCK:
+        cached = _FONTS_CACHE.get(ram_key)
+        if cached is not None:
+            return _copy_fonts_result(cached)
+        if use_disk_cache:
+            cached = _load_fonts_disk_cache(cache_path, signature_text)
+            if cached is not None:
+                _FONTS_CACHE[ram_key] = cached
+                return _copy_fonts_result(cached)
+
+        fonts = []
+        postscript = set()
+        families = set()
+        seen_files = set()
+        for d in dirs:
+            if not os.path.isdir(d):
                 continue
-            path = os.path.join(d, fn)
-            rp = os.path.normcase(os.path.abspath(path))
-            if rp in seen_files:
-                continue
-            seen_files.add(rp)
-            for info in parse_font_file(path):
-                ps = info.get("postscript")
-                fam = info.get("family")
-                tfam = info.get("typo_family")
-                if ps:
-                    postscript.add(ps)
-                if fam:
-                    families.add(fam)
-                if tfam:
-                    families.add(tfam)
-                fonts.append({"file": path, "postscript": ps, "family": fam,
-                              "typo_family": tfam, "full": info.get("full"),
-                              "subfamily": info.get("subfamily"),
-                              "typo_subfamily": info.get("typo_subfamily")})
-    reg = _registry_fonts()
-    return {"fonts": fonts, "postscript_names": postscript, "families": families,
-            "registry": reg, "directories": dirs}
+            for fn in os.listdir(d):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext not in _FONT_EXTS:
+                    continue
+                path = os.path.join(d, fn)
+                rp = os.path.normcase(os.path.abspath(path))
+                if rp in seen_files:
+                    continue
+                seen_files.add(rp)
+                for info in parse_font_file(path):
+                    ps = info.get("postscript")
+                    fam = info.get("family")
+                    tfam = info.get("typo_family")
+                    if ps:
+                        postscript.add(ps)
+                    if fam:
+                        families.add(fam)
+                    if tfam:
+                        families.add(tfam)
+                    fonts.append({"file": path, "postscript": ps, "family": fam,
+                                  "typo_family": tfam, "full": info.get("full"),
+                                  "subfamily": info.get("subfamily"),
+                                  "typo_subfamily": info.get("typo_subfamily")})
+        reg = _registry_fonts()
+        result = {"fonts": fonts, "postscript_names": postscript, "families": families,
+                  "registry": reg, "directories": dirs}
+        _FONTS_CACHE[ram_key] = result
+        if use_disk_cache:
+            _write_fonts_disk_cache(cache_path, signature_text, result)
+        return _copy_fonts_result(result)
 
 
 def _strip_subset(name: str) -> str:

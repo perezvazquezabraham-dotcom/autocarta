@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 from decimal import Decimal, InvalidOperation
 
 from PIL import ImageFont
@@ -22,6 +23,9 @@ from autocarta.inspector import fonts_check
 _INSTALLED_FONTS_CACHE: dict | None = None
 _FONT_PATH_CACHE: dict[str, str | None] = {}
 _PIL_FONT_CACHE: dict[tuple[str, float], ImageFont.FreeTypeFont] = {}
+_COMPILED_CACHE_LOCK = threading.RLock()
+_COMPILED_MANIFEST_CACHE: dict[tuple[str, int, int], dict | None] = {}
+_COMPILED_INDEX_CACHE: dict[tuple[str, tuple], dict] = {}
 
 # Anchos proporcionales realistas en unidades EM cuando la fuente no se resuelve
 _TABULAR_EM = 0.56  # Dígitos 0-9 y símbolo '$' (cifras tabulares)
@@ -211,11 +215,38 @@ def measure_text_width_ratio(
     }
 
 
+def _empty_compiled_index() -> dict:
+    return {"by_tpl_layer": {}, "by_name_layer": {}, "by_layer_path": {}}
+
+
+def _index_compiled_manifest(data) -> dict:
+    index = _empty_compiled_index()
+    if not isinstance(data, dict):
+        return index
+    tpl = data.get("template") or {}
+    tpl_id = tpl.get("id")
+    src_name = os.path.basename(str(tpl.get("source_name") or tpl.get("name") or "")).casefold()
+    for page in data.get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        for pl in page.get("price_layers") or []:
+            if not isinstance(pl, dict):
+                continue
+            li = pl.get("layer_index")
+            lpath = pl.get("layer_path")
+            if tpl_id is not None and li is not None:
+                index["by_tpl_layer"][(int(tpl_id), int(li))] = pl
+            if src_name and li is not None:
+                index["by_name_layer"][(src_name, int(li))] = pl
+            if lpath:
+                index["by_layer_path"][str(lpath)] = pl
+    return index
+
+
 def _load_compiled_layers_index(compiled_root: str | None) -> dict:
     """Indexa capas de precio de ``manifest.json`` en ``compiled_root``."""
-    index: dict = {"by_tpl_layer": {}, "by_name_layer": {}, "by_layer_path": {}}
     if not compiled_root:
-        return index
+        return _empty_compiled_index()
     root = os.path.abspath(str(compiled_root))
     manifest_paths: list[str] = []
     if os.path.isfile(root) and root.lower().endswith(".json"):
@@ -226,32 +257,37 @@ def _load_compiled_layers_index(compiled_root: str | None) -> dict:
             if "manifest.json" in files:
                 manifest_paths.append(os.path.join(base, "manifest.json"))
 
+    keyed_paths = []
     for mpath in manifest_paths:
         try:
-            with open(mpath, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+            st = os.stat(mpath)
+        except OSError:
             continue
-        if not isinstance(data, dict):
-            continue
-        tpl = data.get("template") or {}
-        tpl_id = tpl.get("id")
-        src_name = os.path.basename(str(tpl.get("source_name") or tpl.get("name") or "")).casefold()
-        for page in data.get("pages") or []:
-            if not isinstance(page, dict):
-                continue
-            for pl in page.get("price_layers") or []:
-                if not isinstance(pl, dict):
-                    continue
-                li = pl.get("layer_index")
-                lpath = pl.get("layer_path")
-                if tpl_id is not None and li is not None:
-                    index["by_tpl_layer"][(int(tpl_id), int(li))] = pl
-                if src_name and li is not None:
-                    index["by_name_layer"][(src_name, int(li))] = pl
-                if lpath:
-                    index["by_layer_path"][str(lpath)] = pl
-    return index
+        keyed_paths.append((mpath, (os.path.realpath(mpath), st.st_mtime_ns, st.st_size)))
+    files_sig = tuple(key for _, key in keyed_paths)
+    index_key = (os.path.realpath(root), files_sig)
+
+    with _COMPILED_CACHE_LOCK:
+        cached = _COMPILED_INDEX_CACHE.get(index_key)
+        if cached is not None:
+            return {name: dict(layers) for name, layers in cached.items()}
+        index = _empty_compiled_index()
+        for mpath, file_key in keyed_paths:
+            if file_key not in _COMPILED_MANIFEST_CACHE:
+                try:
+                    with open(mpath, encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except (OSError, ValueError):
+                    partial = None
+                else:
+                    partial = _index_compiled_manifest(data)
+                _COMPILED_MANIFEST_CACHE[file_key] = partial
+            partial = _COMPILED_MANIFEST_CACHE[file_key]
+            if partial is not None:
+                for name, layers in partial.items():
+                    index[name].update(layers)
+        _COMPILED_INDEX_CACHE[index_key] = index
+        return {name: dict(layers) for name, layers in index.items()}
 
 
 def _extract_layer_style(
@@ -496,13 +532,13 @@ def detect_catalog_overflows(
         }
         price_reason = ""
 
-        if new_amt_str:
+        price_changed = (not old_amt_str) or (old_amt_str != new_amt_str)
+        if new_amt_str and price_changed:
             price_metrics = measure_text_width_ratio(
                 old_token, new_token, font_name=font_name, font_size=font_size
             )
             new_px = float(price_metrics["new_px"])
-            price_changed = (not old_amt_str) or (old_amt_str != new_amt_str)
-            price_grew = price_changed and (
+            price_grew = (
                 not old_amt_str
                 or new_px > float(price_metrics["old_px"])
                 or price_metrics["digit_jump"] > 0

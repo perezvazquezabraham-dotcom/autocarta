@@ -25,9 +25,15 @@ su endian correcto, de forma determinista.
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
+import pickle
 import os
 import re
 import struct
+import tempfile
+import threading
 import time
 
 # ---------------------------------------------------------------------------
@@ -100,6 +106,12 @@ def find_price_tokens(text: str) -> list:
 # Parser de EngineData (sintaxis PostScript/PDF de Adobe)
 # ---------------------------------------------------------------------------
 
+_WS_BYTES = frozenset((0x20, 0x09, 0x0A, 0x0D, 0x0C))
+_DELIM_BYTES = _WS_BYTES | frozenset((0x28, 0x29, 0x3C, 0x3E, 0x5B, 0x5D,
+                                     0x7B, 0x7D, 0x2F, 0x25))
+_INTEGER_RE = re.compile(r"[+-]?\d+")
+
+
 class EngineDataParser:
     """Parser robusto del diccionario Adobe EngineData (bytes -> dict)."""
 
@@ -119,9 +131,10 @@ class EngineDataParser:
     def _ws(self):
         s, n = self.s, self.n
         i = self.i
+        ws = _WS_BYTES
         while i < n:
             c = s[i]
-            if c in (0x20, 0x09, 0x0A, 0x0D, 0x0C):
+            if c in ws:
                 i += 1
             elif c == 0x25:  # % comentario hasta fin de linea
                 while i < n and s[i] not in (0x0A, 0x0D):
@@ -129,16 +142,18 @@ class EngineDataParser:
             else:
                 break
         self.i = i
+        return i
 
     def _peek(self) -> int:
         return self.s[self.i] if self.i < self.n else -1
 
     def _value(self):
-        self._ws()
-        c = self._peek()
+        i = self._ws()
+        s, n = self.s, self.n
+        c = s[i] if i < n else -1
         if c == -1:
             return None
-        if c == 0x3C and self.i + 1 < self.n and self.s[self.i + 1] == 0x3C:  # <<
+        if c == 0x3C and i + 1 < n and s[i + 1] == 0x3C:  # <<
             return self._dict()
         if c == 0x5B:  # [
             return self._array()
@@ -149,28 +164,29 @@ class EngineDataParser:
         return self._token()
 
     def _name(self) -> str:
-        assert self.s[self.i] == 0x2F
-        self.i += 1
-        start = self.i
         s, n = self.s, self.n
-        while self.i < n:
-            c = s[self.i]
-            if c in (0x20, 0x09, 0x0A, 0x0D, 0x0C, 0x28, 0x29, 0x3C, 0x3E,
-                     0x5B, 0x5D, 0x7B, 0x7D, 0x2F, 0x25):
+        assert s[self.i] == 0x2F
+        i = self.i + 1
+        start = i
+        delims = _DELIM_BYTES
+        while i < n:
+            if s[i] in delims:
                 break
-            self.i += 1
-        return s[start:self.i].decode("latin1")
+            i += 1
+        self.i = i
+        return s[start:i].decode("latin1")
 
     def _dict(self) -> dict:
         self.i += 2  # <<
         out = {}
+        s, n = self.s, self.n
         while True:
-            self._ws()
-            c = self._peek()
+            i = self._ws()
+            c = s[i] if i < n else -1
             if c == -1:
                 break
-            if c == 0x3E and self.i + 1 < self.n and self.s[self.i + 1] == 0x3E:
-                self.i += 2
+            if c == 0x3E and i + 1 < n and s[i + 1] == 0x3E:
+                self.i = i + 2
                 break
             if c != 0x2F:
                 # token inesperado: intentar recuperacion saltando un valor
@@ -184,66 +200,69 @@ class EngineDataParser:
     def _array(self) -> list:
         self.i += 1  # [
         out = []
+        s, n = self.s, self.n
         while True:
-            self._ws()
-            c = self._peek()
+            i = self._ws()
+            c = s[i] if i < n else -1
             if c == -1:
                 break
             if c == 0x5D:  # ]
-                self.i += 1
+                self.i = i + 1
                 break
             out.append(self._value())
         return out
 
     def _string(self) -> str:
-        self.i += 1  # (
         s, n = self.s, self.n
+        i = self.i + 1  # (
         buf = bytearray()
+        append = buf.append
         depth = 1
-        while self.i < n:
-            c = s[self.i]
-            self.i += 1
+        while i < n:
+            c = s[i]
+            i += 1
             if c == 0x5C:  # backslash
-                if self.i >= n:
+                if i >= n:
                     break
-                e = s[self.i]
-                self.i += 1
+                e = s[i]
+                i += 1
                 if e == 0x6E:
-                    buf.append(0x0A)
+                    append(0x0A)
                 elif e == 0x72:
-                    buf.append(0x0D)
+                    append(0x0D)
                 elif e == 0x74:
-                    buf.append(0x09)
+                    append(0x09)
                 elif e == 0x62:
-                    buf.append(0x08)
+                    append(0x08)
                 elif e == 0x66:
-                    buf.append(0x0C)
+                    append(0x0C)
                 elif e in (0x28, 0x29, 0x5C):
-                    buf.append(e)
+                    append(e)
                 elif 0x30 <= e <= 0x37:  # octal \ddd
                     oct_ = chr(e)
                     for _ in range(2):
-                        if self.i < n and 0x30 <= s[self.i] <= 0x37:
-                            oct_ += chr(s[self.i])
-                            self.i += 1
+                        if i < n and 0x30 <= s[i] <= 0x37:
+                            oct_ += chr(s[i])
+                            i += 1
                         else:
                             break
-                    buf.append(int(oct_, 8) & 0xFF)
+                    append(int(oct_, 8) & 0xFF)
                 elif e in (0x0A, 0x0D):  # continuacion de linea
-                    if e == 0x0D and self.i < n and s[self.i] == 0x0A:
-                        self.i += 1
+                    if e == 0x0D and i < n and s[i] == 0x0A:
+                        i += 1
                 else:
-                    buf.append(e)
+                    append(e)
             elif c == 0x28:
                 depth += 1
-                buf.append(c)
+                append(c)
             elif c == 0x29:
                 depth -= 1
                 if depth == 0:
                     break
-                buf.append(c)
+                append(c)
             else:
-                buf.append(c)
+                append(c)
+        self.i = i
         raw = bytes(buf)
         if raw[:2] == b"\xfe\xff":
             return raw[2:].decode("utf-16-be", "replace")
@@ -259,14 +278,14 @@ class EngineDataParser:
 
     def _token(self):
         s, n = self.s, self.n
-        start = self.i
-        while self.i < n:
-            c = s[self.i]
-            if c in (0x20, 0x09, 0x0A, 0x0D, 0x0C, 0x28, 0x29, 0x3C, 0x3E,
-                     0x5B, 0x5D, 0x7B, 0x7D, 0x2F, 0x25):
+        i = start = self.i
+        delims = _DELIM_BYTES
+        while i < n:
+            if s[i] in delims:
                 break
-            self.i += 1
-        tok = s[start:self.i].decode("latin1")
+            i += 1
+        self.i = i
+        tok = s[start:i].decode("latin1")
         if tok == "true":
             return True
         if tok == "false":
@@ -274,7 +293,7 @@ class EngineDataParser:
         if tok == "null":
             return None
         try:
-            if re.fullmatch(r"[+-]?\d+", tok):
+            if _INTEGER_RE.fullmatch(tok):
                 return int(tok)
             return float(tok)
         except ValueError:
@@ -1579,6 +1598,93 @@ def _count_layers(node):
 # Orquestacion: inspect_file
 # ---------------------------------------------------------------------------
 
+CACHE_SCHEMA_VERSION = 1
+_INSPECT_CACHE = {}
+_INSPECT_CACHE_LOCK = threading.Lock()
+_INSPECT_CACHE_MAX_ENTRIES = 32
+
+
+def _inspect_cache_paths(key):
+    roots = []
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        roots.append(os.path.join(local_appdata, "AutoCarta", "cache", "inspect_v1"))
+    temp_root = os.path.join(tempfile.gettempdir(), "AutoCarta", "cache", "inspect_v1")
+    if temp_root not in roots:
+        roots.append(temp_root)
+    digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return [os.path.join(root, digest + ".json") for root in roots]
+
+
+def _read_inspect_cache(key):
+    for cache_path in _inspect_cache_paths(key):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict) or payload.get("key") != list(key):
+            continue
+        result = payload.get("result")
+        if isinstance(result, dict):
+            return result
+    return None
+
+
+def _write_inspect_cache(key, result):
+    envelope = {"key": list(key), "result": result}
+    try:
+        payload = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return
+    for cache_path in _inspect_cache_paths(key):
+        temp_path = None
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=os.path.dirname(cache_path),
+                    prefix=os.path.basename(cache_path) + ".", suffix=".tmp",
+                    delete=False) as handle:
+                temp_path = handle.name
+                handle.write(payload)
+            os.replace(temp_path, cache_path)
+            return
+        except OSError:
+            pass
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+
+def _load_inspect_cache(key):
+    with _INSPECT_CACHE_LOCK:
+        blob = _INSPECT_CACHE.get(key)
+    if blob is not None:
+        return pickle.loads(blob)
+    cached = _read_inspect_cache(key)
+    if cached is None:
+        return None
+    blob = pickle.dumps(cached, protocol=pickle.HIGHEST_PROTOCOL)
+    with _INSPECT_CACHE_LOCK:
+        _INSPECT_CACHE.setdefault(key, blob)
+        while len(_INSPECT_CACHE) > _INSPECT_CACHE_MAX_ENTRIES:
+            _INSPECT_CACHE.pop(next(iter(_INSPECT_CACHE)))
+    return cached
+
+
+def _store_inspect_cache(key, result):
+    clean = {k: v for k, v in result.items() if k != "stats"}
+    blob = pickle.dumps(clean, protocol=pickle.HIGHEST_PROTOCOL)
+    with _INSPECT_CACHE_LOCK:
+        _INSPECT_CACHE[key] = blob
+        while len(_INSPECT_CACHE) > _INSPECT_CACHE_MAX_ENTRIES:
+            _INSPECT_CACHE.pop(next(iter(_INSPECT_CACHE)))
+    _write_inspect_cache(key, clean)
+
+
 _PHOTOMETRIC = {0: "WhiteIsZero", 1: "BlackIsZero", 2: "RGB", 3: "Palette",
                 4: "TransparencyMask", 5: "CMYK", 6: "YCbCr", 8: "CIELab",
                 9: "ICCLab", 10: "ITULab", 32803: "CFA", 34892: "LinearRaw"}
@@ -1593,7 +1699,7 @@ def _tag_scalar(tags, tag):
     return value
 
 
-def _parse_photoshop_region(f, blocks, rev, e, psb_hint, result):
+def _parse_photoshop_region(f, blocks, rev, e, psb_hint, result, include_linked=True):
     """Procesa bloques Layr/Lr16/Lr32/lnk2/lnkE de una region Photoshop."""
     layers = []
     channel_skipped = 0
@@ -1613,19 +1719,37 @@ def _parse_photoshop_region(f, blocks, rev, e, psb_hint, result):
             result["layer_block"] = layer_block
         except Exception as exc:
             result["errors"].append("layer_records: %r" % exc)
-    for k in ("lnk2", "lnkE"):
-        if k in blocks:
-            off, ln = blocks[k]
-            try:
-                linked.extend(parse_linked_layers(f, off, ln, rev))
-            except Exception as exc:
-                result["errors"].append("%s: %r" % (k, exc))
+    if include_linked:
+        for k in ("lnk2", "lnkE"):
+            if k in blocks:
+                off, ln = blocks[k]
+                try:
+                    linked.extend(parse_linked_layers(f, off, ln, rev))
+                except Exception as exc:
+                    result["errors"].append("%s: %r" % (k, exc))
     return layers, channel_skipped, linked
 
 
-def inspect_file(path):
-    t0 = time.perf_counter()
+def inspect_file(path, *, include_linked: bool = True):
+    started = time.perf_counter()
     path = os.path.abspath(path)
+    stat = os.stat(path)
+    key = (os.path.realpath(path), stat.st_mtime_ns, stat.st_size,
+           bool(include_linked), CACHE_SCHEMA_VERSION)
+    result = _load_inspect_cache(key)
+    if result is None:
+        result = _inspect_file_uncached(path, include_linked=bool(include_linked))
+        _store_inspect_cache(key, result)
+    result["file"] = path
+    result["filename"] = os.path.basename(path)
+    result["stats"] = {
+        "seconds": round(time.perf_counter() - started, 3),
+        "peak_memory_mb": round(peak_memory_mb(), 2),
+    }
+    return result
+
+
+def _inspect_file_uncached(path, include_linked=True):
     result = {
         "file": path,
         "filename": os.path.basename(path),
@@ -1638,7 +1762,7 @@ def inspect_file(path):
     channel_skipped = 0
     linked = []
     try:
-        with open(path, "rb") as f:
+        with open(path, "rb", buffering=1024 * 1024) as f:
             if ext in (".tif", ".tiff"):
                 tags, e, bigtiff = read_tiff_ifd0(f)
                 result["format"] = "BigTIFF" if bigtiff else "TIFF"
@@ -1681,7 +1805,7 @@ def inspect_file(path):
                     blocks = walk_8bim_blocks(f, start, isd_off + cnt, rev, fe)
                     result["isd_blocks"] = {k: v[1] for k, v in blocks.items()}
                     layers, channel_skipped, linked = _parse_photoshop_region(
-                        f, blocks, rev, fe, wide, result)
+                        f, blocks, rev, fe, wide, result, include_linked=include_linked)
                 else:
                     result["warnings"].append("sin ImageSourceData (tag 37724)")
             elif ext in (".psd", ".psb"):
@@ -1727,13 +1851,14 @@ def inspect_file(path):
                 tail_blocks = walk_8bim_blocks(f, f.tell(), lm_end + 1024 * 1024, rev, e)
                 all_blocks = dict(ir_blocks)
                 all_blocks.update(tail_blocks)
-                for k in ("lnk2", "lnkE"):
-                    if k in all_blocks:
-                        off, ln = all_blocks[k]
-                        try:
-                            linked.extend(parse_linked_layers(f, off, ln, rev))
-                        except Exception as exc:
-                            result["errors"].append("%s: %r" % (k, exc))
+                if include_linked:
+                    for k in ("lnk2", "lnkE"):
+                        if k in all_blocks:
+                            off, ln = all_blocks[k]
+                            try:
+                                linked.extend(parse_linked_layers(f, off, ln, rev))
+                            except Exception as exc:
+                                result["errors"].append("%s: %r" % (k, exc))
                 result["isd_blocks"] = {k: v[1] for k, v in ir_blocks.items()}
             else:
                 raise ValueError("extension no soportada: %s" % ext)
@@ -1812,10 +1937,6 @@ def inspect_file(path):
     result["linked_files"] = linked
     result["fonts_used"] = fonts_used
     result["channel_bytes_skipped"] = channel_skipped
-    result["stats"] = {
-        "seconds": round(time.perf_counter() - t0, 3),
-        "peak_memory_mb": round(peak_memory_mb(), 2),
-    }
     return result
 
 

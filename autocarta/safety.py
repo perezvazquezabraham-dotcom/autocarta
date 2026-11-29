@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import time
 from collections import deque
 from contextlib import suppress
@@ -391,6 +392,8 @@ _PORTABLE_MAX_DIRS = 400
 _PORTABLE_MAX_SECONDS = 1.2
 _PORTABLE_CACHE_TTL_S = 60.0
 _PORTABLE_EMPTY_CACHE_TTL_S = 3.0
+_PORTABLE_DISK_CACHE_TTL_S = 6.0 * 60.0 * 60.0
+_PORTABLE_DISK_CACHE_NAME = "photoshop_portable_v1.json"
 _PORTABLE_IGNORED_DIRS = frozenset({
     "windows", "program files", "program files (x86)", "programdata", "appdata",
     ".git", "node_modules", "$recycle.bin", "system volume information",
@@ -408,11 +411,26 @@ _PHOTOSHOP_RESULT_CACHE: dict[tuple[str, ...], tuple[float, list[dict]]] = {}
 _PHOTOSHOP_RESULT_TTL_S = 5.0
 
 
+def _portable_disk_cache_paths() -> list[str]:
+    local = os.environ.get("LOCALAPPDATA")
+    roots = [local, tempfile.gettempdir()] if local else [tempfile.gettempdir()]
+    return list(dict.fromkeys(
+        os.path.abspath(os.path.join(root, "AutoCarta", "cache", _PORTABLE_DISK_CACHE_NAME))
+        for root in roots))
+
+
 def clear_photoshop_detection_cache() -> None:
     """Vacia la cache del escaneo portatil (util en pruebas o tras mover carpetas)."""
     _PORTABLE_PS_CACHE.clear()
     _PORTABLE_ROOTS_CACHE.clear()
     _PHOTOSHOP_RESULT_CACHE.clear()
+    try:
+        paths = _portable_disk_cache_paths()
+    except (OSError, ValueError):
+        paths = []
+    for path in paths:
+        with suppress(OSError):
+            os.remove(path)
 
 
 def _portable_scan_drives(workspace_dir=None) -> list[str]:
@@ -564,16 +582,67 @@ def _scan_portable_photoshop(roots) -> list[str]:
 
 
 def _portable_photoshop_exes(roots) -> list[str]:
-    """Devuelve las rutas portatiles cacheadas por proceso (TTL corto para pruebas)."""
-    key = "|".join(os.path.normcase(r) for r in roots)
+    """Cache por proceso y disco; en disco solo reverifica los EXE encontrados."""
+    normalized_roots = [os.path.normcase(os.path.abspath(r)) for r in roots]
+    key = "|".join(normalized_roots)
     cached = _PORTABLE_PS_CACHE.get(key)
     now = time.monotonic()
     if cached:
         ttl = _PORTABLE_CACHE_TTL_S if cached[1] else _PORTABLE_EMPTY_CACHE_TTL_S
         if now - cached[0] < ttl:
             return list(cached[1])
+
+    # Las raices de pruebas no deben compartir resultados con el usuario real.
+    try:
+        temp_root = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+    except (OSError, ValueError):
+        temp_root = ""
+    disk_cache = (bool(temp_root) and not os.environ.get("PYTEST_CURRENT_TEST") and not any(
+        root == temp_root or root.startswith(temp_root + os.sep)
+        for root in normalized_roots))
+    if disk_cache:
+        try:
+            cache_paths = _portable_disk_cache_paths()
+        except (OSError, ValueError):
+            cache_paths = []
+        for cache_path in cache_paths:
+            try:
+                with open(cache_path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if not isinstance(data, dict) or data.get("roots") != key:
+                    continue
+                exes = data.get("exes")
+                saved_at = float(data["saved_at"])
+                age = time.time() - saved_at
+                if (not isinstance(exes, list)
+                        or not all(isinstance(exe, str) for exe in exes)
+                        or not 0.0 <= age < _PORTABLE_DISK_CACHE_TTL_S
+                        or not all(os.path.isfile(exe) for exe in exes)):
+                    continue
+                _PORTABLE_PS_CACHE[key] = (time.monotonic(), list(exes))
+                return list(exes)
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+
     exes = _scan_portable_photoshop(roots)
     _PORTABLE_PS_CACHE[key] = (time.monotonic(), list(exes))
+    if disk_cache:
+        payload = {"roots": key, "saved_at": time.time(), "exes": list(exes)}
+        for cache_path in cache_paths:
+            tmp_path = None
+            try:
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                        "w", encoding="utf-8", dir=os.path.dirname(cache_path),
+                        prefix=".photoshop-portable-", suffix=".tmp", delete=False) as fh:
+                    tmp_path = fh.name
+                    json.dump(payload, fh, ensure_ascii=False)
+                os.replace(tmp_path, cache_path)
+                break
+            except (OSError, ValueError, TypeError):
+                if tmp_path:
+                    with suppress(OSError):
+                        os.remove(tmp_path)
     return exes
 
 

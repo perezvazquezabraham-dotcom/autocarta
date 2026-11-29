@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.0 — 2026-11-29 · Aceleración masiva de arranque, auditoría, fuentes, vista previa y exportación 0-PSD
+
+- **Inspector y Revisor de carta (`inspector/tiff_psd_inspector.py`, `globals_link.py`, `card_audit.py`, `webview_bridge.py`):** caché atómica RAM+disco para `inspect_file` (con copias profundas aisladas), modo `include_linked=False` que evita escanear objetos inteligentes en Revisor/Textos repetidos, búfer de lectura de 1 MB, parser EngineData optimizado e inspección en paralelo multi-hilo manteniendo orden determinista.
+- **Fuentes y desbordes (`inspector/fonts_check.py`, `overflow_check.py`):** índice persistente de fuentes de Windows en `%LOCALAPPDATA%\AutoCarta\cache` invalidado por firma de directorios, caché por manifiesto individual y atajo temprano para precios sin cambio.
+- **Exportación 0-PSD y validador PDF CMYK (`exporter/post_validator.py`, `exporter/standalone_exporter.py`, `onboarding.py`):** `validate_pdf_cmyk` inspecciona metadatos y streams XObject directamente sin recodificar páginas CMYK a PNG; `build_fullres_export_manifest` reutiliza caché válida y renderiza páginas en paralelo; `standalone_exporter` exporta páginas en paralelo con paridad byte a byte.
+- **Arranque, miniaturas, vista previa e interfaz (`safety.py`, `webview_bridge.py`, `preview_engine.py`, `webview_app/app.js`):** caché persistente de escaneo Photoshop portable (6 h) y llamada única en `get_bootstrap`, caché en disco de miniaturas (`compiled/_thumbs`) y fondos de vista previa escalados (`%LOCALAPPDATA%\AutoCarta\cache\preview_bg_v1`), caché en memoria para `get_page_link_groups`, `list_sheet_rows` sin reconexión redundante y cargas concurrentes con `Promise.all` en la interfaz.
+
+---
+
 ## 1.12.2 — 2026-11-29 · Evita colisión de manifests huérfanos en `get_bootstrap` y `_find_manifest`
 
 - **Resolución segura de plantillas compiladas (`webview_bridge.py`):** `get_bootstrap` y `_find_manifest` ahora priorizan la ruta declarada en `metadata_json.compiled_manifest` y coincidencia por nombre antes de emparejar por `template.id`, además de sincronizar `variant_id` si cambió. Esto impide que carpetas huérfanas en `compiled/` (de marcas o plantillas borradas que compartían un `id` antiguo, como ocurría con `Carta Bebidas 2027 Zacatlán-MVP.tif`) secuestren el conteo de páginas o la vista previa de una carta recién importada.

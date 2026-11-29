@@ -20,6 +20,7 @@ import io
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from decimal import Decimal
@@ -40,6 +41,7 @@ from autocarta.inspector import fonts_check
 
 DEFAULT_MAX_HEIGHT = 1100
 JPEG_QUALITY = 88
+_PREVIEW_CACHE_VERSION = 1
 
 # Pre-inicializar el codificador JPEG de OpenCV en C++ al importar el modulo.
 cv2.imencode(".jpg", np.zeros((2, 2, 3), dtype=np.uint8), [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
@@ -260,8 +262,50 @@ class PreviewCache:
         _key, data = self.manifest_with_key(manifest_path)
         return data
 
+    def _read_disk_background(self, png_path: str, raw_path: str,
+                              size: tuple[int, int]):
+        try:
+            arr = np.load(raw_path, allow_pickle=False)
+            with Image.open(png_path) as im:
+                if im.size != size or im.mode != "RGB":
+                    return None
+                srgb_arr = np.asarray(im, dtype=np.uint8).copy()
+            if (arr.dtype != np.uint8 or arr.ndim != 3
+                    or arr.shape[2] not in (3, 4)
+                    or arr.shape[:2] != srgb_arr.shape[:2]):
+                return None
+            return arr, srgb_arr
+        except (OSError, ValueError, EOFError):
+            return None
+
+    def _write_disk_background(self, png_path: str, raw_path: str,
+                               arr: np.ndarray, srgb_arr: np.ndarray) -> None:
+        cache_dir = os.path.dirname(png_path)
+        tmp_png = tmp_raw = None
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            fd, tmp_png = tempfile.mkstemp(prefix="preview_", suffix=".tmp", dir=cache_dir)
+            os.close(fd)
+            fd, tmp_raw = tempfile.mkstemp(prefix="preview_", suffix=".tmp", dir=cache_dir)
+            os.close(fd)
+            Image.fromarray(srgb_arr, mode="RGB").save(
+                tmp_png, format="PNG", compress_level=1)
+            with open(tmp_raw, "wb") as fh:
+                np.save(fh, arr, allow_pickle=False)
+            os.replace(tmp_png, png_path)
+            os.replace(tmp_raw, raw_path)
+        except Exception:
+            pass
+        finally:
+            for tmp in (tmp_png, tmp_raw):
+                if tmp:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+
     def background(self, bg_path: str, max_height: int = DEFAULT_MAX_HEIGHT) -> dict:
-        path = os.path.abspath(str(bg_path))
+        path = os.path.realpath(os.path.abspath(str(bg_path)))
         st = os.stat(path)
         key = (path, st.st_mtime_ns, st.st_size, int(max_height))
         with self._lock:
@@ -269,6 +313,7 @@ class PreviewCache:
         if cached is not None:
             return cached
 
+        cached_arrays = None
         with Image.open(path) as im:
             orig_w, orig_h = im.size
             orig_mode = im.mode
@@ -278,30 +323,58 @@ class PreviewCache:
             if max_height and orig_h > max_height:
                 scale = max_height / float(orig_h)
                 size = (max(1, int(round(orig_w * scale))), int(max_height))
-                resized = im.resize(size, Image.LANCZOS)
             else:
                 scale = 1.0
-                resized = im.copy()
+                size = (orig_w, orig_h)
 
-        if orig_mode == "CMYK":
-            small = resized
-            if IP.icc_color_space(raw_icc) == "CMYK":
-                icc = bytes(raw_icc)
+            if orig_mode == "CMYK":
+                color_mode = "CMYK"
+                icc = (bytes(raw_icc) if IP.icc_color_space(raw_icc) == "CMYK"
+                       else IP.load_icc_bytes("Coated FOGRA39")[0])
             else:
-                icc, _ = IP.load_icc_bytes("Coated FOGRA39")
-            arr = np.asarray(small).copy()
-            srgb_im = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
-            srgb_arr = np.asarray(srgb_im).copy()
-            color_mode = "CMYK"
+                color_mode = "RGB"
+                icc = (bytes(raw_icc) if raw_icc and IP.icc_color_space(raw_icc) == "RGB"
+                       else IP.get_srgb_icc_bytes())
+
+            cache_hash = hashlib.sha256()
+            cache_hash.update(os.path.normcase(path).encode("utf-8"))
+            cache_hash.update(repr((st.st_mtime_ns, st.st_size, size,
+                                    _PREVIEW_CACHE_VERSION)).encode("ascii"))
+            cache_hash.update(icc)
+            stem = "bg_%dx%d_%s_v%d" % (
+                size[0], size[1], cache_hash.hexdigest()[:32], _PREVIEW_CACHE_VERSION)
+            cache_dir = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+                                     "AutoCarta", "cache", "preview_bg_v%d" % _PREVIEW_CACHE_VERSION)
+            png_path = os.path.join(cache_dir, stem + ".png")
+            raw_path = os.path.join(cache_dir, stem + ".npy")
+            _tmp_norm = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+            _use_disk_cache = (
+                "pytest-of-" not in os.path.normcase(path)
+                and not os.path.normcase(path).startswith(_tmp_norm + os.sep)
+            )
+            cached_arrays = (
+                self._read_disk_background(png_path, raw_path, size)
+                if _use_disk_cache else None
+            )
+            if cached_arrays is None:
+                resized = im.resize(size, Image.LANCZOS) if size != (orig_w, orig_h) else im.copy()
+
+        if cached_arrays is None:
+            if orig_mode == "CMYK":
+                arr = np.asarray(resized).copy()
+                srgb_im = IP.cmyk_to_srgb(Image.fromarray(arr, mode="CMYK"), icc)
+                srgb_arr = np.asarray(srgb_im).copy()
+            else:
+                # Maestro RGB: conservar los pixeles RGB y convertir a sRGB DIRECTAMENTE
+                # (sin round-trip RGB->CMYK->sRGB, que deslavaba la saturacion).
+                arr = np.asarray(resized.convert("RGB"), dtype=np.uint8).copy()
+                srgb_arr = IP.rgb_patch_to_srgb_array(arr, icc, None)
+                srgb_im = Image.fromarray(srgb_arr, mode="RGB")
+            if _use_disk_cache:
+                self._write_disk_background(png_path, raw_path, arr, srgb_arr)
         else:
-            # Maestro RGB: conservar los pixeles RGB y convertir a sRGB DIRECTAMENTE
-            # (sin round-trip RGB->CMYK->sRGB, que deslavaba la saturacion).
-            arr = np.asarray(resized.convert("RGB"), dtype=np.uint8).copy()
-            icc = (bytes(raw_icc) if raw_icc and IP.icc_color_space(raw_icc) == "RGB"
-                   else IP.get_srgb_icc_bytes())
-            srgb_arr = IP.rgb_patch_to_srgb_array(arr, icc, None)
+            arr, srgb_arr = cached_arrays
             srgb_im = Image.fromarray(srgb_arr, mode="RGB")
-            color_mode = "RGB"
         src_digest = IP._profile_digest(icc)
         entry = {
             "key": key,

@@ -52,7 +52,9 @@ Image.MAX_IMAGE_PIXELS = None
 
 _EXPORT_LOCK = threading.RLock()
 _EXPORT_WORKERS = min(8, max(1, os.cpu_count() or 4))
+_PAGE_EXPORT_WORKERS = min(4, max(1, os.cpu_count() or 2))
 _EXPORT_POOL = ThreadPoolExecutor(max_workers=_EXPORT_WORKERS, thread_name_prefix="autocarta-export")
+_TEXT_RENDER_LOCK = threading.Lock()
 
 _FONT_CACHE: dict = {}
 _INSTALLED_FONTS: dict | None = None
@@ -396,6 +398,13 @@ def _layout_runs_key(sr: list, pr: list) -> tuple:
 
 def _line_layout(line: str, ls: int, sr: list, pr: list,
                  scale: float, size_ratio: float):
+    # FreeType comparte estado interno: una sola fuente a la vez entre paginas.
+    with _TEXT_RENDER_LOCK:
+        return _line_layout_unlocked(line, ls, sr, pr, scale, size_ratio)
+
+
+def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
+                          scale: float, size_ratio: float):
     try:
         cache_key = (
             line, int(ls), _layout_runs_key(sr, pr),
@@ -476,6 +485,11 @@ def _line_layout(line: str, ls: int, sr: list, pr: list,
 
 def _line_masks(chars: list, max_size: float):
     """Mascara union + mascaras por StyleRun (multi-color en la misma linea)."""
+    with _TEXT_RENDER_LOCK:
+        return _line_masks_unlocked(chars, max_size)
+
+
+def _line_masks_unlocked(chars: list, max_size: float):
     try:
         mkey = (
             tuple((c["ch"], id(c["font"]), round(float(c["adv"]), 4),
@@ -1715,9 +1729,11 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     page_size = []
     srgb_icc_bytes = icc_profiles.get_srgb_icc_bytes()
 
-    for idx, page in enumerate(pages, start=1):
-        num = _page_number(page, idx)
-        tag = "%s_Pag_%02d" % (slug, num)
+    allowed_font_fallback = bool(
+        opts.allow_font_fallback and not opts.export_print_pdf and not opts.export_flat_tiff
+    )
+
+    def _page_identity(page):
         bg_path = page["background"]
         bg_key = page.get("_bg_key")
         in_mem_arr = page.get("_bg_array")
@@ -1728,7 +1744,6 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         )
         layers = [_norm_layer(L) for L in page.get("layers") or []]
         ratio = float(page.get("size_ratio") or manifest.get("size_ratio") or opts.size_ratio)
-
         page_dpi = float(page.get("dpi") or 300.0)
         if use_in_mem_arr:
             bg_id = ("mem", id(in_mem_arr),
@@ -1739,257 +1754,361 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         else:
             st_bg = os.stat(bg_path)
             bg_id = ("file", os.path.abspath(bg_path), st_bg.st_mtime_ns, st_bg.st_size, page_dpi)
-
         page_cache_key = (
             bg_id,
             json.dumps(layers, sort_keys=True, ensure_ascii=False),
             round(ratio, 6),
             dst_digest,
             bool(opts.ascii_arrow),
-            bool(_font_fallback_state().get("allowed")),
+            allowed_font_fallback,
         )
-        with _EXPORT_LOCK:
-            p_entry = _RENDERED_PAGE_CACHE.get(page_cache_key)
-            if p_entry is not None:
-                _RENDERED_PAGE_CACHE.pop(page_cache_key, None)
-                _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
+        return (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
+                inline_arr, use_in_mem_arr, layers, ratio)
 
-        if p_entry is not None:
-            arr_final = p_entry["arr_final"]
-            icc_final = p_entry["icc_final"]
-            icc_source_name = p_entry["icc_source_name"]
-            regions = p_entry["regions"]
-            changed = p_entry["changed"]
-            dpi = p_entry["dpi"]
-            w, h = p_entry["w"], p_entry["h"]
-            bg_entry = p_entry["bg_entry"]
-            merged_dirty = p_entry["merged_dirty"]
-            if p_entry.get("used_fonts"):
-                _font_fallback_state().setdefault("used", set()).update(p_entry["used_fonts"])
-        else:
-            t = time.perf_counter()
-            bg_entry = None
-            if use_in_mem_arr:
-                dpi = float(page.get("dpi") or 300.0)
-                rgb_arr = inline_arr
-                if rgb_arr.ndim == 3 and rgb_arr.shape[-1] == 3:
-                    icc_source_name = (icc_profiles.icc_name(in_mem_icc) if in_mem_icc
-                                       else icc_profiles.icc_name(srgb_icc_bytes))
+    def _prepare_page(idx, page, identity):
+        previous_fallback = getattr(_FONT_FALLBACK_STATE, "state", None)
+        _FONT_FALLBACK_STATE.state = {"allowed": allowed_font_fallback, "used": set()}
+        page_stages = {k: 0.0 for k in stages}
+
+        def page_tick(key, t0):
+            page_stages[key] = round(page_stages[key] + time.perf_counter() - t0, 3)
+
+        try:
+            num = _page_number(page, idx)
+            tag = "%s_Pag_%02d" % (slug, num)
+            (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
+             inline_arr, use_in_mem_arr, layers, ratio) = identity
+            with _EXPORT_LOCK:
+                p_entry = _RENDERED_PAGE_CACHE.get(page_cache_key)
+                if p_entry is not None:
+                    _RENDERED_PAGE_CACHE.pop(page_cache_key, None)
+                    _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
+
+            if p_entry is not None:
+                arr_final = p_entry["arr_final"]
+                icc_final = p_entry["icc_final"]
+                icc_source_name = p_entry["icc_source_name"]
+                regions = p_entry["regions"]
+                changed = p_entry["changed"]
+                dpi = p_entry["dpi"]
+                w, h = p_entry["w"], p_entry["h"]
+                bg_entry = p_entry["bg_entry"]
+                merged_dirty = p_entry["merged_dirty"]
+                if p_entry.get("used_fonts"):
+                    _font_fallback_state().setdefault("used", set()).update(p_entry["used_fonts"])
+            else:
+                t = time.perf_counter()
+                bg_entry = None
+                if use_in_mem_arr:
+                    dpi = float(page.get("dpi") or 300.0)
+                    rgb_arr = inline_arr
+                    if rgb_arr.ndim == 3 and rgb_arr.shape[-1] == 3:
+                        icc_source_name = (icc_profiles.icc_name(in_mem_icc) if in_mem_icc
+                                           else icc_profiles.icc_name(srgb_icc_bytes))
+                        rgb_dst_icc = dst_icc
+                        if rgb_dst_icc is None:
+                            rgb_dst_icc, _ = icc_profiles.load_icc_bytes("Coated FOGRA39")
+                        cmyk_im, src_icc = icc_profiles.rgb_to_cmyk(
+                            Image.fromarray(rgb_arr, mode="RGB"),
+                            src_icc=in_mem_icc, dst_icc=rgb_dst_icc,
+                        )
+                        base_bg_arr = np.asarray(cmyk_im).copy()
+                        bg_entry = {
+                            "cmyk": base_bg_arr, "icc": src_icc,
+                            "icc_name": icc_profiles.icc_name(src_icc), "dpi": dpi,
+                            "color_mode": "CMYK", "cmyk_by_dst": {}, "srgb_by_dst": {},
+                        }
+                    else:
+                        if not in_mem_icc:
+                            raise ValueError("fondo en memoria sin perfil ICC")
+                        src_icc = bytes(in_mem_icc)
+                        icc_source_name = icc_profiles.icc_name(src_icc)
+                        bg_entry = icc_profiles.register_memory_background(
+                            "inline_%d_%d" % (id(in_mem_arr), len(src_icc)),
+                            None, rgb_arr.copy(), src_icc, dpi, icc_source_name,
+                        )
+                else:
+                    bg_entry = icc_profiles.get_memory_background(bg_key, bg_path)
+                    if bg_entry is None:
+                        with Image.open(bg_path) as bg_im:
+                            bg_mode = bg_im.mode
+                            raw_icc = bg_im.info.get("icc_profile")
+                            dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
+                            if bg_mode == "CMYK":
+                                if not raw_icc:
+                                    raise ValueError("fondo sin perfil ICC: %s" % bg_path)
+                                src_icc = bytes(raw_icc)
+                                raw_bg_arr = np.asarray(bg_im).copy()
+                                color_mode = "CMYK"
+                            else:
+                                if bg_mode in ("RGBA", "LA", "PA"):
+                                    rgb_im = Image.alpha_composite(
+                                        Image.new("RGBA", bg_im.size, (255, 255, 255)),
+                                        bg_im.convert("RGBA"),
+                                    ).convert("RGB")
+                                else:
+                                    rgb_im = bg_im.convert("RGB")
+                                raw_bg_arr = np.asarray(rgb_im).copy()
+                                src_icc = bytes(raw_icc) if raw_icc else srgb_icc_bytes
+                                color_mode = "RGB"
+                        icc_source_name = icc_profiles.icc_name(src_icc)
+                        eff_key = str(bg_key or ("%s|%d|%d" % (
+                            os.path.abspath(bg_path), os.stat(bg_path).st_mtime_ns, os.stat(bg_path).st_size)))
+                        bg_entry = icc_profiles.register_memory_background(
+                            eff_key, bg_path, raw_bg_arr, src_icc, dpi, icc_source_name,
+                        )
+                        bg_entry["color_mode"] = color_mode
+                    else:
+                        src_icc = bg_entry["icc"]
+                        dpi = float(page.get("dpi") or bg_entry["dpi"] or 300.0)
+                        icc_source_name = bg_entry["icc_name"] or icc_profiles.icc_name(src_icc)
+
+                if (bg_entry.get("color_mode") == "RGB"
+                        or (bg_entry["cmyk"].ndim == 3 and bg_entry["cmyk"].shape[-1] == 3)):
                     rgb_dst_icc = dst_icc
                     if rgb_dst_icc is None:
                         rgb_dst_icc, _ = icc_profiles.load_icc_bytes("Coated FOGRA39")
-                    cmyk_im, src_icc = icc_profiles.rgb_to_cmyk(
-                        Image.fromarray(rgb_arr, mode="RGB"),
-                        src_icc=in_mem_icc, dst_icc=rgb_dst_icc,
-                    )
-                    base_bg_arr = np.asarray(cmyk_im).copy()
-                    bg_entry = {
-                        "cmyk": base_bg_arr, "icc": src_icc,
-                        "icc_name": icc_profiles.icc_name(src_icc), "dpi": dpi,
-                        "color_mode": "CMYK", "cmyk_by_dst": {}, "srgb_by_dst": {},
-                    }
-                else:
-                    if not in_mem_icc:
-                        raise ValueError("fondo en memoria sin perfil ICC")
-                    src_icc = bytes(in_mem_icc)
-                    icc_source_name = icc_profiles.icc_name(src_icc)
-                    bg_entry = icc_profiles.register_memory_background(
-                        "inline_%d_%d" % (id(in_mem_arr), len(src_icc)),
-                        None, rgb_arr.copy(), src_icc, dpi, icc_source_name,
-                    )
-            else:
-                bg_entry = icc_profiles.get_memory_background(bg_key, bg_path)
-                if bg_entry is None:
-                    with Image.open(bg_path) as bg_im:
-                        bg_mode = bg_im.mode
-                        raw_icc = bg_im.info.get("icc_profile")
-                        dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
-                        if bg_mode == "CMYK":
-                            if not raw_icc:
-                                raise ValueError("fondo sin perfil ICC: %s" % bg_path)
-                            src_icc = bytes(raw_icc)
-                            raw_bg_arr = np.asarray(bg_im).copy()
-                            color_mode = "CMYK"
-                        else:
-                            if bg_mode in ("RGBA", "LA", "PA"):
-                                rgb_im = Image.alpha_composite(
-                                    Image.new("RGBA", bg_im.size, (255, 255, 255)),
-                                    bg_im.convert("RGBA"),
-                                ).convert("RGB")
-                            else:
-                                rgb_im = bg_im.convert("RGB")
-                            raw_bg_arr = np.asarray(rgb_im).copy()
-                            src_icc = bytes(raw_icc) if raw_icc else srgb_icc_bytes
-                            color_mode = "RGB"
-                    icc_source_name = icc_profiles.icc_name(src_icc)
-                    eff_key = str(bg_key or ("%s|%d|%d" % (
-                        os.path.abspath(bg_path), os.stat(bg_path).st_mtime_ns, os.stat(bg_path).st_size)))
-                    bg_entry = icc_profiles.register_memory_background(
-                        eff_key, bg_path, raw_bg_arr, src_icc, dpi, icc_source_name,
-                    )
-                    bg_entry["color_mode"] = color_mode
-                else:
-                    src_icc = bg_entry["icc"]
-                    dpi = float(page.get("dpi") or bg_entry["dpi"] or 300.0)
-                    icc_source_name = bg_entry["icc_name"] or icc_profiles.icc_name(src_icc)
+                    bg_entry, src_icc = _cmyk_background_for_export(bg_entry, rgb_dst_icc)
+                base_bg_arr = bg_entry["cmyk"]
+                arr = base_bg_arr.copy()
+                h, w = arr.shape[:2]
+                page_tick("load_bg_s", t)
 
-            if (bg_entry.get("color_mode") == "RGB"
-                    or (bg_entry["cmyk"].ndim == 3 and bg_entry["cmyk"].shape[-1] == 3)):
-                rgb_dst_icc = dst_icc
-                if rgb_dst_icc is None:
-                    rgb_dst_icc, _ = icc_profiles.load_icc_bytes("Coated FOGRA39")
-                bg_entry, src_icc = _cmyk_background_for_export(bg_entry, rgb_dst_icc)
-            base_bg_arr = bg_entry["cmyk"]
-            arr = base_bg_arr.copy()
-            h, w = arr.shape[:2]
-            tick("load_bg_s", t)
-
-            t = time.perf_counter()
-            dirty_rects: list[tuple[int, int, int, int]] = []
-            if any(L.get("dish_move") for L in layers):
-                bg_cmyk = base_bg_arr
-                for L in layers:
-                    dm = L.get("dish_move")
-                    if dm:
-                        layout = _dish_ink_layout(
-                            bg_cmyk, dm["baselines"], float(dm["font_px"]),
-                            1.0, float(dm["price_left_px"])
-                        )
-                        if layout:
-                            moved_box = _move_dish_with_price(
-                                arr, bg_cmyk, layout, dm["shifts"],
-                                dm.get("dx_views", dm["dx"])
+                t = time.perf_counter()
+                dirty_rects: list[tuple[int, int, int, int]] = []
+                if any(L.get("dish_move") for L in layers):
+                    bg_cmyk = base_bg_arr
+                    for L in layers:
+                        dm = L.get("dish_move")
+                        if dm:
+                            layout = _dish_ink_layout(
+                                bg_cmyk, dm["baselines"], float(dm["font_px"]),
+                                1.0, float(dm["price_left_px"])
                             )
-                            if moved_box is not None:
-                                dirty_rects.append(moved_box)
-            regions = []
-            changed = 0
-            prev_target = getattr(_RENDER_DIRTY_TLS, "target_arr", None)
-            prev_rects = getattr(_RENDER_DIRTY_TLS, "rects", None)
-            _RENDER_DIRTY_TLS.target_arr = arr
-            _RENDER_DIRTY_TLS.rects = dirty_rects
-            try:
-                for L in layers:
-                    if L.get("composite_inpaint"):
-                        has_edits = any(
-                            str(r.get("old")) != str(r.get("new"))
-                            for r in (L.get("replacements") or [])
+                            if layout:
+                                moved_box = _move_dish_with_price(
+                                    arr, bg_cmyk, layout, dm["shifts"],
+                                    dm.get("dx_views", dm["dx"])
+                                )
+                                if moved_box is not None:
+                                    dirty_rects.append(moved_box)
+                regions = []
+                changed = 0
+                prev_target = getattr(_RENDER_DIRTY_TLS, "target_arr", None)
+                prev_rects = getattr(_RENDER_DIRTY_TLS, "rects", None)
+                _RENDER_DIRTY_TLS.target_arr = arr
+                _RENDER_DIRTY_TLS.rects = dirty_rects
+                try:
+                    for L in layers:
+                        if L.get("composite_inpaint"):
+                            has_edits = any(
+                                str(r.get("old")) != str(r.get("new"))
+                                for r in (L.get("replacements") or [])
+                            )
+                            if not has_edits and not L.get("dish_move") and not L.get("font_overridden"):
+                                _validate_layer_fonts(L)
+                                continue
+                            if L.get("inpaint_bbox") or L.get("bbox"):
+                                inp_box = _inpaint_composite_bbox(arr, L.get("inpaint_bbox") or L["bbox"])
+                                if inp_box is not None:
+                                    dirty_rects.append(inp_box)
+                        lr = float(L.get("size_ratio") or ratio)
+                        regions.extend(render_layer(arr, L, lr, ascii_arrow=opts.ascii_arrow))
+                        changed += len(L.get("replacements") or [])
+                finally:
+                    _RENDER_DIRTY_TLS.target_arr = prev_target
+                    _RENDER_DIRTY_TLS.rects = prev_rects
+                merged_dirty = _merge_dirty_boxes(dirty_rects, h, w)
+                page_tick("render_s", t)
+
+                t = time.perf_counter()
+                if dst_icc is not None and not icc_profiles.same_profile(src_icc, dst_icc):
+                    cmyk_map = bg_entry.setdefault("cmyk_by_dst", {})
+                    bg_dst = cmyk_map.get(dst_digest)
+                    if bg_dst is None:
+                        bg_dst = icc_profiles.convert_cmyk_array(base_bg_arr, src_icc, dst_icc)
+                        cmyk_map[dst_digest] = bg_dst
+                    arr_final = bg_dst.copy()
+                    for y0, y1, x0, x1 in merged_dirty:
+                        arr_final[y0:y1, x0:x1] = icc_profiles.convert_cmyk_array(
+                            arr[y0:y1, x0:x1], src_icc, dst_icc
                         )
-                        if not has_edits and not L.get("dish_move") and not L.get("font_overridden"):
-                            _validate_layer_fonts(L)
-                            continue
-                        if L.get("inpaint_bbox") or L.get("bbox"):
-                            inp_box = _inpaint_composite_bbox(arr, L.get("inpaint_bbox") or L["bbox"])
-                            if inp_box is not None:
-                                dirty_rects.append(inp_box)
-                    lr = float(L.get("size_ratio") or ratio)
-                    regions.extend(render_layer(arr, L, lr, ascii_arrow=opts.ascii_arrow))
-                    changed += len(L.get("replacements") or [])
-            finally:
-                _RENDER_DIRTY_TLS.target_arr = prev_target
-                _RENDER_DIRTY_TLS.rects = prev_rects
-            merged_dirty = _merge_dirty_boxes(dirty_rects, h, w)
-            tick("render_s", t)
+                    icc_final = dst_icc
+                else:
+                    arr_final, icc_final = arr, (dst_icc if dst_icc is not None else src_icc)
+                page_tick("icc_convert_s", t)
 
-            t = time.perf_counter()
-            if dst_icc is not None and not icc_profiles.same_profile(src_icc, dst_icc):
-                cmyk_map = bg_entry.setdefault("cmyk_by_dst", {})
-                bg_dst = cmyk_map.get(dst_digest)
-                if bg_dst is None:
-                    bg_dst = icc_profiles.convert_cmyk_array(base_bg_arr, src_icc, dst_icc)
-                    cmyk_map[dst_digest] = bg_dst
-                arr_final = bg_dst.copy()
-                for y0, y1, x0, x1 in merged_dirty:
-                    arr_final[y0:y1, x0:x1] = icc_profiles.convert_cmyk_array(
-                        arr[y0:y1, x0:x1], src_icc, dst_icc
-                    )
-                icc_final = dst_icc
-            else:
-                arr_final, icc_final = arr, (dst_icc if dst_icc is not None else src_icc)
-            tick("icc_convert_s", t)
+                p_entry = {
+                    "arr_final": arr_final,
+                    "icc_final": icc_final,
+                    "icc_source_name": icc_source_name,
+                    "regions": regions,
+                    "changed": changed,
+                    "dpi": dpi,
+                    "w": w,
+                    "h": h,
+                    "bg_entry": bg_entry,
+                    "merged_dirty": merged_dirty,
+                    "rgb_arr": None,
+                    "pdf_stream": None,
+                    "used_fonts": tuple(sorted(_font_fallback_state().get("used") or ())),
+                }
+                with _EXPORT_LOCK:
+                    while len(_RENDERED_PAGE_CACHE) >= _RENDERED_PAGE_MAX:
+                        _RENDERED_PAGE_CACHE.pop(next(iter(_RENDERED_PAGE_CACHE)), None)
+                    _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
 
-            p_entry = {
-                "arr_final": arr_final,
-                "icc_final": icc_final,
-                "icc_source_name": icc_source_name,
-                "regions": regions,
-                "changed": changed,
-                "dpi": dpi,
-                "w": w,
-                "h": h,
-                "bg_entry": bg_entry,
-                "merged_dirty": merged_dirty,
-                "rgb_arr": None,
-                "pdf_stream": None,
-                "used_fonts": tuple(sorted(_font_fallback_state().get("used") or ())),
+            icc_final_name = icc_profiles.icc_name(icc_final)
+            rgb_arr = None
+            if opts.export_review_jpg or opts.highlight_changes:
+                t = time.perf_counter()
+                rgb_arr = p_entry.get("rgb_arr")
+                if rgb_arr is None:
+                    final_digest = icc_profiles._profile_digest(icc_final)
+                    srgb_map = bg_entry.setdefault("srgb_by_dst", {})
+                    bg_srgb = srgb_map.get(final_digest)
+                    if bg_srgb is None:
+                        base_cmyk_for_srgb = (
+                            bg_entry["cmyk"]
+                            if icc_profiles.same_profile(bg_entry["icc"], icc_final)
+                            else bg_entry.get("cmyk_by_dst", {}).get(
+                                final_digest,
+                                icc_profiles.convert_cmyk_array(bg_entry["cmyk"], bg_entry["icc"], icc_final),
+                            )
+                        )
+                        bg_srgb = icc_profiles.cmyk_array_to_srgb_array(base_cmyk_for_srgb, icc_final)
+                        srgb_map[final_digest] = bg_srgb
+                    rgb_arr = bg_srgb.copy()
+                    for y0, y1, x0, x1 in merged_dirty:
+                        rgb_arr[y0:y1, x0:x1] = icc_profiles.cmyk_array_to_srgb_array(
+                            arr_final[y0:y1, x0:x1], icc_final
+                        )
+                    p_entry["rgb_arr"] = rgb_arr
+                page_tick("export_jpg_s", t)
+
+            return {
+                "num": num, "tag": tag, "p_entry": p_entry,
+                "arr_final": arr_final, "icc_final": icc_final,
+                "icc_source_name": icc_source_name, "icc_final_name": icc_final_name,
+                "regions": regions, "changed": changed, "dpi": dpi,
+                "w": w, "h": h, "rgb_arr": rgb_arr,
+                "used_fonts": set(_font_fallback_state().get("used") or ()),
+                "stages": page_stages,
             }
-            with _EXPORT_LOCK:
-                while len(_RENDERED_PAGE_CACHE) >= _RENDERED_PAGE_MAX:
-                    _RENDERED_PAGE_CACHE.pop(next(iter(_RENDERED_PAGE_CACHE)), None)
-                _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
+        finally:
+            _FONT_FALLBACK_STATE.state = previous_fallback
 
-        icc_final_name = icc_profiles.icc_name(icc_final)
-        prices_changed += changed
-        page_size.append([w, h])
+    jobs = list(enumerate(pages, start=1))
+    identities = {idx: _page_identity(page) for idx, page in jobs}
+    unique_jobs = []
+    unique_index = {}
+    first_idx_by_key = {}
+    for job in jobs:
+        key = identities[job[0]][0]
+        if key not in unique_index:
+            unique_index[key] = len(unique_jobs)
+            first_idx_by_key[key] = job[0]
+            unique_jobs.append(job)
+    workers = min(_PAGE_EXPORT_WORKERS, len(unique_jobs))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers,
+                                thread_name_prefix="autocarta-page") as ex:
+            prepared_unique = list(ex.map(
+                lambda job: _prepare_page(job[0], job[1], identities[job[0]]),
+                unique_jobs,
+            ))
+    else:
+        prepared_unique = [
+            _prepare_page(job[0], job[1], identities[job[0]]) for job in unique_jobs
+        ]
+    prepared_pages = []
+    for idx, page in jobs:
+        key = identities[idx][0]
+        prepared = dict(prepared_unique[unique_index[key]])
+        prepared["num"] = _page_number(page, idx)
+        prepared["tag"] = "%s_Pag_%02d" % (slug, prepared["num"])
+        if idx != first_idx_by_key[key]:
+            prepared["stages"] = {k: 0.0 for k in stages}
+        prepared_pages.append(prepared)
+
+    def _write_page(prepared):
+        write_stages = {k: 0.0 for k in stages}
+        page_files = []
+        region_entry = None
+        num = prepared["num"]
+        tag = prepared["tag"]
+        w, h = prepared["w"], prepared["h"]
+
+        def write_tick(key, t0):
+            write_stages[key] = round(write_stages[key] + time.perf_counter() - t0, 3)
 
         if opts.export_flat_tiff:
             t = time.perf_counter()
-            final_im = Image.fromarray(arr_final, mode="CMYK")
-            final_im.info["icc_profile"] = icc_final
-            final_im.info["dpi"] = (dpi, dpi)
+            final_im = Image.fromarray(prepared["arr_final"], mode="CMYK")
+            final_im.info["icc_profile"] = prepared["icc_final"]
+            final_im.info["dpi"] = (prepared["dpi"], prepared["dpi"])
             p = os.path.join(out, tag + "_CMYK.tif")
-            _atomic_save_image(final_im, p, compression="tiff_lzw", dpi=(dpi, dpi),
-                               icc_profile=icc_final)
-            files.append({"type": "flat_tiff", "path": p, "page": num,
-                          "width_px": w, "height_px": h})
-            tick("export_tiff_s", t)
+            _atomic_save_image(final_im, p, compression="tiff_lzw",
+                               dpi=(prepared["dpi"], prepared["dpi"]),
+                               icc_profile=prepared["icc_final"])
+            page_files.append({"type": "flat_tiff", "path": p, "page": num,
+                               "width_px": w, "height_px": h})
+            write_tick("export_tiff_s", t)
 
         rgb = None
         if opts.export_review_jpg or opts.highlight_changes:
             t = time.perf_counter()
-            rgb_arr = p_entry.get("rgb_arr")
-            if rgb_arr is None:
-                final_digest = icc_profiles._profile_digest(icc_final)
-                srgb_map = bg_entry.setdefault("srgb_by_dst", {})
-                bg_srgb = srgb_map.get(final_digest)
-                if bg_srgb is None:
-                    base_cmyk_for_srgb = (
-                        bg_entry["cmyk"]
-                        if icc_profiles.same_profile(bg_entry["icc"], icc_final)
-                        else bg_entry.get("cmyk_by_dst", {}).get(
-                            final_digest,
-                            icc_profiles.convert_cmyk_array(bg_entry["cmyk"], bg_entry["icc"], icc_final),
-                        )
-                    )
-                    bg_srgb = icc_profiles.cmyk_array_to_srgb_array(base_cmyk_for_srgb, icc_final)
-                    srgb_map[final_digest] = bg_srgb
-                rgb_arr = bg_srgb.copy()
-                for y0, y1, x0, x1 in merged_dirty:
-                    rgb_arr[y0:y1, x0:x1] = icc_profiles.cmyk_array_to_srgb_array(
-                        arr_final[y0:y1, x0:x1], icc_final
-                    )
-                p_entry["rgb_arr"] = rgb_arr
-            rgb = Image.fromarray(rgb_arr, mode="RGB")
+            rgb = Image.fromarray(prepared["rgb_arr"], mode="RGB")
             rgb.info["icc_profile"] = srgb_icc_bytes
-            rgb.info["dpi"] = (dpi, dpi)
+            rgb.info["dpi"] = (prepared["dpi"], prepared["dpi"])
             if opts.export_review_jpg:
                 p = os.path.join(out, tag + ".jpg")
                 _atomic_save_image(rgb, p, quality=opts.jpg_quality, subsampling=0,
                                    icc_profile=srgb_icc_bytes)
-                files.append({"type": "review_jpg", "path": p, "page": num,
-                              "width_px": w, "height_px": h})
-            tick("export_jpg_s", t)
+                page_files.append({"type": "review_jpg", "path": p, "page": num,
+                                   "width_px": w, "height_px": h})
+            write_tick("export_jpg_s", t)
 
         if opts.highlight_changes:
             t = time.perf_counter()
-            hl, drawn = draw_change_highlights(rgb, regions)
+            hl, drawn = draw_change_highlights(rgb, prepared["regions"])
             p = os.path.join(out, tag + "_cambios.jpg")
             _atomic_save_image(hl, p, quality=opts.jpg_quality, subsampling=0,
                                icc_profile=srgb_icc_bytes)
-            files.append({"type": "changes_jpg", "path": p, "page": num,
-                          "width_px": w, "height_px": h})
-            regions_by_page[str(num)] = drawn
-            tick("highlight_s", t)
+            page_files.append({"type": "changes_jpg", "path": p, "page": num,
+                               "width_px": w, "height_px": h})
+            region_entry = (str(num), drawn)
+            write_tick("highlight_s", t)
+        return {"files": page_files, "region": region_entry, "stages": write_stages}
+
+    if (len(prepared_pages) > 1
+            and (opts.export_flat_tiff or opts.export_review_jpg or opts.highlight_changes)):
+        with ThreadPoolExecutor(max_workers=min(_PAGE_EXPORT_WORKERS, len(prepared_pages)),
+                                thread_name_prefix="autocarta-write") as ex:
+            written_pages = list(ex.map(_write_page, prepared_pages))
+    else:
+        written_pages = [_write_page(prepared) for prepared in prepared_pages]
+
+    for prepared, written in zip(prepared_pages, written_pages):
+        for key, elapsed in prepared["stages"].items():
+            stages[key] = round(stages[key] + elapsed, 3)
+        for key, elapsed in written["stages"].items():
+            stages[key] = round(stages[key] + elapsed, 3)
+        files.extend(written["files"])
+        if written["region"] is not None:
+            regions_by_page[written["region"][0]] = written["region"][1]
+        _font_fallback_state().setdefault("used", set()).update(prepared["used_fonts"])
+        num = prepared["num"]
+        p_entry = prepared["p_entry"]
+        arr_final = prepared["arr_final"]
+        icc_final = prepared["icc_final"]
+        icc_source_name = prepared["icc_source_name"]
+        icc_final_name = prepared["icc_final_name"]
+        changed = prepared["changed"]
+        dpi = prepared["dpi"]
+        w, h = prepared["w"], prepared["h"]
+        prices_changed += changed
+        page_size.append([w, h])
 
         if opts.export_print_pdf:
             pdf_pages.append((arr_final, dpi))

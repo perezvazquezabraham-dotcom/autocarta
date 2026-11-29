@@ -1832,36 +1832,33 @@
     }
     renderGlobalsToggle();
 
-    // Ortografía offline si el método está cableado en el puente
-    if (state.previewRows.length) {
-      const spellRes = await api("check_dish_spelling", state.previewRows.map((r) => ({
+    // 2. Ortografía y páginas son independientes; se cargan al mismo tiempo.
+    const spellRequest = state.previewRows.length
+      ? api("check_dish_spelling", state.previewRows.map((r) => ({
         product_id: r.product_id,
         display_name: r.display_name,
-      })));
-      state.spellFlags = spellRes.ok && spellRes.by_product_id ? spellRes.by_product_id : {};
-    } else {
-      state.spellFlags = {};
-    }
-    if (seq !== contextSeq) return;
-
-    // 2. Plantilla compilada y páginas
+      }))).catch(() => null)
+      : Promise.resolve(null);
     state.activeTemplate = pickTemplateForContext();
-    await loadTemplatePages(preservePageNum);
+    const [, spellRes] = await Promise.all([
+      loadTemplatePages(preservePageNum),
+      spellRequest,
+    ]);
     if (seq !== contextSeq) return;
+    state.spellFlags = spellRes && spellRes.ok && spellRes.by_product_id ? spellRes.by_product_id : {};
 
     // 3. Render vista activa (el salto desde Hoja selecciona la página antes)
     if (!skipRender) {
-      if (state.view === "preview") {
-        renderPreviewTable();
-        await renderLiveProof();
-      } else {
-        await loadMultiCategorySheet();
-      }
+      if (state.view === "preview") renderPreviewTable();
+      refreshFontOverview().catch(() => null);
+      const renderRequest = state.view === "preview" ? renderLiveProof() : loadMultiCategorySheet();
+      await renderRequest;
+    } else {
+      refreshFontOverview().catch(() => null);
     }
 
     // 4. Badges de desbordamiento en segundo plano (no bloquea el render)
     if (!skipRender) loadOverflowFlags();
-    refreshFontOverview();
   }
 
   // ---------- Globals (Complementos enlazados) ----------
@@ -2529,8 +2526,11 @@
       args.push(false, state.activeIcc);
     }
     const guidesRequest = state.guidesEnabled
-      ? api("get_guides", state.activeTemplate.id, state.activePage.slug)
+      ? api("get_guides", renderTemplateId, renderPageSlug)
       : Promise.resolve(null);
+    const linksRequest = opts.skipReloadLinks
+      ? null
+      : api("get_page_link_groups", renderTemplateId, renderPageSlug);
     const [res, guidesRes] = await Promise.all([
       api("render_preview", ...args),
       guidesRequest,
@@ -2598,7 +2598,7 @@
       if (res.error) toast(res.error, true);
     }
 
-    if (!opts || !opts.skipReloadLinks) await loadAndRenderLinks();
+    if (!opts.skipReloadLinks) await loadAndRenderLinks(linksRequest);
   }
 
   async function compilePageViews(ev) {
@@ -2622,7 +2622,7 @@
     toast((res && res.error) || "No se pudieron compilar las vistas previas", true);
   }
 
-  async function loadAndRenderLinks() {
+  async function loadAndRenderLinks(prefetched = null) {
     const seq = ++linksSeq;
     const overlay = $("linksOverlay");
     if (!overlay || !state.activeTemplate || !state.activePage) {
@@ -2632,7 +2632,7 @@
     const context = currentLinkContext();
     let res;
     try {
-      res = await api("get_page_link_groups", context.templateId, context.pageSlug);
+      res = await (prefetched || api("get_page_link_groups", context.templateId, context.pageSlug));
     } catch (error) {
       if (isCurrentLinkContext(context)) toast(error.message || "No se pudieron cargar las ligas", true, "links_load");
       return;

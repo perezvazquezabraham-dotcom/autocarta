@@ -158,13 +158,14 @@ def _is_block_end(lines: list, i: int) -> bool:
 
 def _missing_period_candidates(lines: list) -> list:
     out = []
+    line_texts = [line for _, line in lines]
     for i, (offset, line) in enumerate(lines):
         text = line.strip()
         if len(text) < 35 or " " not in text:
             continue
         if text.isupper() or "$" in text:
             continue
-        if not _is_block_end([l for _, l in lines], i):
+        if not _is_block_end(line_texts, i):
             continue
         if text[-1] in _PUNCT_END:
             continue
@@ -283,23 +284,35 @@ def _equiv(norm: str) -> str:
 
 
 def _anchor(a_norm: str, b_norm: str) -> bool:
+    b_tokens = core_tokens(b_norm)
     for a in core_tokens(a_norm):
         if len(a) < 3:
             continue
-        for b in core_tokens(b_norm):
+        for b in b_tokens:
             if a == b or SequenceMatcher(None, a, b).ratio() >= 0.8:
                 return True
     return False
 
 
-def _similarity(card_text: str, product_norm: str) -> float:
-    card = _equiv(normalize_name(card_text))
-    prod = _equiv(product_norm)
+def _similarity_equiv(card: str, prod: str) -> float:
     if not card or not prod:
         return 0.0
     if not _anchor(card, prod):
         return 0.0
     return name_similarity(card, prod)
+
+
+def _similarity(card_text: str, product_norm: str) -> float:
+    return _similarity_equiv(_equiv(normalize_name(card_text)), _equiv(product_norm))
+
+
+def _cached_similarity(card: str, prod: str, cache: dict) -> float:
+    key = (card, prod)
+    score = cache.get(key)
+    if score is None:
+        score = _similarity_equiv(card, prod)
+        cache[key] = score
+    return score
 
 
 def _split_lines(raw: str) -> list:
@@ -394,6 +407,7 @@ class _CardUnits:
         self.units = []
         self._by_token = {}
         self._seen = set()
+        self._similarity_cache = {}
 
     def add(self, template_id, template_name, page, layer_path, raw: str):
         if not raw:
@@ -422,9 +436,10 @@ class _CardUnits:
 
     def best(self, product_norm: str):
         best, best_unit = 0.0, None
+        prod = _equiv(product_norm)
         for idx in self.candidates(product_norm):
             unit = self.units[idx]
-            score = _similarity(unit["text"], product_norm)
+            score = _cached_similarity(unit["norm"], prod, self._similarity_cache)
             if score > best:
                 best, best_unit = score, unit
         if best_unit is None or best < PROBABLE_THRESHOLD:
@@ -510,6 +525,12 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         inspect_by_template, compiled_root, templates, slots, template_ids)
 
     active = [p for p in products if p.get("is_active", 1)]
+    product_names = {
+        p["id"]: p.get("display_name") or p.get("canonical_name") or ""
+        for p in active}
+    product_norms = {
+        p["id"]: normalize_name(product_names[p["id"]]) for p in active}
+    product_equiv = {pid: _equiv(norm) for pid, norm in product_norms.items()}
     bound_ids = {s.get("product_id") for s in slots
                  if s.get("product_id") is not None}
 
@@ -518,11 +539,10 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         pid = p["id"]
         if pid in bound_ids:
             continue
-        prod_norm = normalize_name(p.get("display_name") or p.get("canonical_name") or "")
-        unit, score = units.best(prod_norm)
+        unit, score = units.best(product_norms[pid])
         entry = {
             "product_id": pid,
-            "name": p.get("display_name") or p.get("canonical_name") or "",
+            "name": product_names[pid],
             "menu": p.get("menu_type") or "",
             "section": p.get("section") or "",
             "price": catalog_price.get(pid),
@@ -534,10 +554,6 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         }
         missing.append(entry)
 
-    product_norms = {
-        p["id"]: normalize_name(p.get("display_name") or p.get("canonical_name") or "")
-        for p in active}
-
     extra, price_risks = [], []
     for slot in slots:
         if not slot.get("layer_visible", 1):
@@ -548,8 +564,9 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
             raw = (slot.get("matched_dish_text") or slot.get("layer_name")
                    or slot.get("expected_line_context") or "")
             best_pid, best_score = None, 0.0
-            for pid, prod_norm in product_norms.items():
-                score = _similarity(raw, prod_norm) if raw else 0.0
+            raw_norm = _equiv(normalize_name(raw)) if raw and product_equiv else ""
+            for pid, prod_norm in product_equiv.items():
+                score = _cached_similarity(raw_norm, prod_norm, units._similarity_cache)
                 if score > best_score:
                     best_pid, best_score = pid, score
             probable = best_pid is not None and best_score >= PROBABLE_THRESHOLD
@@ -568,9 +585,7 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
                 "score": round(best_score, 4) if probable else 0.0,
             })
             if probable:
-                extra[-1]["suggested_product"] = next(
-                    (p.get("display_name") or p.get("canonical_name")
-                     for p in active if p["id"] == best_pid), "")
+                extra[-1]["suggested_product"] = product_names[best_pid]
             continue
 
         pid = slot.get("product_id")
@@ -597,9 +612,7 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
                 "template_name": tname,
                 "page": slot.get("page_name") or "",
                 "product_id": pid,
-                "product_name": next(
-                    (p.get("display_name") or p.get("canonical_name")
-                     for p in active if p["id"] == pid), ""),
+                "product_name": product_names.get(pid, ""),
                 "card_price": card_price,
                 "catalog_price": cat_price,
                 "confidence": round(confidence, 4),

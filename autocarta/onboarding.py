@@ -2248,6 +2248,98 @@ def _link_or_write_bg_tif(
     _save_fullres_bg(im, work_tif_path, dpi, icc, compression=None)
 
 
+def _fullres_export_blueprint_sig(manifest: dict, master_path: str,
+                                  max_dim: int | None, fast_jpg: bool) -> str | None:
+    """Firma estable del blueprint y de las opciones que cambian el fondo."""
+    try:
+        payload = {
+            "manifest": manifest,
+            "master": hashlib.sha1(os.path.abspath(master_path).encode("utf-8")).hexdigest(),
+            "max_dim": int(max_dim) if max_dim is not None else None,
+            "fast_jpg": bool(fast_jpg),
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha1(raw).hexdigest()
+
+
+def _load_cached_fullres_export_manifest(work_dir: str, source_mtime_ns: int,
+                                         source_size: int, blueprint_sig: str,
+                                         page_count: int) -> dict | None:
+    """Reutiliza un manifest completo solo si el maestro y todos sus TIFF siguen vigentes."""
+    path = os.path.join(work_dir, "manifest.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(cached, dict)
+            or cached.get("fullres_cache_version") != 1
+            or cached.get("source_mtime_ns") != source_mtime_ns
+            or cached.get("source_size") != source_size
+            or cached.get("blueprint_sig") != blueprint_sig
+            or cached.get("fullres_page_count") != page_count
+            or cached.get("full_res_export") is not True
+            or float(cached.get("preview_scale") or 0.0) != 1.0):
+        return None
+    cached_pages = cached.get("pages")
+    if not isinstance(cached_pages, list) or len(cached_pages) != page_count:
+        return None
+    for page in cached_pages:
+        if not isinstance(page, dict) or page.get("background_exists") is not True:
+            return None
+        bg_name = str(page.get("background") or "")
+        if not bg_name or os.path.basename(bg_name) != bg_name:
+            return None
+        bg_path = os.path.join(work_dir, bg_name)
+        cached_stat = page.get("_fullres_background_stat")
+        try:
+            bg_stat = os.stat(bg_path)
+            if (bg_stat.st_size <= 0
+                    or not isinstance(cached_stat, list) or len(cached_stat) != 2
+                    or int(cached_stat[0]) != bg_stat.st_size
+                    or int(cached_stat[1]) != bg_stat.st_mtime_ns):
+                return None
+        except (OSError, TypeError, ValueError):
+            return None
+        meta = _read_tiff_header_meta(bg_path)
+        info = page.get("background_info")
+        if meta is None or not isinstance(info, dict):
+            return None
+        try:
+            if (int(info.get("width") or 0) != int(meta["width"])
+                    or int(info.get("height") or 0) != int(meta["height"])
+                    or abs(float(info.get("dpi") or 0.0) - float(meta["dpi"])) > 0.1):
+                return None
+        except (TypeError, ValueError):
+            return None
+        page["background_path"] = bg_path
+    return cached
+
+
+def _cache_fullres_export_manifest(full: dict, work_dir: str, source_mtime_ns: int,
+                                   source_size: int, blueprint_sig: str,
+                                   page_count: int) -> dict:
+    full["fullres_cache_version"] = 1
+    full["source_mtime_ns"] = source_mtime_ns
+    full["source_size"] = source_size
+    full["blueprint_sig"] = blueprint_sig
+    full["fullres_page_count"] = page_count
+    for page in full.get("pages") or []:
+        try:
+            bg_stat = os.stat(page["background_path"])
+            page["_fullres_background_stat"] = [bg_stat.st_size, bg_stat.st_mtime_ns]
+        except (KeyError, OSError, TypeError):
+            pass
+    try:
+        _write_manifest_atomic(os.path.join(work_dir, "manifest.json"), full)
+    except (OSError, TypeError, ValueError):
+        pass
+    return full
+
+
 def build_fullres_export_manifest(manifest: dict, master_path: str,
                                   work_dir: str, max_dim: int | None = None,
                                   fast_jpg: bool = False) -> dict | None:
@@ -2258,8 +2350,6 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
     cache persistente de fondos 300 DPI invalidado por ``(size, mtime_ns, w, h)``
     y handoff directo en memoria hacia ``standalone_exporter``.
     """
-    import cv2
-
     if not isinstance(manifest, dict) or not master_path or not os.path.isfile(master_path):
         return None
     ext = os.path.splitext(master_path)[1].lower()
@@ -2288,8 +2378,19 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
         return None
     try:
         os.makedirs(work_dir, exist_ok=True)
+        source_stat = os.stat(master_path)
     except OSError:
         return None
+    blueprint_sig = _fullres_export_blueprint_sig(manifest, master_path, max_dim, fast_jpg)
+    if blueprint_sig is not None:
+        cached = _load_cached_fullres_export_manifest(
+            work_dir, source_stat.st_mtime_ns, source_stat.st_size,
+            blueprint_sig, len(pages),
+        )
+        if cached is not None:
+            return cached
+
+    import cv2
 
     is_ai = ext == ".ai"
     artboards = (full.get("structure") == "artboards"
@@ -2353,7 +2454,9 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             _set_icc_name()
         last_w = int(doc.width)
         last_h = int(doc.height)
-        for idx, page in enumerate(pages):
+
+        def _render_native_page(job):
+            idx, page = job
             p_root = str(page.get("page_root") or page.get("name") or "")
             hide_idx = {
                 int(pl["layer_index"]) for pl in (page.get("price_layers") or [])
@@ -2366,17 +2469,29 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
                 hide_layer_indices=hide_idx,
                 also_render_orig=False,
                 max_dim=target_max_dim,
+                collect_garbage=False,
             )
             fw, fh = int(bg_arr.shape[1]), int(bg_arr.shape[0])
-            last_w, last_h = fw, fh
             bg_name = "full_%s_bg_cmyk.tif" % (page.get("slug") or ("pag_%02d" % (idx + 1)))
-            bg_path = os.path.join(work_dir, bg_name)
             NC.save_cmyk_tiff(
-                bg_arr, bg_path, color_mode=doc.color_mode,
+                bg_arr, os.path.join(work_dir, bg_name), color_mode=doc.color_mode,
                 dpi=full_dpi, icc_profile=doc.icc_profile,
             )
-            del bg_arr
-            gc.collect()
+            return idx, bg_name, fw, fh
+
+        jobs = list(enumerate(pages))
+        workers = min(4, os.cpu_count() or 2, len(jobs))
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=workers,
+                                    thread_name_prefix="autocarta-fullres") as ex:
+                native_results = list(ex.map(_render_native_page, jobs))
+        else:
+            native_results = [_render_native_page(job) for job in jobs]
+        gc.collect()
+        for idx, page in enumerate(pages):
+            _idx, bg_name, fw, fh = native_results[idx]
+            last_w, last_h = fw, fh
             bi = page.get("background_info") or {}
             _page_info(
                 page, bg_name, fw, fh,
@@ -2391,7 +2506,10 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
         full["source_dpi"] = round(doc_dpi, 2)
         full["preview_scale"] = 1.0
         full["full_res_export"] = True
-        return full
+        return _cache_fullres_export_manifest(
+            full, work_dir, source_stat.st_mtime_ns, source_stat.st_size,
+            blueprint_sig, len(pages),
+        )
 
     if is_ai:
         _set_icc_name()
@@ -2476,7 +2594,10 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
                     full["source_dpi"] = round(full_dpi, 2)
                     full["preview_scale"] = 1.0
                     full["full_res_export"] = True
-                    return full
+                    return _cache_fullres_export_manifest(
+                        full, work_dir, source_stat.st_mtime_ns, source_stat.st_size,
+                        blueprint_sig, len(pages),
+                    )
 
                 # 2. Hit en disco persistente (~15 ms lectura raw, 0 ms downsample)
                 if os.path.isfile(cached_tif):
@@ -2499,7 +2620,10 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
                         full["source_dpi"] = round(full_dpi, 2)
                         full["preview_scale"] = 1.0
                         full["full_res_export"] = True
-                        return full
+                        return _cache_fullres_export_manifest(
+                            full, work_dir, source_stat.st_mtime_ns, source_stat.st_size,
+                            blueprint_sig, len(pages),
+                        )
 
         # 3. Cold decode: ruta binaria directa IFD0 o fallback PIL thread-safe
         arr_full = _read_tiff_composite_direct(master_path, meta) if meta is not None else None
@@ -2598,7 +2722,10 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
     full["source_dpi"] = round(full_dpi, 2)
     full["preview_scale"] = 1.0
     full["full_res_export"] = True
-    return full
+    return _cache_fullres_export_manifest(
+        full, work_dir, source_stat.st_mtime_ns, source_stat.st_size,
+        blueprint_sig, len(pages),
+    )
 
 
 def _attach_preview_manifest(compiled_root, template_id, file_path, template,
