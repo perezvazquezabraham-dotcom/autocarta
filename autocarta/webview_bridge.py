@@ -145,12 +145,30 @@ def _overflow_block_message(item: dict) -> str:
     )
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({"con", "prn", "aux", "nul"} | {
+    f"{prefix}{number}" for prefix in ("com", "lpt") for number in range(1, 10)
+})
+
+
 def _slug(text) -> str:
-    return "_".join(_norm(text).replace("-", " ").split()) or "carta"
+    normalized = re.sub(r"^[a-z]:", "", _norm(text))
+    slug = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")[:80].rstrip("_")
+    if not slug:
+        return "item"
+    return "_" + slug if slug in _WINDOWS_RESERVED_NAMES else slug
 
 
 def _sanitize_filename(name: str, default: str = "carta") -> str:
-    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "").strip()).strip(" .")
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "").strip())
+    text = re.sub(r"\.{2,}", "", text).strip(" .")
+    if text.split(".", 1)[0].rstrip(" .").casefold() in _WINDOWS_RESERVED_NAMES:
+        text = "_" + text
+    if len(text) > 120:
+        stem, ext = os.path.splitext(text)
+        if ext and len(ext) < 120:
+            text = stem[:120 - len(ext)].rstrip(" .") + ext
+        else:
+            text = text[:120].rstrip(" .")
     return text or default
 
 

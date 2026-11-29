@@ -31,6 +31,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import weakref
 from urllib.parse import quote
 import zlib
 from dataclasses import dataclass, field
@@ -77,7 +78,7 @@ _LAYOUT_RUNS_KEY_CACHE: dict[tuple, tuple] = {}
 _LAYOUT_RUNS_KEY_MAX = 64
 _RENDER_PLAN_CACHE: dict[tuple, tuple] = {}
 _RENDER_PLAN_MAX = 128
-_SEG_BBOX_CACHE: dict[int, tuple[int, int, int, int] | None] = {}
+_SEG_BBOX_CACHE: dict[int, tuple[weakref.ReferenceType, tuple | None]] = {}
 _RENDER_DIRTY_TLS = threading.local()
 
 # Un precio (`$ 103`, `+ $ 229`) es atomico: nunca partir el simbolo del numero.
@@ -314,9 +315,14 @@ def _norm_layer(layer: dict) -> dict:
 
 def _run_at(runs: list, i: int) -> dict:
     for r in runs:
-        if r["from"] <= i < r["to"]:
+        # Los parrafos vacios tienen from == to: su offset exacto es su rango.
+        if r["from"] <= i < r["to"] or r["from"] == r["to"] == i:
             return r
-    return runs[-1]
+    # En un hueco entre runs manda el anterior, nunca el ultimo parrafo lejano.
+    for r in reversed(runs):
+        if r["from"] <= i:
+            return r
+    return runs[0]
 
 
 def _any_installed_font_path(sr: list) -> str:
@@ -489,6 +495,24 @@ def _line_masks(chars: list, max_size: float):
         return _line_masks_unlocked(chars, max_size)
 
 
+def _seg_bbox(seg: np.ndarray) -> tuple[int, int, int, int] | None:
+    """BBox tight validando el array: un id reutilizado nunca hereda otro bbox."""
+    sid = id(seg)
+    with _EXPORT_LOCK:
+        cached = _SEG_BBOX_CACHE.get(sid)
+        if cached is not None and cached[0]() is seg:
+            return cached[1]
+        nz_r = np.nonzero(seg.any(axis=1))[0]
+        if nz_r.size == 0:
+            bbox = None
+        else:
+            r0, r1 = int(nz_r[0]), int(nz_r[-1]) + 1
+            nz_c = np.nonzero(seg[r0:r1].any(axis=0))[0]
+            bbox = (r0, r1, int(nz_c[0]), int(nz_c[-1]) + 1)
+        _SEG_BBOX_CACHE[sid] = (weakref.ref(seg), bbox)
+        return bbox
+
+
 def _line_masks_unlocked(chars: list, max_size: float):
     try:
         mkey = (
@@ -554,16 +578,7 @@ def _line_masks_unlocked(chars: list, max_size: float):
                     for r in run_order]
     with _EXPORT_LOCK:
         for _fill, seg_arr in segments:
-            sid = id(seg_arr)
-            if sid not in _SEG_BBOX_CACHE:
-                nz_r = np.nonzero(seg_arr.any(axis=1))[0]
-                if nz_r.size == 0:
-                    _SEG_BBOX_CACHE[sid] = None
-                else:
-                    r0, r1 = int(nz_r[0]), int(nz_r[-1]) + 1
-                    nz_c = np.nonzero(seg_arr[r0:r1].any(axis=0))[0]
-                    c0, c1 = int(nz_c[0]), int(nz_c[-1]) + 1
-                    _SEG_BBOX_CACHE[sid] = (r0, r1, c0, c1)
+            _seg_bbox(seg_arr)
         res = (full_arr, segments, x, baseline_y, pad_x, boxes)
         if mkey is not None:
             if len(_LINE_MASKS_CACHE) >= _LINE_MASKS_MAX:
@@ -1319,15 +1334,12 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 x0 = int(round(r["x_pen"])) - r["pad_x"] - l0
                 y0 = int(round(r["y"])) - r["baseline_y"] - t0
                 for fill, seg in r["segments"]:
-                    tb = _SEG_BBOX_CACHE.get(id(seg), False)
+                    tb = _seg_bbox(seg)
                     if tb is None:
                         continue
+                    r0, r1, c0, c1 = tb
                     ink = _adapt_color_for_arr(fill, region.shape[2])
-                    if tb is not False:
-                        r0, r1, c0, c1 = tb
-                        SR._paste_alpha(region, seg[r0:r1, c0:c1], x0 + c0, y0 + r0, ink)
-                    else:
-                        SR._paste_alpha(region, seg, x0, y0, ink)
+                    SR._paste_alpha(region, seg[r0:r1, c0:c1], x0 + c0, y0 + r0, ink)
             if dirty_list is not None:
                 dirty_list.append((t0, t1, l0, l1))
             return regions
@@ -1337,30 +1349,20 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         x0 = int(round(r["x_pen"])) - r["pad_x"]
         y0 = int(round(r["y"])) - r["baseline_y"]
         for fill, seg in r["segments"]:
-            tb = _SEG_BBOX_CACHE.get(id(seg), False)
+            tb = _seg_bbox(seg)
             if tb is None:
                 continue
-            if tb is not False:
-                r0, r1, c0, c1 = tb
-                px0, py0 = x0 + c0, y0 + r0
-                sub_seg = seg[r0:r1, c0:c1]
-                SR._paste_alpha(arr, sub_seg, px0, py0,
-                                _adapt_color_for_arr(fill, arr.shape[2]))
-                if dirty_list is not None:
-                    sh, sw = sub_seg.shape
-                    sy0, sx0 = max(0, py0), max(0, px0)
-                    sy1, sx1 = min(H_arr, py0 + sh), min(W_arr, px0 + sw)
-                    if sy1 > sy0 and sx1 > sx0:
-                        dirty_list.append((sy0, sy1, sx0, sx1))
-            else:
-                SR._paste_alpha(arr, seg, x0, y0,
-                                _adapt_color_for_arr(fill, arr.shape[2]))
-                if dirty_list is not None:
-                    sh, sw = seg.shape
-                    sy0, sx0 = max(0, y0), max(0, x0)
-                    sy1, sx1 = min(H_arr, y0 + sh), min(W_arr, x0 + sw)
-                    if sy1 > sy0 and sx1 > sx0:
-                        dirty_list.append((sy0, sy1, sx0, sx1))
+            r0, r1, c0, c1 = tb
+            px0, py0 = x0 + c0, y0 + r0
+            sub_seg = seg[r0:r1, c0:c1]
+            SR._paste_alpha(arr, sub_seg, px0, py0,
+                            _adapt_color_for_arr(fill, arr.shape[2]))
+            if dirty_list is not None:
+                sh, sw = sub_seg.shape
+                sy0, sx0 = max(0, py0), max(0, px0)
+                sy1, sx1 = min(H_arr, py0 + sh), min(W_arr, px0 + sw)
+                if sy1 > sy0 and sx1 > sx0:
+                    dirty_list.append((sy0, sy1, sx0, sx1))
     return regions
 
 

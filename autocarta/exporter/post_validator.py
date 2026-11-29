@@ -144,13 +144,26 @@ _FITZ_CS_HINT_CHANNELS = {
 }
 
 
+def _fitz_color_space(doc, xref: int):
+    """ColorSpace directo o indirecto, sin decodificar la imagen."""
+    cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+    if cs_type == "xref":
+        ref = int(str(cs_value).split()[0])
+        value = doc.xref_object(ref).strip()
+        if value.startswith("["):
+            return "array", value
+        if value.startswith("/"):
+            return "name", value.split()[0]
+    return cs_type, cs_value
+
+
 def _fitz_image_channels(doc, xref: int, cs_hint) -> int:
     """Canales de un XObject sin decodificar ni recomprimir sus pixeles."""
     try:
         length_type, length = doc.xref_get_key(xref, "Length")
         if length_type == "int" and int(length) <= 0:
             return 0
-        cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+        cs_type, cs_value = _fitz_color_space(doc, xref)
         if cs_type == "name":
             return _FITZ_DIRECT_CHANNELS.get(str(cs_value), 0)
         if cs_type == "array":
@@ -173,7 +186,7 @@ def _fitz_image_channels(doc, xref: int, cs_hint) -> int:
 
 def _fitz_icc_xref(doc, xref: int) -> int | None:
     try:
-        cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+        cs_type, cs_value = _fitz_color_space(doc, xref)
         if cs_type == "array":
             parts = str(cs_value).strip().strip("[]").split()
             if len(parts) >= 4 and parts[0] == "/ICCBased":
@@ -190,7 +203,21 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
     errors = []
     info = {"path": path, "expected_pages": expected_pages}
     try:
+        # PyMuPDF repara PDFs truncados en vez de rechazarlos: valida solo los extremos.
+        with open(path, "rb") as f:
+            header = f.read(16)
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 2048))
+            tail = f.read(2048)
+        final_line = tail.rstrip(b"\x00\t\r\n\f ").splitlines()[-1:]
+        if (not header.startswith(b"%PDF-") or b"startxref" not in tail
+                or final_line != [b"%%EOF"]):
+            return {"ok": False, "path": path, "expected_pages": expected_pages,
+                    "errors": ["PDF truncado o danado: falta %PDF-/startxref/%%EOF final"]}
         doc = fitz.open(path)
+        if getattr(doc, "is_repaired", False):
+            doc.close()
+            return {"ok": False, "path": path, "expected_pages": expected_pages,
+                    "errors": ["PDF truncado o danado: PyMuPDF tuvo que repararlo"]}
     except Exception as fitz_error:
         try:
             reader = PdfReader(path)
@@ -231,7 +258,7 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
                 page_n_channels.append(channels)
                 if not has_xobjects:
                     continue
-                cs_type, cs_value = doc.xref_get_key(xref, "ColorSpace")
+                cs_type, cs_value = _fitz_color_space(doc, xref)
                 icc_xref = _fitz_icc_xref(doc, xref)
                 if icc_xref is not None:
                     icc_objs.add(icc_xref)

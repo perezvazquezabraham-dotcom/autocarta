@@ -110,9 +110,10 @@ _ALL_LABEL_WORDS_RE = re.compile(
     r"botella|bot|bottle|sencillo|sencilla|single|doble|double)\b\.?",
     re.IGNORECASE,
 )
+# ``COPA DE`` introduce subplatillos; no es una etiqueta de precio.
 _NAME_LABEL_WORDS_RE = re.compile(
     r"\b(?:hazlo\s+paquete|chico|chica|small|sml|mediano|mediana|medium|"
-    r"grande|grde|large|lrg|individual|ind|paquete|paq|copa|glass|"
+    r"grande|grde|large|lrg|individual|ind|paquete|paq|copa(?!\s+de\b)|glass|"
     r"botella|bot|bottle|sencillo|sencilla|single)\b\.?",
     re.IGNORECASE,
 )

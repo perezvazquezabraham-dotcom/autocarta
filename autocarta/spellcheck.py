@@ -25,7 +25,7 @@ rancheros albanil albañil norteño norteños norteña norteñas machaca jarocha
 jarochos mexicana mexicano barroco barrocos jumbo motuleño motuleños ahogado
 ahogados señor quiche lorraine poblano poblanos tortilla tortillas espanola
 española fritata frittata griega griego frances francesa capricho chef mixtos
-costalito chilaquiles pollo pollos roll campos campirano enfrijolada
+costalito chilaquil chilaquiles pollo pollos roll campos campirano enfrijolada
 enfrijoladas enchilada enchiladas mole suiza suizas atlixqueña atlixqueñas
 encacahuatado encacahuatadas tres salsas keto yucateco yucatecos morita
 panino panini sandwich sandwiches cubano club montecristo monte cristo
@@ -391,14 +391,25 @@ def _is_catalog_inflection_or_cognate(a: str, b: str) -> bool:
             return True
     all_endings = ("", *endings)
     for suffix in all_endings:
-        root_a = a[:-len(suffix)] if suffix else a
+        root_a = a[:-len(suffix)] if suffix and a.endswith(suffix) else a
         if len(root_a) < 4:
             continue
         for other_suffix in all_endings:
-            root_b = b[:-len(other_suffix)] if other_suffix else b
+            root_b = b[:-len(other_suffix)] if other_suffix and b.endswith(other_suffix) else b
             if root_a == root_b:
                 return True
     return False
+
+
+def _is_exact_plural_pair(a: str, b: str) -> bool:
+    """True solo cuando a y b son singular/plural exactos (-s / -es), no typos."""
+    a, b = _strip_accents(a.lower()), _strip_accents(b.lower())
+    if not a or not b or a == b or min(len(a), len(b)) < 4:
+        return False
+    return (
+        a + "s" == b or b + "s" == a
+        or a + "es" == b or b + "es" == a
+    )
 
 
 def _suggest_close(base: str, extra: frozenset, catalog: frozenset) -> list:
@@ -412,7 +423,8 @@ def _suggest_close(base: str, extra: frozenset, catalog: frozenset) -> list:
     return [
         word for word in matches
         if word != base and (
-            word in known or not _is_catalog_inflection_or_cognate(base, word)
+            (word in known and not _is_exact_plural_pair(base, word))
+            or (word not in known and not _is_catalog_inflection_or_cognate(base, word))
         )
     ]
 
@@ -441,6 +453,10 @@ def _suggest_candidates(base: str, max_dist: int):
                 if 0 < distance <= max_dist:
                     found.append((distance, _CORE[cand]))
 
+    found = [
+        (distance, display) for distance, display in found
+        if not _is_exact_plural_pair(base, display)
+    ]
     found.sort(key=lambda item: (item[0], item[1]))
     return found
 

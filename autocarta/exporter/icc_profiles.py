@@ -70,6 +70,7 @@ def _icc_search_dirs() -> list[str]:
 
 
 _ICC_LOCK = threading.RLock()
+_CMS_APPLY_LOCK = threading.RLock()
 _ICC_NAME_CACHE: dict[tuple, str] = {}
 _CMS_PROFILE_CACHE: dict[tuple, ImageCms.ImageCmsProfile] = {}
 _CMS_TRANSFORM_CACHE: dict[tuple, ImageCms.ImageCmsTransform] = {}
@@ -80,8 +81,8 @@ _CURATED_LIST_CACHE: tuple[tuple | None, list[dict] | None] = (None, None)
 _DISCOVER_CACHE: tuple[tuple | None, list[dict] | None] = (None, None)
 _REF_LOOKUP_CACHE: dict[tuple, tuple[bytes, str]] = {}
 
-# cmsFLAGS_NOCACHE (0x0040) desactiva el cache de 1 pixel mutable en LittleCMS2,
-# haciendo cada ImageCmsTransform 100% thread-safe y bit-exacto en paralelo.
+# cmsFLAGS_NOCACHE (0x0040) desactiva el cache de 1 pixel mutable en LittleCMS2;
+# no sustituye _CMS_APPLY_LOCK: una transform compartida nunca se aplica en paralelo.
 _CMS_FLAGS_NOCACHE = 0x0040
 _CMS_WORKERS = min(8, max(1, os.cpu_count() or 4))
 _CMS_POOL = ThreadPoolExecutor(max_workers=_CMS_WORKERS, thread_name_prefix="autocarta-cms")
@@ -537,6 +538,13 @@ def load_icc_bytes(profile_ref: str | bytes) -> tuple[bytes, str]:
     return res
 
 
+def _apply_cms_locked(xform: ImageCms.ImageCmsTransform,
+                      source: Image.Image, target: Image.Image) -> None:
+    # LittleCMS2 comparte buffers internos incluso con cmsFLAGS_NOCACHE.
+    with _CMS_APPLY_LOCK:
+        xform.transform.apply(source.getim(), target.getim())
+
+
 def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransform,
                                in_mode: str = "CMYK") -> np.ndarray:
     """Aplica un ImageCmsTransform sobre un numpy array (multi-hilo si es grande)."""
@@ -546,7 +554,7 @@ def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransfor
     if h * w < _CMS_PARALLEL_MIN_PIXELS or _CMS_WORKERS <= 1 or h < _CMS_WORKERS * 2:
         sub_im = Image.fromarray(arr, mode=in_mode)
         out_im = Image.new(out_mode, (w, h))
-        xform.transform.apply(sub_im.getim(), out_im.getim())
+        _apply_cms_locked(xform, sub_im, out_im)
         return np.asarray(out_im)
 
     step = (h + _CMS_WORKERS - 1) // _CMS_WORKERS
@@ -557,7 +565,7 @@ def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransfor
         y0, y1 = bounds
         sub_im = Image.fromarray(arr[y0:y1], mode=in_mode)
         out_im = Image.new(out_mode, (w, y1 - y0))
-        xform.transform.apply(sub_im.getim(), out_im.getim())
+        _apply_cms_locked(xform, sub_im, out_im)
         out_arr[y0:y1] = np.asarray(out_im)
 
     list(_CMS_POOL.map(_run_strip, slices))
@@ -573,10 +581,10 @@ def _apply_cms_transform(im: Image.Image, xform: ImageCms.ImageCmsTransform,
         arr_out = _apply_cms_transform_array(np.asarray(im), xform, in_mode=im.mode)
         return Image.fromarray(arr_out, mode=xform.output_mode)
     if in_place and im.mode == xform.output_mode:
-        xform.transform.apply(im.getim(), im.getim())
+        _apply_cms_locked(xform, im, im)
         return im
     out = Image.new(xform.output_mode, im.size)
-    xform.transform.apply(im.getim(), out.getim())
+    _apply_cms_locked(xform, im, out)
     return out
 
 

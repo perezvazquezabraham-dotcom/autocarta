@@ -309,7 +309,7 @@ def assert_safe_write_path(target_path, allowed_roots, protected_paths=()) -> st
     target = _norm(target_path)
     for prot in protected_paths or ():
         pn = _norm(prot)
-        if target == pn or is_within(target, pn):
+        if is_same_file_or_path(target, prot) or target == pn or is_within(target, pn):
             raise SafetyViolationError(
                 f"Escritura bloqueada: el destino toca un maestro protegido: {prot}")
     if _is_system_path(target):
@@ -691,7 +691,14 @@ def detect_photoshop_installations(workspace_dir=None) -> list[dict]:
     )
     cached = _PHOTOSHOP_RESULT_CACHE.get(cache_key)
     if cached and time.monotonic() - cached[0] < _PHOTOSHOP_RESULT_TTL_S:
-        return [dict(item) for item in cached[1]]
+        stale = [item for item in cached[1]
+                 if item.get("exists") and not os.path.isfile(item["exe_path"])]
+        if stale:
+            _PHOTOSHOP_RESULT_CACHE.pop(cache_key, None)
+            if any(item.get("source") == "portable" for item in stale):
+                _PORTABLE_PS_CACHE.clear()
+        else:
+            return [dict(item) for item in cached[1]]
 
     def add(name, exe, source):
         exe = os.path.abspath(str(exe))

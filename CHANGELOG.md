@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.1 — 2026-11-29 · Suite de pruebas de propiedades y corrección de 9 bugs reales en exportación, geometría, seguridad y ortografía
+
+- **Pruebas de propiedades (`tests/test_prop_*.py`):** 5 nuevas suites deterministas (más de 1,800 casos adversariales generados) que cubren cada familia de bugs corregidos desde `v1.2.0` hasta `v1.13.0`: precios/redondeo/desbordes/gramaje/Excel, unificación bilingüe/ortografía/onboarding, geometría/guías/ligas/visibilidad, manifests huérfanos/cachés/seguridad/licencias y exportación 0-PSD/PDF CMYK/contrato UI.
+- **Exportación multihilo y geometría (`exporter/standalone_exporter.py`, `exporter/icc_profiles.py`):** elimina carrera de memoria en `_SEG_BBOX_CACHE` (validando identidad del array con `weakref` en lugar de solo `id()`) y protege transformadas LittleCMS concurrentes con lock dedicado (0 diferencias de píxeles entre 1 y varios hilos); corrige `_run_at()` en párrafos vacíos (`from == to`) para que `SpaceBefore` posterior nunca desplace líneas anteriores.
+- **Validador PDF CMYK (`exporter/post_validator.py`):** rechaza PDFs truncados o silenciosamente reparados por PyMuPDF exigiendo `%PDF-`, `startxref`, `%%EOF` final válido y `not doc.is_repaired`.
+- **Seguridad y rutas (`safety.py`, `webview_bridge.py`):** revalida `isfile` al leer la caché de Photoshop; `assert_safe_write_path()` bloquea hardlinks/symlinks hacia maestros; `_slug()` y `_sanitize_filename()` neutralizan traversal (`..`), unidades de disco, nombres reservados de Windows (`CON`, `NUL`, `COM1`…) y longitudes extremas.
+- **Onboarding y ortografía (`onboarding.py`, `spellcheck.py`):** protege prefijos de lista como `COPA DE:` frente a `_strip_price_labels()` (conservando `COPA DE JAMAICA`) y filtra singulares/plurales y cognados (`CHILAQUIL` ↔ `CHILAQUILES`) en todas las rutas de sugerencias.
+
+---
+
 ## 1.13.0 — 2026-11-29 · Aceleración masiva de arranque, auditoría, fuentes, vista previa y exportación 0-PSD
 
 - **Inspector y Revisor de carta (`inspector/tiff_psd_inspector.py`, `globals_link.py`, `card_audit.py`, `webview_bridge.py`):** caché atómica RAM+disco para `inspect_file` (con copias profundas aisladas), modo `include_linked=False` que evita escanear objetos inteligentes en Revisor/Textos repetidos, búfer de lectura de 1 MB, parser EngineData optimizado e inspección en paralelo multi-hilo manteniendo orden determinista.
