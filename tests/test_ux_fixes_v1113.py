@@ -482,3 +482,79 @@ def test_sheet_typing_multi_cell_routes_to_formula_bar(app_js):
     assert '$("formulaInput")' in after_multi
     assert ".focus()" in after_multi
     assert "return;" in after_multi
+
+
+def test_bootstrap_and_find_manifest_ignore_orphan_same_tid(tmp_path):
+    """Un manifest huérfano con el mismo template.id no debe secuestrar get_bootstrap ni _find_manifest."""
+    db_path = tmp_path / "data" / "autocarta.sqlite"
+    db_path.parent.mkdir(parents=True)
+    compiled_root = tmp_path / "compiled"
+
+    repo = CatalogRepository(str(db_path))
+    try:
+        brand_id = repo.ensure_brand("MIVIEJOP", "Mi Viejo Pueblito")
+        variant_id = repo.ensure_variant(brand_id, "Zacatlán", "Zacatlán")
+        cur = repo.conn.execute(
+            "INSERT INTO templates(brand_id,variant_id,menu_type,name,file_path,"
+            "metadata_json,created_at) VALUES(?,?,?,?,?,?,?)",
+            (brand_id, variant_id, "bebidas", "Carta Bebidas 2027 Zacatlán-MVP.tif",
+             str(tmp_path / "Carta Bebidas 2027 Zacatlán-MVP.tif"),
+             json.dumps({"compiled_manifest": "carta_bebidas_zacatlan/manifest.json"}), NOW),
+        )
+        tid = int(cur.lastrowid)
+        repo.conn.commit()
+    finally:
+        repo.close()
+
+    real_dir = compiled_root / "carta_bebidas_zacatlan"
+    real_dir.mkdir(parents=True)
+    (real_dir / "manifest.json").write_text(json.dumps({
+        "manifest_version": 2,
+        "width": 1000, "height": 1400, "dpi": 300,
+        "template": {
+            "id": tid, "brand_id": brand_id, "variant_id": 999,
+            "menu_type": "bebidas",
+            "name": "Carta Bebidas 2027 Zacatlán-MVP.tif",
+            "source_name": "Carta Bebidas 2027 Zacatlán-MVP.tif",
+        },
+        "pages": [
+            {"slug": "pag11", "name": "Pag 11", "background": "pag11.tif", "price_layers": []},
+            {"slug": "pag12", "name": "Pag 12", "background": "pag12.tif", "price_layers": []},
+            {"slug": "pag13", "name": "Pag 13", "background": "pag13.tif", "price_layers": []},
+            {"slug": "pag14", "name": "Pag 14", "background": "pag14.tif", "price_layers": []},
+        ],
+    }), encoding="utf-8")
+
+    # Carpeta huérfana alfabéticamente posterior con el MISMO template.id
+    orphan_dir = compiled_root / "zzz_free_italian_menu"
+    orphan_dir.mkdir(parents=True)
+    (orphan_dir / "manifest.json").write_text(json.dumps({
+        "manifest_version": 2,
+        "width": 800, "height": 1000, "dpi": 300,
+        "template": {
+            "id": tid, "brand_id": 99, "variant_id": 99,
+            "menu_type": "general",
+            "name": "Free Italian Restaurant Menu.psd",
+            "source_name": "Free Italian Restaurant Menu.psd",
+        },
+        "pages": [
+            {"slug": "pag1", "name": "Pag 1", "background": "pag1.tif", "price_layers": []},
+        ],
+    }), encoding="utf-8")
+
+    bridge = AutoCartaBridge(
+        workspace_dir=str(tmp_path),
+        db_path=str(db_path),
+        compiled_root=str(compiled_root),
+    )
+    boot = bridge.get_bootstrap()
+    assert boot["ok"] is True
+    tpl = next(t for t in boot["templates"] if t["id"] == tid)
+    assert tpl["compiled_pages"] == 4
+    assert "carta_bebidas_zacatlan" in tpl["compiled_manifest"]
+
+    mpath, mdata = bridge._find_manifest(tid)
+    assert "carta_bebidas_zacatlan" in mpath
+    assert len(mdata["pages"]) == 4
+    assert mdata["template"]["variant_id"] == variant_id
+

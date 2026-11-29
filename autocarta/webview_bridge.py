@@ -1117,9 +1117,9 @@ class AutoCartaBridge:
             os.path.basename(str(tpl.get("file_path") or "")).strip().lower(),
         } - {""}
         r_names = {
-            str(row["name"] or "").strip().lower(),
+            str((row["name"] if "name" in row.keys() else "") or "").strip().lower(),
             str((row["file_name"] if "file_name" in row.keys() else "") or "").strip().lower(),
-            os.path.basename(str(row["file_path"] or "")).strip().lower(),
+            os.path.basename(str((row["file_path"] if "file_path" in row.keys() else "") or "")).strip().lower(),
         } - {""}
         return bool(m_names & r_names)
 
@@ -1231,6 +1231,11 @@ class AutoCartaBridge:
                 if error is None:
                     m_tid = self._manifest_template_id(data)
                     if m_tid == tid:
+                        if row_vid is not None:
+                            cur_vid = (data.get("template") or {}).get("variant_id")
+                            if cur_vid != int(row_vid):
+                                data = self._persist_rebound_manifest(
+                                    resolved, data, tid, variant_id=row_vid)
                         return remember(resolved, data)
                     if (row is not None and m_tid not in active_tids
                             and self._manifest_matches_row_by_name(data, row)):
@@ -1238,16 +1243,28 @@ class AutoCartaBridge:
                             resolved, data, tid, variant_id=row_vid)
                         return remember(resolved, rebound)
         entries = self._manifests()
-        for entry in entries:
-            if self._manifest_template_id(entry["manifest"]) == tid:
-                if row_vid is not None:
-                    cur_vid = (entry["manifest"].get("template") or {}).get("variant_id")
-                    if cur_vid != int(row_vid):
-                        rebound = self._persist_rebound_manifest(
-                            entry["path"], entry["manifest"], tid,
-                            variant_id=row_vid)
-                        return remember(entry["path"], rebound)
-                return remember(entry["path"], entry["manifest"])
+        tid_matches = [
+            entry for entry in entries
+            if self._manifest_template_id(entry["manifest"]) == tid
+        ]
+        if tid_matches:
+            chosen = None
+            if row is not None:
+                chosen = next(
+                    (e for e in tid_matches
+                     if self._manifest_matches_row_by_name(e["manifest"], row)),
+                    None,
+                )
+            if chosen is None:
+                chosen = tid_matches[0]
+            if row_vid is not None:
+                cur_vid = (chosen["manifest"].get("template") or {}).get("variant_id")
+                if cur_vid != int(row_vid):
+                    rebound = self._persist_rebound_manifest(
+                        chosen["path"], chosen["manifest"], tid,
+                        variant_id=row_vid)
+                    return remember(chosen["path"], rebound)
+            return remember(chosen["path"], chosen["manifest"])
         if row is not None:
             for entry in entries:
                 m_tid = self._manifest_template_id(entry["manifest"])
@@ -1565,11 +1582,16 @@ class AutoCartaBridge:
             all_menus = _sort_menus(m for lst in menus_by_brand.values() for m in lst)
             templates = []
             entries = self._manifests()
+            entries_by_path = {}
+            entries_by_tid = {}
             compiled = {}
             for entry in entries:
+                epath = entry.get("path")
+                if epath:
+                    entries_by_path[os.path.realpath(epath)] = entry
                 tid = (entry["manifest"].get("template") or {}).get("id")
                 if tid is not None:
-                    compiled[int(tid)] = entry
+                    entries_by_tid.setdefault(int(tid), []).append(entry)
             tpl_rows = repo.conn.execute("SELECT * FROM templates ORDER BY id").fetchall()
             active_tids = {int(r["id"]) for r in tpl_rows}
             for row in tpl_rows:
@@ -1581,7 +1603,38 @@ class AutoCartaBridge:
                 except ValueError:
                     meta = {}
                 row_tid = int(row["id"])
-                entry = compiled.get(row_tid)
+                entry = None
+                raw_manifest = meta.get("compiled_manifest")
+                if raw_manifest:
+                    cand_paths = [str(raw_manifest)] if os.path.isabs(str(raw_manifest)) else [
+                        os.path.join(self.compiled_root, str(raw_manifest)),
+                        os.path.join(self.workspace_dir, str(raw_manifest)),
+                    ]
+                    resolved_manifest = next(
+                        (os.path.realpath(p) for p in cand_paths if os.path.isfile(p)),
+                        None,
+                    )
+                    if resolved_manifest and resolved_manifest in entries_by_path:
+                        cand = entries_by_path[resolved_manifest]
+                        m_tid = (cand["manifest"].get("template") or {}).get("id")
+                        if m_tid == row_tid:
+                            entry = cand
+                        elif (m_tid not in active_tids
+                                and self._manifest_matches_row_by_name(cand["manifest"], row)):
+                            rebound = self._persist_rebound_manifest(
+                                cand["path"], cand["manifest"], row_tid,
+                                variant_id=row["variant_id"])
+                            entry = {"path": cand["path"], "manifest": rebound}
+                if entry is None:
+                    tid_cands = entries_by_tid.get(row_tid, [])
+                    if tid_cands:
+                        entry = next(
+                            (c for c in tid_cands
+                             if self._manifest_matches_row_by_name(c["manifest"], row)),
+                            None,
+                        )
+                        if entry is None and len(tid_cands) == 1:
+                            entry = tid_cands[0]
                 if entry is None:
                     for cand in entries:
                         m_tid = (cand["manifest"].get("template") or {}).get("id")
@@ -1594,8 +1647,16 @@ class AutoCartaBridge:
                                 "path": cand["path"],
                                 "manifest": rebound,
                             }
-                            compiled[row_tid] = entry
                             break
+                if entry is not None and row["variant_id"] is not None:
+                    cur_vid = (entry["manifest"].get("template") or {}).get("variant_id")
+                    if cur_vid != int(row["variant_id"]):
+                        rebound = self._persist_rebound_manifest(
+                            entry["path"], entry["manifest"], row_tid,
+                            variant_id=row["variant_id"])
+                        entry = {"path": entry["path"], "manifest": rebound}
+                if entry is not None:
+                    compiled[row_tid] = entry
                 item["compiled"] = entry is not None
                 item["compiled_manifest"] = entry["path"] if entry else None
                 item["compiled_pages"] = len(entry["manifest"].get("pages") or []) if entry else 0

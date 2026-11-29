@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.12.2 — 2026-11-29 · Evita colisión de manifests huérfanos en `get_bootstrap` y `_find_manifest`
+
+- **Resolución segura de plantillas compiladas (`webview_bridge.py`):** `get_bootstrap` y `_find_manifest` ahora priorizan la ruta declarada en `metadata_json.compiled_manifest` y coincidencia por nombre antes de emparejar por `template.id`, además de sincronizar `variant_id` si cambió. Esto impide que carpetas huérfanas en `compiled/` (de marcas o plantillas borradas que compartían un `id` antiguo, como ocurría con `Carta Bebidas 2027 Zacatlán-MVP.tif`) secuestren el conteo de páginas o la vista previa de una carta recién importada.
+- **Pruebas (`tests/test_ux_fixes_v1113.py`, `tests/test_unify_variants_backend.py`):** nueva prueba de regresión contra manifests huérfanos con `template.id` repetido; la prueba sobre la copia local de `MIVIEJOP comidas` ahora se omite limpiamente cuando esa base ya fue unificada.
+
+---
+
 ## 1.12.1 — 2026-11-27 · Guías horizontales reales por renglón en Vista Previa y Hoja de Cálculo
 
 - **Guías horizontales (`preview_engine.py`, `webview_app/app.js`, `styles.css`):** `get_page_guides` calcula la línea base tipográfica real de cada renglón en capas multilínea (incluso sin calibración guardada) y expone `y_norm` junto a `baseline_norm`; la Vista Previa y la vista previa de la Hoja de Cálculo ahora dibujan las guías horizontales en cian limpio (como las verticales) sin duplicar líneas en la misma altura.
