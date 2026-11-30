@@ -12,7 +12,7 @@ negativos en carta; un ajuste masivo que cruce por cero se satura en 0).
 
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 
 DEFAULT_RULE = "psychological_mvc"
 RULES = ("psychological_mvc", "none", "ceil", "nearest", "multiple_5")
@@ -22,12 +22,21 @@ _THRESHOLD = Decimal("0.49")
 
 
 def to_decimal(x) -> Decimal:
-    """Convierte a ``Decimal`` sin arrastrar ruido binario de ``float``."""
-    if isinstance(x, Decimal):
-        return x
-    if isinstance(x, float):
-        return Decimal(str(x))
-    return Decimal(x)
+    """Convierte a ``Decimal`` finito sin arrastrar ruido binario de ``float``."""
+    if x is None or isinstance(x, bool):
+        raise ValueError(f"valor numérico inválido: {x!r}")
+    try:
+        if isinstance(x, Decimal):
+            d = x
+        elif isinstance(x, float):
+            d = Decimal(str(x))
+        else:
+            d = Decimal(x)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError(f"valor numérico inválido: {x!r}") from exc
+    if not d.is_finite():
+        raise ValueError(f"valor numérico inválido: {x!r}")
+    return d
 
 
 def _psychological_mvc(x: Decimal) -> Decimal:

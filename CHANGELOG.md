@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.2 — 2026-11-30 · Endurecimiento pre-presentación tras auditoría empírica con 5 subagentes
+
+- **Importador Excel (`excel/importer.py`):** evita crash `IntegrityError` cuando un Excel repite el mismo platillo (prevalece la última fila y la duplicada queda registrada en el reporte) y reconoce precios guardados como texto con formato (`$125.50`, `14€`, `$120 IND`, `1,250`) en lugar de descartarlos silenciosamente.
+- **Puente e interfaz (`webview_bridge.py`, `webview_app/app.js`):** traduce errores técnicos (`BadZipFile`, `PermissionError`, `InvalidOperation`, SQLite) a mensajes claros en español, valida `price_cents` no numérico en `apply_cell_updates`, escapa HTML en página/mensaje de auditoría y agrega guarda anti doble-clic en `runExport()`.
+- **Motor de precios y matching (`blueprint/tokens.py`, `blueprint/matcher.py`, `pricing/rounding.py`):** búsqueda binaria O(log N) en `_line_of` (elimina cuello cuadrático), ignora negativos sueltos (`-50`) en columnas de precio, valida `NaN`/`Infinity`/`None` con `ValueError` limpio en `round_price` y protege `_price_signal` ante `amount=None` o numérico.
+
+---
+
 ## 1.13.1 — 2026-11-29 · Suite de pruebas de propiedades y corrección de 9 bugs reales en exportación, geometría, seguridad y ortografía
 
 - **Pruebas de propiedades (`tests/test_prop_*.py`):** 5 nuevas suites deterministas (más de 1,800 casos adversariales generados) que cubren cada familia de bugs corregidos desde `v1.2.0` hasta `v1.13.0`: precios/redondeo/desbordes/gramaje/Excel, unificación bilingüe/ortografía/onboarding, geometría/guías/ligas/visibilidad, manifests huérfanos/cachés/seguridad/licencias y exportación 0-PSD/PDF CMYK/contrato UI.

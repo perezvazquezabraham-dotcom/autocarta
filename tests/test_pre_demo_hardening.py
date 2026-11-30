@@ -1,0 +1,211 @@
+"""Pruebas de regresión derivadas de la auditoría empírica previa a presentación (v1.13.2).
+
+Cubre cada hallazgo real encontrado por los 5 subagentes de auditoría:
+1. Excel con nombres duplicados (no debe tronar con IntegrityError UNIQUE).
+2. Precios en Excel guardados como texto con símbolo/coma/IND (no deben perderse).
+3. Traducción de errores técnicos en WebviewBridge._guard a español claro y validación
+   de price_cents no numérico en apply_cell_updates.
+4. Escape HTML en mensajes/páginas de auditoría y guard anti doble-clic en runExport (app.js).
+5. tokens.py: búsqueda binaria O(log N) en _line_of y rechazo de negativos sueltos (-50).
+6. rounding.py: rechazo limpio con ValueError ante NaN/Infinity/None/basura.
+7. matcher.py: _price_signal tolerante a amount=None o numérico.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import time
+import zipfile
+from decimal import Decimal, InvalidOperation
+
+import pytest
+from openpyxl import Workbook
+
+from autocarta.blueprint.matcher import _price_signal
+from autocarta.blueprint.tokens import extract_price_tokens
+from autocarta.db.repository import CatalogRepository
+from autocarta.excel.importer import _as_price, apply_import, preview_import
+from autocarta.pricing.rounding import round_price, to_decimal
+from autocarta.webview_bridge import _friendly_error, _guard
+
+
+def _make_workbook(path, rows, sheet="comidas"):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = sheet
+    ws.append(["Cantidad", "Producto", "Precio Actual", "", "", "", "", "", "", "Precio Final"])
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+
+
+def test_excel_duplicate_product_names_do_not_crash_apply(tmp_path):
+    """Dos filas con el mismo nombre canónico no deben lanzar sqlite3.IntegrityError."""
+    xlsx = tmp_path / "dups.xlsx"
+    db = str(tmp_path / "catalog.sqlite")
+    _make_workbook(xlsx, [
+        ["1 pza", "Tacos al Pastor", 100, "", "", "", "", "", "", 115],
+        ["1 pza", "TACOS   al pastor", 100, "", "", "", "", "", "", 129],
+        ["1 pza", "Quesadilla", 80, "", "", "", "", "", "", 89],
+    ])
+
+    prev = preview_import(xlsx, db, brand="MVC")
+    assert len(prev.upserts) == 2
+    assert any(s["reason"] == "duplicate_product" for s in prev.skipped)
+
+    applied = apply_import(xlsx, db, brand="MVC")
+    assert applied.applied is True
+    assert len(applied.upserts) == 2
+    assert any(s["reason"] == "duplicate_product" for s in applied.skipped)
+
+    repo = CatalogRepository.open_readonly(db)
+    try:
+        rows = repo.conn.execute(
+            "SELECT p.canonical_name, pp.final_price FROM products p "
+            "JOIN product_prices pp ON pp.product_id = p.id ORDER BY p.canonical_name"
+        ).fetchall()
+        by_name = {r["canonical_name"]: Decimal(r["final_price"]) for r in rows}
+        assert by_name["tacos al pastor"] == Decimal("129")
+        assert by_name["quesadilla"] == Decimal("89")
+        assert repo.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        repo.close()
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("$125.50", Decimal("125.50")),
+    ("$ 120", Decimal("120")),
+    ("1,250.50", Decimal("1250.50")),
+    ("14€", Decimal("14")),
+    ("$120 IND", Decimal("120")),
+    ("\xa0145", Decimal("145")),
+    ("120 MXN", Decimal("120")),
+    ("$1\u200b25", Decimal("125")),
+])
+def test_as_price_accepts_formatted_text_prices(raw, expected):
+    assert _as_price(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "=C3*1.1",
+    "#REF!",
+    "355 ml",
+    "$100 / $180",
+    "125\n150",
+    "-50",
+    "0.5",
+    float("nan"),
+    float("inf"),
+    True,
+    "SOPAS",
+])
+def test_as_price_rejects_non_single_prices(raw):
+    assert _as_price(raw) is None
+
+
+def test_excel_text_prices_are_imported_not_dropped(tmp_path):
+    xlsx = tmp_path / "text_prices.xlsx"
+    db = str(tmp_path / "catalog.sqlite")
+    _make_workbook(xlsx, [
+        ["1 pza", "Café con leche", "$65.00", "", "", "", "", "", "", "$75.50"],
+        ["1 pza", "Sopa de tortilla", "$90", "", "", "", "", "", "", "$110 IND"],
+        ["1 pza", "Tapas europeas", "12€", "", "", "", "", "", "", "14€"],
+    ])
+    rep = apply_import(xlsx, db, brand="MVC")
+    assert len(rep.upserts) == 3
+    names = {u["canonical_name"] for u in rep.upserts}
+    assert names == {"cafe con leche", "sopa de tortilla", "tapas europeas"}
+
+
+def test_friendly_error_translates_technical_exceptions():
+    assert "dañado" in _friendly_error(zipfile.BadZipFile("File is not a zip file"))
+    assert "abierto" in _friendly_error(PermissionError(13, "Permission denied"))
+    assert "numérico" in _friendly_error(InvalidOperation("ConversionSyntax"))
+    assert "duplicados" in _friendly_error(sqlite3.IntegrityError("UNIQUE constraint failed"))
+    assert "base de datos" in _friendly_error(sqlite3.OperationalError("database is locked"))
+    # Errores de dominio en español se conservan intactos.
+    assert _friendly_error(ValueError("precio vacio")) == "precio vacio"
+
+
+def test_guard_never_leaks_badzipfile_english():
+    class Dummy:
+        @_guard
+        def boom(self):
+            raise zipfile.BadZipFile("File is not a zip file")
+
+    res = Dummy().boom()
+    assert res["ok"] is False
+    assert "zip" not in res["error"].lower()
+    assert "dañado" in res["error"]
+
+
+def test_apply_cell_updates_rejects_non_numeric_price_cents(tmp_path):
+    from autocarta.webview_bridge import AutoCartaBridge
+
+    bridge = AutoCartaBridge(workspace_dir=str(tmp_path))
+    try:
+        res = bridge.apply_cell_updates([{"product_price_id": 1, "price_cents": "abc"}])
+        assert res["ok"] is False
+        assert "AttributeError" not in res["error"]
+        assert "to_integral_value" not in res["error"]
+    finally:
+        bridge.close()
+
+
+def test_tokens_fast_on_large_input_and_ignores_negative_bare():
+    # -50 en columna pura no debe leerse como precio positivo 50
+    toks = extract_price_tokens("-50\r100\r120\r140\r160", pure_column=True)
+    amounts = [t["amount_str"] for t in toks]
+    assert "50" not in amounts
+    assert amounts == ["100", "120", "140", "160"]
+
+    # 10 000 líneas deben procesarse en < 1.5 s gracias a búsqueda binaria en _line_of
+    big = "\r".join(f"${100 + (i % 900)}" for i in range(10000))
+    t0 = time.perf_counter()
+    big_toks = extract_price_tokens(big, pure_column=True)
+    dt = time.perf_counter() - t0
+    assert len(big_toks) == 10000
+    assert big_toks[0]["line_index"] == 0
+    assert big_toks[-1]["line_index"] == 9999
+    assert dt < 1.5, f"extract_price_tokens demasiado lento: {dt:.2f}s"
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    True,
+    Decimal("NaN"),
+    Decimal("Infinity"),
+    Decimal("-Infinity"),
+    float("nan"),
+    float("inf"),
+    "abc",
+    "$125",
+])
+def test_rounding_rejects_invalid_inputs_cleanly(bad):
+    with pytest.raises(ValueError):
+        to_decimal(bad)
+    with pytest.raises(ValueError):
+        round_price(bad)
+
+
+def test_matcher_price_signal_handles_none_and_numeric():
+    prod = {"prices": {"base": ("100", "120")}}
+    assert _price_signal(None, prod) == (0.0, "sin precio", False)
+    boost, _label, _mm = _price_signal(120, prod)
+    assert boost > 0
+    assert _price_signal(0, prod)[0] == 0.0
+
+
+def test_app_js_escapes_audit_fields_and_guards_run_export():
+    app_js = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "autocarta", "webview_app", "app.js",
+    )
+    with open(app_js, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    assert '<span class="audit-page">${escapeHtml(page)}</span>' in src
+    assert '<p class="audit-msg">${escapeHtml(message)}</p>' in src
+    assert '<span class="audit-page">${page}</span>' not in src
+    assert '<p class="audit-msg">${message}</p>' not in src
+    assert re.search(r"async function runExport\(\)\s*\{\s*if \(state\.isExporting\) return;", src)

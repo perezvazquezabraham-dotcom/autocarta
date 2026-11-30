@@ -69,15 +69,34 @@ def canonical_name(value) -> str:
     return " ".join(text.lower().split())
 
 
+_STR_PRICE_RE = re.compile(
+    r"^(?:(?:IND[ \t]+)?(?:(?:\+[ \t]*)?[$€])[ \t]*)?"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:[ \t]*(?:[$€]|MXN|IND\b))?$",
+    re.IGNORECASE,
+)
+
+
 def _as_price(value):
     """Precio real: numérico y >= 1 (excluye promedios/porcentajes < 1 y 0)."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        d = Decimal(str(value))
-    elif isinstance(value, str):
         try:
-            d = Decimal(value.strip())
+            d = Decimal(str(value))
+        except Exception:
+            return None
+        if not d.is_finite():
+            return None
+    elif isinstance(value, str):
+        cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", value.replace("\xa0", " ")).strip()
+        if not cleaned:
+            return None
+        m = _STR_PRICE_RE.fullmatch(cleaned)
+        if not m:
+            return None
+        try:
+            d = Decimal(m.group("num").replace(",", ""))
         except Exception:
             return None
     else:
@@ -355,10 +374,11 @@ def _cmp_price(old, new) -> str:
     return "unchanged"
 
 
-def _build_plan(repo, brand_code, products, rounding_rule):
+def _build_plan(repo, brand_code, products, rounding_rule, skipped=None):
     brand_row = repo.get_brand(brand_code)
     brand_id = brand_row["id"] if brand_row else None
     upserts, seen = [], defaultdict(set)
+    upsert_idx_by_key = {}
     for prod in products:
         final = round_price(prod["raw_excel_price"], rounding_rule)
         before, existing_price_id, change_type = None, None, "added"
@@ -376,7 +396,7 @@ def _build_plan(repo, brand_code, products, rounding_rule):
                         else:
                             old_final = Decimal(pr["final_price"]) if pr["final_price"] else None
                             change_type = _cmp_price(old_final, final)
-        upserts.append({
+        entry = {
             "kind": "upsert", "variant": prod["variant"], "menu_type": prod["menu_type"],
             "section": prod["section"], "canonical_name": prod["canonical_name"],
             "display_name": prod["display_name"], "portion": prod["portion"],
@@ -386,7 +406,25 @@ def _build_plan(repo, brand_code, products, rounding_rule):
             "cost_pct": prod["cost_pct"], "increment_pct": prod["increment_pct"],
             "change_type": change_type, "before": before,
             "existing_price_id": existing_price_id, "sheet": prod["sheet"], "row": prod["row"],
-        })
+        }
+        dedup_key = (
+            prod["variant"], prod["menu_type"], prod["section"],
+            prod["canonical_name"], prod["price_label"],
+        )
+        if dedup_key in upsert_idx_by_key:
+            # Evita IntegrityError UNIQUE si el Excel trae el mismo platillo repetido;
+            # prevalece la última fila y la anterior queda registrada en skipped.
+            prev_idx = upsert_idx_by_key[dedup_key]
+            prev = upserts[prev_idx]
+            if skipped is not None:
+                skipped.append({
+                    "sheet": prev["sheet"], "row": prev["row"],
+                    "reason": "duplicate_product", "detail": prev["display_name"],
+                })
+            upserts[prev_idx] = entry
+        else:
+            upsert_idx_by_key[dedup_key] = len(upserts)
+            upserts.append(entry)
         seen[(prod["variant"], prod["menu_type"])].add(
             (prod["section"], prod["canonical_name"], prod["price_label"]))
 
@@ -551,7 +589,7 @@ def preview_import(xlsx_path, db_path, brand="MVC", rounding_rule=None, sheet_ma
         repo = CatalogRepository(":memory:")
     try:
         rule = _resolve_rule(repo, brand, rounding_rule)
-        upserts, removals = _build_plan(repo, brand, products, rule)
+        upserts, removals = _build_plan(repo, brand, products, rule, skipped=skipped)
         return ImportDiffReport(brand, rule, upserts, removals, skipped, sheet_counts,
                                 applied=False, batch_id=None, source=str(xlsx_path))
     finally:
@@ -564,7 +602,7 @@ def apply_import(xlsx_path, db_path, brand="MVC", rounding_rule=None, sheet_map=
     repo = CatalogRepository(db_path)
     try:
         rule = _resolve_rule(repo, brand, rounding_rule)
-        upserts, removals = _build_plan(repo, brand, products, rule)
+        upserts, removals = _build_plan(repo, brand, products, rule, skipped=skipped)
         defaults = BRAND_DEFAULTS.get(brand, {"name": brand, "variants": []})
         conn = repo.conn
         conn.execute("BEGIN IMMEDIATE")

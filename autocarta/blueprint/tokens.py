@@ -13,6 +13,7 @@ Reglas:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 
 # Unidades de volumen/gramaje/piezas que descartan un numero como precio.
@@ -82,10 +83,27 @@ def _followed_by_unit(text: str, end: int) -> bool:
     return bool(_UNIT_RE.match(text[end:end + 12]))
 
 
-def _line_of(lines: list, pos: int) -> int:
-    for k, (s, e) in enumerate(lines):
-        if s <= pos < e or (pos == e and k == len(lines) - 1):
-            return k
+def _line_of(lines: list, pos: int, line_starts: list | None = None) -> int:
+    if not lines:
+        return 0
+    if line_starts is not None:
+        idx = bisect_right(line_starts, pos) - 1
+        if idx < 0:
+            idx = 0
+        s, e = lines[idx]
+        if s <= pos < e or (pos == e and idx == len(lines) - 1):
+            return idx
+        return len(lines) - 1
+    lo, hi = 0, len(lines) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        s, e = lines[mid]
+        if pos < s:
+            hi = mid - 1
+        elif pos > e or (pos == e and mid < len(lines) - 1):
+            lo = mid + 1
+        else:
+            return mid
     return len(lines) - 1
 
 
@@ -99,6 +117,7 @@ def extract_price_tokens(text: str, pure_column: bool | None = None) -> list:
     if pure_column is None:
         pure_column = is_pure_price_column(text)
     lines = split_lines(text)
+    line_starts = [s for s, _e in lines]
     out = []
     spans = []
     for m in _PRICE_RE.finditer(text):
@@ -108,18 +127,23 @@ def extract_price_tokens(text: str, pure_column: bool | None = None) -> list:
         if _followed_by_unit(text, m.end()):
             continue
         spans.append((m.start(), m.end()))
-        out.append(_token(m, text, lines, True))
+        out.append(_token(m, text, lines, True, line_starts))
     if pure_column:
+        span_starts = [a for a, _b in spans]
         for m in _BARE_RE.finditer(text):
             s, e = m.start(), m.end()
-            if any(not (e <= a or s >= b) for a, b in spans):
-                continue
+            if spans:
+                idx = bisect_right(span_starts, s)
+                if idx > 0 and spans[idx - 1][1] > s:
+                    continue
+                if idx < len(spans) and spans[idx][0] < e:
+                    continue
             if _followed_by_unit(text, m.end("amount")):
                 continue
             prev = text[max(0, s - 1):s]
-            if prev.isalnum():
+            if prev.isalnum() or prev == "-":
                 continue
-            out.append(_token(m, text, lines, False))
+            out.append(_token(m, text, lines, False, line_starts))
     out.sort(key=lambda t: t["start"])
     return out
 
@@ -218,7 +242,7 @@ def associate_split_decimal_tokens(layers: list, line_records: dict | None = Non
     return out
 
 
-def _token(m: re.Match, text: str, lines: list, has_currency: bool) -> dict:
+def _token(m: re.Match, text: str, lines: list, has_currency: bool, line_starts: list | None = None) -> dict:
     gd = m.groupdict()
     if gd.get("amount") is not None:
         prefix = gd.get("prefix") or ""
@@ -233,7 +257,7 @@ def _token(m: re.Match, text: str, lines: list, has_currency: bool) -> dict:
         amount_start, amount_end = m.start("s_amount"), m.end("s_amount")
     amount = _normalize_amount(raw_amount)
     start, end = m.start(), m.end()
-    li = _line_of(lines, start)
+    li = _line_of(lines, start, line_starts)
     ls, le = lines[li]
     return {
         "start": start,

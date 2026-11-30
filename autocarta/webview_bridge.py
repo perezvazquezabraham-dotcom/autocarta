@@ -109,13 +109,35 @@ def _sqlite_readonly(path: str):
 _UNSET = object()
 
 
+def _friendly_error(exc: Exception) -> str:
+    """Traduce excepciones técnicas crudas a español claro para la interfaz."""
+    import zipfile
+    if isinstance(exc, zipfile.BadZipFile):
+        return "El archivo está dañado o no tiene un formato válido."
+    if isinstance(exc, PermissionError):
+        return (
+            "No se puede acceder al archivo (puede estar abierto en Excel u otro programa). "
+            "Ciérralo e inténtalo de nuevo."
+        )
+    if isinstance(exc, InvalidOperation):
+        return "Valor numérico inválido."
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "Conflicto de datos duplicados al guardar en la base de datos."
+    if isinstance(exc, sqlite3.OperationalError):
+        return "Error al acceder a la base de datos local. Inténtalo de nuevo."
+    msg = str(exc).strip()
+    return msg or "Ocurrió un error inesperado."
+
+
 def _guard(func):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
         try:
             return func(self, *args, **kwargs)
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            if not isinstance(exc, ValueError):
+                logger.warning("Error en %s: %s", func.__name__, exc)
+            return {"ok": False, "error": _friendly_error(exc)}
     return wrapper
 
 
@@ -2220,6 +2242,8 @@ class AutoCartaBridge:
                 }
             if item.get("price_cents") is not None:
                 cents = _decimal(item["price_cents"])
+                if cents is None:
+                    raise ValueError("price_cents invalido")
                 if cents != cents.to_integral_value():
                     raise ValueError("price_cents debe ser un entero")
                 update = {**target, "new_price": cents / 100}

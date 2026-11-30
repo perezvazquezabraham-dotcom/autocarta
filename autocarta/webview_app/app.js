@@ -8667,10 +8667,10 @@
         return `
           <div class="audit-item audit-alert">
             <div class="audit-item-head">
-              <div class="audit-head-main"><span class="audit-page">${page}</span><span class="audit-tag is-alert">Revisar a mano</span></div>
+              <div class="audit-head-main"><span class="audit-page">${escapeHtml(page)}</span><span class="audit-tag is-alert">Revisar a mano</span></div>
               ${actions ? `<div class="audit-text-actions">${actions}</div>` : ""}
             </div>
-            <p class="audit-msg">${message}</p>
+            <p class="audit-msg">${escapeHtml(message)}</p>
             ${oldText !== null ? `<p class="audit-diff"><span class="audit-old">${escapeHtml(oldText)}</span></p>` : ""}
             ${editor}
           </div>`;
@@ -8681,10 +8681,10 @@
           <input type="checkbox" class="audit-check" data-audit-idx="${idx}" ${checked} aria-label="Aplicar corrección de texto" />
           <div class="audit-item-main">
             <div class="audit-item-head">
-              <div class="audit-head-main"><span class="audit-page">${page}</span><span class="audit-tag">Se corrige solo</span></div>
+              <div class="audit-head-main"><span class="audit-page">${escapeHtml(page)}</span><span class="audit-tag">Se corrige solo</span></div>
               ${actions ? `<div class="audit-text-actions">${actions}</div>` : ""}
             </div>
-            <p class="audit-msg">${message}</p>
+            <p class="audit-msg">${escapeHtml(message)}</p>
             <p class="audit-diff"><span class="audit-old">${escapeHtml(oldText ?? "")}</span><span class="audit-arrow">→</span><span class="audit-new">${escapeHtml(newText ?? "")}</span></p>
             ${editor}
           </div>
@@ -9142,6 +9142,7 @@
   }
 
   async function runExport() {
+    if (state.isExporting) return;
     const wantJpg = $("expFmtJpg").checked;
     const wantPdf = $("expFmtPdf").checked;
     const wantTif = $("expFmtTif").checked;

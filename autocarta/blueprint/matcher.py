@@ -298,9 +298,11 @@ def _card_portion(raw_title: str) -> str:
 
 def _price_signal(amount: str, product: dict) -> tuple:
     """(boost, etiqueta, mismatch) contra current/final de la variante."""
+    if amount is None:
+        return 0.0, "sin precio", False
     try:
-        val = float(amount.replace(",", ""))
-    except (TypeError, ValueError):
+        val = float(str(amount).replace(",", ""))
+    except (TypeError, ValueError, AttributeError):
         return 0.0, "sin precio", False
     best, label, refs = 0.0, "precio no coincide", []
     for pl, (cur, final) in product["prices"].items():
