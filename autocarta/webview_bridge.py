@@ -4353,7 +4353,7 @@ class AutoCartaBridge:
                             f_hash = _hl.sha1(f"{m_real}|{mode_tag}".encode("utf-8")).hexdigest()[:20]
                             cache_base = os.path.join(
                                 os.environ.get("LOCALAPPDATA") or _tf.gettempdir(),
-                                "AutoCarta", "cache", "fullres_v2",
+                                "AutoCarta", "cache", "fullres_v3",
                             )
                             fullres_dir = os.path.join(cache_base, f"tpl_{tid}_{mode_tag}_{f_hash}")
                             fullres_is_persistent = True

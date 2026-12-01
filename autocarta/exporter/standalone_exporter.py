@@ -2641,27 +2641,53 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
 
             delta = link_overrides.get(int(L.get("layer_index"))) if link_overrides else None
             if delta is not None:
+                # Las coordenadas de price_link_groups se guardan en espacio de vista previa;
+                # en exportacion 300 DPI hay que escalarlas al espacio fullres para no aplastar
+                # precios ni desplazar platillos/fotos de fondo.
+                link_scale = float(page.get("fullres_scale_from_preview") or 1.0)
+                if link_scale <= 0.0:
+                    link_scale = 1.0
                 orig_cal = copy.deepcopy(d.get("calibration") or {})
                 orig_bdeltas = [float(v) for v in (orig_cal.get("baseline_deltas") or [])]
-                raw_dx = float(delta.get("dx") or 0.0)
-                raw_dy = float(delta.get("dy") or 0.0)
-                spacing = float(delta.get("spacing") or 0.0)
-                b_deltas = [float(v) for v in (delta.get("baseline_deltas") or [])]
+                raw_dx = float(delta.get("dx") or 0.0) * link_scale
+                raw_dy = float(delta.get("dy") or 0.0) * link_scale
+                spacing = float(delta.get("spacing") or 0.0) * link_scale
+                b_deltas = [float(v) * link_scale for v in (delta.get("baseline_deltas") or [])]
+                raw_pair_offsets = delta.get("pair_offsets") or {}
+                pair_offsets = {
+                    k: {
+                        "dx_price": float(off.get("dx_price", 0.0)) * link_scale,
+                        "dx_dish": float(off.get("dx_dish", 0.0)) * link_scale,
+                        "dy": float(off.get("dy", 0.0)) * link_scale,
+                    }
+                    for k, off in raw_pair_offsets.items()
+                }
+                geom0 = _price_layer_geometry(L, base_ratio, cal_override=orig_cal)
+                base_deltas_geom = []
+                if geom0 is not None and geom0.get("baselines"):
+                    _ys0 = [float(geom0["baselines"][k]) for k in sorted(geom0["baselines"])]
+                    base_deltas_geom = [_ys0[i + 1] - _ys0[i] for i in range(len(_ys0) - 1)]
+                ref_bdeltas = orig_bdeltas if len(orig_bdeltas) == len(b_deltas) else base_deltas_geom
+                bdeltas_changed = (
+                    bool(b_deltas)
+                    and all(v > 0.0 for v in b_deltas)
+                    and (
+                        len(ref_bdeltas) != len(b_deltas)
+                        or any(abs(a - b) >= 0.75 * link_scale for a, b in zip(b_deltas, ref_bdeltas))
+                    )
+                )
                 custom_bdeltas = (
                     b_deltas
-                    if (not raw_dx and not raw_dy and not spacing
-                        and b_deltas and all(v > 0.0 for v in b_deltas)
-                        and b_deltas != orig_bdeltas)
+                    if (not raw_dx and not raw_dy and not spacing and bdeltas_changed)
                     else None
                 )
-                pair_offsets = delta.get("pair_offsets") or {}
                 individual = any(
-                    float(off.get("dx_price", 0.0)) != raw_dx
-                    or float(off.get("dy", 0.0)) != raw_dy
-                    or float(off.get("dx_dish", 0.0)) != raw_dx
+                    abs(float(off.get("dx_price", 0.0)) - raw_dx) >= 0.25
+                    or abs(float(off.get("dy", 0.0)) - raw_dy) >= 0.25
+                    or abs(float(off.get("dx_dish", 0.0)) - raw_dx) >= 0.25
                     for off in pair_offsets.values()
                 )
-                if (raw_dx != 0.0 or raw_dy != 0.0 or spacing != 0.0
+                if (abs(raw_dx) >= 0.25 or abs(raw_dy) >= 0.25 or abs(spacing) >= 0.25
                         or custom_bdeltas is not None or individual):
                     cal_work = copy.deepcopy(orig_cal)
                     bbox = L.get("bbox") or {}
@@ -2671,7 +2697,6 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                     right = float(bbox.get("right") or page_w)
                     dx = max(-left, min(page_w - right, raw_dx))
                     dy = max(10.0 - ty, min(page_h - ty - 10.0, raw_dy))
-                    geom0 = _price_layer_geometry(L, base_ratio, cal_override=orig_cal)
                     if dx:
                         has_dx_key = any(
                             key in cal_work for key in ("left_dx", "center_dx", "right_dx")
@@ -2735,7 +2760,21 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                         ] if pair_offsets else [dx] * len(keys)
                         d["link_overridden"] = True
                         from autocarta import links_model as _lm
+                        # Sólo se barren/reestampan renglones si el diseñador movió
+                        # platillos. El redondeo preview→fullres de baseline_deltas
+                        # (p. ej. -4 px a 300 DPI) no es un movimiento y no debe
+                        # borrar descripciones, reglas ni fotos intactas.
+                        dish_move_rounding_tol = max(6.0, 3.0 * link_scale)
+                        # raw_dx/raw_dy, no dx/dy: éstos tienen un piso de 10 px
+                        # y un recorte de borde que inventarían un movimiento.
+                        user_moved_dish = (
+                            abs(raw_dx) >= 0.25 or abs(raw_dy) >= 0.25
+                            or abs(spacing) >= 0.25
+                            or any(abs(v) >= 0.25 for v in dx_views)
+                        )
                         if (not _lm.is_integrated_price_layer(L)
+                                and (user_moved_dish
+                                     or any(abs(s) > dish_move_rounding_tol for s in shifts))
                                 and (any(abs(s) >= 0.5 for s in shifts)
                                      or any(abs(v) >= 0.5 for v in dx_views))):
                             d["dish_move"] = {

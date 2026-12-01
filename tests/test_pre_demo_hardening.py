@@ -277,7 +277,7 @@ def test_single_page_export_preserves_all_page_roots_in_bridge_and_onboarding():
     with open(bridge_path, "r", encoding="utf-8") as fh:
         br_src = fh.read()
     assert 'data["all_page_roots"] =' in br_src
-    assert '"fullres_v2"' in br_src
+    assert '"fullres_v3"' in br_src
     assert "all_roots.add(gname)" in onb_src
 
 
@@ -425,5 +425,166 @@ def test_derive_brand_code_does_not_merge_distinct_projects_with_same_prefix(tmp
         repo.close()
 
 
+def test_fullres_scale_from_preview_scales_price_link_groups(tmp_path, monkeypatch):
+    """v1.13.6: las ligas guardadas en px de preview se escalan al exportar 300 DPI."""
+    import json
+    from dataclasses import replace
 
+    from autocarta import links_model
+    from autocarta.db.schema import init_db
+    from autocarta.exporter import standalone_exporter as SE
+
+    scale = 2.58
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "autocarta", "onboarding.py"), "r", encoding="utf-8") as fh:
+        assert "fullres_scale_from_preview" in fh.read()
+
+    # Proyecto sintético mínimo: DB, manifest y una capa de precios con 5 líneas.
+    data = tmp_path / "ws" / "data"
+    compiled = tmp_path / "ws" / "compiled" / "synthetic"
+    data.mkdir(parents=True)
+    compiled.mkdir(parents=True)
+    db = data / "autocarta.sqlite"
+    conn = sqlite3.connect(db)
+    init_db(conn)
+    links_model.ensure_links_table(conn)
+    conn.execute("INSERT INTO brands(id,code,name,created_at) VALUES(1,'TEST','Test','2026-01-01')")
+    conn.execute("INSERT INTO variants(id,brand_id,code,name) VALUES(1,1,'U.G','U.G')")
+    conn.execute(
+        "INSERT INTO templates(id,brand_id,variant_id,menu_type,name,metadata_json,created_at) "
+        "VALUES(1,1,1,'comidas','Synthetic','{}','2026-01-01')"
+    )
+    conn.execute(
+        "INSERT INTO products(id,brand_id,menu_type,canonical_name,display_name,created_at,updated_at) "
+        "VALUES(1,1,'comidas','plato','Plato','2026-01-01','2026-01-01')"
+    )
+    conn.execute(
+        "INSERT INTO product_prices(id,product_id,variant_id,current_price,final_price,updated_at) "
+        "VALUES(1,1,1,'100','100','2026-01-01')"
+    )
+    conn.commit()
+    conn.close()
+
+    text = "$100\r$110\r$120\r$130\r$140"
+    slots = []
+    for line_index in range(5):
+        top = 60.0 + line_index * 20.0
+        slots.append({
+            "id": line_index,
+            "slot_key": "s%d" % line_index,
+            "line_index": line_index,
+            "matched_dish_text": "Plato %d" % line_index,
+            "dish_layer_index": 10,
+            "dish_bbox": {"top": top, "left": 20.0, "bottom": top + 18.0, "right": 180.0},
+        })
+    base_deltas = [20.0, 20.0, 20.0, 20.0]
+    layer = {
+        "layer_index": 11,
+        "layer_path": "Pag 1 / Precios",
+        "layer_name": "Precios",
+        "visible": True,
+        "bbox": {"top": 40.0, "left": 200.0, "bottom": 180.0, "right": 400.0},
+        "transform": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "text": text,
+        "style_runs": [{
+            "start": 0, "end": len(text), "font_name": "Calibri", "font_size": 20.0,
+            "fill_color": {"Type": 2, "Values": [0.0, 0.0, 0.0, 0.0, 1.0]},
+        }],
+        "paragraph_runs": [{"start": 0, "end": len(text), "justification": "left"}],
+        "calibration": {
+            "anchor": "left", "size_ratio": 1.0, "first_baseline_dy": 20.0,
+            "baseline_deltas": list(base_deltas),
+        },
+        "slots": slots,
+    }
+    page = {
+        "template_id": 1,
+        "name": "Pag 1", "slug": "pag1", "background": "bg.png",
+        "background_info": {"width": 1548, "height": 1032, "dpi": 300},
+        "fullres_scale_from_preview": scale,
+        "price_layers": [layer],
+    }
+    manifest = {
+        "manifest_version": 1, "generated_by": "autocarta.exporter.template_compiler",
+        "template": {"id": 1, "variant_id": 1, "name": "Synthetic"},
+        "source": "synthetic.tif", "width": 1548, "height": 1032,
+        "pages": [page],
+    }
+    manifest_path = compiled / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    group = links_model.build_link_groups_from_manifest(page)[0]
+    # Deltas guardados en preview = geometría fullres / escala (sin edición del diseñador).
+    unedited_deltas = [round(d / scale, 6) for d in base_deltas]
+    captured = {}
+
+    def fake_export(legacy, out_dir, options=None):
+        captured.update(legacy)
+        return SE.ExportReport(ok=True, slug="synthetic", out_dir=out_dir, pages=1)
+
+    monkeypatch.setattr(SE, "export_manifest", fake_export)
+
+    def export_with(saved_group):
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("DELETE FROM price_link_groups")
+            links_model.save_link_group(conn, saved_group)
+        finally:
+            conn.close()
+        captured.clear()
+        SE.export_from_manifest(str(manifest_path), str(db), str(tmp_path / "export"))
+        return captured["pages"][0]["layers"][0]
+
+    # 1) Deltas sin editar no deben disparar custom_bdeltas ni mover filas de plato.
+    untouched = replace(group, price_baseline_deltas=unedited_deltas)
+    untouched_layer = export_with(untouched)
+    assert "link_overridden" not in untouched_layer
+    assert "dish_move" not in untouched_layer
+    assert untouched_layer["calibration"]["baseline_deltas"] == pytest.approx(base_deltas)
+
+    # 2) Movimiento real en preview debe llegar al espacio fullres multiplicado por 2.58.
+    moved_pairs = [
+        replace(p, dx_offset=10.0, dy_offset=20.0 + 5.0 * p.line_index)
+        for p in group.pairs
+    ]
+    moved_pairs[2] = replace(moved_pairs[2], price_dx_offset=6.0)
+    moved = replace(
+        group,
+        pairs=moved_pairs,
+        spacing_delta_px=5.0,
+        price_baseline_deltas=unedited_deltas,
+    )
+    moved_layer = export_with(moved)
+    assert moved_layer["link_overridden"] is True
+    cal = moved_layer["calibration"]
+    geom0 = SE._price_layer_geometry(layer, 1.0)
+    base_first_dy = float(geom0["y0"]) - float(layer["transform"][5])
+    assert cal["left_dx"] == pytest.approx(10.0 * scale)
+    assert cal["first_baseline_dy"] - base_first_dy == pytest.approx(20.0 * scale)
+    assert cal["baseline_deltas"] == pytest.approx([d + 5.0 * scale for d in base_deltas])
+    assert cal["line_dx_offsets"][2] == pytest.approx(6.0 * scale)
+    dish = moved_layer["dish_move"]
+    assert dish["dx_views"] == pytest.approx([10.0 * scale] * 5)
+    assert dish["shifts"] == pytest.approx(
+        [20.0 * scale + k * 5.0 * scale for k in range(5)])
+
+    # 3) Caso Pag 1: calibración sin baseline_deltas (ref_bdeltas vacío) + un
+    #    redondeo preview→fullres de ~-4 px en la última línea. Sin movimiento
+    #    de platillos NO se reestampan filas: dx=dy=spacing=0, price_dx_offset
+    #    no cuenta como movimiento de platillo.
+    layer_no_bdeltas = dict(layer)
+    layer_no_bdeltas["calibration"] = {
+        k: v for k, v in layer["calibration"].items() if k != "baseline_deltas"
+    }
+    page["price_layers"] = [layer_no_bdeltas]
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    # Sin baseline_deltas, ref_bdeltas sale de la geometría base (24 px por línea).
+    geom_no_bd = SE._price_layer_geometry(layer_no_bdeltas, 1.0)
+    ys = [float(geom_no_bd["baselines"][k]) for k in sorted(geom_no_bd["baselines"])]
+    ref_deltas = [ys[i + 1] - ys[i] for i in range(len(ys) - 1)]
+    rounding_deltas = [round(d / scale, 6) for d in ref_deltas]
+    rounding_deltas[-1] = round(rounding_deltas[-1] - 4.0 / scale, 6)
+    rounding_layer = export_with(replace(group, price_baseline_deltas=rounding_deltas))
+    assert rounding_layer["link_overridden"] is True
+    assert "dish_move" not in rounding_layer
 

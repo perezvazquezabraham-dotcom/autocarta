@@ -2448,6 +2448,7 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
         page["background_info"] = bi
         denom = float(p_preview_w) if p_preview_w else preview_scale * full_w
         k = float(fw) / denom if denom else 1.0
+        page["fullres_scale_from_preview"] = round(float(k), 6)
         page["price_layers"] = _scale_price_layers_for_fullres(
             page.get("price_layers"), k)
 

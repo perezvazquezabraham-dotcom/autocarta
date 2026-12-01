@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.6 — 2026-11-30 · Arnés QA Visual Fase 1 (Edge/Playwright) y corrección de escala 300 DPI en ligas guardadas
+
+- **Escala 300 DPI en ligas (`onboarding.py`, `exporter/standalone_exporter.py`, `webview_bridge.py`):** guarda `fullres_scale_from_preview` en el manifest 300 DPI (`fullres_v3`) y escala `dx`, `dy`, `spacing`, `baseline_deltas` y `pair_offsets` de `price_link_groups` al espacio 300 DPI (evitando que los precios se aplasten y que `_move_dish_with_price` mueva/manche platillos y fotos al exportar con ligas).
+- **Fábrica QA Visual Fase 1 (`tools/qa_harness/`, solo desarrollo):** arnés visual en Microsoft Edge headless (`bridge_harness.py`), 5 oráculos deterministas (`oracles.py`) y corredor con reporte + capturas PNG (`run_phase1_qa.py`).
+
+---
+
 ## 1.13.5 — 2026-11-30 · Evitar fusión accidental de proyectos distintos con mismo prefijo de nombre
 
 - **Onboarding (`onboarding.py`):** `_derive_brand_code()` ahora solo reutiliza una marca existente cuando coincide su código o nombre exacto; si dos proyectos distintos comparten las primeras 8 letras (p. ej. dos archivos `Sin título - ...`), genera un código único en lugar de mezclar ambas cartas en el mismo proyecto.
