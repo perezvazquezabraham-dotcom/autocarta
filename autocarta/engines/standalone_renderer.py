@@ -69,8 +69,8 @@ CALIBRATION = {
 }
 
 
-def resolve_font_path(font_name: str, installed: dict | None = None) -> str:
-    """Resuelve el nombre PostScript usado por la carta a un archivo real."""
+def resolve_font_spec(font_name: str, installed: dict | None = None) -> tuple[str, list[float] | None]:
+    """Resuelve el nombre PostScript a ``(archivo, variation_axes | None)``."""
     if installed is None:
         installed = fonts_check.scan_installed_fonts()
     check = fonts_check.check_fonts([font_name], installed)
@@ -79,9 +79,19 @@ def resolve_font_path(font_name: str, installed: dict | None = None) -> str:
     if not det.get("installed") or not matched:
         raise FileNotFoundError("fuente no instalada: %s" % font_name)
     for f in installed["fonts"]:
-        if f.get("postscript") == matched:
-            return f["file"]
+        if f.get("postscript") == matched or f.get("alt_postscript") == matched:
+            axes = f.get("variation_axes")
+            return f["file"], (list(axes) if axes else None)
+    for f in installed["fonts"]:
+        if f.get("family") == matched or f.get("typo_family") == matched:
+            axes = f.get("variation_axes")
+            return f["file"], (list(axes) if axes else None)
     raise FileNotFoundError("archivo no encontrado para %s" % matched)
+
+
+def resolve_font_path(font_name: str, installed: dict | None = None) -> str:
+    """Resuelve el nombre PostScript usado por la carta a un archivo real."""
+    return resolve_font_spec(font_name, installed)[0]
 
 
 def cmyk_fill(style_run: dict) -> np.ndarray:

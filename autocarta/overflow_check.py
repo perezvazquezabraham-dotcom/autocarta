@@ -21,6 +21,7 @@ from autocarta.db.repository import CatalogRepository
 from autocarta.inspector import fonts_check
 
 _INSTALLED_FONTS_CACHE: dict | None = None
+_INSTALLED_FONTS_SIG = None
 _FONT_PATH_CACHE: dict[str, str | None] = {}
 _PIL_FONT_CACHE: dict[tuple[str, float], ImageFont.FreeTypeFont] = {}
 _COMPILED_CACHE_LOCK = threading.RLock()
@@ -84,10 +85,15 @@ def _resolve_installed_font_path(font_name: str | None) -> str | None:
         return None
     if os.path.isfile(key):
         return key
+    global _INSTALLED_FONTS_CACHE, _INSTALLED_FONTS_SIG
+    sig = fonts_check.fast_fonts_signature()
+    if _INSTALLED_FONTS_SIG != sig:
+        _INSTALLED_FONTS_CACHE = None
+        _INSTALLED_FONTS_SIG = sig
+        _FONT_PATH_CACHE.clear()
+        _PIL_FONT_CACHE.clear()
     if key in _FONT_PATH_CACHE:
         return _FONT_PATH_CACHE[key]
-
-    global _INSTALLED_FONTS_CACHE
     try:
         if _INSTALLED_FONTS_CACHE is None:
             _INSTALLED_FONTS_CACHE = fonts_check.scan_installed_fonts()
@@ -97,7 +103,9 @@ def _resolve_installed_font_path(font_name: str | None) -> str | None:
         resolved = None
         if det.get("installed") and matched:
             for f in _INSTALLED_FONTS_CACHE.get("fonts") or []:
-                if f.get("postscript") == matched or f.get("family") == matched:
+                if (f.get("postscript") == matched
+                        or f.get("alt_postscript") == matched
+                        or f.get("family") == matched):
                     if f.get("file") and os.path.isfile(f["file"]):
                         resolved = f["file"]
                         break

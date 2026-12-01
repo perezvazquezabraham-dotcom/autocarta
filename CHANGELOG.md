@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.4 — 2026-11-30 · Soporte completo de fuentes variables (fvar), refresco en vivo de fuentes y borrado permanente de proyectos
+
+- **Fuentes variables OpenType (`inspector/fonts_check.py`, `engines/standalone_renderer.py`, `exporter/standalone_exporter.py`):** lee la tabla `fvar` de fuentes variables (p. ej. `WorkSans-VariableFont_wght.ttf`, `Montserrat-VariableFont_wght.ttf`) para exponer todas sus variaciones (`Thin`, `ExtraLight`, `Light`, `Regular`, `Medium`, `SemiBold`, `Bold`, `ExtraBold`, `Black` + cursivas) y aplicar `set_variation_by_axes()` al renderizar en vista previa y exportación 0-PSD.
+- **Detección en vivo al instalar fuentes (`fonts_check.py`, `standalone_exporter.py`, `overflow_check.py`, `preview_engine.py`, `webview_app/app.js`):** invalida cachés al cambiar directorios/registro de fuentes de Windows y re-escanea automáticamente al volver a la ventana de AutoCarta sin tener que reiniciar.
+- **Borrado permanente de proyectos (`webview_bridge.py`):** `delete_brand` y `delete_template` sincronizan el checkpoint de sesión (`_session_start.sqlite`) para que un proyecto eliminado explícitamente nunca resucite si luego se elige "Descartar cambios" al cerrar.
+
+---
+
 ## 1.13.3 — 2026-11-30 · Corrección crítica de vista previa rápida, exportación con ligas, categorías genéricas y modal Exportar
 
 - **Vista previa en vivo (`preview_engine.py`):** al editar un precio dentro de una columna multiprecio en `fast_path`, solo se copia la banda vertical del renglón editado (ya no sobrescribe con fondo vacío los demás precios de la misma capa) y conserva el rectángulo completo en caché.

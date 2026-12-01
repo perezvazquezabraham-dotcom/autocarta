@@ -18,7 +18,7 @@ import tempfile
 import threading
 
 _FONT_EXTS = {".ttf", ".otf", ".ttc", ".otc"}
-_FONTS_CACHE_VERSION = 1
+_FONTS_CACHE_VERSION = 2
 _FONTS_CACHE_LOCK = threading.RLock()
 _FONTS_CACHE: dict[tuple, dict] = {}
 
@@ -42,8 +42,6 @@ def _parse_name_table(data: bytes, off: int) -> dict:
         for i in range(count):
             ro = off + 6 + i * 12
             plat, enc, lang, nid, length, so = struct.unpack_from(">HHHHHH", data, ro)
-            if nid not in (1, 2, 4, 6, 16, 17):
-                continue
             raw = data[base + so:base + so + length]
             txt = _decode_name(raw, plat, enc).strip()
             if not txt:
@@ -56,20 +54,76 @@ def _parse_name_table(data: bytes, off: int) -> dict:
     return out
 
 
-def _parse_sfnt(data: bytes, off: int) -> dict:
+def _parse_fvar_instances(data: bytes, fvar_off: int, names: dict, base_info: dict) -> list[dict]:
+    """Extrae las instancias nombradas de una fuente variable (tabla OpenType fvar)."""
+    out = []
+    try:
+        maj, _minv, axes_off, _res, axis_cnt, axis_sz, inst_cnt, inst_sz = struct.unpack_from(
+            ">HHHHHHHH", data, fvar_off
+        )
+        if maj != 1 or axis_cnt == 0 or inst_cnt == 0 or axis_sz < 20 or inst_sz < (4 + 4 * axis_cnt):
+            return out
+        inst_base = fvar_off + axes_off + axis_cnt * axis_sz
+        has_ps = inst_sz >= (4 + 4 * axis_cnt + 2)
+        fam = base_info.get("typo_family") or base_info.get("family") or ""
+        base_ps = str(base_info.get("postscript") or "")
+        fam_ps = re.sub(r"[^A-Za-z0-9]+", "", fam) or (base_ps.split("-", 1)[0] if base_ps else "")
+        seen_ps = set()
+        for j in range(inst_cnt):
+            io = inst_base + j * inst_sz
+            if io + inst_sz > len(data):
+                break
+            sub_id, _flags = struct.unpack_from(">HH", data, io)
+            coords = [
+                round(v / 65536.0, 4)
+                for v in struct.unpack_from(">" + "i" * axis_cnt, data, io + 4)
+            ]
+            ps_id = struct.unpack_from(">H", data, io + 4 + 4 * axis_cnt)[0] if has_ps else 0xFFFF
+            sub = str(names.get(sub_id) or "").strip()
+            fvar_ps = str(names.get(ps_id) or "").strip() if ps_id != 0xFFFF else ""
+            if not sub and not fvar_ps:
+                continue
+            sub_ps = re.sub(r"[^A-Za-z0-9]+", "", sub)
+            canonical_ps = f"{fam_ps}-{sub_ps}" if (fam_ps and sub_ps) else (fvar_ps or base_ps)
+            if not canonical_ps:
+                continue
+            key = canonical_ps.lower()
+            if key in seen_ps:
+                continue
+            seen_ps.add(key)
+            alt_ps = fvar_ps if (fvar_ps and fvar_ps.lower() != key) else None
+            out.append({
+                "postscript": canonical_ps,
+                "alt_postscript": alt_ps,
+                "family": base_info.get("family") or fam or None,
+                "typo_family": base_info.get("typo_family") or fam or None,
+                "subfamily": sub or base_info.get("subfamily"),
+                "typo_subfamily": sub or base_info.get("typo_subfamily"),
+                "full": (f"{fam} {sub}".strip() if (fam and sub) else (base_info.get("full") or canonical_ps)),
+                "variation_axes": coords,
+                "variation_name": sub or None,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _parse_sfnt(data: bytes, off: int) -> list[dict]:
     info = {"postscript": None, "family": None, "typo_family": None,
             "subfamily": None, "typo_subfamily": None, "full": None}
     try:
         num = struct.unpack_from(">H", data, off + 4)[0]
         name_off = None
+        fvar_off = None
         for i in range(num):
             ro = off + 12 + i * 16
             tag = data[ro:ro + 4]
             if tag == b"name":
                 name_off = struct.unpack_from(">I", data, ro + 8)[0]
-                break
+            elif tag == b"fvar":
+                fvar_off = struct.unpack_from(">I", data, ro + 8)[0]
         if name_off is None:
-            return info
+            return [info]
         names = _parse_name_table(data, name_off)
         info["postscript"] = names.get(6)
         info["family"] = names.get(1)
@@ -77,13 +131,21 @@ def _parse_sfnt(data: bytes, off: int) -> dict:
         info["subfamily"] = names.get(2)
         info["typo_subfamily"] = names.get(17)
         info["full"] = names.get(4)
+        if fvar_off is not None:
+            instances = _parse_fvar_instances(data, fvar_off, names, info)
+            if instances:
+                inst_ps_low = {str(x.get("postscript") or "").lower() for x in instances}
+                base_ps_low = str(info.get("postscript") or "").lower()
+                if base_ps_low and base_ps_low not in inst_ps_low:
+                    return [info] + instances
+                return instances
     except Exception:
         pass
-    return info
+    return [info]
 
 
 def parse_font_file(path: str) -> list:
-    """Devuelve lista de infos de fuentes (una por fuente en un TTC)."""
+    """Devuelve lista de infos de fuentes (una por cara en TTC o instancia fvar)."""
     try:
         with open(path, "rb") as f:
             head = f.read(12)
@@ -96,10 +158,13 @@ def parse_font_file(path: str) -> list:
                 offsets = struct.unpack(">" + "I" * num, f.read(4 * num))
                 f.seek(0)
                 data = f.read()
-                return [_parse_sfnt(data, o) for o in offsets]
+                out = []
+                for o in offsets:
+                    out.extend(_parse_sfnt(data, o))
+                return out
             f.seek(0)
             data = f.read()
-            return [_parse_sfnt(data, 0)]
+            return _parse_sfnt(data, 0)
     except Exception:
         return []
 
@@ -180,10 +245,28 @@ def _fonts_dirs_signature(dirs: list[str]) -> tuple:
     return tuple(signature)
 
 
+def fast_fonts_signature() -> tuple:
+    """Firma rápida (~0.05 ms) de directorios y registro de fuentes de Windows.
+
+    Detecta en vivo cuando el usuario instala o quita una fuente sin reiniciar.
+    """
+    dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
+    dir_sig = []
+    for d in dirs:
+        try:
+            dir_sig.append((os.path.normcase(os.path.abspath(d)), os.stat(d).st_mtime_ns))
+        except OSError:
+            dir_sig.append((os.path.normcase(os.path.abspath(d)), None))
+    return (tuple(dir_sig), _registry_cache_signature())
+
+
 def _fonts_cache_path() -> str:
     local = os.environ.get("LOCALAPPDATA")
     base = local if local else tempfile.gettempdir()
-    return os.path.join(base, "AutoCarta", "cache", "fonts_index_v1.json")
+    return os.path.join(base, "AutoCarta", "cache", "fonts_index_v2.json")
 
 
 def _copy_fonts_result(result: dict) -> dict:
@@ -290,18 +373,28 @@ def scan_installed_fonts() -> dict:
                 seen_files.add(rp)
                 for info in parse_font_file(path):
                     ps = info.get("postscript")
+                    alt_ps = info.get("alt_postscript")
                     fam = info.get("family")
                     tfam = info.get("typo_family")
                     if ps:
                         postscript.add(ps)
+                    if alt_ps:
+                        postscript.add(alt_ps)
                     if fam:
                         families.add(fam)
                     if tfam:
                         families.add(tfam)
-                    fonts.append({"file": path, "postscript": ps, "family": fam,
-                                  "typo_family": tfam, "full": info.get("full"),
-                                  "subfamily": info.get("subfamily"),
-                                  "typo_subfamily": info.get("typo_subfamily")})
+                    entry = {"file": path, "postscript": ps, "family": fam,
+                             "typo_family": tfam, "full": info.get("full"),
+                             "subfamily": info.get("subfamily"),
+                             "typo_subfamily": info.get("typo_subfamily")}
+                    if alt_ps:
+                        entry["alt_postscript"] = alt_ps
+                    if info.get("variation_axes"):
+                        entry["variation_axes"] = list(info["variation_axes"])
+                    if info.get("variation_name"):
+                        entry["variation_name"] = info["variation_name"]
+                    fonts.append(entry)
         reg = _registry_fonts()
         result = {"fonts": fonts, "postscript_names": postscript, "families": families,
                   "registry": reg, "directories": dirs}

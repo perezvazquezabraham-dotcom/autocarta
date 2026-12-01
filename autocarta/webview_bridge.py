@@ -5337,6 +5337,117 @@ class AutoCartaBridge:
         return {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
 
+    def _delete_template_rows(self, conn, template_id: int, remove_orphaned_products: bool = True) -> tuple[int, int, str] | None:
+        row = conn.execute("SELECT id, name, brand_id, menu_type FROM templates WHERE id=?",
+                           (template_id,)).fetchone()
+        if row is None:
+            return None
+        template_name = row["name"]
+        tables = self._table_names(conn)
+        if "price_link_groups" in tables:
+            conn.execute("DELETE FROM price_link_groups WHERE template_id=?",
+                         (template_id,))
+        if "export_records" in tables:
+            conn.execute("DELETE FROM export_records WHERE template_id=?",
+                         (template_id,))
+        product_ids = [int(r[0]) for r in conn.execute(
+            "SELECT DISTINCT product_id FROM blueprint_slots"
+            " WHERE template_id=? AND product_id IS NOT NULL", (template_id,))]
+        exclusive = [pid for pid in product_ids if not conn.execute(
+            "SELECT 1 FROM blueprint_slots WHERE product_id=? AND template_id!=?"
+            " LIMIT 1", (pid, template_id)).fetchone()]
+        deleted_slots = conn.execute(
+            "DELETE FROM blueprint_slots WHERE template_id=?",
+            (template_id,)).rowcount
+        conn.execute("DELETE FROM templates WHERE id=?", (template_id,))
+        if remove_orphaned_products and not exclusive:
+            rem_same = conn.execute(
+                "SELECT 1 FROM templates WHERE brand_id=? AND menu_type=? LIMIT 1",
+                (row["brand_id"], row["menu_type"]),
+            ).fetchone()
+            if not rem_same:
+                exclusive = [int(r[0]) for r in conn.execute(
+                    "SELECT p.id FROM products p"
+                    " WHERE p.brand_id=? AND p.menu_type=?"
+                    " AND NOT EXISTS (SELECT 1 FROM blueprint_slots bs WHERE bs.product_id=p.id)",
+                    (row["brand_id"], row["menu_type"]),
+                )]
+        deleted_products = 0
+        if remove_orphaned_products:
+            for product_id in exclusive:
+                conn.execute(
+                    "DELETE FROM price_history WHERE product_price_id IN"
+                    " (SELECT id FROM product_prices WHERE product_id=?)",
+                    (product_id,))
+                conn.execute("DELETE FROM price_bindings WHERE product_id=?",
+                             (product_id,))
+                conn.execute("DELETE FROM product_prices WHERE product_id=?",
+                             (product_id,))
+                conn.execute("DELETE FROM products WHERE id=?", (product_id,))
+                deleted_products += 1
+        return int(deleted_slots), deleted_products, template_name
+
+    def _delete_brand_rows(self, conn, brand_id: int) -> None:
+        tables = self._table_names(conn)
+        template_ids = [int(r[0]) for r in conn.execute(
+            "SELECT id FROM templates WHERE brand_id=?", (brand_id,))]
+        if template_ids:
+            marks = ",".join("?" for _ in template_ids)
+            if "price_link_groups" in tables:
+                conn.execute("DELETE FROM price_link_groups WHERE template_id"
+                             " IN (%s)" % marks, template_ids)
+            if "export_records" in tables:
+                conn.execute("DELETE FROM export_records WHERE template_id"
+                             " IN (%s)" % marks, template_ids)
+            conn.execute("DELETE FROM blueprint_slots WHERE template_id"
+                         " IN (%s)" % marks, template_ids)
+            conn.execute("DELETE FROM price_bindings WHERE template_id"
+                         " IN (%s)" % marks, template_ids)
+            conn.execute("DELETE FROM templates WHERE id IN (%s)" % marks,
+                         template_ids)
+        conn.execute(
+            "DELETE FROM price_history WHERE product_price_id IN"
+            " (SELECT pp.id FROM product_prices pp JOIN products p"
+            "  ON p.id=pp.product_id WHERE p.brand_id=?)", (brand_id,))
+        conn.execute("DELETE FROM product_prices WHERE product_id IN"
+                     " (SELECT id FROM products WHERE brand_id=?)", (brand_id,))
+        conn.execute("DELETE FROM products WHERE brand_id=?", (brand_id,))
+        conn.execute(
+            "DELETE FROM menus WHERE variant_id IN"
+            " (SELECT id FROM variants WHERE brand_id=?)", (brand_id,))
+        conn.execute("DELETE FROM variants WHERE brand_id=?", (brand_id,))
+        conn.execute("DELETE FROM brands WHERE id=?", (brand_id,))
+
+    def _sync_checkpoint_deletion(self, *, brand_id: int | None = None,
+                                  template_id: int | None = None,
+                                  remove_orphaned_products: bool = True) -> None:
+        """Asegura que una eliminación explícita nunca resucite al descartar sesión."""
+        if not self._session_dirty:
+            self._snapshot_session_start()
+            return
+        cp = self._session_checkpoint_path
+        if not cp or not os.path.isfile(cp):
+            return
+        conn = None
+        try:
+            conn = sqlite3.connect(cp)
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            if brand_id is not None:
+                self._delete_brand_rows(conn, int(brand_id))
+            elif template_id is not None:
+                self._delete_template_rows(conn, int(template_id), remove_orphaned_products)
+            conn.commit()
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                conn.close()
+
     @_guard
     def delete_template(self, template_id: int, remove_orphaned_products: bool = True) -> dict:
         """Elimina una carta y, opcionalmente, sus platillos huerfanos."""
@@ -5345,61 +5456,21 @@ class AutoCartaBridge:
         repo = self._repo()
         try:
             conn = repo.conn
-            row = conn.execute("SELECT id, name FROM templates WHERE id=?",
-                               (template_id,)).fetchone()
-            if row is None:
-                return {"ok": False, "error": "plantilla inexistente: %s" % template_id}
-            template_name = row["name"]
-            tables = self._table_names(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if "price_link_groups" in tables:
-                    conn.execute("DELETE FROM price_link_groups WHERE template_id=?",
-                                 (template_id,))
-                if "export_records" in tables:
-                    conn.execute("DELETE FROM export_records WHERE template_id=?",
-                                 (template_id,))
-                product_ids = [int(r[0]) for r in conn.execute(
-                    "SELECT DISTINCT product_id FROM blueprint_slots"
-                    " WHERE template_id=? AND product_id IS NOT NULL", (template_id,))]
-                exclusive = [pid for pid in product_ids if not conn.execute(
-                    "SELECT 1 FROM blueprint_slots WHERE product_id=? AND template_id!=?"
-                    " LIMIT 1", (pid, template_id)).fetchone()]
-                deleted_slots = conn.execute(
-                    "DELETE FROM blueprint_slots WHERE template_id=?",
-                    (template_id,)).rowcount
-                conn.execute("DELETE FROM templates WHERE id=?", (template_id,))
-                # Si la plantilla no tenía slots y era la última de su (brand_id, menu_type),
-                # incluir también productos huérfanos sin slots de ese menú.
-                if remove_orphaned_products and not exclusive:
-                    rem_same = conn.execute(
-                        "SELECT 1 FROM templates WHERE brand_id=? AND menu_type=? LIMIT 1",
-                        (row["brand_id"], row["menu_type"]),
-                    ).fetchone()
-                    if not rem_same:
-                        exclusive = [int(r[0]) for r in conn.execute(
-                            "SELECT p.id FROM products p"
-                            " WHERE p.brand_id=? AND p.menu_type=?"
-                            " AND NOT EXISTS (SELECT 1 FROM blueprint_slots bs WHERE bs.product_id=p.id)",
-                            (row["brand_id"], row["menu_type"]),
-                        )]
-                deleted_products = 0
-                if remove_orphaned_products:
-                    for product_id in exclusive:
-                        conn.execute(
-                            "DELETE FROM price_history WHERE product_price_id IN"
-                            " (SELECT id FROM product_prices WHERE product_id=?)",
-                            (product_id,))
-                        conn.execute("DELETE FROM price_bindings WHERE product_id=?",
-                                     (product_id,))
-                        conn.execute("DELETE FROM product_prices WHERE product_id=?",
-                                     (product_id,))
-                        conn.execute("DELETE FROM products WHERE id=?", (product_id,))
-                        deleted_products += 1
+                deleted = self._delete_template_rows(conn, template_id, remove_orphaned_products)
+                if deleted is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "plantilla inexistente: %s" % template_id}
+                deleted_slots, deleted_products, template_name = deleted
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+            self._sync_checkpoint_deletion(
+                template_id=template_id,
+                remove_orphaned_products=remove_orphaned_products,
+            )
             return {"ok": True, "deleted_template_id": template_id,
                     "template_name": template_name,
                     "deleted_slots": int(deleted_slots),
@@ -5420,41 +5491,14 @@ class AutoCartaBridge:
                 return {"ok": False, "error": "marca inexistente: %s" % brand_code}
             brand_id = int(brand["id"])
             code = brand["code"]
-            tables = self._table_names(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
-                template_ids = [int(r[0]) for r in conn.execute(
-                    "SELECT id FROM templates WHERE brand_id=?", (brand_id,))]
-                if template_ids:
-                    marks = ",".join("?" for _ in template_ids)
-                    if "price_link_groups" in tables:
-                        conn.execute("DELETE FROM price_link_groups WHERE template_id"
-                                     " IN (%s)" % marks, template_ids)
-                    if "export_records" in tables:
-                        conn.execute("DELETE FROM export_records WHERE template_id"
-                                     " IN (%s)" % marks, template_ids)
-                    conn.execute("DELETE FROM blueprint_slots WHERE template_id"
-                                 " IN (%s)" % marks, template_ids)
-                    conn.execute("DELETE FROM price_bindings WHERE template_id"
-                                 " IN (%s)" % marks, template_ids)
-                    conn.execute("DELETE FROM templates WHERE id IN (%s)" % marks,
-                                 template_ids)
-                conn.execute(
-                    "DELETE FROM price_history WHERE product_price_id IN"
-                    " (SELECT pp.id FROM product_prices pp JOIN products p"
-                    "  ON p.id=pp.product_id WHERE p.brand_id=?)", (brand_id,))
-                conn.execute("DELETE FROM product_prices WHERE product_id IN"
-                             " (SELECT id FROM products WHERE brand_id=?)", (brand_id,))
-                conn.execute("DELETE FROM products WHERE brand_id=?", (brand_id,))
-                conn.execute(
-                    "DELETE FROM menus WHERE variant_id IN"
-                    " (SELECT id FROM variants WHERE brand_id=?)", (brand_id,))
-                conn.execute("DELETE FROM variants WHERE brand_id=?", (brand_id,))
-                conn.execute("DELETE FROM brands WHERE id=?", (brand_id,))
+                self._delete_brand_rows(conn, brand_id)
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+            self._sync_checkpoint_deletion(brand_id=brand_id)
             # Quitar marca eliminada de la lista local de proyectos recientes
             try:
                 existing = self._settings().get("recent_projects")

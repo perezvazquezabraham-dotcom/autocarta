@@ -1745,9 +1745,10 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         icc_key = (icc_profile_applied,
                    IP._profile_digest(target_icc) if target_icc is not None else None)
         compiled_dir = os.path.realpath(os.path.dirname(os.path.abspath(manifest_path)))
+        fonts_sig = fonts_check.fast_fonts_signature()
         render_key = (compiled_dir, template_id, page_key, int(variant_id), icc_key,
                       bool(show_original),
-                      int(max_height), bool(highlight_changes), page_hash)
+                      int(max_height), bool(highlight_changes), page_hash, fonts_sig)
         cached_render = _CACHE.get_render(render_key)
         if cached_render is not None:
             result = dict(cached_render)
@@ -1867,7 +1868,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             font_warnings.append(preview_warning)
         f = float(bg["scale"])
         canvas_key = (compiled_dir, template_id, page_key, int(variant_id), icc_key,
-                      int(max_height), static_hash)
+                      int(max_height), static_hash, fonts_sig)
         cached_canvas = (_CACHE.get_canvas(canvas_key)
                          if not show_original and use_dirty_rects and not highlight_changes
                          else None)

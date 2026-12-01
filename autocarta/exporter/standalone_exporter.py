@@ -137,74 +137,57 @@ def _font_dirs_signature() -> list[tuple[str, int | None]]:
     return sig
 
 
+_INSTALLED_FONTS_SIG = None
+_RESOLVED_FONT_SPEC_CACHE: dict[str, tuple[str, tuple[float, ...] | None]] = {}
+
+
 def _installed() -> dict:
-    global _INSTALLED_FONTS
-    if _INSTALLED_FONTS is not None:
+    global _INSTALLED_FONTS, _INSTALLED_FONTS_SIG
+    sig = fonts_check.fast_fonts_signature()
+    if _INSTALLED_FONTS is not None and _INSTALLED_FONTS_SIG == sig:
         return _INSTALLED_FONTS
     with _EXPORT_LOCK:
-        if _INSTALLED_FONTS is not None:
+        if _INSTALLED_FONTS is not None and _INSTALLED_FONTS_SIG == sig:
             return _INSTALLED_FONTS
-        cache_file = os.path.join(tempfile.gettempdir(), "autocarta_installed_fonts_v1.json")
-        sig = _font_dirs_signature()
-        try:
-            if os.path.isfile(cache_file):
-                with open(cache_file, encoding="utf-8") as fh:
-                    data = json.load(fh)
-                if [tuple(x) for x in data.get("sig", [])] == sig:
-                    _INSTALLED_FONTS = {
-                        "fonts": data["fonts"],
-                        "postscript_names": set(data["postscript_names"]),
-                        "families": set(data["families"]),
-                        "registry": data.get("registry") or {},
-                        "directories": data.get("directories") or [],
-                    }
-                    return _INSTALLED_FONTS
-        except Exception:
-            pass
         scanned = fonts_check.scan_installed_fonts()
         _INSTALLED_FONTS = scanned
-        try:
-            payload = {
-                "sig": sig,
-                "fonts": scanned.get("fonts") or [],
-                "postscript_names": sorted(scanned.get("postscript_names") or []),
-                "families": sorted(scanned.get("families") or []),
-                "registry": scanned.get("registry") or {},
-                "directories": scanned.get("directories") or [],
-            }
-            fd, tmp_p = tempfile.mkstemp(prefix="fonts_", suffix=".json",
-                                         dir=tempfile.gettempdir())
-            os.close(fd)
-            with open(tmp_p, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False)
-            os.replace(tmp_p, cache_file)
-        except Exception:
-            pass
+        _INSTALLED_FONTS_SIG = sig
+        _RESOLVED_FONT_CACHE.clear()
+        _RESOLVED_FONT_SPEC_CACHE.clear()
+        _MISSING_FONT_CACHE.clear()
+        _FONT_CACHE.clear()
         return _INSTALLED_FONTS
 
 
-def resolve_font_path(font_name: str) -> str:
+def resolve_font_spec(font_name: str) -> tuple[str, tuple[float, ...] | None]:
     global _INSTALLED_FONTS_ID
     inst = _installed()
     with _EXPORT_LOCK:
         if _INSTALLED_FONTS_ID != id(inst):
             _INSTALLED_FONTS_ID = id(inst)
             _RESOLVED_FONT_CACHE.clear()
+            _RESOLVED_FONT_SPEC_CACHE.clear()
             _MISSING_FONT_CACHE.clear()
-        cached = _RESOLVED_FONT_CACHE.get(font_name)
+        cached = _RESOLVED_FONT_SPEC_CACHE.get(font_name)
         if cached is not None:
             return cached
         if font_name in _MISSING_FONT_CACHE:
             raise FileNotFoundError("fuente no instalada: %s" % font_name)
     try:
-        resolved = SR.resolve_font_path(font_name, inst)
+        path, axes = SR.resolve_font_spec(font_name, inst)
     except FileNotFoundError:
         with _EXPORT_LOCK:
             _MISSING_FONT_CACHE.add(font_name)
         raise
+    spec = (path, tuple(axes) if axes else None)
     with _EXPORT_LOCK:
-        _RESOLVED_FONT_CACHE[font_name] = resolved
-    return resolved
+        _RESOLVED_FONT_CACHE[font_name] = path
+        _RESOLVED_FONT_SPEC_CACHE[font_name] = spec
+    return spec
+
+
+def resolve_font_path(font_name: str) -> str:
+    return resolve_font_spec(font_name)[0]
 
 
 _FONT_FALLBACK_STATE = threading.local()
@@ -245,22 +228,37 @@ def _fallback_font_path() -> str:
     raise FileNotFoundError("ninguna fuente instalada para respaldo JPG")
 
 
-def _resolve_font_for_render(font_name: str) -> str:
+def _resolve_font_spec_for_render(font_name: str) -> tuple[str, tuple[float, ...] | None]:
+    if _resolve_font_for_render is not _DEFAULT_RESOLVE_FONT_FOR_RENDER:
+        return (_resolve_font_for_render(font_name), None)
     try:
-        return resolve_font_path(font_name)
+        return resolve_font_spec(font_name)
     except FileNotFoundError:
         state = _font_fallback_state()
         if not state.get("allowed"):
             raise
         state.setdefault("used", set()).add(str(font_name))
-        return _fallback_font_path()
+        return (_fallback_font_path(), None)
 
 
-def _font(path: str, size: float) -> ImageFont.FreeTypeFont:
-    key = (path, round(float(size), 2))
+def _resolve_font_for_render(font_name: str) -> str:
+    return _resolve_font_spec_for_render(font_name)[0]
+
+
+_DEFAULT_RESOLVE_FONT_FOR_RENDER = _resolve_font_for_render
+
+
+def _font(path: str, size: float, variation_axes: tuple[float, ...] | list[float] | None = None) -> ImageFont.FreeTypeFont:
+    axes_key = tuple(variation_axes) if variation_axes else None
+    key = (path, round(float(size), 2), axes_key)
     f = _FONT_CACHE.get(key)
     if f is None:
         f = ImageFont.truetype(path, key[1])
+        if axes_key:
+            try:
+                f.set_variation_by_axes(list(axes_key))
+            except Exception:
+                pass
         _FONT_CACHE[key] = f
     return f
 
@@ -438,8 +436,9 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
             ch = ch.upper()
         h_scale = float(run.get("horizontal_scale") or 1.0)
         size = float(run["font_size"]) * factor
+        faxes = None
         try:
-            fpath = _resolve_font_for_render(run["font_name"])
+            fpath, faxes = _resolve_font_spec_for_render(run["font_name"])
         except FileNotFoundError:
             fn_low = str(run.get("font_name") or "").lower()
             if ch in " \t":
@@ -449,7 +448,7 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
                 fpath = _fallback_font_path()
             else:
                 raise
-        font = _font(fpath, size)
+        font = _font(fpath, size, faxes)
         tracking = float(run.get("tracking") or 0) / 1000.0 * size
         gkey = (id(font), ch)
         g_len = _GLYPH_ADV_CACHE.get(gkey)

@@ -12001,6 +12001,36 @@
   initNativeDrop();
 
   window.__acRequestCloseConfirm = () => { openModal("closeConfirmModal"); };
+  let lastFocusFontCheckAt = 0;
+  window.addEventListener("focus", async () => {
+    const now = Date.now();
+    if (now - lastFocusFontCheckAt < 1800) return;
+    if (!state.activeTemplate) return;
+    const fontModalOpen = $("fontReplaceModal") && !$("fontReplaceModal").hidden;
+    const exportModalOpen = $("exportModal") && !$("exportModal").hidden;
+    const prevMissing = fontMissingCount();
+    if (!fontModalOpen && !exportModalOpen && prevMissing === 0) return;
+    lastFocusFontCheckAt = now;
+    const prevTotal = state.fontsOverview ? Object.keys(state.fontsOverview.installed_families || {}).length : 0;
+    const res = await refreshFontOverview();
+    if (!res || !res.ok) return;
+    const nextMissing = fontMissingCount();
+    const nextTotal = Object.keys(res.installed_families || {}).length;
+    if (nextMissing !== prevMissing || nextTotal !== prevTotal) {
+      if (fontModalOpen && typeof renderFontReplaceModal === "function") {
+        renderFontReplaceModal();
+      }
+      if (exportModalOpen && typeof refreshExportPreflight === "function") {
+        refreshExportPreflight();
+      }
+      if (typeof loadPreview === "function") {
+        loadPreview();
+      }
+      if (nextMissing < prevMissing) {
+        toast("Fuentes recién instaladas detectadas automáticamente");
+      }
+    }
+  });
   window.addEventListener("beforeunload", (e) => {
     if (document.querySelector(".sheet-inline-input")) {
       window.__acRequestCloseConfirm();

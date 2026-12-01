@@ -281,3 +281,127 @@ def test_single_page_export_preserves_all_page_roots_in_bridge_and_onboarding():
     assert "all_roots.add(gname)" in onb_src
 
 
+def test_delete_brand_persists_even_after_discard_on_close(tmp_path):
+    """Eliminar un proyecto debe quedar permanente aunque luego se descarten cambios al cerrar."""
+    from autocarta.webview_bridge import AutoCartaBridge
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    db_path = str(ws / "data" / "autocarta.sqlite")
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    repo = CatalogRepository(db_path)
+    b1 = repo.ensure_brand("ALPHA", "Proyecto Alpha")
+    v1 = repo.ensure_variant(b1, "General")
+    repo.ensure_brand("BETA", "Proyecto Beta")
+    p1, _ = repo.get_or_create_product(b1, "comidas", "Pag 1", "taco", "Taco", None, None)
+    repo.insert_price(p1["id"], v1, "base", active=1, current_price="100", final_price="100")
+    repo.conn.commit()
+    repo.close()
+
+    bridge = AutoCartaBridge(workspace_dir=str(ws))
+    try:
+        # 1) Borrar ALPHA (limpio) y BETA (después de marcar sesión sucia como tras importar algo)
+        res1 = bridge.delete_brand("ALPHA")
+        assert res1["ok"] is True, res1
+        bridge._session_dirty = True
+        res2 = bridge.delete_brand("BETA")
+        assert res2["ok"] is True, res2
+        # 2) Cerrar eligiendo "Descartar cambios" (discard_changes=True)
+        close_res = bridge.confirm_app_close(None, True)
+        assert close_res["ok"] is True, close_res
+    finally:
+        bridge.close()
+
+    # 3) Reabrir: ninguna de las 2 marcas borradas debe haber resucitado
+    repo2 = CatalogRepository.open_readonly(db_path)
+    try:
+        codes = [r[0] for r in repo2.conn.execute("SELECT code FROM brands ORDER BY code")]
+        assert codes == [], f"Marcas resucitadas tras descartar sesión: {codes}"
+    finally:
+        repo2.close()
+
+
+def test_variable_font_fvar_instances_and_live_cache_invalidation(monkeypatch):
+    """Las fuentes variables (tabla fvar) deben exponer todas sus instancias y refrescarse en vivo."""
+    import struct
+    from autocarta.inspector import fonts_check as FC
+    from autocarta.engines import standalone_renderer as SR
+    from autocarta.exporter import standalone_exporter as SE
+
+    # Construir un SFNT mínimo en memoria con tablas 'name' + 'fvar' (Thin=100, Light=300, Bold=700)
+    entries = [
+        (1, "Work Sans"),
+        (2, "Regular"),
+        (4, "Work Sans Regular"),
+        (6, "WorkSans-Regular"),
+        (256, "Thin"),
+        (257, "WorkSansRoman-Thin"),
+        (258, "Light"),
+        (259, "WorkSansRoman-Light"),
+        (260, "Bold"),
+        (261, "WorkSansRoman-Bold"),
+    ]
+    str_blob = bytearray()
+    recs = bytearray()
+    for nid, txt in entries:
+        enc = txt.encode("utf-16-be")
+        recs.extend(struct.pack(">HHHHHH", 3, 1, 0x0409, nid, len(enc), len(str_blob)))
+        str_blob.extend(enc)
+    name_tbl = struct.pack(">HHH", 0, len(entries), 6 + len(recs)) + bytes(recs) + bytes(str_blob)
+    # fvar: 1 axis (wght 100..900), 3 instances (Thin, Light, Bold) with postScriptNameID
+    fvar_hdr = struct.pack(">HHHHHHHH", 1, 0, 16, 2, 1, 20, 3, 10)
+    axis_rec = b"wght" + struct.pack(">iiiHH", 100 << 16, 400 << 16, 900 << 16, 0, 256)
+    inst_recs = (
+        struct.pack(">HHiH", 256, 0, 100 << 16, 257)
+        + struct.pack(">HHiH", 258, 0, 300 << 16, 259)
+        + struct.pack(">HHiH", 260, 0, 700 << 16, 261)
+    )
+    fvar_tbl = fvar_hdr + axis_rec + inst_recs
+    # SFNT header + 2 table directory entries
+    off_name = 12 + 2 * 16
+    off_fvar = off_name + len(name_tbl)
+    sfnt = (
+        struct.pack(">IHHHH", 0x00010000, 2, 32, 1, 0)
+        + b"name" + struct.pack(">III", 0, off_name, len(name_tbl))
+        + b"fvar" + struct.pack(">III", 0, off_fvar, len(fvar_tbl))
+        + name_tbl
+        + fvar_tbl
+    )
+    parsed = FC._parse_sfnt(sfnt, 0)
+    ps_names = {p["postscript"] for p in parsed}
+    assert {"WorkSans-Thin", "WorkSans-Light", "WorkSans-Bold"} <= ps_names
+    light = next(p for p in parsed if p["postscript"] == "WorkSans-Light")
+    assert light["alt_postscript"] == "WorkSansRoman-Light"
+    assert light["variation_axes"] == [300.0]
+
+    # Simular instalación en vivo: firma cambia -> SE._installed() invalida caché sin reiniciar
+    fake_installed_1 = {"fonts": [], "postscript_names": set(), "families": set(), "registry": {}, "directories": []}
+    fake_installed_2 = {
+        "fonts": [{**p, "file": "C:\\Fake\\WorkSans-VariableFont_wght.ttf"} for p in parsed],
+        "postscript_names": {p["postscript"] for p in parsed} | {p["alt_postscript"] for p in parsed if p.get("alt_postscript")},
+        "families": {"Work Sans"},
+        "registry": {},
+        "directories": [],
+    }
+    state = {"sig": ("v1",), "data": fake_installed_1}
+    monkeypatch.setattr(FC, "fast_fonts_signature", lambda: state["sig"])
+    monkeypatch.setattr(FC, "scan_installed_fonts", lambda: state["data"])
+    with pytest.raises(FileNotFoundError):
+        SE.resolve_font_spec("WorkSans-Light")
+    # Instalar fuente en caliente (sin reiniciar proceso)
+    state["sig"] = ("v2",)
+    state["data"] = fake_installed_2
+    fpath, axes = SE.resolve_font_spec("WorkSans-Light")
+    assert fpath == "C:\\Fake\\WorkSans-VariableFont_wght.ttf"
+    assert axes == (300.0,)
+    # También resuelve el alias fvar PostScript
+    fpath2, axes2 = SR.resolve_font_spec("WorkSansRoman-Thin", fake_installed_2)
+    assert fpath2 == "C:\\Fake\\WorkSans-VariableFont_wght.ttf"
+    assert axes2 == [100.0]
+    # list_installed_font_families expone las 3 variaciones
+    fams = FC.list_installed_font_families(fake_installed_2)
+    ws_styles = fams.get("WorkSans") or {}
+    assert {"Thin", "Light", "Bold"} <= set(ws_styles.keys())
+
+
+
