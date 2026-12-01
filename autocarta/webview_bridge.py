@@ -114,6 +114,8 @@ def _friendly_error(exc: Exception) -> str:
     import zipfile
     if isinstance(exc, zipfile.BadZipFile):
         return "El archivo está dañado o no tiene un formato válido."
+    if isinstance(exc, FileNotFoundError):
+        return "No se encontró el archivo indicado. Verifica que exista y no haya sido movido."
     if isinstance(exc, PermissionError):
         return (
             "No se puede acceder al archivo (puede estar abierto en Excel u otro programa). "
@@ -121,11 +123,23 @@ def _friendly_error(exc: Exception) -> str:
         )
     if isinstance(exc, InvalidOperation):
         return "Valor numérico inválido."
+    if isinstance(exc, KeyError):
+        return "Faltan datos obligatorios para completar la operación."
     if isinstance(exc, sqlite3.IntegrityError):
         return "Conflicto de datos duplicados al guardar en la base de datos."
-    if isinstance(exc, sqlite3.OperationalError):
+    if isinstance(exc, (sqlite3.OperationalError, sqlite3.ProgrammingError)):
         return "Error al acceder a la base de datos local. Inténtalo de nuevo."
     msg = str(exc).strip()
+    if isinstance(exc, (TypeError, AttributeError)):
+        return "Los datos recibidos no tienen el formato esperado."
+    if any(tok in msg for tok in (
+        "invalid literal for int()",
+        "object has no attribute",
+        "object is not iterable",
+        "int() argument must be",
+        "[Errno ",
+    )):
+        return "Los datos recibidos no tienen un formato válido."
     return msg or "Ocurrió un error inesperado."
 
 
@@ -2241,26 +2255,51 @@ class AutoCartaBridge:
 
     @_guard
     def apply_cell_updates(self, updates, note="Fórmula Hoja") -> dict:
+        if updates is None:
+            updates = []
+        if not isinstance(updates, (list, tuple)):
+            return {"ok": False, "error": "Formato de cambios inválido."}
+
+        def _parse_int_id(raw_val) -> int:
+            if raw_val is None or isinstance(raw_val, bool):
+                raise ValueError("Identificador numérico inválido.")
+            try:
+                val = int(raw_val)
+            except (TypeError, ValueError):
+                raise ValueError("Identificador numérico inválido.")
+            if val <= 0:
+                raise ValueError("Identificador numérico inválido.")
+            return val
+
         prepared = []
-        for item in updates or []:
+        for item in updates:
+            if not isinstance(item, dict):
+                raise ValueError("Formato de cambio inválido.")
             ppid = item.get("product_price_id")
             if ppid is not None and str(ppid).strip() != "":
-                target = {"product_price_id": int(ppid)}
+                target = {"product_price_id": _parse_int_id(ppid)}
             else:
+                if "product_id" not in item or "variant_id" not in item:
+                    raise ValueError("Falta identificar el producto o la lista de precios.")
                 target = {
-                    "product_id": int(item["product_id"]),
-                    "variant_id": int(item["variant_id"]),
+                    "product_id": _parse_int_id(item.get("product_id")),
+                    "variant_id": _parse_int_id(item.get("variant_id")),
                 }
             if item.get("price_cents") is not None:
-                cents = _decimal(item["price_cents"])
-                if cents is None:
+                raw_cents = item["price_cents"]
+                if isinstance(raw_cents, bool):
+                    raise ValueError("price_cents invalido")
+                cents = _decimal(raw_cents)
+                if cents is None or not cents.is_finite():
                     raise ValueError("price_cents invalido")
                 if cents != cents.to_integral_value():
                     raise ValueError("price_cents debe ser un entero")
+                if cents < 0:
+                    raise ValueError("El precio no puede ser negativo.")
                 update = {**target, "new_price": cents / 100}
             else:
                 value = item.get("raw_value")
-                if value is None:
+                if value is None or isinstance(value, bool):
                     raise ValueError("raw_value o price_cents requerido")
 
                 def resolve(row, raw=value):
@@ -2822,11 +2861,12 @@ class AutoCartaBridge:
             variant_id = variant["id"]
         self._ensure_page_preview_background(
             int(template_id), str(page_slug), path, manifest)
-        return preview_engine.render_page_preview(
-            path, self.db_path, variant_id, page_slug,
-            highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
-            show_original=bool(show_original), template_id_override=int(template_id),
-            db_conn=repo.conn if getattr(self, "_hot_connections", False) else None)
+        with self._preview_connection() as repo:
+            return preview_engine.render_page_preview(
+                path, self.db_path, variant_id, page_slug,
+                highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
+                show_original=bool(show_original), template_id_override=int(template_id),
+                db_conn=repo.conn if getattr(self, "_hot_connections", False) else None)
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:
@@ -3943,6 +3983,51 @@ class AutoCartaBridge:
                     "warnings": warnings, "out_dir": None, "files": [],
                     "qa_ok": False, "elapsed_s": 0.0, "doctor": doc,
                     "engine_used": "none", "engines_used": [],
+                    "engines_by_template": dict(engines_by_template),
+                    "photoshop_exe": eng_st.get("photoshop_exe") or "",
+                }
+
+        # Escudo de carpeta de maestros: impide escribir exportaciones dentro
+        # de masters_root o en la carpeta exacta de cualquier archivo maestro.
+        target_export_dir = os.path.dirname(output_file) if output_file else (
+            os.path.abspath(str(chosen_output_dir).strip())
+            if chosen_output_dir and str(chosen_output_dir).strip() else None
+        )
+        if target_export_dir:
+            norm_target = os.path.normcase(os.path.normpath(os.path.abspath(target_export_dir)))
+            blocked_reason = None
+            cfg_masters_root = str(self._settings().get("masters_root") or "").strip()
+            if cfg_masters_root:
+                norm_mroot = os.path.normcase(os.path.normpath(os.path.abspath(cfg_masters_root)))
+                try:
+                    if os.path.commonpath([norm_target, norm_mroot]) == norm_mroot:
+                        blocked_reason = (
+                            "Exportación bloqueada: no se permite exportar dentro de la carpeta "
+                            "de archivos maestros (%s). Elige otra carpeta de salida."
+                            % os.path.basename(norm_mroot)
+                        )
+                except ValueError:
+                    pass
+            if not blocked_reason:
+                for mp in protected_masters:
+                    if not mp or not str(mp).strip():
+                        continue
+                    norm_mdir = os.path.normcase(os.path.normpath(
+                        os.path.dirname(os.path.abspath(str(mp).strip()))
+                    ))
+                    if norm_target == norm_mdir:
+                        blocked_reason = (
+                            "Exportación bloqueada: la carpeta elegida contiene archivos "
+                            "maestros protegidos (%s). Elige otra carpeta de salida."
+                            % os.path.basename(norm_mdir)
+                        )
+                        break
+            if blocked_reason:
+                return {
+                    "ok": False, "blocked": True, "error": blocked_reason,
+                    "errors": [blocked_reason], "warnings": warnings,
+                    "out_dir": None, "files": [], "qa_ok": False, "elapsed_s": 0.0,
+                    "doctor": doc, "engine_used": "none", "engines_used": [],
                     "engines_by_template": dict(engines_by_template),
                     "photoshop_exe": eng_st.get("photoshop_exe") or "",
                 }

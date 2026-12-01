@@ -112,7 +112,7 @@ def extract_price_tokens(text: str, pure_column: bool | None = None) -> list:
 
     ``pure_column`` fuerza/permite numeros sueltos; ``None`` lo autodetecta.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return []
     if pure_column is None:
         pure_column = is_pure_price_column(text)

@@ -9,6 +9,17 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.7 — 2026-12-01 · Fábrica QA Visual Fase 2 (20 workers) y 7 correcciones de blindaje, concurrencia y determinismo
+
+- **Escudo de carpeta de maestros (`webview_bridge.py`):** `export_formats()` ahora bloquea en español no solo sobrescribir un archivo maestro, sino también exportar dentro de `masters_root` o la carpeta de cualquier archivo maestro registrado.
+- **Concurrencia en vista previa (`webview_bridge.py`):** `render_preview()` mantiene el candado `_preview_connection()` alrededor del uso de `db_conn`, eliminando la carrera SQLite `bad parameter or other API misuse` bajo múltiples hilos simultáneos.
+- **Errores limpios y validación (`webview_bridge.py`, `blueprint/tokens.py`):** `_friendly_error()` traduce `FileNotFoundError`, `KeyError` y errores técnicos de tipo/atributo a español sin filtrar rutas internas; `apply_cell_updates()` valida el formato completo del payload y rechaza precios negativos; `extract_price_tokens()` ignora entradas no-texto en lugar de lanzar `TypeError`.
+- **UI exportación y Hoja de Cálculo (`webview_app/app.js`, `webview_app/styles.css`):** oculta `#exportProgressBox` al fallar exportación y evita el traslape entre las pestañas de menú (`#menuPills`) y la barra de herramientas de Hoja de Cálculo en pantallas `1366×768` / `1280×720`.
+- **Determinismo JPG entre procesos (`exporter/icc_profiles.py`):** normaliza el `DateTimeNumber` y Profile ID del perfil sRGB generado para que el SHA-256 de los JPG exportados sea idéntico entre ejecuciones separadas.
+- **Fábrica QA Visual Fase 2 (`tools/qa_harness/scenarios/` + `run_qa_factory.py`, solo desarrollo):** 5 escuadrones (20 workers en paralelo) con reporte visual consolidado y JSON.
+
+---
+
 ## 1.13.6 — 2026-11-30 · Arnés QA Visual Fase 1 (Edge/Playwright) y corrección de escala 300 DPI en ligas guardadas
 
 - **Escala 300 DPI en ligas (`onboarding.py`, `exporter/standalone_exporter.py`, `webview_bridge.py`):** guarda `fullres_scale_from_preview` en el manifest 300 DPI (`fullres_v3`) y escala `dx`, `dy`, `spacing`, `baseline_deltas` y `pair_offsets` de `price_link_groups` al espacio 300 DPI (evitando que los precios se aplasten y que `_move_dish_with_price` mueva/manche platillos y fotos al exportar con ligas).

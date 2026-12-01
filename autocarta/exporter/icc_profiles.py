@@ -134,7 +134,13 @@ def get_srgb_icc_bytes() -> bytes:
             prof = _get_srgb_profile()
             if not isinstance(prof, ImageCms.ImageCmsProfile):
                 prof = ImageCms.ImageCmsProfile(prof)
-            _SRGB_ICC_BYTES = prof.tobytes()
+            raw = bytearray(prof.tobytes())
+            if len(raw) >= 128:
+                # Normalizar DateTimeNumber (24..35) y Profile ID (84..99)
+                # para exportación JPG determinista byte-a-byte entre procesos.
+                raw[24:36] = struct.pack(">HHHHHH", 2026, 1, 1, 0, 0, 0)
+                raw[84:100] = b"\x00" * 16
+            _SRGB_ICC_BYTES = bytes(raw)
         return _SRGB_ICC_BYTES
 
 

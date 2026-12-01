@@ -9272,10 +9272,20 @@
         syncExportTextFixesNote();
         renderAuditBadges();
       } else {
-        $("exportProgressText").textContent = "Error al exportar";
+        $("exportProgressBox").hidden = true;
+        $("exportProgressFill").style.width = "0%";
         box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml((res && res.error) || "Fallo desconocido")}`;
         toast((res && res.error) || "Error al exportar", true);
       }
+    } catch (err) {
+      $("exportProgressBox").hidden = true;
+      $("exportProgressFill").style.width = "0%";
+      const box = $("exportResultBox");
+      if (box) {
+        box.hidden = false;
+        box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> No se pudo completar la exportación.`;
+      }
+      toast("No se pudo completar la exportación", true);
     } finally {
       setExportBusy(false);
       refreshExportGateAfterRun();

@@ -401,12 +401,14 @@ body[data-view="home"] .sheet-only { display: none !important; }
    FRANJA SUPERIOR 2: Menús (PinUI Liquid Folder Tabs) + Cinta contextual
    ========================================================================== */
 .subbar {
-  height: 46px;
+  min-height: 46px;
   padding: 0 var(--gutter-x);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 12px;
   background: var(--surface-canvas);
   border-bottom: 1px solid var(--border-hairline);
   flex-shrink: 0;
@@ -421,6 +423,50 @@ body[data-view="home"] .sheet-only { display: none !important; }
 .subbar-left {
   align-self: stretch;
   align-items: flex-end;
+  flex-shrink: 0;
+}
+.subbar-right.sheet-only {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  padding: 4px 0;
+}
+.subbar-right.sheet-only .ribbon-group,
+.subbar-right.sheet-only .io-group {
+  flex-wrap: wrap;
+}
+@media (max-width: 1520px) {
+  .subbar-right.sheet-only {
+    gap: 6px;
+  }
+  .subbar-right.sheet-only .ribbon-group {
+    gap: 4px;
+    padding-right: 10px;
+    margin-right: 2px;
+  }
+  .subbar-right.sheet-only .io-group {
+    gap: 6px;
+  }
+  .subbar-right.sheet-only .tool-btn {
+    padding: 0 8px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .subbar-right.sheet-only .secondary-btn,
+  .subbar-right.sheet-only .primary-btn {
+    padding: 0 10px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .subbar-right.sheet-only .search-box {
+    width: 155px;
+    flex-shrink: 0;
+  }
+  .subbar-right.sheet-only .search-box input {
+    width: 100%;
+    min-width: 0;
+  }
 }
 
 .menu-pills {
