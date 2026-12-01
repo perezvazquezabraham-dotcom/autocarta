@@ -246,10 +246,21 @@ def _page_number(text) -> int | None:
     return int(match.group(1)) if match else None
 
 
+_GENERIC_SECTION_RE = re.compile(
+    r"^(?:nuevo|nueva|nuevos|nuevas|copia|copy|grupo|group|capa|layer|"
+    r"precios|platos|texto|textos|cambios|actualizado|actualizados|"
+    r"temp|final|corregido)\s*\d*$",
+    re.IGNORECASE,
+)
+
+
 def _display_section(section, page_name) -> str:
     clean = str(section or "").strip()
+    page_clean = str(page_name or "").strip()
     if re.search(r"[$€]|\bIND\b.*\$", clean, re.IGNORECASE):
-        return str(page_name or "").strip()
+        return page_clean
+    if page_clean and _GENERIC_SECTION_RE.fullmatch(clean):
+        return page_clean
     return clean
 
 
@@ -4290,6 +4301,12 @@ class AutoCartaBridge:
                             % trow["name"])
                 if wanted_set:
                     slug_check = True
+                    if not data.get("all_page_roots"):
+                        data["all_page_roots"] = [
+                            str(p.get("page_root") or p.get("name") or "")
+                            for p in (data.get("pages") or [])
+                            if (p.get("page_root") or p.get("name"))
+                        ]
                     filtered_pages = [
                         p for p in (data.get("pages") or [])
                         if _norm_slug(p.get("slug")) in wanted_set
@@ -4336,7 +4353,7 @@ class AutoCartaBridge:
                             f_hash = _hl.sha1(f"{m_real}|{mode_tag}".encode("utf-8")).hexdigest()[:20]
                             cache_base = os.path.join(
                                 os.environ.get("LOCALAPPDATA") or _tf.gettempdir(),
-                                "AutoCarta", "cache", "fullres_v1",
+                                "AutoCarta", "cache", "fullres_v2",
                             )
                             fullres_dir = os.path.join(cache_base, f"tpl_{tid}_{mode_tag}_{f_hash}")
                             fullres_is_persistent = True

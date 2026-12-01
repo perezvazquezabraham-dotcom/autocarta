@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.3 — 2026-11-30 · Corrección crítica de vista previa rápida, exportación con ligas, categorías genéricas y modal Exportar
+
+- **Vista previa en vivo (`preview_engine.py`):** al editar un precio dentro de una columna multiprecio en `fast_path`, solo se copia la banda vertical del renglón editado (ya no sobrescribe con fondo vacío los demás precios de la misma capa) y conserva el rectángulo completo en caché.
+- **Exportación 0-PSD con ligas y página individual (`exporter/standalone_exporter.py`, `onboarding.py`, `webview_bridge.py`):** `_move_dish_with_price` solo borra y reestampa filas realmente desplazadas (nunca todo el bloque ni fotos de fondo cuando solo se movió un precio en X, eliminando manchas/cortes en Comidas Pág. 1); al exportar una sola página de un TIFF multipágina, se conservan todos los grupos `Pag N` del maestro en `all_page_roots` y se renueva la caché 300 DPI (`fullres_v2`) para que nunca se encime otra página visible.
+- **Categorías y modal Exportar (`onboarding.py`, `webview_bridge.py`, `webview_app/app.js`, `styles.css`):** carpetas genéricas de Photoshop como `Nuevo` ya no parten una página (p. ej. Pág. 13 Bebidas) en dos categorías; `<details class="export-advanced">` usa `flex-shrink: 0` y `overflow: visible` al abrirse para que no se corte el texto.
+
+---
+
 ## 1.13.2 — 2026-11-30 · Endurecimiento pre-presentación tras auditoría empírica con 5 subagentes
 
 - **Importador Excel (`excel/importer.py`):** evita crash `IntegrityError` cuando un Excel repite el mismo platillo (prevalece la última fila y la duplicada queda registrada en el reporte) y reconoce precios guardados como texto con formato (`$125.50`, `14€`, `$120 IND`, `1,250`) en lugar de descartarlos silenciosamente.

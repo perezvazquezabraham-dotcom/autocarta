@@ -209,3 +209,75 @@ def test_app_js_escapes_audit_fields_and_guards_run_export():
     assert '<span class="audit-page">${page}</span>' not in src
     assert '<p class="audit-msg">${message}</p>' not in src
     assert re.search(r"async function runExport\(\)\s*\{\s*if \(state\.isExporting\) return;", src)
+    assert "r.display_section || r.section" in src
+
+
+def test_generic_psd_folder_section_normalized_to_page_name():
+    from autocarta.webview_bridge import _display_section
+    from autocarta.onboarding import _section_for
+
+    assert _display_section("Nuevo", "Pag 13") == "Pag 13"
+    assert _display_section("Copia", "Pag 5") == "Pag 5"
+    assert _display_section("ENSALADAS", "Pag 3") == "ENSALADAS"
+    assert _section_for("Pag 13 / Nuevo / $58 $59", {}, [], "Pag 13") == "Pag 13"
+
+
+def test_standalone_move_dish_with_price_noop_when_zero_shift():
+    import numpy as np
+    from autocarta.exporter import standalone_exporter as SE
+
+    bg = np.full((200, 300, 4), 10, dtype=np.uint8)
+    # Poner una "foto" rica en el fondo que NO debe barrerse si ningún plato se movió
+    bg[60:160, 20:180] = np.arange(160, dtype=np.uint8)[None, :, None] % 200
+    arr = bg.copy()
+    layout = {"rows": [(20, 50), (70, 100), (120, 150)], "block": (20, 150), "x0": 20, "x1": 180}
+    res = SE._move_dish_with_price(arr, bg, layout, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    assert res is None
+    assert np.array_equal(arr, bg)
+
+
+def test_standalone_move_dish_with_price_preserves_unmoved_rows_and_photos():
+    import numpy as np
+    from autocarta.exporter import standalone_exporter as SE
+
+    bg = np.full((200, 300, 4), 20, dtype=np.uint8)
+    bg[60:110, 30:180] = 177  # zona intermedia intacta (descripción / foto)
+    arr = bg.copy()
+    layout = {"rows": [(10, 40), (120, 150)], "block": (10, 150), "x0": 30, "x1": 180}
+    res = SE._move_dish_with_price(arr, bg, layout, [0.0, 10.0], [0.0, 0.0])
+    assert res is not None
+    # Fila 0 (quieta) y zona intermedia (60..110) deben quedar 100% intactas
+    assert np.array_equal(arr[10:40, 30:180], bg[10:40, 30:180])
+    assert np.array_equal(arr[60:110, 30:180], bg[60:110, 30:180])
+
+
+def test_export_modal_advanced_css_prevents_clipping():
+    css_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "autocarta", "webview_app", "styles.css",
+    )
+    with open(css_path, "r", encoding="utf-8") as fh:
+        css = fh.read()
+    assert "#exportModal .modal-body > *" in css
+    assert ".export-advanced[open]" in css
+    assert "overflow: visible;" in css
+
+
+def test_single_page_export_preserves_all_page_roots_in_bridge_and_onboarding():
+    onb_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "autocarta", "onboarding.py",
+    )
+    bridge_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "autocarta", "webview_bridge.py",
+    )
+    with open(onb_path, "r", encoding="utf-8") as fh:
+        onb_src = fh.read()
+    with open(bridge_path, "r", encoding="utf-8") as fh:
+        br_src = fh.read()
+    assert 'data["all_page_roots"] =' in br_src
+    assert '"fullres_v2"' in br_src
+    assert "all_roots.add(gname)" in onb_src
+
+

@@ -1575,10 +1575,19 @@ def _line_window_layers(layer: dict, old_text: str, new_text: str,
         for i in range(start, end)
     }
     bbox = dict(layer.get("bbox") or {})
-    bbox["top"] = int(np.floor(min(baselines[i] for i in range(start, end))
-                               - font_view * 1.5 - 5))
-    bbox["bottom"] = int(np.ceil(max(baselines[i] for i in range(start, end))
-                                 + font_view * 1.2 + 20))
+    top_bound = int(np.floor(min(baselines[i] for i in range(start, end))
+                             - font_view * 1.5 - 5))
+    bot_bound = int(np.ceil(max(baselines[i] for i in range(start, end))
+                            + font_view * 1.2 + 20))
+    if start > 0 and (start - 1) in baselines:
+        safe_top = int(np.ceil(baselines[start - 1] + font_view * 0.35))
+        top_bound = max(top_bound, safe_top)
+    if end < len(new_lines) and end in baselines:
+        safe_bot = int(np.floor(baselines[end] - font_view * 1.15))
+        if safe_bot > top_bound:
+            bot_bound = min(bot_bound, safe_bot)
+    bbox["top"] = top_bound
+    bbox["bottom"] = bot_bound
     patch = dict(layer)
     patch.update({"bbox": bbox, "new_text": window_text, "original_text": window_text,
                   "match_text": window_text, "replacements": [], "style_runs": local_style,
@@ -1871,6 +1880,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                           if cached_canvas is not None
                           and cached_canvas.get("texts", {}).get(idx) != text]
         fast_rects = []
+        fast_layer_rect_map: dict[int, tuple[int, int, int, int]] = {}
         render_layers = page_layers
         rgb_arr = None
         fast_path = False
@@ -1886,16 +1896,18 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         or (manifest.get("generated_by") == "autocarta.onboarding"
                             and not page_has_own_bg))
                     if previous_rect is None or is_composite:
-                        rects.append(_layer_footprint(layer, f))
-                        continue
-                    bbox = layer.get("bbox") or {}
-                    old_text = cached_canvas.get("texts", {}).get(idx) or ""
-                    extra = abs(len(current_texts[idx]) - len(old_text)) * \
-                        max(1.0, float(bbox.get("bottom") or 0) - float(bbox.get("top") or 0)) * f
-                    rects.append((previous_rect[0] - 24 - extra,
-                                  previous_rect[1] + 24 + extra,
-                                  int(float(bbox.get("left") or 0) * f) - 24,
-                                  int(float(bbox.get("right") or 0) * f) + 24))
+                        frect = _layer_footprint(layer, f)
+                    else:
+                        bbox = layer.get("bbox") or {}
+                        old_text = cached_canvas.get("texts", {}).get(idx) or ""
+                        extra = abs(len(current_texts[idx]) - len(old_text)) * \
+                            max(1.0, float(bbox.get("bottom") or 0) - float(bbox.get("top") or 0)) * f
+                        frect = (previous_rect[0] - 24 - extra,
+                                 previous_rect[1] + 24 + extra,
+                                 int(float(bbox.get("left") or 0) * f) - 24,
+                                 int(float(bbox.get("right") or 0) * f) + 24)
+                    rects.append(frect)
+                    fast_layer_rect_map[idx] = frect
                 fast_rects = _merge_dirty_rects(rects, canvas.shape[0], canvas.shape[1], pad=0)
                 if fast_rects:
                     render_layers = []
@@ -1918,6 +1930,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             base_ratio = _page_base_ratio(manifest, page)
             page_w, _page_h = page_dimensions(manifest, page, manifest_path)
             dirty_rects: list[tuple[int, int, int, int]] = []
+            fast_blit_rects: list[tuple[int, int, int, int]] = []
             layer_rects: dict[int, tuple[int, int, int, int] | None] = {}
             _DIRTY_TLS.target_arr = arr
             _DIRTY_TLS.rects = dirty_rects
@@ -1965,6 +1978,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                     )
                                     if drect is not None:
                                         dirty_rects.append(drect)
+                                        if fast_path:
+                                            fast_blit_rects.append(drect)
                     update = ready.get(pl["layer_index"]) or {
                         "layer_index": pl.get("layer_index"),
                         "new_text": pl.get("text") or "",
@@ -2000,12 +2015,6 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         layer["style_runs"] = fonts_check.apply_font_overrides_to_runs(
                             layer["style_runs"], font_overrides)
                     patch_layers = [layer]
-                    if fast_path and layer_index in changed_layers:
-                        old_text = cached_canvas.get("texts", {}).get(layer_index) or ""
-                        windows = _line_window_layers(
-                            layer, old_text, layer["new_text"], pl, base_ratio, f)
-                        if windows is not None:
-                            patch_layers = windows
                     for patch_layer in patch_layers:
                         if is_composite:
                             d_inpaint = _inpaint_composite_bbox(arr, patch_layer["bbox"])
@@ -2035,7 +2044,14 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                     font_warnings.append(msg)
                             regions.extend(SE.render_layer(
                                 arr, fb_layer, fb_layer["size_ratio"]))
-                    layer_rects[layer_index] = _rect_union(dirty_rects[layer_start:])
+                    new_rect = _rect_union(dirty_rects[layer_start:])
+                    layer_rects[layer_index] = new_rect
+                    if fast_path and layer_index in changed_layers:
+                        frect = fast_layer_rect_map.get(layer_index)
+                        if frect is not None:
+                            fast_blit_rects.append(frect)
+                        if new_rect is not None:
+                            fast_blit_rects.append(new_rect)
                 if fast_path and cached_canvas is not None:
                     for idx in current_texts:
                         if idx not in layer_rects:
@@ -2051,7 +2067,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                 bg_srgb_arr = _CACHE.background_srgb_array(bg, target_icc)
                 if not fast_path:
                     rgb_arr = bg_srgb_arr.copy()
-                merged = (fast_rects if fast_path else
+                merged = (_merge_dirty_rects(fast_blit_rects, arr.shape[0], arr.shape[1], pad=0)
+                          if fast_path else
                           _merge_dirty_rects(dirty_rects, arr.shape[0], arr.shape[1]))
                 for ry0, ry1, rx0, rx1 in merged:
                     rgb_arr[ry0:ry1, rx0:rx1] = patch_conv(

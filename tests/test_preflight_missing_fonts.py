@@ -270,6 +270,7 @@ def test_bundled_photoshop_font_blocks_when_not_editable(tmp_path, monkeypatch):
     runs = [{"start": 0, "end": 1, "font_name": "MyriadPro-Regular"}]
     bridge, tid = _make_project(tmp_path, [], text="+", style_runs=runs)
     exe = _fake_photoshop_with_bundled_font(tmp_path)
+    monkeypatch.setattr("autocarta.inspector.fonts_check.scan_installed_fonts", lambda: {})
     monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [])
     _run_doctor_ok(monkeypatch)
     bridge.set_photoshop_exe(str(exe))

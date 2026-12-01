@@ -51,7 +51,9 @@ _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
 _GENERIC_GROUP_RE = re.compile(
     r"^(grupo|group|capa|layer|precios|platos|texto|textos|text|"
     r"fondo|fondos|background|bg|informaci[oó]n|flores|marco|marcos|"
-    r"decoraci[oó]n|elementos|im[aá]genes|fotos)\s*\d*$",
+    r"decoraci[oó]n|elementos|im[aá]genes|fotos|"
+    r"nuevo|nueva|nuevos|nuevas|copia|copy|cambios|actualizado|actualizados|"
+    r"temp|final|corregido)\s*\d*$",
     re.IGNORECASE,
 )
 _SECTION_PATH_SKIP_RE = re.compile(
@@ -2450,6 +2452,14 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
         all_roots = set(full.get("all_page_roots") or [
             str(p.get("page_root") or p.get("name") or "") for p in pages
         ])
+        # Defensa en profundidad: aunque el manifest venga filtrado a 1 sola página,
+        # detectar TODOS los grupos raíz de página del maestro para que otras páginas
+        # visibles en el TIFF/PSD nunca se pinten encima de la página exportada.
+        for ch in (getattr(doc, "tree", None) or {}).get("children") or []:
+            if ch.get("kind") == "group":
+                gname = str(ch.get("name") or "").strip()
+                if gname and (_PAGE_RE.match(gname) or _FACE_RE.match(gname)):
+                    all_roots.add(gname)
         if doc.icc_profile:
             icc = doc.icc_profile
             _set_icc_name()

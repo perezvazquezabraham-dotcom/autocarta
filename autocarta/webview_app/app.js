@@ -4013,7 +4013,8 @@
     });
 
     // Encabezado limpio (sección principal de la página activa)
-    const sections = [...new Set(pageRows.map((r) => r.section).filter(Boolean))];
+    const rowSectionLabel = (r) => String(r.display_section || r.section || "").trim();
+    const sections = [...new Set(pageRows.map(rowSectionLabel).filter(Boolean))];
     $("activePageHeading").textContent = sections[0] || (state.activePage ? state.activePage.name : (state.activeMenu || "Carta"));
 
     const editedCount = pageRows.filter((r) => parseNumeric(r.active_price) !== parseNumeric(r.base_price)).length;
@@ -4036,11 +4037,12 @@
     lastPreviewCtxSig = ctxSig;
 
     for (const row of pageRows) {
-      if (sections.length > 1 && row.section && normSec(row.section) !== lastSection) {
-        lastSection = normSec(row.section);
+      const secLabel = rowSectionLabel(row);
+      if (sections.length > 1 && secLabel && normSec(secLabel) !== lastSection) {
+        lastSection = normSec(secLabel);
         const secTr = document.createElement("tr");
         secTr.className = "is-section-row";
-        secTr.innerHTML = `<td colspan="3">${escapeHtml(row.section)}</td>`;
+        secTr.innerHTML = `<td colspan="3">${escapeHtml(secLabel)}</td>`;
         tbody.appendChild(secTr);
       }
 

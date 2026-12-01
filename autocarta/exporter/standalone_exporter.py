@@ -1907,7 +1907,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                                 str(r.get("old")) != str(r.get("new"))
                                 for r in (L.get("replacements") or [])
                             )
-                            if not has_edits and not L.get("dish_move") and not L.get("font_overridden"):
+                            if not has_edits and not L.get("dish_move") and not L.get("link_overridden") and not L.get("font_overridden"):
                                 _validate_layer_fonts(L)
                                 continue
                             if L.get("inpaint_bbox") or L.get("bbox"):
@@ -2305,7 +2305,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
 
 def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
                           shifts: list[float], dx_view) -> tuple[int, int, int, int] | None:
-    """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio."""
+    """Borra SOLO las filas de plato movidas y las reestampa con su desplazamiento."""
     h, w = arr.shape[:2]
     block0, block1 = layout["block"]
     x0, x1 = layout["x0"], layout["x1"]
@@ -2317,33 +2317,51 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
                         for k in range(len(layout["rows"])))
     else:
         int_dxs = (int(round(dx_view)),) * len(layout["rows"])
+    moved_indices = [
+        k for k in range(len(layout["rows"]))
+        if (k < len(int_shifts) and int_shifts[k] != 0) or int_dxs[k] != 0
+    ]
+    if not moved_indices:
+        return None
     strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
 
     sample = 3
+    n_ch = arr.shape[2]
     paper_samples = []
     for ya, yb in ((block0 - sample, block0), (block1, block1 + sample)):
         ya, yb = max(0, ya), min(h, yb)
         if yb > ya:
-            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, 4))
+            paper_samples.append(arr[ya:yb, x0:x1].reshape(-1, n_ch))
     for xa, xb in ((x0 - sample, x0), (x1, x1 + sample)):
         xa, xb = max(0, xa), min(w, xb)
         if xb > xa:
-            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, 4))
+            paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, n_ch))
     paper_color = (np.median(np.concatenate(paper_samples), axis=0)
                    if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
     ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
-    left = arr[block0:block1, max(0, x0 - sample):x0]
-    right = arr[block0:block1, x1:min(w, x1 + sample)]
-    lcolors = np.median(left, axis=1) if left.size else np.broadcast_to(
-        paper_color, (block1 - block0, 4))
-    rcolors = np.median(right, axis=1) if right.size else np.broadcast_to(
-        paper_color, (block1 - block0, 4))
-    arr[block0:block1, x0:x1] = np.clip(
-        lcolors[:, None, :] + (rcolors - lcolors)[:, None, :] * ramp[None, :, :],
-        0, 255).astype(np.uint8)
 
-    dy0, dy1, dx0, dx1 = block0, block1, x0, x1
-    for strip, (y0, _y1), sh, idx_dx in zip(strips, layout["rows"], int_shifts, int_dxs):
+    # Borrar SOLO las bandas de filas que realmente se movieron para conservar
+    # intactos platillos quietos, descripciones y fotografías de fondo.
+    dy0, dy1, dx0, dx1 = h, 0, x0, x1
+    for k in moved_indices:
+        ry0, ry1 = layout["rows"][k]
+        ry0_c, ry1_c = max(0, ry0), min(h, ry1)
+        for y in range(ry0_c, ry1_c):
+            left = bg_cmyk[y, max(0, x0 - sample):x0]
+            right = bg_cmyk[y, x1:min(w, x1 + sample)]
+            lcolor = np.median(left, axis=0) if left.size else paper_color
+            rcolor = np.median(right, axis=0) if right.size else paper_color
+            arr[y, x0:x1] = np.clip(
+                lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
+                0, 255).astype(np.uint8)
+        dy0 = min(dy0, ry0_c)
+        dy1 = max(dy1, ry1_c)
+
+    for k in moved_indices:
+        strip = strips[k]
+        y0, _y1 = layout["rows"][k]
+        sh = int_shifts[k] if k < len(int_shifts) else 0
+        idx_dx = int_dxs[k]
         ty0 = y0 + sh
         tx0 = x0 + idx_dx
         ty0 = max(0, min(h - strip.shape[0], ty0))
@@ -2711,18 +2729,24 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                             for k in keys
                         ]
                         baselines = [float(geom0["baselines"][k]) for k in keys]
-                        d["dish_move"] = {
-                            "baselines": baselines,
-                            "font_px": float(geom0["font_px"]),
-                            "price_left_px": left,
-                            "shifts": shifts,
-                            "dx": dx,
-                            "dx_views": [
-                                max(-left, min(page_w - right,
-                                               (pair_offsets.get(k) or {}).get("dx_dish", dx)))
-                                for k in keys
-                            ] if pair_offsets else [dx] * len(keys),
-                        }
+                        dx_views = [
+                            max(-left, min(page_w - right,
+                                           (pair_offsets.get(k) or {}).get("dx_dish", dx)))
+                            for k in keys
+                        ] if pair_offsets else [dx] * len(keys)
+                        d["link_overridden"] = True
+                        from autocarta import links_model as _lm
+                        if (not _lm.is_integrated_price_layer(L)
+                                and (any(abs(s) >= 0.5 for s in shifts)
+                                     or any(abs(v) >= 0.5 for v in dx_views))):
+                            d["dish_move"] = {
+                                "baselines": baselines,
+                                "font_px": float(geom0["font_px"]),
+                                "price_left_px": left,
+                                "shifts": shifts,
+                                "dx": dx,
+                                "dx_views": dx_views,
+                            }
                         if d.get("bbox"):
                             d["inpaint_bbox"] = copy.deepcopy(d["bbox"])
                             min_sh = min([0.0] + shifts)

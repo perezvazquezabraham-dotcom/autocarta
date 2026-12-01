@@ -297,14 +297,15 @@ def test_vectorized_dish_cleanup_matches_row_reference():
         paper_samples.append(expected[5:20, xa:xb].reshape(-1, 4))
     paper_color = np.median(np.concatenate(paper_samples), axis=0)
     ramp = np.arange(20)[:, None] / 19.0
-    for y in range(5, 20):
-        left = expected[y, 7:10]
-        right = expected[y, 30:33]
-        lcolor = np.median(left, axis=0)
-        rcolor = np.median(right, axis=0)
-        expected[y, 10:30] = np.clip(
-            lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp, 0, 255
-        ).astype(np.uint8)
+    for ry0, ry1 in layout["rows"]:
+        for y in range(ry0, ry1):
+            left = background[y, 7:10]
+            right = background[y, 30:33]
+            lcolor = np.median(left, axis=0)
+            rcolor = np.median(right, axis=0)
+            expected[y, 10:30] = np.clip(
+                lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp, 0, 255
+            ).astype(np.uint8)
     for strip, (y0, _y1), shift, dx in zip(
             strips, layout["rows"], (3, -2), (3, -2)):
         x = layout["x0"] + dx

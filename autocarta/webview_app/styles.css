@@ -4465,11 +4465,18 @@ body[data-reduced-motion="true"] *::after {
 .export-extra-opt { font-size: 12px; }
 
 /* Ajustes adicionales (colapsable) */
+#exportModal .modal-body > * {
+  flex-shrink: 0;
+}
 .export-advanced {
+  flex-shrink: 0;
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
   background: var(--surface-canvas);
   overflow: hidden;
+}
+.export-advanced[open] {
+  overflow: visible;
 }
 .export-advanced-summary {
   display: flex;
@@ -4506,6 +4513,7 @@ body[data-reduced-motion="true"] *::after {
   gap: 10px;
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border-hairline);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
   background: var(--surface-white);
 }
 .export-advanced-body .check-row {
@@ -4513,6 +4521,7 @@ body[data-reduced-motion="true"] *::after {
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
+  line-height: 1.35;
   cursor: pointer;
 }
 .export-advanced-body .check-row input {
