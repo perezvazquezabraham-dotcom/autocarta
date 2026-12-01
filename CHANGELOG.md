@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.5 — 2026-11-30 · Evitar fusión accidental de proyectos distintos con mismo prefijo de nombre
+
+- **Onboarding (`onboarding.py`):** `_derive_brand_code()` ahora solo reutiliza una marca existente cuando coincide su código o nombre exacto; si dos proyectos distintos comparten las primeras 8 letras (p. ej. dos archivos `Sin título - ...`), genera un código único en lugar de mezclar ambas cartas en el mismo proyecto.
+
+---
+
 ## 1.13.4 — 2026-11-30 · Soporte completo de fuentes variables (fvar), refresco en vivo de fuentes y borrado permanente de proyectos
 
 - **Fuentes variables OpenType (`inspector/fonts_check.py`, `engines/standalone_renderer.py`, `exporter/standalone_exporter.py`):** lee la tabla `fvar` de fuentes variables (p. ej. `WorkSans-VariableFont_wght.ttf`, `Montserrat-VariableFont_wght.ttf`) para exponer todas sus variaciones (`Thin`, `ExtraLight`, `Light`, `Regular`, `Medium`, `SemiBold`, `Bold`, `ExtraBold`, `Black` + cursivas) y aplicar `set_variation_by_axes()` al renderizar en vista previa y exportación 0-PSD.

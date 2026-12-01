@@ -404,4 +404,26 @@ def test_variable_font_fvar_instances_and_live_cache_invalidation(monkeypatch):
     assert {"Thin", "Light", "Bold"} <= set(ws_styles.keys())
 
 
+def test_derive_brand_code_does_not_merge_distinct_projects_with_same_prefix(tmp_path):
+    """Dos proyectos distintos con el mismo prefijo de 8 letras no deben fusionarse."""
+    from autocarta.onboarding import _derive_brand_code
+
+    db = str(tmp_path / "brands.sqlite")
+    repo = CatalogRepository(db)
+    try:
+        c1 = _derive_brand_code("Sin título - 26 de noviembre 21.47.02", "a.psd", repo.conn)
+        repo.ensure_brand(c1, "Sin título - 26 de noviembre 21.47.02")
+        # Mismo nombre exacto -> reutiliza el mismo proyecto
+        assert _derive_brand_code("Sin título - 26 de noviembre 21.47.02", "a2.psd", repo.conn) == c1
+        # Nombre diferente con el mismo prefijo "Sin título" -> código nuevo separado
+        c2 = _derive_brand_code("Sin título - 26 de noviembre 21.18.22", "b.psd", repo.conn)
+        assert c2 != c1
+        repo.ensure_brand(c2, "Sin título - 26 de noviembre 21.18.22")
+        c3 = _derive_brand_code("Sin título - otro", "c.psd", repo.conn)
+        assert c3 not in (c1, c2)
+    finally:
+        repo.close()
+
+
+
 

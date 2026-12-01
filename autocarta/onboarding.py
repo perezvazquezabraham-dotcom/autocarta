@@ -543,17 +543,33 @@ def _detect_structure(inspect_result: dict | None) -> str:
 
 
 def _derive_brand_code(brand_name, file_path, conn) -> str:
-    existing = {str(r[0]).lower(): str(r[0]) for r in conn.execute("SELECT code FROM brands")}
-    if brand_name:
-        key = str(brand_name).strip().lower()
-        if key in existing:
-            return existing[key]
-        code = re.sub(r"[^A-Za-z0-9]", "", str(brand_name)).upper()[:8]
+    rows = conn.execute("SELECT code, name FROM brands").fetchall()
+    by_code = {str(r[0]).strip().lower(): str(r[0]) for r in rows if r[0]}
+    by_name = {str(r[1]).strip().lower(): str(r[0]) for r in rows if r[1]}
+    raw_label = str(brand_name or "").strip()
+    if raw_label:
+        key = raw_label.lower()
+        if key in by_code:
+            return by_code[key]
+        if key in by_name:
+            return by_name[key]
+        base = re.sub(r"[^A-Za-z0-9]", "", raw_label).upper()[:8]
     else:
-        stem = os.path.splitext(os.path.basename(str(file_path)))[0]
-        code = re.sub(r"[^A-Za-z0-9]", "", stem.split()[0] if stem.split() else "").upper()[:8]
-    code = code or "NEW"
-    return existing.get(code.lower(), code)
+        stem = os.path.splitext(os.path.basename(str(file_path)))[0].strip()
+        if stem.lower() in by_name:
+            return by_name[stem.lower()]
+        base = re.sub(r"[^A-Za-z0-9]", "", stem.split()[0] if stem.split() else "").upper()[:8]
+    base = base or "NEW"
+    # Si el prefijo de 8 caracteres ya pertenece a otra marca con distinto nombre
+    # (p. ej. dos archivos "Sin título - ..."), crear un código único en lugar de fusionarlos.
+    if base.lower() not in by_code:
+        return base
+    n = 2
+    while True:
+        cand = f"{base[:max(1, 8 - len(str(n)))]}{n}"
+        if cand.lower() not in by_code:
+            return cand
+        n += 1
 
 
 def _layer_in_rect(layer: dict, rect: dict | None) -> bool:
