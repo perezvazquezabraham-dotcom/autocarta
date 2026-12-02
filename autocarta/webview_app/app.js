@@ -7447,6 +7447,7 @@
     if ($("expCropMarks")) $("expCropMarks").checked = p.crop;
     if ($("expRegMarks")) $("expRegMarks").checked = p.reg;
     if ($("expPageInfo")) $("expPageInfo").checked = p.info;
+    drawExportPreviewCanvas();
   }
 
   // Sin PDF no hay preprensa: atenúa y bloquea el bloque completo.
@@ -7456,6 +7457,419 @@
     const pdfOn = !!($("expFmtPdf") && $("expFmtPdf").checked);
     box.classList.toggle("is-pdf-off", !pdfOn);
     box.querySelectorAll("input, select").forEach((el) => { el.disabled = !pdfOn; });
+    drawExportPreviewCanvas();
+  }
+
+  // ---------- Vista previa de salida (SOLO LECTURA) ----------
+  // Geometría espejo de standalone_exporter._pdf_page_layout. Nunca edita precios,
+  // ligas ni la BD: solo dibuja cómo saldrá la hoja con el preprensa elegido.
+  const EXPORT_PREVIEW_CACHE_MAX = 8;
+  const exportPreviewState = { pages: [], index: 0, seq: 0, img: null, timer: null, raf: 0, cache: new Map() };
+  const exportPreviewPagesCache = new Map();
+
+  function exportPreviewPageInfo(page) {
+    const dpi = Number(page.source_dpi) || Number(page.dpi) || 300;
+    const wPx = Number(page.source_width) || Number(page.width) || 0;
+    const hPx = Number(page.source_height) || Number(page.height) || 0;
+    return { dpi, wMm: wPx * 25.4 / dpi, hMm: hPx * 25.4 / dpi };
+  }
+
+  function exportPreviewIcc() {
+    return ($("expIccSelect") && $("expIccSelect").value) || state.activeIcc || null;
+  }
+
+  function exportPreviewIccLabel() {
+    const sel = $("expIccSelect");
+    const opt = sel && sel.selectedOptions && sel.selectedOptions[0];
+    return (opt ? opt.textContent : "").trim() || exportPreviewIcc() || "CMYK";
+  }
+
+  function exportPreviewCategory() {
+    return ($("expCategorySelect") && $("expCategorySelect").value)
+      || (state.activeCategory && state.activeCategory.code) || "";
+  }
+
+  async function exportPreviewTemplatePages(tplId) {
+    if (exportPreviewPagesCache.has(tplId)) return exportPreviewPagesCache.get(tplId);
+    const res = await api("get_template_pages", tplId);
+    const pages = res && res.ok ? (res.pages || []) : [];
+    exportPreviewPagesCache.set(tplId, pages);
+    return pages;
+  }
+
+  async function exportPreviewScopePages() {
+    const scopeEl = document.querySelector('input[name="exportScope"]:checked');
+    const scope = scopeEl ? scopeEl.value : "page_range";
+    if (!state.pages.length) return [];
+    if (scope === "page_range") {
+      const from = Math.max(1, Number(($("expPageFrom") && $("expPageFrom").value) || 1));
+      const to = Math.max(from, Number(($("expPageTo") && $("expPageTo").value) || from));
+      return state.pages.slice(from - 1, to);
+    }
+    if (scope === "all_menus" && state.activeBrand) {
+      const tpls = state.templates.filter((t) => t.brand_id === state.activeBrand.id);
+      const loaded = await Promise.all(tpls.map((t) => exportPreviewTemplatePages(t.id)));
+      const pages = [];
+      tpls.forEach((tpl, i) => {
+        (loaded[i] || []).forEach((p) => {
+          const num = String(p.name || p.index || "").match(/\d+/);
+          pages.push({ ...p, template_id: tpl.id, page_num: num ? Number(num[0]) : pages.length + 1 });
+        });
+      });
+      pages.sort((a, b) => a.page_num - b.page_num);
+      return pages.length ? pages : state.pages;
+    }
+    return state.pages;
+  }
+
+  function exportPreviewGeometry() {
+    const page = exportPreviewState.pages[exportPreviewState.index] || null;
+    const pdfOn = !!($("expFmtPdf") && $("expFmtPdf").checked);
+    const rawBleed = parseFloat(($("expBleedMm") && $("expBleedMm").value) || "0");
+    const bleedMm = Math.min(15, Math.max(0, Number.isFinite(rawBleed) ? rawBleed : 0));
+    const bleedMode = ($("expBleedMode") && $("expBleedMode").value) === "included" ? "included" : "extend";
+    const crop = !!(pdfOn && $("expCropMarks") && $("expCropMarks").checked);
+    const reg = !!(pdfOn && $("expRegMarks") && $("expRegMarks").checked);
+    const info = !!(pdfOn && $("expPageInfo") && $("expPageInfo").checked);
+    const hasMarks = crop || reg || info;
+    const slugMm = hasMarks ? 10.0 : 0.0;
+    const included = pdfOn && bleedMode === "included";
+    const dims = page ? exportPreviewPageInfo(page) : { wMm: 0, hMm: 0, dpi: 300 };
+    const artW = dims.wMm;
+    const artH = dims.hMm;
+    // Mismo clamp que _pdf_page_layout: el sangrado incluido no puede comerse el arte.
+    const effBleed = !pdfOn ? 0.0 : included
+      ? Math.max(0, Math.min(bleedMm, (artW - 10.0) / 2.0, (artH - 10.0) / 2.0))
+      : bleedMm;
+    const mediaW = artW + 2 * effBleed + 2 * slugMm;
+    const mediaH = artH + 2 * effBleed + 2 * slugMm;
+    // Cajas en mm relativas a la MediaBox (idénticas a _pdf_page_layout).
+    const trim = included
+      ? [slugMm + effBleed, slugMm + effBleed, slugMm + artW - effBleed, slugMm + artH - effBleed]
+      : [slugMm + effBleed, slugMm + effBleed, slugMm + effBleed + artW, slugMm + effBleed + artH];
+    const bleedBox = included
+      ? [slugMm, slugMm, slugMm + artW, slugMm + artH]
+      : [slugMm, slugMm, slugMm + artW + 2 * effBleed, slugMm + artH + 2 * effBleed];
+    const place = included ? [slugMm, slugMm, artW, artH] : [slugMm + effBleed, slugMm + effBleed, artW, artH];
+    return { page, pdfOn, bleedMm: effBleed, bleedMode, crop, reg, info, hasMarks, slugMm,
+             artW, artH, mediaW, mediaH, trim, bleedBox, place };
+  }
+
+  function renderExportPreviewPager() {
+    const total = exportPreviewState.pages.length;
+    const label = $("exportPreviewPageLabel");
+    if (label) {
+      const num = total ? Math.min(exportPreviewState.index + 1, total) : 1;
+      label.textContent = `Pág. ${num} / ${total || 1}`;
+    }
+    if ($("exportPreviewPrev")) $("exportPreviewPrev").disabled = !total || exportPreviewState.index <= 0;
+    if ($("exportPreviewNext")) $("exportPreviewNext").disabled = !total || exportPreviewState.index >= total - 1;
+  }
+
+  function renderExportPreviewSpecs(geo) {
+    const el = $("exportPreviewSpecs");
+    if (!el) return;
+    el.innerHTML = "";
+    const add = (text) => {
+      const span = document.createElement("span");
+      span.className = "export-preview-spec";
+      span.textContent = text;
+      el.appendChild(span);
+    };
+    if (!geo.page) { add("Sin página compilada"); return; }
+    if (!geo.pdfOn) {
+      add("Solo JPG sRGB · Sin marcas ni sangría (activa PDF de imprenta para preprensa)");
+      return;
+    }
+    const trimW = geo.trim[2] - geo.trim[0];
+    const trimH = geo.trim[3] - geo.trim[1];
+    add(`Corte ${trimW.toFixed(1)}×${trimH.toFixed(1)} mm`);
+    add(`Sangría ${geo.bleedMm.toFixed(1)} mm · ${geo.bleedMode === "included" ? "ya incluida en el arte" : "extendida del arte"}`);
+    add(`Hoja ${geo.mediaW.toFixed(1)}×${geo.mediaH.toFixed(1)} mm`);
+    add(exportPreviewIccLabel());
+    const comp = $("expPdfCompression") ? $("expPdfCompression").value : "flate";
+    add(comp === "jpeg" ? "PDF JPEG" : "PDF ZIP sin pérdida");
+  }
+
+  function drawExportPreviewCanvas() {
+    const canvas = $("exportPreviewCanvas");
+    if (!canvas) return;
+    const stage = canvas.parentElement;
+    const geo = exportPreviewGeometry();
+    const empty = $("exportPreviewEmpty");
+    const dpr = window.devicePixelRatio || 1;
+    const pad = 28;
+    const availW = Math.max(160, ((stage && stage.clientWidth) || 480) - pad);
+    const availH = Math.max(160, ((stage && stage.clientHeight) || 360) - pad);
+    const cssW = Math.round(availW);
+    const cssH = Math.round(availH);
+    canvas.style.width = `${cssW}px`;
+    canvas.style.height = `${cssH}px`;
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    ctx.fillStyle = "#d8d5ce";  // tapete neutro de preprensa
+    ctx.fillRect(0, 0, cssW, cssH);
+    renderExportPreviewPager();
+    renderExportPreviewSpecs(geo);
+    if (!geo.page || !(geo.mediaW > 1) || !(geo.mediaH > 1)) {
+      if (empty) {
+        empty.textContent = "Selecciona una carta con páginas compiladas para ver la vista previa.";
+        empty.hidden = false;
+      }
+      return;
+    }
+    const showGuides = !$("exportPreviewShowGuides") || $("exportPreviewShowGuides").checked;
+    const s = Math.max(0.05, Math.min(availW / geo.mediaW, availH / geo.mediaH) * 0.94);
+    const x0 = (cssW - geo.mediaW * s) / 2;
+    const y0 = (cssH - geo.mediaH * s) / 2;
+    const X = (mm) => x0 + mm * s;
+    const Y = (mm) => y0 + mm * s;
+    const WM = (mm) => Math.max(1, mm * s);
+
+    // Hoja blanca (MediaBox) con sombra sutil.
+    ctx.save();
+    ctx.shadowColor = "rgba(23, 33, 29, 0.22)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 4;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(X(0), Y(0), WM(geo.mediaW), WM(geo.mediaH));
+    ctx.restore();
+
+    // Arte (TrimBox interior) + sangría.
+    const ax = X(geo.place[0]);
+    const ay = Y(geo.place[1]);
+    const aw = geo.place[2] * s;
+    const ah = geo.place[3] * s;
+    const bleedPx = geo.bleedMm > 0 ? geo.bleedMm * s : 0;
+    const img = exportPreviewState.img;
+    if (img) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, ax, ay, aw, ah);
+      if (geo.pdfOn && geo.bleedMode === "extend" && bleedPx > 0) {
+        // np.pad(mode="edge"): repite el borde de 1 px hacia afuera.
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        const iw1 = Math.max(1, iw - 1);
+        const ih1 = Math.max(1, ih - 1);
+        ctx.drawImage(img, 0, 0, iw, 1, ax, ay - bleedPx, aw, bleedPx);
+        ctx.drawImage(img, 0, ih1, iw, 1, ax, ay + ah, aw, bleedPx);
+        ctx.drawImage(img, 0, 0, 1, ih, ax - bleedPx, ay, bleedPx, ah);
+        ctx.drawImage(img, iw1, 0, 1, ih, ax + aw, ay, bleedPx, ah);
+        ctx.drawImage(img, 0, 0, 1, 1, ax - bleedPx, ay - bleedPx, bleedPx, bleedPx);
+        ctx.drawImage(img, iw1, 0, 1, 1, ax + aw, ay - bleedPx, bleedPx, bleedPx);
+        ctx.drawImage(img, 0, ih1, 1, 1, ax - bleedPx, ay + ah, bleedPx, bleedPx);
+        ctx.drawImage(img, iw1, ih1, 1, 1, ax + aw, ay + ah, bleedPx, bleedPx);
+      }
+    } else {
+      ctx.fillStyle = "#f4f2ee";
+      ctx.fillRect(ax, ay, aw, ah);
+    }
+
+    // Veil de recorte: en modo "included" la franja que se corta está DENTRO del arte.
+    const [tx0, ty0, tx1, ty1] = geo.trim;
+    if (showGuides && geo.pdfOn && geo.bleedMode === "included" && geo.bleedMm > 0) {
+      ctx.fillStyle = "rgba(220, 38, 38, 0.14)";
+      ctx.fillRect(ax, ay, aw, Math.max(0, Y(ty0) - ay));
+      ctx.fillRect(ax, Y(ty1), aw, Math.max(0, ay + ah - Y(ty1)));
+      ctx.fillRect(ax, Y(ty0), Math.max(0, X(tx0) - ax), Math.max(0, Y(ty1) - Y(ty0)));
+      ctx.fillRect(X(tx1), Y(ty0), Math.max(0, ax + aw - X(tx1)), Math.max(0, Y(ty1) - Y(ty0)));
+    }
+
+    // Guías: CutBox (magenta) y BleedBox (cian).
+    if (showGuides && (geo.bleedMm > 0 || geo.hasMarks)) {
+      const rect = (box, color) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(X(box[0]) + 0.5, Y(box[1]) + 0.5,
+                       Math.max(1, (box[2] - box[0]) * s - 1), Math.max(1, (box[3] - box[1]) * s - 1));
+      };
+      ctx.save();
+      if (geo.bleedMm > 0) rect(geo.bleedBox, "#0284c7");
+      rect(geo.trim, "#e11d48");
+      ctx.restore();
+    }
+
+    // Líneas de corte (0.25 pt, fuera del TrimBox).
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "#111827";
+    const seg = (x1, y1, x2, y2) => {
+      ctx.beginPath();
+      ctx.moveTo(X(x1), Y(y1));
+      ctx.lineTo(X(x2), Y(y2));
+      ctx.stroke();
+    };
+    if (geo.crop) {
+      const off = Math.max(geo.bleedMm + 2.0, 3.0);
+      const ln = 6.0;
+      [tx0, tx1].forEach((cx) => {
+        const hd = cx === tx0 ? -1 : 1;
+        [ty0, ty1].forEach((cy) => {
+          const vd = cy === ty0 ? -1 : 1;
+          seg(cx + hd * off, cy, cx + hd * (off + ln), cy);
+          seg(cx, cy + vd * off, cx, cy + vd * (off + ln));
+        });
+      });
+    }
+
+    // 4 dianas de registro (cruz + círculo) en los márgenes.
+    if (geo.reg) {
+      const [bx0, by0, bx1, by1] = geo.bleedBox;
+      const armMm = 5 * 25.4 / 72;
+      const rMm = 3 * 25.4 / 72;
+      const centers = [
+        [geo.mediaW / 2, (by1 + geo.mediaH) / 2],
+        [geo.mediaW / 2, by0 / 2],
+        [bx0 / 2, geo.mediaH / 2],
+        [(bx1 + geo.mediaW) / 2, geo.mediaH / 2],
+      ];
+      centers.forEach(([cx, cy]) => {
+        ctx.beginPath();
+        ctx.moveTo(X(cx - armMm), Y(cy));
+        ctx.lineTo(X(cx + armMm), Y(cy));
+        ctx.moveTo(X(cx), Y(cy - armMm));
+        ctx.lineTo(X(cx), Y(cy + armMm));
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(X(cx), Y(cy), Math.max(1.5, rMm * s), 0, Math.PI * 2);
+        ctx.stroke();
+      });
+    }
+
+    // Info de página en la slug inferior.
+    if (geo.info) {
+      const base = ($("expBaseName") && $("expBaseName").value) || "AutoCarta";
+      const total = exportPreviewState.pages.length || 1;
+      const text = `${base} | Pág. ${exportPreviewState.index + 1}/${total} | `
+        + `${exportPreviewIccLabel()} | ${(tx1 - tx0).toFixed(1)}×${(ty1 - ty0).toFixed(1)} mm`;
+      const fs = Math.max(6.5, Math.min(11, 6 * 25.4 / 72 * s));
+      ctx.fillStyle = "#111827";
+      ctx.font = `600 ${fs.toFixed(1)}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+      ctx.textBaseline = "alphabetic";
+      ctx.fillText(text, X(tx0 + 10 * 25.4 / 72), Y(geo.mediaH) - Math.max(3, 4 * 25.4 / 72 * s),
+                   Math.max(40, WM(geo.mediaW) - 8));
+    }
+    if (empty) empty.hidden = true;
+  }
+
+  async function exportPreviewLoadImage() {
+    const st = exportPreviewState;
+    const page = st.pages[st.index];
+    const loading = $("exportPreviewLoading");
+    const empty = $("exportPreviewEmpty");
+    if (!page || !(exportPreviewPageInfo(page).wMm > 0)) {
+      st.img = null;
+      st.seq += 1;
+      if (loading) loading.hidden = true;
+      drawExportPreviewCanvas();
+      return;
+    }
+    const key = [page.template_id, exportPreviewCategory(), page.slug, exportPreviewIcc() || ""].join("|");
+    const cached = st.cache.get(key);
+    if (cached) {
+      st.cache.delete(key);
+      st.cache.set(key, cached);
+      st.img = cached;
+      if (loading) loading.hidden = true;
+      drawExportPreviewCanvas();
+      return;
+    }
+    const seq = ++st.seq;
+    st.img = null;
+    drawExportPreviewCanvas();
+    if (loading) loading.hidden = false;
+    const res = await api("render_preview", page.template_id, exportPreviewCategory(),
+                          page.slug, false, exportPreviewIcc(), false);
+    if (seq !== st.seq) return;  // respuesta vieja: se ignora
+    if (loading) loading.hidden = true;
+    const url = res && res.ok ? (res.image_data_uri || res.data_uri) : "";
+    if (!url) {
+      drawExportPreviewCanvas();
+      if (empty) {
+        empty.textContent = res && res.error
+          ? `No se pudo previsualizar: ${res.error}`
+          : "No se pudo cargar la vista previa.";
+        empty.hidden = false;
+      }
+      return;
+    }
+    const img = new Image();
+    img.src = url;
+    if (typeof img.decode === "function") await img.decode().catch(() => {});
+    if (seq !== st.seq) return;
+    st.img = img;
+    st.cache.set(key, img);
+    while (st.cache.size > EXPORT_PREVIEW_CACHE_MAX) {
+      st.cache.delete(st.cache.keys().next().value);
+    }
+    drawExportPreviewCanvas();
+  }
+
+  async function refreshExportPreview() {
+    const st = exportPreviewState;
+    drawExportPreviewCanvas();
+    const pages = await exportPreviewScopePages();
+    st.pages = pages || [];
+    if (st.index >= st.pages.length) st.index = Math.max(0, st.pages.length - 1);
+    renderExportPreviewPager();
+    await exportPreviewLoadImage();
+  }
+
+  function queueExportPreviewRefresh(delay = 80) {
+    clearTimeout(exportPreviewState.timer);
+    exportPreviewState.timer = setTimeout(() => { refreshExportPreview(); }, delay);
+  }
+
+  function bindExportPreviewUI() {
+    const st = exportPreviewState;
+    const prev = $("exportPreviewPrev");
+    const next = $("exportPreviewNext");
+    if (prev) prev.addEventListener("click", () => {
+      if (st.index > 0) { st.index -= 1; refreshExportPreview(); }
+    });
+    if (next) next.addEventListener("click", () => {
+      if (st.index < st.pages.length - 1) { st.index += 1; refreshExportPreview(); }
+    });
+
+    // Preprensa y formato: redibujo instantáneo en canvas (sin backend).
+    ["expPrepressPreset", "expBleedMm", "expBleedMode", "expCropMarks", "expRegMarks",
+     "expPageInfo", "expPdfCompression", "expFmtPdf", "expFmtJpg", "expPerPagePdf",
+     "exportPreviewShowGuides", "expBaseName"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("change", drawExportPreviewCanvas);
+      if (id === "expBleedMm" || id === "expBaseName") el.addEventListener("input", drawExportPreviewCanvas);
+    });
+
+    // Scope / categoría / ICC / rango: nueva vista previa del backend (con ICC real).
+    ["expCategorySelect", "expIccSelect"].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("change", () => queueExportPreviewRefresh(0));
+    });
+    ["expPageFrom", "expPageTo"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("change", () => queueExportPreviewRefresh());
+      el.addEventListener("input", () => queueExportPreviewRefresh());
+    });
+    document.querySelectorAll('input[name="exportScope"]').forEach((r) => {
+      r.addEventListener("change", () => queueExportPreviewRefresh(0));
+    });
+
+    window.addEventListener("resize", () => {
+      if (st.raf) return;
+      if (typeof requestAnimationFrame === "function") {
+        st.raf = requestAnimationFrame(() => { st.raf = 0; drawExportPreviewCanvas(); });
+      } else {
+        st.raf = setTimeout(() => { st.raf = 0; drawExportPreviewCanvas(); }, 60);
+      }
+    });
   }
 
   function resetExportOptions() {
@@ -11322,6 +11736,7 @@
       updateExportSpellingGate();
       syncExportTextFixesNote();
       refreshExportPreflight();
+      queueExportPreviewRefresh(0);
     };
     $("btnOpenExportPreview").addEventListener("click", openExportGuarded);
     $("btnOpenExportSheet").addEventListener("click", openExportGuarded);
@@ -11344,6 +11759,7 @@
     $("expCategorySelect").addEventListener("change", refreshExportPreflight);
     $("expIccSelect").addEventListener("change", refreshExportPreflight);
     $("btnRunExport").addEventListener("click", runExport);
+    bindExportPreviewUI();
     if ($("btnGoFixSpelling")) $("btnGoFixSpelling").addEventListener("click", goFixFirstSpelling);
 
     // Vista rápida multipágina: popup de consecuencias reales

@@ -456,7 +456,7 @@
        MODAL: EXPORTAR (Formatos + Qué exportar + Rango de páginas)
        ================================================================ -->
   <div id="exportModal" class="modal-backdrop" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+    <div class="modal-card modal-export-preview" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
       <div class="modal-head">
         <div>
           <h2 id="exportModalTitle" class="modal-title">Exportar carta</h2>
@@ -466,6 +466,7 @@
       </div>
 
       <div class="modal-body">
+        <div class="export-controls-col">
         <div id="exportPreflightBar" class="preflight-bar" hidden></div>
         <div id="exportTextFixesNote" class="preflight-bar" hidden></div>
 
@@ -640,6 +641,31 @@
         </div>
 
         <div id="exportResultBox" class="result-box" hidden></div>
+        </div><!-- /export-controls-col -->
+
+        <div id="exportPreviewPane" class="export-preview-col">
+          <div class="export-preview-topbar">
+            <span class="export-preview-title">Vista previa de salida</span>
+            <span class="export-preview-pill">Solo lectura</span>
+            <div class="export-preview-pager">
+              <button type="button" id="exportPreviewPrev" aria-label="Página anterior">‹</button>
+              <span id="exportPreviewPageLabel">Pág. 1 / 1</span>
+              <button type="button" id="exportPreviewNext" aria-label="Página siguiente">›</button>
+            </div>
+            <label class="export-preview-guide-toggle">
+              <input type="checkbox" id="exportPreviewShowGuides" checked />
+              Guías de corte
+            </label>
+          </div>
+
+          <div class="export-preview-stage">
+            <canvas id="exportPreviewCanvas"></canvas>
+            <div id="exportPreviewEmpty" class="export-preview-empty" hidden>Selecciona una carta con páginas compiladas para ver la vista previa.</div>
+            <div id="exportPreviewLoading" class="export-preview-loading" hidden>Actualizando perfil de color…</div>
+          </div>
+
+          <div id="exportPreviewSpecs" class="export-preview-specs"></div>
+        </div>
       </div>
 
       <div class="modal-foot">

@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.11 — 2026-12-01 · Vista previa de salida en vivo (solo lectura) dentro del modal de Exportar
+
+- **Modal de Exportar en 2 columnas (`webview_app/index.html`, `app.js`, `styles.css`):** agrega un panel derecho **Solo lectura** con vista previa en vivo de cómo sale la carta según el perfil de color ICC CMYK, lista de precios, alcance/páginas, sangría (*Extender bordes* o *Ya incluida en el arte* con zona de corte sombreada), líneas de corte, marcas de registro, info de página, guías punteadas opcionales de corte/sangrado y ficha de medidas en mm al instante.
+- **Cobertura QA en Edge (`tools/qa_harness/scenarios/squad_c_ui_edge.py`, `tests/test_export_preview_v1_13_11.py`):** verifica el render del canvas y 0 recortes CSS en `1280×720`, `1366×768` y `1920×1080` en ambos modos de sangría.
+
+---
+
 ## 1.13.10 — 2026-12-01 · Corrección de ligas movidas (escala de calibración, descripciones multilínea completas y protección de fotos)
 
 - **Escala de calibración (`exporter/standalone_exporter.py`):** `_scale_manifest_calibration()` escala `_MANIFEST_CALIBRATION` (300 DPI) al factor real del `transform` de la capa y conserva `baseline_deltas` del grupo al mover `dx`/`dy`, evitando que los precios se disparen 3× hacia abajo en JPGs de revisión.

@@ -156,6 +156,124 @@ def _close_modal(page, modal_id: str) -> None:
     )
 
 
+def _select_menu(page, menu_key: str) -> None:
+    """Cambia a una pestaña de menú real (`data-menu-key`), p. ej. comidas."""
+    page.evaluate(
+        """(m) => {
+            const b = document.querySelector(`#menuPills [data-menu-key="${m}"]`);
+            if (b) b.click();
+        }""",
+        menu_key,
+    )
+    page.wait_for_timeout(700)
+
+
+def _export_preview_state(page) -> dict:
+    """Estado de la vista previa viva de preprensa dentro de #exportModal."""
+    return page.evaluate(
+        """() => {
+            const vis = (el) => {
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return r.width > 4 && r.height > 4 && cs.display !== 'none'
+                && cs.visibility !== 'hidden' && Number(cs.opacity) > 0.05;
+            };
+            const pane = document.getElementById('exportPreviewPane');
+            const canvas = document.getElementById('exportPreviewCanvas');
+            const specs = document.getElementById('exportPreviewSpecs');
+            let width = 0, height = 0, variance = 0, readError = '';
+            if (canvas) {
+              width = canvas.width || 0;
+              height = canvas.height || 0;
+              try {
+                const ctx = canvas.getContext('2d');
+                if (ctx && width > 0 && height > 0) {
+                  const data = ctx.getImageData(0, 0, width, height).data;
+                  let min = 255, max = 0;
+                  // Muestreo: leer 4 MB de píxeles en cada resolución es lento.
+                  const step = 4 * Math.max(1, Math.floor((width * height) / 40000));
+                  for (let i = 0; i < data.length; i += step) {
+                    const v = (data[i] + data[i + 1] + data[i + 2]) / 3;
+                    if (v < min) min = v;
+                    if (v > max) max = v;
+                  }
+                  variance = max - min;
+                }
+              } catch (err) {
+                readError = String(err && err.message ? err.message : err);
+              }
+            }
+            return {
+              paneVisible: vis(pane),
+              width, height, variance, readError,
+              specs: specs ? (specs.textContent || '').trim() : '',
+            };
+        }"""
+    )
+
+
+def _assert_export_preview(info: dict, label: str, failures: list[str]) -> None:
+    if not info.get("paneVisible"):
+        failures.append(f"{label}: #exportPreviewPane no visible")
+    if not (info.get("width", 0) > 100 and info.get("height", 0) > 100):
+        failures.append(
+            f"{label}: #exportPreviewCanvas {info.get('width')}x{info.get('height')}"
+            " (se esperaba >100x>100)"
+        )
+    if info.get("readError"):
+        failures.append(f"{label}: no se pudo leer píxeles del canvas: {info['readError']}")
+    elif not info.get("variance"):
+        failures.append(f"{label}: #exportPreviewCanvas en blanco (varianza 0)")
+    specs = info.get("specs") or ""
+    for token in ("mm", "3"):
+        if token not in specs:
+            failures.append(f"{label}: #exportPreviewSpecs sin '{token}': {specs[:80]!r}")
+
+
+def _check_export_preview(harness: EdgeHarness, tag: str, failures: list[str]) -> dict:
+    """Preset 'full' (sangría 3 mm + corte + registro + info) y captura por modo."""
+    page = harness.page
+    page.evaluate(
+        """() => {
+            const sel = document.getElementById('expPrepressPreset');
+            if (sel) { sel.value = 'full'; sel.dispatchEvent(new Event('change', {bubbles: true})); }
+        }"""
+    )
+    page.wait_for_timeout(400)
+    _assert_export_preview(_export_preview_state(page), f"export_preview_full_{tag}", failures)
+    _audit_state(harness, f"export_preview_full_{tag}", failures)
+
+    out = {"full": _export_preview_state(page), "screenshots": []}
+    if tag == "1280x720":
+        out["screenshots"].append(harness.shot(f"C1_export_preview_prepress_{tag}.png"))
+    else:
+        # Segunda pasada visual: maestro que YA trae la sangría incluida.
+        page.evaluate(
+            """() => {
+                const sel = document.getElementById('expBleedMode');
+                if (sel) { sel.value = 'included'; sel.dispatchEvent(new Event('change', {bubbles: true})); }
+            }"""
+        )
+        page.wait_for_timeout(400)
+        _assert_export_preview(_export_preview_state(page), f"export_preview_included_{tag}", failures)
+        _audit_state(harness, f"export_preview_included_{tag}", failures)
+        out["screenshots"].append(harness.shot(f"C1_export_preview_included_{tag}.png"))
+        out["included"] = _export_preview_state(page)
+
+    # Deja el modal como estaba para no ensuciar los siguientes estados.
+    page.evaluate(
+        """() => {
+            const preset = document.getElementById('expPrepressPreset');
+            if (preset) { preset.value = 'none'; preset.dispatchEvent(new Event('change', {bubbles: true})); }
+            const bleed = document.getElementById('expBleedMode');
+            if (bleed) { bleed.value = 'extend'; bleed.dispatchEvent(new Event('change', {bubbles: true})); }
+        }"""
+    )
+    page.wait_for_timeout(150)
+    return out
+
+
 def _switch_view(page, name: str) -> None:
     page.evaluate(
         """(name) => {
@@ -278,7 +396,10 @@ def _c1_all_modals_3_resolutions(app_dir: str, out_dir: str) -> OracleResult:
             if width == 1280:
                 metrics["screenshots"].append(h.shot(f"C1_editor_puebla_{tag}.png"))
 
-            # Exportar con "Ajustes adicionales" abierto
+            # Exportar con "Ajustes adicionales" abierto.
+            # La vista previa de preprensa necesita una página real compilada:
+            # en Puebla, Comidas sí tiene compilados y Desayunos está vacío.
+            _select_menu(h.page, "comidas")
             _open_modal(h.page, "exportModal", "btnOpenExportPreview", "btnOpenExportSheet")
             h.page.evaluate(
                 """() => {
@@ -290,6 +411,17 @@ def _c1_all_modals_3_resolutions(app_dir: str, out_dir: str) -> OracleResult:
             _audit_state(h, f"export_modal_advanced_{tag}", failures)
             if width == 1280:
                 metrics["screenshots"].append(h.shot(f"C1_export_modal_{tag}.png"))
+
+            # Vista previa viva de preprensa: solo las dos resoluciones chicas
+            # donde el panel puede apretarse (1280 y 1366).
+            if (width, height) in ((1280, 720), (1366, 768)):
+                preview = _check_export_preview(h, tag, failures)
+                metrics.setdefault("export_preview", {})[tag] = {
+                    "full": preview["full"],
+                    "included": preview.get("included"),
+                }
+                metrics["screenshots"].extend(preview["screenshots"])
+
             _close_modal(h.page, "exportModal")
 
             # Fuentes (#fontReplaceModal es el ID real)
