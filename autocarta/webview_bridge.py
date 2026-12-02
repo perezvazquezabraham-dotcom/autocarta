@@ -234,6 +234,21 @@ def _infer_menu_type_from_text(text) -> str | None:
     return None
 
 
+def _variant_from_rel(rel) -> str | None:
+    """Ciudad/sucursal = carpeta mas profunda que NO sea canal (Comidas, Bebidas...).
+
+    Permite importar Puebla/ + Teziutlan/ como variantes distintas al elegir la
+    carpeta padre; si los archivos cuelgan directo de la raiz o solo de Comidas/
+    devuelve None para conservar el comportamiento anterior (variante General).
+    """
+    parts = [p for p in os.path.dirname(str(rel or "")).split(os.sep) if p]
+    for part in reversed(parts):
+        if _infer_menu_type_from_text(part):
+            continue
+        return part
+    return None
+
+
 def _page_parity(page: dict, idx: int) -> str:
     text = str(page.get("name") or page.get("slug") or "")
     match = re.search(r"(\d+)", text)
@@ -1413,6 +1428,12 @@ class AutoCartaBridge:
                     (k, v) for k, v in cache._renders.items() if k[0] != compiled_dir)
                 cache._canvases = type(cache._canvases)(
                     (k, v) for k, v in cache._canvases.items() if k[0] != compiled_dir)
+                # Guias y geometrias salen del manifest viejo: si no se tiran, la
+                # vista previa queda desalineada despues de recompilar.
+                if hasattr(cache, "_guides"):
+                    cache._guides = {}
+                if hasattr(cache, "_geometries"):
+                    cache._geometries = {}
         except Exception:
             pass
 
@@ -5748,7 +5769,7 @@ class AutoCartaBridge:
         skip_dirs = {".git", "__pycache__", "backups", "exports",
                      "compiled", "node_modules"}
         design_exts = (".psd", ".psb", ".tif", ".tiff", ".ai")
-        designs, xlsx = [], []
+        designs, xlsx, variants = [], [], []
         for base, dirs, names in os.walk(root):
             dirs[:] = sorted(d for d in dirs
                              if d.lower() not in skip_dirs and not d.startswith("."))
@@ -5768,16 +5789,24 @@ class AutoCartaBridge:
                             break
                     if not menu_type:
                         menu_type = _infer_menu_type_from_text(os.path.splitext(name)[0])
+                    variant_name = _variant_from_rel(rel)
+                    if variant_name and variant_name not in variants:
+                        variants.append(variant_name)
                     designs.append({
                         "file_path": full, "file_name": name, "rel_path": rel,
                         "menu_type": menu_type or "general",
+                        "variant_name": variant_name,
                         "size_mb": round(os.path.getsize(full) / (1024.0 * 1024.0), 2),
                     })
                 elif low.endswith(".xlsx") and not low.startswith("resumen_cambios"):
-                    xlsx.append({"file_path": full, "file_name": name, "rel_path": rel})
+                    variant_name = _variant_from_rel(rel)
+                    if variant_name and variant_name not in variants:
+                        variants.append(variant_name)
+                    xlsx.append({"file_path": full, "file_name": name, "rel_path": rel,
+                                 "variant_name": variant_name})
         return {"ok": True, "root": root,
                 "suggested_brand": os.path.basename(root.rstrip("\\/")),
-                "designs": designs, "xlsx": xlsx}
+                "designs": designs, "xlsx": xlsx, "variants": variants}
 
     @_guard
     def pick_excel_for_sync(self, brand_code: str | None = None,
@@ -6376,6 +6405,7 @@ class AutoCartaBridge:
 
         ordered = primary_entries + linked_entries
         imported_by_menu = {}
+        imported_variants = []
         results = []
         warnings = []
         total_dishes = total_prices = total_slots = 0
@@ -6397,16 +6427,18 @@ class AutoCartaBridge:
                 }
                 menu_type = str(entry.get("menu_type") or "").strip().lower() or None
                 language = str(entry.get("language") or "es").strip().lower() or "es"
+                # Cada sucursal/ciudad es su propia variante; sin variant_name -> General.
+                cat = str(entry.get("variant_name") or "").strip() or primary_cat
                 share_tid = entry.get("share_prices_from_template_id")
                 if not share_tid and entry.get("share_prices_with_menu"):
                     share_tid = imported_by_menu.get(
-                        str(entry["share_prices_with_menu"]).strip().lower()
+                        (cat, str(entry["share_prices_with_menu"]).strip().lower())
                     )
 
                 res = onboarding.import_new_design_file(
                     fpath, self.db_path,
                     brand_name=brand_name,
-                    category_name=primary_cat,
+                    category_name=cat,
                     menu_type=menu_type,
                     compiled_root=self.compiled_root,
                     inspected_cache=cache_by_path.get(fpath),
@@ -6421,8 +6453,11 @@ class AutoCartaBridge:
                 warnings.extend(res.get("warnings") or [])
                 if res.get("ok") and res.get("template_id") is not None:
                     brand_code = brand_code or res.get("brand_code")
+                    if cat not in imported_variants:
+                        imported_variants.append(cat)
                     if not share_tid and res.get("menu_type"):
-                        imported_by_menu.setdefault(str(res["menu_type"]).lower(), res["template_id"])
+                        imported_by_menu.setdefault(
+                            (cat, str(res["menu_type"]).lower()), res["template_id"])
                     total_dishes += int(res.get("dishes_created") or 0)
                     total_prices += int(res.get("prices_created") or 0)
                     total_slots += int(res.get("slots_created") or 0)
@@ -6436,7 +6471,8 @@ class AutoCartaBridge:
         return {
             "ok": ok_count > 0,
             "brand_code": brand_code,
-            "primary_category": primary_cat,
+            "primary_category": imported_variants[0] if imported_variants else primary_cat,
+            "variants": imported_variants,
             "templates_imported": ok_count,
             "total_files": len(results),
             "total_dishes": total_dishes,

@@ -216,3 +216,114 @@ def test_export_interleave_merges_odd_even_into_one_ordered_pdf(tmp_path):
                 jpg_rgb = jpg.convert("RGB").getpixel((jpg.width // 2, jpg.height // 2))
             assert all(abs(a - b) <= 40 for a, b in zip(pdf_rgb, jpg_rgb)), \
                 (page_no, pdf_rgb, jpg_rgb)
+
+
+# --------------------------------------------------------------------------- #
+# Sucursales / ciudades como variantes distintas                              #
+# --------------------------------------------------------------------------- #
+def _menu_inspected(text="Platillo Uno $100\r"):
+    seg = {"start": 0, "end": len(text), "font_name": "ArialMT", "font_size": 40.0,
+           "leading": 48.0, "auto_leading": True, "substring": text}
+    layer = {
+        "index": 0, "name": text.strip(), "path": "Pag 1 / items",
+        "visible": True, "effective_visible": True,
+        "bbox": {"top": 100, "left": 100, "bottom": 160, "right": 700},
+        "text": {"text": text, "transform": [1, 0, 0, 1, 100, 100],
+                 "engine": {"style_runs": [seg], "paragraph_runs": []}},
+    }
+    return {
+        "file": "carta.tif", "filename": "carta.tif",
+        "width": 800, "height": 1000, "dpi": 300.0,
+        "layers": [layer], "text_layers": [layer],
+        "groups": [{"path": "Pag 1", "name": "Pag 1", "visible": True}],
+        "artboards": [], "smart_objects": [], "warnings": [], "errors": [],
+        "format": "TIFF",
+    }
+
+
+def test_scan_project_folder_separates_sibling_city_variants(tmp_path):
+    root = tmp_path / "Sucursales"
+    for city in ("Puebla", "Teziutlán"):
+        (root / city / "Comidas").mkdir(parents=True)
+        (root / city / "Comidas" / "carta.tif").write_bytes(b"x")
+        (root / city / "Comidas" / "PRECIOS.xlsx").write_bytes(b"x")
+
+    bridge = _bridge(tmp_path / "ws", tmp_path / "db.sqlite", tmp_path / "compiled")
+    res = bridge.scan_project_folder(str(root))
+    assert res["ok"] is True, res
+    assert res["variants"] == ["Puebla", "Teziutlán"], res
+    assert {(d["variant_name"], d["menu_type"]) for d in res["designs"]} == {
+        ("Puebla", "comidas"), ("Teziutlán", "comidas")}, res["designs"]
+    assert {x["variant_name"] for x in res["xlsx"]} == {"Puebla", "Teziutlán"}, res["xlsx"]
+
+
+def test_scan_project_folder_single_city_keeps_general_variant(tmp_path):
+    root = tmp_path / "Puebla"
+    (root / "Comidas").mkdir(parents=True)
+    (root / "Comidas" / "carta.tif").write_bytes(b"x")
+    (root / "carta_bebidas.tif").write_bytes(b"x")
+
+    bridge = _bridge(tmp_path / "ws", tmp_path / "db.sqlite", tmp_path / "compiled")
+    res = bridge.scan_project_folder(str(root))
+    assert res["ok"] is True, res
+    assert res["variants"] == [], res
+    assert [d["variant_name"] for d in res["designs"]] == [None, None], res["designs"]
+
+
+def test_commit_batch_creates_one_variant_per_city(tmp_path, monkeypatch):
+    from autocarta import onboarding
+
+    monkeypatch.setattr(onboarding, "inspect_file", lambda p: _menu_inspected())
+    bridge = _bridge(tmp_path / "ws", tmp_path / "db.sqlite", tmp_path / "compiled")
+    files = []
+    for city in ("Puebla", "Teziutlán"):
+        f = tmp_path / "in" / city / "carta.tif"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+        files.append({"file_path": str(f), "file_name": "carta.tif",
+                      "menu_type": "comidas", "variant_name": city})
+
+    res = bridge.commit_design_import_batch(None, {
+        "brand_name": "MVC", "primary_category": "General", "files": files})
+    assert res["ok"] is True, res
+    assert res["variants"] == ["Puebla", "Teziutlán"], res
+    assert res["primary_category"] == "Puebla"
+
+    repo = CatalogRepository(str(tmp_path / "db.sqlite"))
+    try:
+        brand_id = repo.conn.execute("SELECT id FROM brands").fetchone()["id"]
+        codes = [r["code"] for r in repo.conn.execute(
+            "SELECT code FROM variants WHERE brand_id=? ORDER BY code", (brand_id,))]
+        assert codes == ["Puebla", "Teziutlán"], codes
+        per_variant = repo.conn.execute(
+            "SELECT v.code AS code, COUNT(t.id) AS n FROM templates t "
+            "JOIN variants v ON v.id=t.variant_id WHERE t.brand_id=? GROUP BY v.code",
+            (brand_id,)).fetchall()
+        assert {r["code"]: r["n"] for r in per_variant} == {
+            "Puebla": 1, "Teziutlán": 1}, per_variant
+    finally:
+        repo.close()
+
+
+def test_import_reuses_variant_ignoring_accents(tmp_path, monkeypatch):
+    from autocarta import onboarding
+
+    monkeypatch.setattr(onboarding, "inspect_file", lambda p: _menu_inspected())
+    db = tmp_path / "db.sqlite"
+    for tag in ("sin_acento", "con_acento"):
+        (tmp_path / "in" / tag).mkdir(parents=True)
+        (tmp_path / "in" / tag / "carta.tif").write_bytes(b"x")
+
+    for tag, name in (("sin_acento", "Teziutlan"), ("con_acento", "Teziutlán")):
+        imp = onboarding.import_new_design_file(
+            str(tmp_path / "in" / tag / "carta.tif"), str(db),
+            brand_name="MVC", category_name=name, menu_type="comidas",
+            compiled_root=str(tmp_path / "compiled"))
+        assert imp["ok"] is True, imp
+
+    repo = CatalogRepository(str(db))
+    try:
+        rows = repo.conn.execute("SELECT code FROM variants ORDER BY id").fetchall()
+        assert [r["code"] for r in rows] == ["Teziutlan"], rows
+    finally:
+        repo.close()

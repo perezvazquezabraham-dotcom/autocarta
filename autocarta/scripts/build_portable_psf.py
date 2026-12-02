@@ -16,7 +16,7 @@ Arquitectura del paquete portable:
   compiled/  fondos CMYK con manifests portables (background relativo).
   assets/icc/ perfiles Coated FOGRA39 y Japan Web Coated (Ad).
    AutoCarta.cmd (unico lanzador; doble clic para abrir)
-   LEEME_OFICINA.txt
+   README.txt
 
 Ademas genera ``02_CARTAS/03_ENTREGAS/AutoCarta_v<VERSION>_<fecha>.zip``
 con el paquete completo, entradas ordenadas, fechas y permisos normalizados,
@@ -693,7 +693,7 @@ def write_launchers(target_dir):
         fh.write('@echo off\r\n'
                  'start "" "%~dp0runtime\\pythonw.exe" -m autocarta.desktop_main'
                  ' --workspace "%~dp0." %*\r\n')
-    with open(os.path.join(target_dir, "LEEME_OFICINA.txt"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(target_dir, "README.txt"), "w", encoding="utf-8") as fh:
         fh.write(LEEME_TEXT)
     cmds = sorted(fn for fn in os.listdir(target_dir) if fn.lower().endswith(".cmd"))
     if cmds != ["AutoCarta.cmd"]:

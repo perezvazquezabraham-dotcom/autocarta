@@ -558,3 +558,36 @@ def test_bootstrap_and_find_manifest_ignore_orphan_same_tid(tmp_path):
     assert len(mdata["pages"]) == 4
     assert mdata["template"]["variant_id"] == variant_id
 
+
+def test_page_guides_without_geometry_keeps_one_guide_per_row(tmp_path, monkeypatch):
+    """Sin geometria (fuente faltante/escala distinta) cada precio conserva su guia."""
+    layer = _price_layer("$51\r$57\r$36")
+    layer.pop("calibration")
+    layer["slots"] = [
+        {"id": index + 1, "slot_key": f"price-{index}", "line_index": index}
+        for index in range(3)
+    ]
+    manifest = {
+        "width": 320,
+        "height": 400,
+        "pages": [{
+            "name": "Pag 1",
+            "slug": "pag1",
+            "background_info": {"width": 320, "height": 400, "dpi": 300},
+            "price_layers": [layer],
+        }],
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setattr(PE, "price_layer_geometry", lambda *_a, **_k: None)
+
+    result = PE.get_page_guides(str(manifest_path), "pag1")
+
+    assert result["ok"] is True, result
+    horizontals = result["horizontal_guides"]
+    assert len(horizontals) == 3
+    ys = [guide["y_norm"] for guide in horizontals]
+    assert len(set(ys)) == 3
+    assert ys == sorted(ys)
+    assert all(0 < y < 1 for y in ys)
+

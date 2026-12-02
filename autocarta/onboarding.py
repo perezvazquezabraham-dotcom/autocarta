@@ -4191,7 +4191,11 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                 if v_row:
                     category_name = v_row["code"]
             else:
-                variant_id = repo.ensure_variant(brand_id, category_name, category_name)
+                # Reusar variante existente sin distinguir acentos/mayusculas:
+                # "Teziutlan" y "Teziutlán" son la misma sucursal.
+                existing_variant = _find_catalog_variant(repo, brand_id, category_name)
+                variant_id = (int(existing_variant["id"]) if existing_variant is not None
+                              else repo.ensure_variant(brand_id, category_name, category_name))
 
             meta_dict = {
                 "source_file": filename,
@@ -4319,7 +4323,9 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                     if parsed_extra is None:
                         continue
                     ex_name, ex_pct, ex_rounding = parsed_extra
-                    ex_vid = repo.ensure_variant(brand_id, ex_name, ex_name)
+                    ex_row = _find_catalog_variant(repo, brand_id, ex_name)
+                    ex_vid = (int(ex_row["id"]) if ex_row is not None
+                              else repo.ensure_variant(brand_id, ex_name, ex_name))
                     if ex_vid == variant_id:
                         continue
                     factor = Decimal("1") + (ex_pct / Decimal("100"))

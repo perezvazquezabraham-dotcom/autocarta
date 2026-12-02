@@ -403,7 +403,7 @@ def test_write_launchers_creates_only_main_cmd(tmp_path):
     assert sorted(fn.name for fn in tmp_path.glob("*.cmd")) == ["AutoCarta.cmd"]
     assert not (tmp_path / "AutoCarta_Diagnostico.cmd").exists()
     assert not (tmp_path / "AutoCarta_Canario.cmd").exists()
-    leeme = (tmp_path / "LEEME_OFICINA.txt").read_text(encoding="utf-8")
+    leeme = (tmp_path / "README.txt").read_text(encoding="utf-8")
     assert "AutoCarta_Diagnostico.cmd" not in leeme
     assert "AutoCarta_Canario.cmd" not in leeme
     assert "UNICO archivo .cmd" in leeme

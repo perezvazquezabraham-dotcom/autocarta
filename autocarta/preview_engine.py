@@ -2197,10 +2197,17 @@ def get_page_guides(manifest_path: str, page_slug: str,
             for run in pl.get("style_runs") or []:
                 font_size = max(font_size, float(run.get("font_size") or 0.0))
             try:
-                geom = SE._price_layer_geometry(pl, 1.0)
+                geom = price_layer_geometry(pl, _page_base_ratio(manifest, page))
             except Exception:
                 geom = None
             baselines = (geom or {}).get("baselines") or {}
+            # Sin geom (fuente faltante/escala distinta) repartimos una guia por fila
+            # dentro del bloque para no colapsar todas al borde inferior.
+            n_lines = len(non_empty) or 1
+            block_top = float(bbox.get("top") or ty)
+            block_bottom = float(bbox.get("bottom") or ty)
+            line_step = ((block_bottom - block_top) / n_lines
+                         if n_lines > 1 else 0.0)
             for slot in slots:
                 line_index = int(slot.get("line_index") or 0)
                 if line_index in non_empty:
@@ -2211,7 +2218,12 @@ def get_page_guides(manifest_path: str, page_slug: str,
                 if baseline is None and non_empty:
                     baseline = baselines.get(non_empty[pos])
                 if baseline is None:
-                    baseline = y0 + sum(float(d) for d in deltas[:pos])
+                    if deltas:
+                        baseline = y0 + sum(float(d) for d in deltas[:pos])
+                    elif line_step > 0:
+                        baseline = block_top + (pos + 0.8) * line_step
+                    else:
+                        baseline = y0
                     line_dy = cal.get("line_dy_offsets") or {}
                     baseline += float(line_dy.get(line_index, line_dy.get(str(line_index), 0)) or 0)
                 if len(slots) == 1 or not deltas:

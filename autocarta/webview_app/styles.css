@@ -2827,7 +2827,7 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
   color: var(--brand-primary-ink);
 }
 
-/* Columna Actual claramente bloqueada (solo lectura) */
+/* Columna Original claramente bloqueada (solo lectura) */
 .sheet-table tbody td.cell-locked {
   background: var(--surface-locked);
   color: var(--ink-secondary);
@@ -4453,6 +4453,23 @@ body[data-reduced-motion="true"] *::after {
 .design-status-badge.is-running { background: var(--brand-accent-wash); color: var(--warn); }
 .design-status-badge.is-done { background: var(--brand-primary-tint); color: var(--brand-primary-ink); }
 .design-status-badge.is-err { background: var(--danger-bg); color: var(--danger); }
+/* Variante detectada (Puebla / Teziutlán) antes de importar */
+.design-variant-pill {
+  display: inline-block;
+  max-width: 40%;
+  margin-top: 3px;
+  padding: 1px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--brand-primary-tint);
+  color: var(--brand-primary-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.design-file-row .design-variant-pill { margin-top: 0; flex-shrink: 0; }
 .design-other-input { margin-top: 4px; }
 
 /* ==========================================================================

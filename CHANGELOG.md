@@ -9,6 +9,17 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.8 — 2026-12-01 · Correcciones de campo en oficina (Puebla/Teziutlán, Canilla/Original, Pag 3, guías horizontales y README.txt)
+
+- **Importar carpeta con varias sucursales (`webview_bridge.py`, `onboarding.py`, `webview_app/app.js`):** detecta la sucursal desde la subcarpeta más profunda no-menú (p. ej. `Puebla/` y `Teziutlán/`) creando variantes separadas en vez de duplicar páginas (`1, 1, 2, 2`), normaliza acentos (`Teziutlan`/`Teziutlán`), muestra badge de sucursal en el lote y evita auto-aplicar un Excel único cuando hay varias sucursales.
+- **Bug de *Canilla* al alternar `Original` (`webview_app/app.js`):** agrega revisión `sheetPriceRev` y `clearProofImageCache()` al guardar cualquier cambio de precio para que `Orig.` nunca devuelva una captura previa a editar la última fila de la página.
+- **Estabilidad al editar rápido en Hoja de Cálculo (`webview_app/app.js`):** token de secuencia `sheetLoadSeq` en `loadMultiCategorySheet()`, parche de celdas por identidad (`product_price_id`) en vez de índice de fila, y desempate estable en `compareSheetRows()`.
+- **Columna bloqueada (`webview_app/app.js`, `styles.css`):** encabezado renombrado de `B · Actual` a `B · Original`.
+- **Guías horizontales en todos los productos (`preview_engine.py`, `webview_bridge.py`):** usa el ratio real de la página, distribuye una guía horizontal por renglón cuando falla la geometría/fuente (evitando colapsar todas al fondo) y limpia caché de guías/geometrías al recompilar.
+- **Empaquetado (`scripts/build_portable_psf.py`):** renombra `LEEME_OFICINA.txt` a `README.txt` para el próximo `.zip`.
+
+---
+
 ## 1.13.7 — 2026-12-01 · Fábrica QA Visual Fase 2 (20 workers) y 7 correcciones de blindaje, concurrencia y determinismo
 
 - **Escudo de carpeta de maestros (`webview_bridge.py`):** `export_formats()` ahora bloquea en español no solo sobrescribir un archivo maestro, sino también exportar dentro de `masters_root` o la carpeta de cualquier archivo maestro registrado.

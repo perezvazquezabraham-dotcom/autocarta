@@ -185,6 +185,20 @@
   const PROOF_IMAGE_CACHE_LIMIT = 24;
   const PROOF_IMAGE_CACHE_MAX_CHARS = 48000000;
   let proofImageCacheChars = 0;
+  // Revisión de precios: cambia en cada guardado y forma parte de la clave de caché,
+  // así una imagen renderizada antes del cambio nunca puede volver a mostrarse.
+  let sheetPriceRev = 0;
+  const PROOF_INVALIDATING_METHODS = new Set([
+    "edit_cell",
+    "apply_cell_updates",
+    "bulk_edit_cells",
+    "fill_down_cells",
+    "apply_paste",
+    "bulk_adjust",
+    "undo_last_batch",
+    "redo_last_batch",
+    "update_global_complement_price",
+  ]);
 
   // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
   const quickPreviewInfoSeen = new Set();
@@ -663,7 +677,14 @@
   }
 
   function proofImageKey(templateId, pageKey, icc, original) {
-    return JSON.stringify([templateId, pageKey, icc || null, !!original]);
+    return JSON.stringify([templateId, pageKey, icc || null, !!original, sheetPriceRev]);
+  }
+
+  function clearProofImageCache() {
+    proofImageCache.clear();
+    proofImageCacheChars = 0;
+    lastSheetProofKey = "";
+    sheetPriceRev += 1;
   }
 
   function rememberProofImage(key, url) {
@@ -701,6 +722,7 @@
     }
     try {
       const res = await fn(...args);
+      if (res && res.ok && PROOF_INVALIDATING_METHODS.has(method)) clearProofImageCache();
       if (method === "render_preview" && res && res.ok) {
         const url = res.image_data_uri || res.data_uri;
         if (url) {
@@ -4190,6 +4212,9 @@
     if (unifyBtn) unifyBtn.hidden = state.categories.length < 2;
     if (!state.activeBrand || !state.categories.length) return;
     const query = $("sheetSearch").value.trim() || null;
+    // Token monótono: si el usuario cambia de celda o de página muy rápido, la respuesta
+    // vieja se descarta en vez de sobreescribir la tabla que ya se re-renderizó.
+    const seq = (state.sheetLoadSeq = (Number(state.sheetLoadSeq) || 0) + 1);
 
     // Cargar todas las categorías de la marca activa en paralelo
     const results = await Promise.all(
@@ -4197,12 +4222,20 @@
         api("list_sheet_rows", state.activeBrand.code, cat.code, state.activeMenu, null, query)
       )
     );
+    if (seq !== state.sheetLoadSeq) return;
+
+    // Si una categoría falla, no se reconstruye a medias: se conserva la tabla actual.
+    const failed = results.find((res) => !res || !res.ok);
+    if (failed) {
+      toast((failed && failed.error) || "No se pudieron cargar todos los precios", true, "sheet_load");
+      return;
+    }
 
     const byProduct = new Map();
     const order = [];
 
     results.forEach((res, cIdx) => {
-      if (!res.ok) return;
+      if (!res || !res.ok) return;
       const cat = state.categories[cIdx];
       for (const r of (res.rows || [])) {
         const key = `${r.product_id}::${r.price_label || ""}`;
@@ -5020,7 +5053,17 @@
     }
     const byName = String(a.display_name || "").localeCompare(String(b.display_name || ""), "es");
     if (byName) return byName;
-    return String(a.price_label || "").localeCompare(String(b.price_label || ""), "es");
+    const byLabel = String(a.price_label || "").localeCompare(String(b.price_label || ""), "es");
+    if (byLabel) return byLabel;
+    // Desempate estable por identidad: dos filas iguales nunca deben intercambiarse
+    // entre renders (eso reordenaba la tabla mientras se editaba una celda).
+    const aId = Number(a.product_id);
+    const bId = Number(b.product_id);
+    const aOk = Number.isFinite(aId);
+    const bOk = Number.isFinite(bId);
+    if (aOk !== bOk) return aOk ? -1 : 1;
+    if (aOk && aId !== bId) return aId - bId;
+    return String(a.key || "").localeCompare(String(b.key || ""), "es");
   }
 
   function syncSheetColgroup() {
@@ -5048,7 +5091,7 @@
     const tbody = $("sheetTableBody");
     const table = $("sheetTable");
     const cats = state.categories;
-    const totalCols = 3 + cats.length + 1; // # | A Platillo | B Actual | C..N cats | Variación
+    const totalCols = 3 + cats.length + 1; // # | A Platillo | B Original | C..N cats | Variación
 
     if (table) table.style.setProperty("--sheet-z", String(state.sheetZoom));
     if (typeof syncSheetColgroup === "function") syncSheetColgroup();
@@ -5063,7 +5106,7 @@
     let headHtml = `<tr>
       <th class="col-num" data-col-key="num"${colWidthStyle("num")}>#<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="num"></span></th>
       <th class="col-dish-sheet" data-col-key="dish"${colWidthStyle("dish")}>A · Platillo<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="dish"></span></th>
-      <th class="col-locked" data-col-key="locked"${colWidthStyle("locked")} title="Precio escaneado del archivo original (solo lectura)">${lockSvg}B · Actual<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="locked"></span></th>`;
+      <th class="col-locked" data-col-key="locked"${colWidthStyle("locked")} title="Precio escaneado del archivo original (solo lectura)">${lockSvg}B · Original<span class="col-resize-handle" title="Arrastra para ajustar el ancho · Doble clic para restaurar" data-col-key="locked"></span></th>`;
     cats.forEach((c, i) => {
       const letter = colLetter(2 + i);
       const key = `cat:${c.code}`;
@@ -5860,30 +5903,62 @@
     return true;
   }
 
+  // La tabla puede re-renderizarse entre el guardado y su respuesta: manda la identidad
+  // (product_price_id, o producto + categoría) y r/c queda solo como respaldo.
+  function resolveSheetCell(td, r, c) {
+    const ds = (td && td.dataset) || {};
+    const ppid = Number(ds.ppid || 0);
+    const catCode = ds.cat || (state.categories[c] ? state.categories[c].code : null);
+    let row = null;
+    let rIdx = r;
+    if (ppid) {
+      rIdx = state.sheetRows.findIndex((item) => {
+        const prices = (item && item.pricesByCat) || {};
+        const entry = catCode ? prices[catCode] : null;
+        return !!entry && Number(entry.product_price_id) === ppid;
+      });
+      if (rIdx !== -1) row = state.sheetRows[rIdx];
+    }
+    if (!row) {
+      row = state.sheetRows[r] || null;
+      rIdx = row ? r : -1;
+    }
+    const prices = (row && row.pricesByCat) || {};
+    const byCat = catCode ? prices[catCode] : null;
+    const entry = byCat || (state.categories[c] ? prices[state.categories[c].code] : null) || null;
+    return { row, entry, ppid, rIdx, c };
+  }
+
+  function liveSheetCell(td, ppid) {
+    if (!td || !ppid || typeof document === "undefined") return td;
+    if (td.isConnected !== false) return td;
+    return document.querySelector(`#sheetTableBody td.cell-editable[data-ppid="${ppid}"]`) || td;
+  }
+
   function patchSheetCellInPlace(td, r, c, value) {
-    const row = state.sheetRows[r];
-    const cat = state.categories[c];
-    const entry = row && cat ? row.pricesByCat[cat.code] : null;
+    const { row, entry, ppid } = resolveSheetCell(td, r, c);
     if (!entry) return;
     entry.active_price = value;
-    td.textContent = formatMoney(value);
+    const cell = liveSheetCell(td, ppid);
+    if (!cell) return;
+    cell.textContent = formatMoney(value);
     const base = parseNumeric(entry.base_price);
     const current = parseNumeric(value);
-    td.classList.toggle("cell-edited", current !== null && base !== null && current !== base);
-    const tr = td.closest("tr");
+    cell.classList.toggle("cell-edited", current !== null && base !== null && current !== base);
+    const tr = cell.closest("tr");
     const variation = tr && tr.querySelector(".col-var-cell");
     if (variation) variation.innerHTML = variationPillHtml(computeRowVariationPct(row, sheetPrimaryCatCode()));
   }
 
   function restoreSheetCellInPlace(td, r, c) {
-    const row = state.sheetRows[r];
-    const cat = state.categories[c];
-    const entry = row && cat ? row.pricesByCat[cat.code] : null;
+    const { entry, ppid } = resolveSheetCell(td, r, c);
     if (!entry) return;
-    td.textContent = formatMoney(entry.active_price);
+    const cell = liveSheetCell(td, ppid);
+    if (!cell) return;
+    cell.textContent = formatMoney(entry.active_price);
     const base = parseNumeric(entry.base_price);
     const current = parseNumeric(entry.active_price);
-    td.classList.toggle("cell-edited", current !== null && base !== null && current !== base);
+    cell.classList.toggle("cell-edited", current !== null && base !== null && current !== base);
   }
 
   function editedPriceFromResponse(res, fallback) {
@@ -5903,7 +5978,8 @@
     const r = Number(td.dataset.r);
     const c = Number(td.dataset.c);
     const cat = td.dataset.cat;
-    const entry = state.sheetRows[r].pricesByCat[cat];
+    const entry = resolveSheetCell(td, r, c).entry;
+    if (!entry) return;
     const origVal = parseNumeric(entry && entry.active_price);
     const seedVal = initialChar !== null ? initialChar : (origVal !== null ? String(origVal) : "");
 
@@ -5928,12 +6004,14 @@
       const changed = !!(commit && val && (nextValue !== origVal || nextValue === null));
       td.classList.remove("cell-editing");
 
-      let target = { r, c };
+      const anchor = resolveSheetCell(td, r, c);
+      const anchorR = anchor.rIdx >= 0 ? anchor.rIdx : r;
+      let target = { r: anchorR, c };
       if (moveNextRow) {
-        const nextR = nextVisibleSheetRow(r);
+        const nextR = nextVisibleSheetRow(anchorR);
         if (nextR !== -1) target = { r: nextR, c };
       } else if (moveNextCol && c + 1 < state.categories.length) {
-        target = { r, c: c + 1 };
+        target = { r: anchorR, c: c + 1 };
       }
 
       if (!changed) {
@@ -5941,7 +6019,7 @@
         state.selStart = target;
         state.selEnd = { ...target };
         updateSheetSelectionVisuals();
-        if (moveNextRow && target.r !== r) {
+        if (moveNextRow && target.r !== anchorR) {
           const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${target.r}"][data-c="${c}"]`);
           if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
         }
@@ -5955,7 +6033,7 @@
       state.selStart = target;
       state.selEnd = { ...target };
       updateSheetSelectionVisuals();
-      if (moveNextRow && target.r !== r) {
+      if (moveNextRow && target.r !== anchorR) {
         const nextTd = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${target.r}"][data-c="${c}"]`);
         if (nextTd) nextTd.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
@@ -6194,8 +6272,11 @@
   function patchSheetCellsInPlace(cells) {
     if (typeof document === "undefined") return;
     cells.forEach((cell) => {
-      const td = document.querySelector(`#sheetTableBody td.cell-editable[data-r="${cell.r}"][data-c="${cell.c}"]`);
-      if (td) patchSheetCellInPlace(td, cell.r, cell.c, cell.entry.active_price);
+      // Buscar por product_price_id: tras un re-render r/c puede apuntar a otro producto.
+      const ppid = Number(cell.ppid || (cell.entry && cell.entry.product_price_id) || 0);
+      const td = (ppid ? document.querySelector(`#sheetTableBody td.cell-editable[data-ppid="${ppid}"]`) : null)
+        || document.querySelector(`#sheetTableBody td.cell-editable[data-r="${cell.r}"][data-c="${cell.c}"]`);
+      if (td && cell.entry) patchSheetCellInPlace(td, cell.r, cell.c, cell.entry.active_price);
     });
   }
 
@@ -10396,6 +10477,7 @@
         const badge = designStatus(row);
         const rowHtml = `<div class="design-file-row">
           <span class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</span>
+          ${row.variant_name ? `<span class="design-variant-pill" title="Variante detectada">${escapeHtml(row.variant_name)}</span>` : ""}
           <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.text)}">${escapeHtml(badge.text)}</span>
         </div>`;
         const needsQuestion = row.status === "done"
@@ -10570,6 +10652,7 @@
       page_mode: null,
       selected_folders: [],
       userPageMode: false,
+      variant_name: null,
     };
   }
 
@@ -10586,16 +10669,20 @@
     state.pickedDesignFiles = scan.designs.map((design) => {
       const row = buildDesignFileRow(design.file_path);
       row.menu_type = design.menu_type || "general";
+      row.variant_name = design.variant_name || null;
       row.userMenu = true;
       return row;
     });
+    const variants = Array.isArray(scan.variants) ? scan.variants : [];
     state.autoDetectedXlsxList = Array.isArray(scan.xlsx) ? scan.xlsx.map((x) => x.file_path) : [];
     if ($("designBrandName") && !$("designBrandName").value.trim() && scan.suggested_brand) {
       $("designBrandName").value = scan.suggested_brand;
     }
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if (state.autoDetectedXlsxList.length) {
-      await setPickedXlsxFile(state.autoDetectedXlsxList[0]);
+      // Con varias variantes (Puebla / Teziutlán) jamás se auto-aplica un solo Excel
+      // sobre "General": mezclaría precios de sucursales. Se sincroniza a mano.
+      if (variants.length <= 1) await setPickedXlsxFile(state.autoDetectedXlsxList[0]);
       renderAutoXlsxList();
     }
     renderDesignFileList();
@@ -10736,6 +10823,7 @@
         share_prices_with_menu: langMode === "en_share" ? menu : null,
         page_mode: row.page_mode || null,
         page_folders: row.page_mode === "root_folders" ? (row.selected_folders || []) : null,
+        variant_name: row.variant_name || null,
       };
     });
     const extraCategories = state.extraCats
