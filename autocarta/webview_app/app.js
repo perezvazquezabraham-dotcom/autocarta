@@ -7432,6 +7432,32 @@
     return sanitizeFileBase(`${brand}_${prettyMenu(state.activeMenu)}_Pag_${currentPreviewPageNum()}`);
   }
 
+  // Presets de preprensa: mismo estado que el bloque "Preprensa PDF".
+  const PREPRESS_PRESETS = {
+    none: { bleed: 0, mode: "extend", crop: false, reg: false, info: false },
+    offset: { bleed: 3, mode: "extend", crop: true, reg: false, info: false },
+    full: { bleed: 3, mode: "extend", crop: true, reg: true, info: true },
+  };
+
+  function applyPrepressPreset(name) {
+    const p = PREPRESS_PRESETS[name];
+    if (!p) return;
+    if ($("expBleedMm")) $("expBleedMm").value = String(p.bleed);
+    if ($("expBleedMode")) $("expBleedMode").value = p.mode;
+    if ($("expCropMarks")) $("expCropMarks").checked = p.crop;
+    if ($("expRegMarks")) $("expRegMarks").checked = p.reg;
+    if ($("expPageInfo")) $("expPageInfo").checked = p.info;
+  }
+
+  // Sin PDF no hay preprensa: atenúa y bloquea el bloque completo.
+  function syncPrepressState() {
+    const box = $("exportPrepressBox");
+    if (!box) return;
+    const pdfOn = !!($("expFmtPdf") && $("expFmtPdf").checked);
+    box.classList.toggle("is-pdf-off", !pdfOn);
+    box.querySelectorAll("input, select").forEach((el) => { el.disabled = !pdfOn; });
+  }
+
   function resetExportOptions() {
     const pdf = $("expFmtPdf");
     if ($("expFmtJpg")) $("expFmtJpg").checked = true;
@@ -7442,6 +7468,15 @@
     if ($("exportAdvanced")) $("exportAdvanced").open = false;
     if ($("expOrganizeByMenu")) $("expOrganizeByMenu").checked = false;
     if ($("expOddEvenMode")) $("expOddEvenMode").value = "default";
+    if ($("expPrepressPreset")) $("expPrepressPreset").value = "none";
+    if ($("expBleedMm")) $("expBleedMm").value = "0";
+    if ($("expBleedMode")) $("expBleedMode").value = "extend";
+    if ($("expCropMarks")) $("expCropMarks").checked = false;
+    if ($("expRegMarks")) $("expRegMarks").checked = false;
+    if ($("expPageInfo")) $("expPageInfo").checked = false;
+    if ($("expPerPagePdf")) $("expPerPagePdf").checked = false;
+    if ($("expPdfCompression")) $("expPdfCompression").value = "flate";
+    syncPrepressState();
     if ($("expConfirmSpelling")) $("expConfirmSpelling").checked = false;
     if ($("exportProgressBox")) $("exportProgressBox").hidden = true;
     const resultBox = $("exportResultBox");
@@ -9254,11 +9289,15 @@
     const includeXlsx = Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked);
     const organizeByMenu = Boolean($("expOrganizeByMenu") && $("expOrganizeByMenu").checked);
     const oddEvenMode = ($("expOddEvenMode") && $("expOddEvenMode").value) || "default";
+    const perPagePdf = Boolean($("expPerPagePdf") && $("expPerPagePdf").checked);
+    const bleedMm = Math.max(0, Math.min(15, parseFloat($("expBleedMm")?.value || "0") || 0));
     const formatCount = [wantJpg, wantPdf, wantTif].filter(Boolean).length;
     const pagesInScope = pageSlugs
       ? pageSlugs.length
       : (scope === "all_menus" ? Infinity : (state.pages.length || 0));
-    const singleFile = pagesInScope === 1 && formatCount === 1
+    // 1 PDF por página con varias páginas = muchos archivos: pide carpeta, no "Guardar como".
+    const multiPagePdf = wantPdf && perPagePdf && pagesInScope > 1;
+    const singleFile = !multiPagePdf && pagesInScope === 1 && formatCount === 1
       && !includeXlsx && !organizeByMenu && oddEvenMode === "default";
     const baseName = sanitizeFileBase(
       ($("expBaseName") && $("expBaseName").value) || suggestExportBaseName());
@@ -9310,6 +9349,13 @@
         allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
         organize_by_menu: organizeByMenu,
         odd_even_mode: oddEvenMode,
+        bleed_mm: bleedMm,
+        bleed_mode: $("expBleedMode")?.value || "extend",
+        crop_marks: Boolean($("expCropMarks")?.checked),
+        registration_marks: Boolean($("expRegMarks")?.checked),
+        page_info: Boolean($("expPageInfo")?.checked),
+        pdf_compression: $("expPdfCompression")?.value || "flate",
+        per_page_pdf: perPagePdf,
         page_slugs: pageSlugs,
         output_dir: chosenOutputDir,
         output_file: chosenOutputFile,
@@ -11308,7 +11354,24 @@
 
     ["expFmtJpg", "expFmtPdf", "expFmtTif"].forEach((id) => {
       const el = $(id);
-      if (el) el.addEventListener("change", syncExportFontFallbackBox);
+      if (el) el.addEventListener("change", () => {
+        syncExportFontFallbackBox();
+        syncPrepressState();
+      });
+    });
+
+    // Preprensa PDF: preset rápido + cualquier ajuste manual pasa a "Personalizado".
+    if ($("expPrepressPreset")) {
+      $("expPrepressPreset").addEventListener("change", () => {
+        applyPrepressPreset($("expPrepressPreset").value);
+      });
+    }
+    ["expBleedMm", "expBleedMode", "expCropMarks", "expRegMarks", "expPageInfo"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("change", () => {
+        if ($("expPrepressPreset")) $("expPrepressPreset").value = "custom";
+      });
     });
     if ($("btnSwitchJpgOnly")) {
       $("btnSwitchJpgOnly").addEventListener("click", () => {
@@ -11317,6 +11380,7 @@
         if ($("expFmtJpg")) $("expFmtJpg").checked = true;
         if ($("chkAllowFontFallbackJpg")) $("chkAllowFontFallbackJpg").checked = true;
         syncExportFontFallbackBox();
+        syncPrepressState();
       });
     }
 

@@ -1496,72 +1496,243 @@ def _atomic_save_image(im: Image.Image, path: str, **save_kwargs) -> str:
     return _atomic_write_bytes(path, buf.getvalue())
 
 
+_MM_TO_PT = 72.0 / 25.4
+_PDF_SLUG_MM = 10.0  # margen blanco extra fuera del BleedBox cuando hay marcas
+
+
+def normalize_pdf_options(pdf_options: dict | None) -> dict:
+    """Opciones de preimprenta saneadas (nunca lanza: valores raros -> default)."""
+    raw = dict(pdf_options or {})
+    try:
+        bleed_mm = float(raw.get("bleed_mm") or 0.0)
+    except (TypeError, ValueError):
+        bleed_mm = 0.0
+    bleed_mm = min(15.0, max(0.0, bleed_mm))
+    mode = str(raw.get("bleed_mode") or "extend").strip().lower()
+    comp = str(raw.get("compression") or "flate").strip().lower()
+    return {"bleed_mm": bleed_mm,
+            "bleed_mode": mode if mode in ("extend", "included") else "extend",
+            "crop_marks": bool(raw.get("crop_marks")),
+            "registration_marks": bool(raw.get("registration_marks")),
+            "page_info": bool(raw.get("page_info")),
+            "compression": comp if comp in ("flate", "jpeg") else "flate"}
+
+
+def _pdf_box_str(box) -> str:
+    return "%.4f %.4f %.4f %.4f" % tuple(box)
+
+
+def _pdf_escape(text) -> str:
+    s = str(text).encode("latin-1", "replace").decode("latin-1")
+    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _pdf_page_layout(arr: np.ndarray, dpi: float, opt: dict) -> dict:
+    """Cajas PDF (pt) y rect de la imagen CMYK para una pagina."""
+    h, w = arr.shape[:2]
+    art_w, art_h = w * 72.0 / dpi, h * 72.0 / dpi
+    bleed_pt = opt["bleed_mm"] * _MM_TO_PT
+    has_marks = opt["crop_marks"] or opt["registration_marks"] or opt["page_info"]
+    slug = _PDF_SLUG_MM * _MM_TO_PT if has_marks else 0.0
+    if opt["bleed_mode"] == "included":
+        # el arte ya trae el sangrado: el TrimBox se recorta hacia dentro
+        bleed_pt = max(0.0, min(bleed_pt, (art_w - 10.0) / 2.0, (art_h - 10.0) / 2.0))
+        img = arr
+        media_w, media_h = art_w + 2 * slug, art_h + 2 * slug
+        bleed = [slug, slug, slug + art_w, slug + art_h]
+        trim = [slug + bleed_pt, slug + bleed_pt,
+                slug + art_w - bleed_pt, slug + art_h - bleed_pt]
+        place = [slug, slug, art_w, art_h]
+    else:
+        bleed_px = int(opt["bleed_mm"] * dpi / 25.4 + 0.5) if bleed_pt > 0 else 0
+        img = (np.pad(arr, ((bleed_px, bleed_px), (bleed_px, bleed_px), (0, 0)),
+                      mode="edge") if bleed_px > 0 else arr)
+        media_w = art_w + 2 * bleed_pt + 2 * slug
+        media_h = art_h + 2 * bleed_pt + 2 * slug
+        trim = [bleed_pt + slug, bleed_pt + slug,
+                bleed_pt + slug + art_w, bleed_pt + slug + art_h]
+        bleed = [slug, slug, slug + art_w + 2 * bleed_pt, slug + art_h + 2 * bleed_pt]
+        place = [slug, slug, art_w + 2 * bleed_pt, art_h + 2 * bleed_pt]
+    return {"arr": img, "art_w": art_w, "art_h": art_h,
+            "bleed_pt": bleed_pt, "slug_pt": slug,
+            "media": (media_w, media_h), "trim": trim,
+            "bleed": bleed, "place": place}
+
+
+def _pdf_crop_mark_ops(trim: list, bleed_pt: float) -> list:
+    """8 lineas de corte (0.25 pt) que apuntan a las esquinas del TrimBox."""
+    x0, y0, x1, y1 = trim
+    off = max(bleed_pt + 2.0 * _MM_TO_PT, 3.0 * _MM_TO_PT)
+    ln = 6.0 * _MM_TO_PT
+    ops = ["1 1 1 1 K 0.25 w 0 J"]
+    for cx, hdir in ((x0, -1.0), (x1, 1.0)):
+        for cy, vdir in ((y0, -1.0), (y1, 1.0)):
+            ops.append("%.4f %.4f m %.4f %.4f l S"
+                       % (cx + hdir * off, cy, cx + hdir * (off + ln), cy))
+            ops.append("%.4f %.4f m %.4f %.4f l S"
+                       % (cx, cy + vdir * off, cx, cy + vdir * (off + ln)))
+    return ops
+
+
+def _pdf_registration_ops(media: tuple, bleed: list) -> list:
+    """4 dianas de registro (cruz 10 pt + circulo r=3 pt) en los margenes."""
+    mw, mh = media
+    bx0, by0, bx1, by1 = bleed
+    k, r, arm = 0.5522847498, 3.0, 5.0
+    centers = [(mw / 2.0, (by1 + mh) / 2.0), (mw / 2.0, by0 / 2.0),
+               (bx0 / 2.0, mh / 2.0), ((bx1 + mw) / 2.0, mh / 2.0)]
+    ops = ["1 1 1 1 K 0.25 w"]
+    for cx, cy in centers:
+        c = r * k
+        ops.append("%.4f %.4f m %.4f %.4f l S" % (cx - arm, cy, cx + arm, cy))
+        ops.append("%.4f %.4f m %.4f %.4f l S" % (cx, cy - arm, cx, cy + arm))
+        ops.append(("%.4f %.4f m %.4f %.4f %.4f %.4f %.4f %.4f c "
+                    "%.4f %.4f %.4f %.4f %.4f %.4f c "
+                    "%.4f %.4f %.4f %.4f %.4f %.4f c "
+                    "%.4f %.4f %.4f %.4f %.4f %.4f c S")
+                   % (cx + r, cy,
+                      cx + r, cy + c, cx + c, cy + r, cx, cy + r,
+                      cx - c, cy + r, cx - r, cy + c, cx - r, cy,
+                      cx - r, cy - c, cx - c, cy - r, cx, cy - r,
+                      cx + c, cy - r, cx + r, cy - c, cx + r, cy))
+    return ops
+
+
+def _pdf_page_content(lay: dict, opt: dict, label: str,
+                      page_no: int, total: int, icc_label: str) -> bytes:
+    """Content stream: imagen + marcas vectoriales en negro de registro."""
+    px, py, pwid, phei = lay["place"]
+    ops = ["q %.4f 0 0 %.4f %.4f %.4f cm /Im0 Do Q" % (pwid, phei, px, py)]
+    if opt["crop_marks"]:
+        ops.extend(_pdf_crop_mark_ops(lay["trim"], lay["bleed_pt"]))
+    if opt["registration_marks"]:
+        ops.extend(_pdf_registration_ops(lay["media"], lay["bleed"]))
+    if opt["page_info"]:
+        trim_w_mm = (lay["trim"][2] - lay["trim"][0]) / _MM_TO_PT
+        trim_h_mm = (lay["trim"][3] - lay["trim"][1]) / _MM_TO_PT
+        text = "%s | Pag %d/%d | %s | %.1fx%.1f mm" % (
+            label or "AutoCarta", page_no, total, icc_label or "CMYK", trim_w_mm, trim_h_mm)
+        ops.append("BT /F1 6 Tf 1 1 1 1 k %.4f 4.0000 Td (%s) Tj ET"
+                   % (lay["trim"][0] + 10.0, _pdf_escape(text)))
+    return "\n".join(ops).encode("latin-1")
+
+
+def _pdf_image_stream(arr: np.ndarray, opt: dict) -> bytes:
+    if opt["compression"] == "jpeg":
+        buf = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(arr), mode="CMYK").save(
+            buf, format="JPEG", quality=95, subsampling=0)
+        return buf.getvalue()
+    return _compress_pdf_page_stream(arr)
+
+
 def build_cmyk_pdf(path: str, pages: list, iccs: list,
-                   streams: list | None = None) -> dict:
+                   streams: list | None = None,
+                   pdf_options: dict | None = None,
+                   doc_title: str = "") -> dict:
     """PDF multi-pagina CMYK /ICCBased /N 4 con ICC compartido (sin duplicar).
 
     ``pages``: [(arr_cmyk_uint8, dpi)], ``iccs``: bytes ICC por pagina (se
     deduplican: perfiles identicos comparten un unico objeto stream).
     ``streams``: streams Flate ya comprimidos (reutilizacion entre PDFs).
+    ``pdf_options``: sangrado, marcas de corte/registro, slug y compresion;
+    ``None`` = PDF simple (MediaBox == BleedBox == TrimBox).
     """
     n = len(pages)
     if n == 0 or len(iccs) != n:
         raise ValueError("paginas/perfiles ICC invalidos")
+    opt = normalize_pdf_options(pdf_options)
+    layouts = [_pdf_page_layout(arr, float(dpi), opt) for arr, dpi in pages]
     icc_ids: dict = {}
     icc_objs: list = []
     for icc in iccs:
         if icc not in icc_ids:
             icc_ids[icc] = 3 + 3 * n + len(icc_objs)
             icc_objs.append(icc)
-    kids = " ".join("%d 0 R" % (3 + 3 * i) for i in range(n))
-    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
-            ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, n)).encode("ascii")]
-    infos = []
-    if streams is not None and len(streams) == n and all(s is not None for s in streams):
-        out_streams = list(streams)
-    elif n > 1 and _EXPORT_WORKERS > 1:
-        need_idx = [i for i in range(n) if streams is None or i >= len(streams) or streams[i] is None]
-        if len(need_idx) > 1:
-            comp_map = dict(zip(need_idx, _EXPORT_POOL.map(
-                lambda idx: _compress_pdf_page_stream(pages[idx][0]), need_idx)))
-            out_streams = [
-                comp_map[i] if i in comp_map else streams[i]
-                for i in range(n)
-            ]
-        else:
-            out_streams = [
-                streams[i] if (streams is not None and i < len(streams) and streams[i] is not None)
-                else _compress_pdf_page_stream(pages[i][0])
-                for i in range(n)
-            ]
-    else:
-        out_streams = [
-            streams[i] if (streams is not None and i < len(streams) and streams[i] is not None)
-            else _compress_pdf_page_stream(pages[i][0])
-            for i in range(n)
-        ]
+    next_id = 3 + 3 * n + len(icc_objs)
+    font_id = None
+    if opt["page_info"]:
+        font_id = next_id
+        next_id += 1
+    info_id = next_id
 
-    for i, (arr, dpi) in enumerate(pages):
-        h, w = arr.shape[:2]
-        pw, ph = w * 72.0 / dpi, h * 72.0 / dpi
-        page_id, img_id, cont_id = 3 + 3 * i, 4 + 3 * i, 5 + 3 * i
-        objs.append(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.4f %.4f] "
-                     "/Resources << /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>"
-                     % (pw, ph, img_id, cont_id)).encode("ascii"))
+    kids = " ".join("%d 0 R" % (3 + 3 * i) for i in range(n))
+    catalog = ("<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent "
+               "/S /GTS_PDFX /OutputConditionIdentifier (%s) "
+               "/RegistryName (http://www.color.org) /DestOutputProfile %d 0 R >>] >>"
+               % (_pdf_escape(icc_profiles.icc_name(icc_objs[0]) or "CMYK"),
+                  icc_ids[icc_objs[0]])).encode("latin-1")
+    objs = [catalog,
+            ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, n)).encode("ascii")]
+
+    # streams: solo se reutiliza Flate cuando la imagen no cambio de tamano
+    out_streams: list = [None] * n
+    todo: list = []
+    for i, lay in enumerate(layouts):
+        if (opt["compression"] == "flate" and streams is not None
+                and i < len(streams) and streams[i] is not None
+                and lay["arr"] is pages[i][0]):
+            out_streams[i] = streams[i]
+        else:
+            todo.append(i)
+    if len(todo) > 1 and _EXPORT_WORKERS > 1:
+        comp_map = dict(zip(todo, _EXPORT_POOL.map(
+            lambda idx: _pdf_image_stream(layouts[idx]["arr"], opt), todo)))
+        for idx, data in comp_map.items():
+            out_streams[idx] = data
+    else:
+        for idx in todo:
+            out_streams[idx] = _pdf_image_stream(layouts[idx]["arr"], opt)
+
+    infos = []
+    for i, lay in enumerate(layouts):
+        ph, pw = lay["arr"].shape[:2]
+        media_w, media_h = lay["media"]
+        img_id, cont_id = 4 + 3 * i, 5 + 3 * i
+        res = "<< /XObject << /Im0 %d 0 R >>" % img_id
+        if font_id is not None:
+            res += " /Font << /F1 %d 0 R >>" % font_id
+        res += " >>"
+        objs.append(("<< /Type /Page /Parent 2 0 R "
+                     "/MediaBox [0 0 %.4f %.4f] /CropBox [0 0 %.4f %.4f] "
+                     "/BleedBox [%s] /TrimBox [%s] "
+                     "/Resources %s /Contents %d 0 R >>"
+                     % (media_w, media_h, media_w, media_h,
+                        _pdf_box_str(lay["bleed"]), _pdf_box_str(lay["trim"]),
+                        res, cont_id)).encode("ascii"))
         stream = out_streams[i]
-        objs.append(("<< /Type /XObject /Subtype /Image /Width %d /Height %d "
-                     "/ColorSpace [/ICCBased %d 0 R] /BitsPerComponent 8 "
-                     "/Filter /FlateDecode /Length %d >>\nstream\n"
-                     % (w, h, icc_ids[iccs[i]], len(stream))).encode("ascii")
-                    + stream + b"\nendstream")
-        content = ("q %.4f 0 0 %.4f 0 0 cm /Im0 Do Q" % (pw, ph)).encode("ascii")
+        if opt["compression"] == "jpeg":
+            # Pillow escribe CMYK JPEG invertido (convencion Adobe): /Decode lo endereza
+            objs.append(("<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                         "/ColorSpace [/ICCBased %d 0 R] /BitsPerComponent 8 "
+                         "/Filter /DCTDecode /Decode [1 0 1 0 1 0 1 0] "
+                         "/Length %d >>\nstream\n"
+                         % (pw, ph, icc_ids[iccs[i]], len(stream))).encode("ascii")
+                        + stream + b"\nendstream")
+        else:
+            objs.append(("<< /Type /XObject /Subtype /Image /Width %d /Height %d "
+                         "/ColorSpace [/ICCBased %d 0 R] /BitsPerComponent 8 "
+                         "/Filter /FlateDecode /Length %d >>\nstream\n"
+                         % (pw, ph, icc_ids[iccs[i]], len(stream))).encode("ascii")
+                        + stream + b"\nendstream")
+        content = _pdf_page_content(lay, opt, doc_title, i + 1, n,
+                                    icc_profiles.icc_name(iccs[i]))
         objs.append(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
-        infos.append({"page": i + 1, "width_pt": pw, "height_pt": ph,
-                      "width_px": w, "height_px": h, "stream_bytes": len(stream)})
+        infos.append({"page": i + 1, "width_pt": lay["art_w"], "height_pt": lay["art_h"],
+                      "media_width_pt": media_w, "media_height_pt": media_h,
+                      "width_px": pw, "height_px": ph, "stream_bytes": len(stream)})
     for icc in icc_objs:
         comp = zlib.compress(icc, 6)
         objs.append(b"<< /N 4 /Alternate /DeviceCMYK /Filter /FlateDecode /Length %d >>\nstream\n"
                     % len(comp) + comp + b"\nendstream")
+    if font_id is not None:
+        objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+                    b"/Encoding /WinAnsiEncoding >>")
+    info_dict = (b"<< /Producer (AutoCarta) /Creator (AutoCarta Prepress)"
+                 + (b" /Title (" + _pdf_escape(doc_title).encode("latin-1") + b")"
+                    if doc_title else b"") + b" >>")
+    objs.append(info_dict)
+
     out = io.BytesIO()
     out.write(b"%PDF-1.6\n%\xe2\xe3\xcf\xd3\n")
     offsets = []
@@ -1573,8 +1744,8 @@ def build_cmyk_pdf(path: str, pages: list, iccs: list,
     out.write(b"0000000000 65535 f \n")
     for off in offsets:
         out.write(("%010d 00000 n \n" % off).encode("ascii"))
-    out.write(("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
-               % (len(objs) + 1, xref)).encode("ascii"))
+    out.write(("trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+               % (len(objs) + 1, info_id, xref)).encode("ascii"))
     buf = out.getvalue()
     _atomic_write_bytes(path, buf)
     return {"pages": n, "icc_objects": len(icc_objs), "bytes": len(buf),
@@ -1596,6 +1767,7 @@ class ExportOptions:
     temp_background_dirs: list = field(default_factory=list)
     preserve_page_order: bool = False
     write_report_json: bool = True
+    pdf_options: dict | None = None
 
 
 @dataclass
@@ -1674,7 +1846,9 @@ def _cmyk_background_for_export(bg_entry: dict, dst_icc: bytes) -> tuple[dict, b
 
 
 def export_manifest(manifest: dict | str, out_dir: str,
-                    options: ExportOptions | None = None) -> ExportReport:
+                    options: ExportOptions | None = None,
+                    pdf_options: dict | None = None,
+                    doc_title: str = "") -> ExportReport:
     previous = getattr(_FONT_FALLBACK_STATE, "state", None)
     opts = options or ExportOptions()
     _FONT_FALLBACK_STATE.state = {
@@ -1683,13 +1857,16 @@ def export_manifest(manifest: dict | str, out_dir: str,
         "used": set(),
     }
     try:
-        return _export_manifest_impl(manifest, out_dir, options)
+        return _export_manifest_impl(manifest, out_dir, options,
+                                     pdf_options=pdf_options, doc_title=doc_title)
     finally:
         _FONT_FALLBACK_STATE.state = previous
 
 
 def _export_manifest_impl(manifest: dict | str, out_dir: str,
-                          options: ExportOptions | None = None) -> ExportReport:
+                          options: ExportOptions | None = None,
+                          pdf_options: dict | None = None,
+                          doc_title: str = "") -> ExportReport:
     t_total = time.perf_counter()
     if isinstance(manifest, str):
         with open(manifest, encoding="utf-8") as f:
@@ -2119,17 +2296,27 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
 
     if opts.export_print_pdf:
         t = time.perf_counter()
+        eff_pdf_options = pdf_options if pdf_options is not None else opts.pdf_options
+        eff_doc_title = doc_title or str(manifest.get("doc_title") or slug)
         p = os.path.join(out, slug + "_imprenta_CMYK.pdf")
-        info = build_cmyk_pdf(p, pdf_pages, pdf_iccs, streams=pdf_streams)
-        for pe, st_bytes in zip(pdf_page_entries, info["streams"]):
-            if pe.get("pdf_stream") is None:
-                pe["pdf_stream"] = st_bytes
+        info = build_cmyk_pdf(p, pdf_pages, pdf_iccs, streams=pdf_streams,
+                              pdf_options=eff_pdf_options,
+                              doc_title=eff_doc_title)
+        pdf_opt = normalize_pdf_options(eff_pdf_options)
+        reusable = (pdf_opt["compression"] == "flate"
+                    and not (pdf_opt["bleed_mode"] == "extend" and pdf_opt["bleed_mm"] > 0))
+        if reusable:
+            for pe, st_bytes in zip(pdf_page_entries, info["streams"]):
+                if pe.get("pdf_stream") is None:
+                    pe["pdf_stream"] = st_bytes
         files.append({"type": "print_pdf", "path": p, "pages": info["pages"],
                       "icc_objects": info["icc_objects"]})
         if opts.per_page_pdf:
             for j, ((arr, dpi), icc, pi) in enumerate(zip(pdf_pages, pdf_iccs, info["page_info"])):
                 pp = os.path.join(out, "%s_Pag_%02d_imprenta_CMYK.pdf" % (slug, pi["page"]))
-                build_cmyk_pdf(pp, [(arr, dpi)], [icc], streams=[info["streams"][j]])
+                build_cmyk_pdf(pp, [(arr, dpi)], [icc], streams=[info["streams"][j]],
+                               pdf_options=eff_pdf_options,
+                               doc_title=eff_doc_title)
                 files.append({"type": "print_pdf_page", "path": pp, "page": pi["page"],
                               "width_px": pi["width_px"], "height_px": pi["height_px"]})
         tick("export_pdf_s", t)
@@ -2816,6 +3003,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
         os.path.basename(compiled_dir.rstrip("/\\")) if compiled_dir else "") or \
         _slugify(os.path.splitext(src_base or "carta")[0])
     legacy = {"source": manifest.get("source"), "slug": slug,
+              "doc_title": str((manifest.get("template") or {}).get("name") or slug),
               "size_ratio": opts.size_ratio,
               "plan_summary": {k: plan[k] for k in ("unchanged", "blocked", "unconfirmed")},
               "pages": legacy_pages}

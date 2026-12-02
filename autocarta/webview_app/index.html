@@ -562,6 +562,61 @@
                 <option value="interleave">Combinar en orden corrido (Pág. 1, 2, 3, 4…)</option>
               </select>
             </div>
+
+            <div id="exportPrepressBox" class="export-prepress-box">
+              <span class="export-prepress-head">Preprensa PDF (imprenta)</span>
+
+              <div class="form-block export-prepress-block">
+                <label class="form-label" for="expPrepressPreset">Preset rápido de imprenta</label>
+                <select id="expPrepressPreset" class="modal-select">
+                  <option value="none" selected>Sin marcas (rápido / digital)</option>
+                  <option value="offset">Imprenta Offset (3 mm sangría + líneas de corte)</option>
+                  <option value="full">Imprenta completa (3 mm + corte + registro + info)</option>
+                  <option value="custom">Personalizado</option>
+                </select>
+              </div>
+
+              <div class="export-row-2">
+                <div class="form-block">
+                  <label class="form-label" for="expBleedMm">Sangría / Bleed (mm)</label>
+                  <input type="number" id="expBleedMm" class="modal-input" min="0" max="15" step="0.5" value="0" />
+                </div>
+                <div class="form-block">
+                  <label class="form-label" for="expBleedMode">Origen de sangría</label>
+                  <select id="expBleedMode" class="modal-select">
+                    <option value="extend" selected>Extender bordes automáticamente</option>
+                    <option value="included">El maestro ya incluye sangría</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="export-row-2 export-prepress-checks">
+                <label class="check-row">
+                  <input type="checkbox" id="expCropMarks" />
+                  <span>Líneas de corte</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="expRegMarks" />
+                  <span>Marcas de registro</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="expPageInfo" />
+                  <span>Info de página y perfil</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" id="expPerPagePdf" />
+                  <span>1 PDF por página</span>
+                </label>
+              </div>
+
+              <div class="form-block export-prepress-block">
+                <label class="form-label" for="expPdfCompression">Compresión PDF</label>
+                <select id="expPdfCompression" class="modal-select">
+                  <option value="flate" selected>ZIP sin pérdida (máxima fidelidad)</option>
+                  <option value="jpeg">JPEG máxima calidad (archivo ligero)</option>
+                </select>
+              </div>
+            </div>
           </div>
         </details>
 

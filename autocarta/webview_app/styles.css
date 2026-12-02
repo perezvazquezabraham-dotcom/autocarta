@@ -4528,6 +4528,11 @@ body[data-reduced-motion="true"] *::after {
 .export-extra-opt { font-size: 12px; }
 
 /* Ajustes adicionales (colapsable) */
+#exportModal .modal-body {
+  overflow-y: auto;
+  max-height: calc(100vh - 210px);
+  min-height: 0;
+}
 #exportModal .modal-body > * {
   flex-shrink: 0;
 }
@@ -4539,6 +4544,9 @@ body[data-reduced-motion="true"] *::after {
   overflow: hidden;
 }
 .export-advanced[open] {
+  overflow: visible;
+}
+.export-advanced[open] .export-advanced-body {
   overflow: visible;
 }
 .export-advanced-summary {
@@ -4594,6 +4602,37 @@ body[data-reduced-motion="true"] *::after {
 }
 .export-odd-even-block { gap: 6px; }
 .export-odd-even-block .form-label { font-size: 11.5px; }
+
+/* Preprensa PDF: siempre visible, se atenúa si el PDF está apagado */
+.export-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  align-items: start;
+}
+.export-prepress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-canvas);
+  transition: opacity 140ms ease;
+}
+.export-prepress-box.is-pdf-off { opacity: 0.55; }
+.export-prepress-head {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.export-prepress-block { gap: 6px; }
+.export-prepress-block .form-label { font-size: 11.5px; }
+.export-prepress-box .modal-input,
+.export-prepress-box .modal-select { min-width: 0; }
+.export-prepress-checks { gap: 8px 10px; }
 
 .snapshots-box {
   display: flex;

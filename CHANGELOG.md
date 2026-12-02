@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.9 — 2026-12-01 · Opciones de preprensa PDF de imprenta (sangría, líneas de corte, marcas de registro, PDF/X OutputIntent, compresión y 1 PDF por página)
+
+- **Motor PDF CMYK de imprenta (`exporter/standalone_exporter.py`):** soporte completo de sangría (`bleed_mm` 0–15 mm en modo *extender bordes* o *ya incluida en el maestro*), líneas de corte vectoriales (`0.25 pt` en color Registro CMYK apuntando al `TrimBox`), marcas de registro en 4 bordes, información de página/perfil, cajas estándar (`/MediaBox`, `/CropBox`, `/BleedBox`, `/TrimBox`), `/OutputIntents` (`/GTS_PDFX`) + `/Info` determinista, y compresión elegible **ZIP sin pérdida** vs **JPEG CMYK máxima calidad** (`/DCTDecode` con `/Decode` correcto verificado por PyMuPDF).
+- **Conexión y UI de Exportar (`webview_bridge.py`, `webview_app/index.html`, `app.js`, `styles.css`):** bloque compacto *Preprensa PDF (imprenta)* en *Ajustes adicionales* con presets de 1 clic (*Sin marcas*, *Imprenta Offset 3 mm + líneas de corte*, *Imprenta completa*) y opción **1 PDF por página** conectada de punta a punta.
+
+---
+
 ## 1.13.8 — 2026-12-01 · Correcciones de campo en oficina (Puebla/Teziutlán, Canilla/Original, Pag 3, guías horizontales y README.txt)
 
 - **Importar carpeta con varias sucursales (`webview_bridge.py`, `onboarding.py`, `webview_app/app.js`):** detecta la sucursal desde la subcarpeta más profunda no-menú (p. ej. `Puebla/` y `Teziutlán/`) creando variantes separadas en vez de duplicar páginas (`1, 1, 2, 2`), normaliza acentos (`Teziutlan`/`Teziutlán`), muestra badge de sucursal en el lote y evita auto-aplicar un Excel único cuando hay varias sucursales.

@@ -3873,6 +3873,27 @@ class AutoCartaBridge:
         quick_jpg = want_jpg and not want_pdf and not want_editable
         want_changes_xlsx = bool(formats.get("include_changes_xlsx", False))
         want_open_folder = bool(formats.get("open_folder", False))
+        # Opciones de preimpresión del PDF (sangrado, marcas, compresión, PDF por página)
+        try:
+            bleed_mm = float(formats.get("bleed_mm") or 0.0)
+        except (TypeError, ValueError):
+            bleed_mm = 0.0
+        bleed_mm = max(0.0, min(15.0, bleed_mm))
+        bleed_mode = str(formats.get("bleed_mode") or "extend").strip().lower()
+        if bleed_mode not in ("extend", "included"):
+            bleed_mode = "extend"
+        pdf_compression = str(formats.get("pdf_compression") or "flate").strip().lower()
+        if pdf_compression not in ("flate", "jpeg"):
+            pdf_compression = "flate"
+        pdf_options = {
+            "bleed_mm": bleed_mm,
+            "bleed_mode": bleed_mode,
+            "crop_marks": bool(formats.get("crop_marks", False)),
+            "registration_marks": bool(formats.get("registration_marks", False)),
+            "page_info": bool(formats.get("page_info", False)),
+            "compression": pdf_compression,
+        }
+        per_page_pdf = bool(formats.get("per_page_pdf", False))
         output_file = output_file or formats.get("output_file")
         custom_filename = formats.get("custom_filename")
         if output_file and str(output_file).strip():
@@ -4173,6 +4194,15 @@ class AutoCartaBridge:
                 temp_background_dirs=temp_dirs,
                 preserve_page_order=preserve or odd_even_mode == "interleave",
             )
+            # Resiliencia: solo se pasan las opciones que el exportador soporta hoy.
+            try:
+                _opt_params = inspect.signature(SE.ExportOptions).parameters
+            except (TypeError, ValueError):
+                _opt_params = {}
+            if "per_page_pdf" in _opt_params:
+                opts_kwargs["per_page_pdf"] = per_page_pdf
+            if "pdf_options" in _opt_params:
+                opts_kwargs["pdf_options"] = dict(pdf_options)
             if user_output:
                 try:
                     if "write_report_json" in inspect.signature(SE.ExportOptions).parameters:
@@ -4182,7 +4212,18 @@ class AutoCartaBridge:
             opts = SE.ExportOptions(**opts_kwargs)
             trow = item["trow"]
             try:
-                report = SE.export_from_manifest(data, self.db_path, out_path, opts)
+                _export_kwargs = {}
+                try:
+                    _callee_params = inspect.signature(
+                        SE.export_from_manifest).parameters
+                except (TypeError, ValueError):
+                    _callee_params = {}
+                if "pdf_options" in _callee_params:
+                    _export_kwargs["pdf_options"] = dict(pdf_options)
+                if "per_page_pdf" in _callee_params:
+                    _export_kwargs["per_page_pdf"] = per_page_pdf
+                report = SE.export_from_manifest(
+                    data, self.db_path, out_path, opts, **_export_kwargs)
                 reports.append(("standalone", trow, report, data))
                 engines_used.append("standalone")
                 files.extend(report.files)
