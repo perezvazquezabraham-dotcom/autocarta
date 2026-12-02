@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.10 — 2026-12-01 · Corrección de ligas movidas (escala de calibración, descripciones multilínea completas y protección de fotos)
+
+- **Escala de calibración (`exporter/standalone_exporter.py`):** `_scale_manifest_calibration()` escala `_MANIFEST_CALIBRATION` (300 DPI) al factor real del `transform` de la capa y conserva `baseline_deltas` del grupo al mover `dx`/`dy`, evitando que los precios se disparen 3× hacia abajo en JPGs de revisión.
+- **Movimiento limpio de platillos (`exporter/standalone_exporter.py`, `preview_engine.py`):** `_dish_ink_layout()` ahora engloba el bloque completo de cada platillo (título + todos sus renglones de descripción) y `_move_dish_with_price(..., safe_mode=True)` recorta por fila, transfiere solo tinta oscura y protege áreas fotográficas para no manchar ni cortar textos vecinos.
+- **Oráculo `B3` endurecido (`tools/qa_harness/scenarios/squad_b_export.py`):** valida los 4 precios, su desplazamiento y espaciado exacto, conservación de tinta en platillos, cero manchas en fotos y genera recorte Antes | Después.
+
+---
+
 ## 1.13.9 — 2026-12-01 · Opciones de preprensa PDF de imprenta (sangría, líneas de corte, marcas de registro, PDF/X OutputIntent, compresión y 1 PDF por página)
 
 - **Motor PDF CMYK de imprenta (`exporter/standalone_exporter.py`):** soporte completo de sangría (`bleed_mm` 0–15 mm en modo *extender bordes* o *ya incluida en el maestro*), líneas de corte vectoriales (`0.25 pt` en color Registro CMYK apuntando al `TrimBox`), marcas de registro en 4 bordes, información de página/perfil, cajas estándar (`/MediaBox`, `/CropBox`, `/BleedBox`, `/TrimBox`), `/OutputIntents` (`/GTS_PDFX`) + `/Info` determinista, y compresión elegible **ZIP sin pérdida** vs **JPEG CMYK máxima calidad** (`/DCTDecode` con `/Decode` correcto verificado por PyMuPDF).

@@ -588,3 +588,145 @@ def test_fullres_scale_from_preview_scales_price_link_groups(tmp_path, monkeypat
     assert rounding_layer["link_overridden"] is True
     assert "dish_move" not in rounding_layer
 
+
+def test_manifest_calibration_scaled_to_layer_transform_on_moved_links(tmp_path, monkeypatch):
+    """B3 Comidas Pag 1: la calibración de 300 DPI debe escalarse al transform real.
+
+    El manifiesto compilado desde el render de revisión trae la capa a 0.338655.
+    Sin escalar, ``baseline_deltas=[125, 173, 178]`` se aplica como px de capa y
+    con dx=+8/dy=+6 los precios se abren 3x en vez de moverse +6 px exactos.
+    """
+    import json
+    from dataclasses import replace
+
+    from autocarta import links_model
+    from autocarta.db.schema import init_db
+    from autocarta.exporter import standalone_exporter as SE
+
+    f = 0.338655
+    data = tmp_path / "ws" / "data"
+    compiled = tmp_path / "ws" / "compiled" / "review"
+    data.mkdir(parents=True)
+    compiled.mkdir(parents=True)
+    db = data / "autocarta.sqlite"
+    conn = sqlite3.connect(db)
+    init_db(conn)
+    links_model.ensure_links_table(conn)
+    conn.execute("INSERT INTO brands(id,code,name,created_at) VALUES(1,'TEST','Test','2026-01-01')")
+    conn.execute("INSERT INTO variants(id,brand_id,code,name) VALUES(1,1,'U.G','U.G')")
+    conn.execute(
+        "INSERT INTO templates(id,brand_id,variant_id,menu_type,name,metadata_json,created_at) "
+        "VALUES(1,1,1,'comidas','Review','{}','2026-01-01')")
+    conn.commit()
+    conn.close()
+
+    text = "$119\r$294\r$208\r$145"
+    slots = [{"id": k, "slot_key": "s%d" % k, "line_index": k,
+              "matched_dish_text": "Plato %d" % k, "dish_layer_index": -1}
+             for k in range(4)]
+    layer = {
+        "layer_index": 10,
+        "layer_path": "Pag 1 / Precios",
+        "layer_name": "Precios",
+        "visible": True,
+        "bbox": {"top": 180.0, "left": 740.0, "bottom": 320.0, "right": 860.0},
+        "transform": [f, 0.0, 0.0, f, 730.0, 180.0],
+        "text": text,
+        "style_runs": [{
+            "start": 0, "end": len(text), "font_name": "Calibri", "font_size": 20.0,
+            "fill_color": {"Type": 2, "Values": [0.0, 0.0, 0.0, 0.0, 1.0]},
+        }],
+        "paragraph_runs": [{"start": 0, "end": len(text), "justification": "left"}],
+        "slots": slots,
+    }
+    page = {
+        "template_id": 1, "name": "Pag 1", "slug": "pag1", "background": "bg.tif",
+        "background_info": {"width": 1000, "height": 1400, "dpi": 100},
+        "fullres_scale_from_preview": 1.0,
+        "price_layers": [layer],
+    }
+    manifest = {
+        "manifest_version": 1,
+        "generated_by": "autocarta.exporter.template_compiler",
+        "template": {"id": 1, "variant_id": 1, "name": "Review"},
+        "source": "Cartas Comidas 2027-MVC (1-5).tif",
+        "width": 1000, "height": 1400,
+        "pages": [page],
+    }
+    manifest_path = compiled / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    captured = {}
+
+    def fake_export(legacy, out_dir, options=None):
+        captured.update(legacy)
+        return SE.ExportReport(ok=True, slug="review", out_dir=out_dir, pages=1)
+
+    monkeypatch.setattr(SE, "export_manifest", fake_export)
+
+    def export_with(group):
+        conn = sqlite3.connect(db)
+        try:
+            conn.execute("DELETE FROM price_link_groups")
+            links_model.save_link_group(conn, group)
+        finally:
+            conn.close()
+        captured.clear()
+        SE.export_from_manifest(str(manifest_path), str(db), str(tmp_path / "export"))
+        return captured["pages"][0]["layers"][0]
+
+    group = links_model.build_link_groups_from_manifest(page)[0]
+    base = export_with(group)
+    moved_pairs = [replace(p, dx_offset=8.0, dy_offset=6.0, price_dx_offset=6.0)
+                   for p in group.pairs]
+    moved = export_with(replace(group, pairs=moved_pairs))
+
+    want = [125.0 * f, 173.0 * f, 178.0 * f]
+    assert moved["calibration"]["baseline_deltas"] == pytest.approx(want, abs=0.5)
+    # Nunca el interlineado físico de 300 DPI (125/173/178 px de capa).
+    assert max(moved["calibration"]["baseline_deltas"]) < 70.0
+    geom0 = SE._price_layer_geometry(layer, 1.0, cal_override=base["calibration"])
+    base_first_dy = float(geom0["y0"]) - float(layer["transform"][5])
+    assert (moved["calibration"]["first_baseline_dy"]
+            - base_first_dy) == pytest.approx(6.0, abs=0.5)
+    assert moved["calibration"]["left_dx"] == pytest.approx(8.0, abs=0.5)
+    assert moved["dish_move"]["shifts"] == pytest.approx([6.0] * 4, abs=0.5)
+
+
+def test_move_dish_with_price_never_smears_photo_background():
+    """B3 Comidas Pag 1: el fondo aplanado trae platillos y la foto del té helado
+    en un solo raster. Barrer esas filas pintaba franjas marrones y rebanaba
+    títulos; en producción solo se mueve el precio y la foto queda intacta."""
+    import numpy as np
+
+    from autocarta import preview_engine as PE
+    from autocarta.exporter import standalone_exporter as SE
+
+    h, w = 240, 360
+    bg = np.full((h, w, 4), 28, dtype=np.uint8)      # papel plano (CMYK: tinta alta)
+    bg[40:52, 30:170] = 190                          # título fila 0
+    bg[150:162, 30:170] = 190                        # título fila 1
+    rng = np.random.default_rng(11)
+    bg[:, 210:340] = rng.integers(70, 150, (h, 130, 1), dtype=np.uint8)  # foto
+    layout = {"rows": [(34, 60), (144, 170)], "block": (34, 170), "x0": 20, "x1": 340}
+
+    # 1) Fila de plato junto a la foto: se mueve solo el texto y la foto queda
+    #    bit a bit intacta (antes se pintaban franjas marrones encima).
+    for fn, kwargs in ((SE._move_dish_with_price, {}),
+                       (PE._move_dish_with_price, {"bg_entry": None})):
+        arr = bg.copy()
+        assert fn(arr, bg, layout, [0.0, 12.0], [0.0, 0.0],
+                  safe_mode=True, **kwargs) is not None, fn.__module__
+        assert np.array_equal(arr[:, 210:340], bg[:, 210:340]), \
+            "%s barrió la foto" % fn.__module__
+        assert float(arr[162:174, 30:170].mean()) > 180
+        assert float(arr[150:162, 30:170].mean()) < 60
+
+    # 2) Título encima de la foto: no se barre ni se reestampa nada.
+    over = np.full((h, w, 4), 28, dtype=np.uint8)
+    over[40:170, 30:340] = rng.integers(60, 170, (130, 310, 1), dtype=np.uint8)
+    arr2 = over.copy()
+    assert SE._move_dish_with_price(arr2, over, layout, [0.0, 12.0], [0.0, 0.0],
+                                    safe_mode=True) is None
+    assert np.array_equal(arr2, over)
+

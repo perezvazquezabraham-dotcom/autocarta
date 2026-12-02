@@ -1275,14 +1275,34 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         return None
     font_view = font_px * f
     margin_y = max(2, int(round(0.05 * font_view)))
+    gap_limit = max(8, int(round(0.85 * font_view)))
+    lead_limit = 0.95 * font_view
     rows = []
-    for y_full in baselines:
+    for idx, y_full in enumerate(baselines):
         yc = float(y_full) * f
-        wy0 = int(max(0, round(yc - 1.35 * font_view)))
-        wy1 = int(min(h, round(yc + 0.9 * font_view)))
-        if wy1 <= wy0:
+        wy0 = int(max(0, round(yc - 1.25 * font_view)))
+        if rows:
+            wy0 = max(wy0, rows[-1][1])  # nunca encima del fondo de la fila anterior
+        if idx + 1 < len(baselines):
+            max_y = int(min(h, round(float(baselines[idx + 1]) * f - 1.15 * font_view)))
+        else:
+            max_y = int(min(h, round(yc + 3.2 * font_view)))
+        if max_y <= wy0:
+            max_y = int(min(h, round(yc + 0.9 * font_view)))
+        if max_y <= wy0:
             return None
-        counts = dark[wy0:wy1, :x_right].sum(axis=1)
+        # Zona X del texto: primer bloque de columnas con tinta a la izquierda del
+        # precio, para que una foto a la derecha no fabrique bandas falsas.
+        col_ink = dark[wy0:max_y, :x_right].sum(axis=0)
+        ink_cols = np.nonzero(col_ink > 1)[0]
+        if ink_cols.size == 0:
+            return None
+        xa, xb = int(ink_cols[0]), int(ink_cols[0])
+        for c in ink_cols[1:]:
+            if int(c) - xb > gap_limit:
+                break
+            xb = int(c)
+        counts = dark[wy0:max_y, xa:xb + 1].sum(axis=1)
         bands = []
         in_band = False
         start = 0
@@ -1297,18 +1317,25 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         if not bands:
             return None
         target = yc - 0.15 * font_view
-        band = min(bands, key=lambda b: min(abs(wy0 + b[0] - target),
-                                            abs(wy0 + b[1] - target),
-                                            0 if b[0] <= target - wy0 <= b[1] else 1e9))
-        rows.append((max(0, wy0 + band[0] - margin_y),
-                     min(h, wy0 + band[1] + margin_y + 1)))
+        k0 = min(range(len(bands)),
+                 key=lambda i: min(abs(wy0 + bands[i][0] - target),
+                                   abs(wy0 + bands[i][1] - target),
+                                   0 if bands[i][0] <= target - wy0 <= bands[i][1] else 1e9))
+        last = bands[k0]
+        # Baja por las líneas de descripción del plato mientras el interlineado sea
+        # normal; el primer hueco grande corta (ni fotos ni la fila siguiente).
+        for nxt in bands[k0 + 1:]:
+            if nxt[0] - last[1] - 1 > lead_limit:
+                break
+            last = nxt
+        rows.append((max(0, wy0 + bands[k0][0] - margin_y),
+                     min(h, wy0 + last[1] + margin_y + 1)))
     block0 = min(r[0] for r in rows)
     block1 = max(r[1] for r in rows)
     col_counts = dark[block0:block1, :x_right].sum(axis=0)
     ink_cols = np.nonzero(col_counts > 0)[0]
     if ink_cols.size == 0:
         return None
-    gap_limit = max(8, int(round(0.85 * font_view)))
     x1 = int(ink_cols[-1])
     x0 = int(ink_cols[0])
     for i in range(len(ink_cols) - 1, 0, -1):
@@ -1316,7 +1343,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             x0 = int(ink_cols[i])
             break
     margin_x = max(3, int(round(0.08 * font_view)))
-    res = {"rows": rows, "block": (block0, block1),
+    res = {"rows": rows, "block": (block0, block1), "gap": gap_limit,
            "x0": max(0, x0 - margin_x), "x1": min(x_right, x1 + margin_x)}
     if bg_entry is not None and cache_key is not None:
         with _CACHE._lock:
@@ -1364,12 +1391,40 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
 
 
 
+def _row_text_end(mask: np.ndarray, gap: float) -> int:
+    """Ancho del bloque de texto de UNA fila: primer hueco mayor que ``gap``."""
+    if mask.size == 0:
+        return 0
+    cols = np.nonzero(mask.sum(axis=0) > 0)[0]
+    if cols.size == 0:
+        return 0
+    for i in range(len(cols) - 1):
+        if cols[i + 1] - cols[i] > gap:
+            return int(cols[i]) + 1
+    return int(cols[-1]) + 4
+
+
+def _strip_looks_photo(lum: np.ndarray, mid_min: float = 0.15) -> bool:
+    """True si la banda es foto/arte y no papel plano con texto.
+
+    En papel plano cada pixel es papel o tinta; una foto aporta muchos medios
+    tonos (bordes suaves). Barrer esas filas deja franjas marrones encima de la
+    foto, así que ahí solo se mueve el precio.
+    """
+    if lum.size == 0:
+        return False
+    delta = np.abs(lum - float(np.median(lum)))
+    return float(((delta > 18.0) & (delta < 70.0)).mean()) >= mid_min
+
+
 def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
                           shifts: list[float], dx_view,
-                          bg_entry: dict | None = None) -> tuple[int, int, int, int] | None:
+                          bg_entry: dict | None = None,
+                          safe_mode: bool = False) -> tuple[int, int, int, int] | None:
     """Borra el bloque de plato y reestampa cada fila con el desplazamiento del precio.
 
-    Devuelve el dirty-rect (y0, y1, x0, x1) modificado en ``arr``.
+    ``safe_mode`` (producción): no toca filas con foto/textura y pega únicamente
+    tinta, nunca cajas opacas. Devuelve el dirty-rect (y0, y1, x0, x1) tocado.
     """
     h, w = arr.shape[:2]
     block0, block1 = layout["block"]
@@ -1386,8 +1441,10 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
                      if (k < len(int_shifts) and int_shifts[k] != 0) or int_dxs[k] != 0]
     if not moved_indices:
         return None
+    rows = layout["rows"]
+    row_ends = [x1] * len(rows)
     rows_key = tuple(layout["rows"])
-    move_key = (block0, block1, x0, x1, rows_key, int_shifts, int_dxs)
+    move_key = (block0, block1, x0, x1, rows_key, int_shifts, int_dxs, safe_mode)
     if bg_entry is not None:
         with _CACHE._lock:
             cached_move = bg_entry.get("_dish_moves", {}).get(move_key)
@@ -1395,6 +1452,27 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
             r_y0, r_y1, r_x0, r_x1, patch = cached_move
             arr[r_y0:r_y1, r_x0:r_x1] = patch
             return (r_y0, r_y1, r_x0, r_x1)
+    if safe_mode:
+        # La banda X global puede llegar hasta una foto (el hueco entre el texto
+        # y la jarra es menor al límite de gap). Se recorta fila por fila y se
+        # salta cualquier fila que siga siendo foto. Va después del cache: es
+        # el paso caro y solo depende del fondo.
+        y_top = max(0, min(int(r[0]) for r in rows))
+        y_bot = min(h, max(int(r[1]) for r in rows))
+        lum = arr[y_top:y_bot, x0:x1].astype(np.float32).mean(axis=2)
+        ink = lum > max(70.0, float(np.median(lum)) + 55.0)
+        gap = max(8.0, 2.0 * float(layout.get("gap") or 0))
+        keep = []
+        for k in moved_indices:
+            a = max(0, int(rows[k][0]) - y_top)
+            b = min(y_bot - y_top, int(rows[k][1]) - y_top)
+            row_ends[k] = min(x1, x0 + _row_text_end(ink[a:b], gap))
+            if row_ends[k] <= x0 or _strip_looks_photo(lum[a:b, :row_ends[k] - x0]):
+                continue
+            keep.append(k)
+        moved_indices = keep
+        if not moved_indices:
+            return None
 
     strips = [bg_cmyk[y0:y1, x0:x1].copy() for y0, y1 in layout["rows"]]
     sample = 3
@@ -1410,28 +1488,29 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
             paper_samples.append(arr[block0:block1, xa:xb].reshape(-1, n_ch))
     paper_color = (np.median(np.concatenate(paper_samples), axis=0)
                    if paper_samples else np.median(bg_cmyk, axis=(0, 1)))
-    ramp = (np.arange(x1 - x0)[:, None] / max(1, x1 - x0 - 1))
 
     # Borrar SOLO las bandas de filas que realmente se movieron, conservando
     # intactos los platillos quietos y las descripciones intermedias.
     dy0, dy1, dx0, dx1 = h, 0, x0, x1
     for k in moved_indices:
-        ry0, ry1 = layout["rows"][k]
+        ry0, ry1 = rows[k]
         ry0_c, ry1_c = max(0, ry0), min(h, ry1)
+        rx1 = row_ends[k]
+        ramp = (np.arange(rx1 - x0)[:, None] / max(1, rx1 - x0 - 1))
         for y in range(ry0_c, ry1_c):
             left = bg_cmyk[y, max(0, x0 - sample):x0]
-            right = bg_cmyk[y, x1:min(w, x1 + sample)]
+            right = bg_cmyk[y, rx1:min(w, rx1 + sample)]
             lcolor = np.median(left, axis=0) if left.size else paper_color
             rcolor = np.median(right, axis=0) if right.size else paper_color
-            arr[y, x0:x1] = np.clip(
+            arr[y, x0:rx1] = np.clip(
                 lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
                 0, 255).astype(np.uint8)
         dy0 = min(dy0, ry0_c)
         dy1 = max(dy1, ry1_c)
 
     for k in moved_indices:
-        strip = strips[k]
-        y0, _y1 = layout["rows"][k]
+        strip = strips[k][:, :row_ends[k] - x0]
+        y0, _y1 = rows[k]
         sh = int_shifts[k] if k < len(int_shifts) else 0
         idx_dx = int_dxs[k]
         ty0 = y0 + sh
@@ -1440,7 +1519,14 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
         tx0 = max(0, min(w - strip.shape[1], tx0))
         ty1 = ty0 + strip.shape[0]
         tx1 = tx0 + strip.shape[1]
-        arr[ty0:ty1, tx0:tx1] = strip
+        if safe_mode:
+            # Solo tinta: una caja opaca rebanaría renglones vecinos y fotos.
+            sl = strip.astype(np.float64).mean(axis=2)
+            ink = np.abs(sl - float(np.median(sl))) > 10.0
+            if ink.any():
+                arr[ty0:ty1, tx0:tx1][ink] = strip[ink]
+        else:
+            arr[ty0:ty1, tx0:tx1] = strip
         dy0 = min(dy0, ty0)
         dy1 = max(dy1, ty1)
         dx0 = min(dx0, tx0)
@@ -1975,7 +2061,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                                           bg_entry=bg)
                                 if layout:
                                     drect = _move_dish_with_price(
-                                        arr, bg["cmyk"], layout, shifts, dx_views, bg_entry=bg
+                                        arr, bg["cmyk"], layout, shifts, dx_views,
+                                        bg_entry=bg, safe_mode=True
                                     )
                                     if drect is not None:
                                         dirty_rects.append(drect)

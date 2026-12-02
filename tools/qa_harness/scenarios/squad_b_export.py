@@ -86,6 +86,34 @@ def _save_crop(image: Image.Image, path: str, box: tuple[int, int, int, int] | N
     image.crop(box).resize((820, 740)).save(path)
 
 
+def _ink_mask(img: np.ndarray, threshold: int = 150) -> np.ndarray:
+    """Tinta oscura (texto/precio) por umbral de luminancia."""
+    return np.asarray(img).mean(axis=2) < threshold
+
+
+def _ink_bands(ink: np.ndarray, x0: int, x1: int, y0: int, y1: int,
+               min_ink: int, max_gap: int, min_height: int) -> list[tuple[int, int]]:
+    """Franjas verticales (y_ini, y_fin) con >= min_ink px de tinta por fila.
+
+    Une huecos <= max_gap y descarta franjas más bajas que min_height para no
+    contar ruido de antialiasing.
+    """
+    rows = ink[y0:y1, x0:x1].sum(axis=1) >= min_ink
+    ys = np.flatnonzero(rows)
+    if ys.size == 0:
+        return []
+    bands: list[tuple[int, int]] = []
+    start = prev = int(ys[0])
+    for y in ys[1:]:
+        y = int(y)
+        if y - prev > max_gap:
+            bands.append((start + y0, prev + y0))
+            start = y
+        prev = y
+    bands.append((start + y0, prev + y0))
+    return [b for b in bands if b[1] - b[0] + 1 >= min_height]
+
+
 def _full_dims(ws: str, slug: str) -> tuple[int, int]:
     mpath = os.path.join(ws, "compiled", slug, "manifest.json")
     with open(mpath, encoding="utf-8") as fh:
@@ -396,16 +424,105 @@ def _b3_moved_links_300dpi(app_dir: str, out_dir: str) -> OracleResult:
                 failures.append("0 px cambiaron tras mover las ligas: el ajuste se descartó "
                                 "silenciosamente (escalado roto)")
             else:
-                x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
-                metrics["changed_bbox"] = [x0, y0, x1, y1]
-                pad = 60
-                box = (max(0, x0 - pad), max(0, y0 - pad),
-                       min(a1.shape[1], x1 + pad), min(a1.shape[0], y1 + pad))
-                im = Image.fromarray(a1)
-                _save_crop(im, os.path.join(out_dir, "B3_moved_links_crop.png"), box)
+                metrics["changed_bbox"] = [int(xs.min()), int(ys.min()),
+                                           int(xs.max()), int(ys.max())]
+
+            h, w = a0.shape[:2]
+            s = w / 1000.0
+            ink0, ink1 = _ink_mask(a0), _ink_mask(a1)
+            y_top, y_bot = int(0.03 * h), int(0.78 * h)
+
+            def _price_bands(img: np.ndarray) -> list[tuple[int, int]]:
+                """Franjas de la columna de precios de PARA EMPEZAR ($119..$145).
+
+                thr=110: solo cuenta tinta negra de precio; el vidrio y los
+                medios tonos del dibujo ya no pasan como texto. La ventana
+                y>=11.5% deja fuera el borde negro superior y el encabezado
+                "PRECIO"; el filtro de altura relativa descarta líneas finas.
+                """
+                bands = _ink_bands(_ink_mask(img, 70),
+                                   int(0.66 * w), int(0.77 * w),
+                                   int(0.115 * h), int(0.35 * h),
+                                   max(2, int(2 * s)), max(2, int(10 * s)),
+                                   max(3, int(8 * s)))
+                if not bands:
+                    return []
+                med = float(np.median([b[1] - b[0] + 1 for b in bands]))
+                return [b for b in bands
+                        if 0.7 * med <= (b[1] - b[0] + 1) <= 1.5 * med]
+
+            # 1) Las 4 franjas de precio deben existir y moverse +6 px reales.
+            bands0 = _price_bands(a0)
+            bands1 = _price_bands(a1)
+            metrics["price_bands"] = {"a0": bands0, "a1": bands1}
+            if len(bands0) != 4 or len(bands1) != 4:
+                failures.append(f"Columna de precios: {len(bands0)} franjas en a0 y "
+                                f"{len(bands1)} en a1 (se esperaban 4)")
+            else:
+                c0 = np.array([(b[0] + b[1]) / 2.0 for b in bands0])
+                c1 = np.array([(b[0] + b[1]) / 2.0 for b in bands1])
+                expected_dy = 6.0 * s
+                tol = max(3.0, 3.0 * s)
+                shifts = [round(float(v), 1) for v in (c1 - c0)]
+                metrics["price_dy_px"] = shifts
+                bad = [i for i, v in enumerate(shifts) if abs(v - expected_dy) > tol]
+                if bad:
+                    failures.append(f"Precios {bad} se movieron {shifts} px en vertical; "
+                                    f"esperado ~{expected_dy:.1f} ±{tol:.1f} (columna descuadrada)")
+                d_space = [round(float(v), 1) for v in (np.diff(c1) - np.diff(c0))]
+                metrics["price_spacing_delta_px"] = d_space
+                if any(abs(v) > tol for v in d_space):
+                    failures.append(f"Espaciado entre precios cambió {d_space} px "
+                                    f"(máx {tol:.1f}): la columna explotó o se encimó")
+
+            # 2) Nada de manchas/bandas fuera de las filas de platillos y precios.
+            dish_x1 = int(0.65 * w)
+            dish_bands = _ink_bands(ink0, int(0.02 * w), dish_x1, y_top, y_bot,
+                                    max(4, int(0.01 * dish_x1)), max(2, int(10 * s)),
+                                    max(3, int(5 * s)))
+            pad = max(4, int(9 * s))
+            allowed = np.zeros(h, dtype=bool)
+            for b0, b1 in list(dish_bands) + list(bands0):
+                allowed[max(0, b0 - pad):min(h, b1 + pad + 1)] = True
+            unexpected = int((mask & ~allowed[:, None]).sum())
+            limit = max(1, int(0.002 * mask.size))
+            metrics["unexpected_px"] = unexpected
+            metrics["unexpected_limit_px"] = limit
+            if unexpected > limit:
+                failures.append(f"{unexpected} px cambiaron fuera de las filas de "
+                                f"platillos/precios (límite {limit} = 0.2%): fotos o "
+                                f"texto manchados/arrastrados")
+
+            # 3) La tinta de los platillos (x < 0.65w) no se pierde ni se duplica.
+            ink_left0 = int(ink0[y_top:y_bot, :dish_x1].sum())
+            ink_left1 = int(ink1[y_top:y_bot, :dish_x1].sum())
+            ink_tol = max(50, int(ink_left0 * 0.03))
+            metrics["dish_ink"] = [ink_left0, ink_left1]
+            if abs(ink_left1 - ink_left0) > ink_tol:
+                failures.append(f"Tinta de platillos {ink_left0} -> {ink_left1} px "
+                                f"(tolerancia {ink_tol}): títulos cortados, duplicados "
+                                f"o tapados")
+
+            # 4) Recorte lado a lado de PARA EMPEZAR (platillos + precios + copa).
+            rows = dish_bands or bands0 or [(int(0.10 * h), int(0.70 * h))]
+            crop_top = max(0, min(b[0] for b in rows) - int(40 * s))
+            crop_bot = min(h, max(max(b[1] for b in rows) + int(40 * s), int(0.80 * h)))
+            box = (0, crop_top, min(w, int(0.92 * w)), crop_bot)
+            c0_img = Image.fromarray(a0).crop(box)
+            c1_img = Image.fromarray(a1).crop(box)
+            gap = max(6, int(8 * s))
+            pair = Image.new("RGB", (c0_img.width * 2 + gap, c0_img.height), (255, 255, 255))
+            pair.paste(c0_img, (0, 0))
+            pair.paste(c1_img, (c0_img.width + gap, 0))
+            if pair.width > 2600:
+                k = 2600.0 / pair.width
+                pair = pair.resize((int(pair.width * k), int(pair.height * k)))
+            os.makedirs(out_dir, exist_ok=True)
+            metrics["crop_box"] = list(box)
+            pair.save(os.path.join(out_dir, "B3_moved_links_crop.png"))
 
             # La foto inferior (fuera del bloque de platillos) no debe cambiar.
-            bottom_start = int(a0.shape[0] * 0.78)
+            bottom_start = int(h * 0.78)
             bottom_changed = int(mask[bottom_start:, :].sum())
             metrics["bottom_region_y0"] = bottom_start
             metrics["bottom_changed_px"] = bottom_changed
