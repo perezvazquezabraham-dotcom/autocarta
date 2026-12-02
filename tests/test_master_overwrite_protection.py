@@ -198,13 +198,33 @@ def test_master_never_overwritten_exact_uppercase_short_and_symlink(tmp_path):
     assert res_custom["ok"] is False, res_custom
     assert _sha256(master_jpg) == jpg_hash
 
-    # 6) Exportar a la misma carpeta de maestros con nombre DISTINTO sigue funcionando sin tocar el maestro
+    # 6) Exportar a la misma carpeta de maestros queda bloqueado (aunque el nombre
+    #    no coincida): ni el maestro ni archivos extra se escriben ahí.
+    masters_listing = set(os.listdir(masters_dir))
     res_safe = bridge.export_formats(
         [tid], "General",
         formats={"jpg": True, "pdf_cmyk": False, "tif_editable": False,
                  "custom_filename": "Carta_2027_Nueva.jpg"},
         output_dir=masters_dir,
     )
-    assert res_safe["ok"] is True, res_safe
+    assert res_safe["ok"] is False, res_safe
+    assert res_safe.get("blocked") is True, res_safe
+    assert res_safe["files"] == []
+    assert "maestro" in res_safe["error"].lower(), res_safe["error"]
+    assert "bloquead" in res_safe["error"].lower(), res_safe["error"]
     assert _sha256(master_jpg) == jpg_hash
     assert _sha256(master) == orig_hash
+    assert set(os.listdir(masters_dir)) == masters_listing
+
+    # 7) Una carpeta hermana segura sigue exportando sin tocar los maestros
+    safe_dir = tmp_path / "Salida Segura"
+    safe_dir.mkdir()
+    res_ok = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": True, "pdf_cmyk": False, "tif_editable": False},
+        output_dir=str(safe_dir),
+    )
+    assert res_ok["ok"] is True, res_ok
+    assert [n for n in os.listdir(safe_dir) if n.lower().endswith(".jpg")]
+    assert _sha256(master_jpg) == jpg_hash
+    assert set(os.listdir(masters_dir)) == masters_listing

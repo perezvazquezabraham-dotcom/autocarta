@@ -1297,6 +1297,30 @@ class AutoCartaBridge:
         self._invalidate_preview_cache(path)
         return rebound
 
+    def _own_compiled_manifests(self, tid: int) -> list:
+        """Manifests en carpetas `<slug>_t<id>`: copia propia de esta plantilla.
+
+        Dos sucursales con el mismo nombre de archivo comparten `<slug>`, asi
+        que la segunda se guarda en `<slug>_t<id>` (ver
+        `onboarding.compiled_template_dir`).
+        """
+        suffix = "_t%d" % int(tid)
+        found = []
+        try:
+            names = sorted(os.listdir(self.compiled_root))
+        except OSError:
+            return found
+        for name in names:
+            if not name.endswith(suffix):
+                continue
+            path = os.path.join(self.compiled_root, name, "manifest.json")
+            if not os.path.isfile(path):
+                continue
+            data, error, _local_paths = doctor._load_manifest(path)
+            if error is None and self._manifest_template_id(data) == int(tid):
+                found.append({"path": path, "manifest": data})
+        return found
+
     def _find_manifest(self, template_id, repo=None, row=None):
         tid = int(template_id)
         cache_key = (tid, os.path.realpath(self.db_path))
@@ -1365,7 +1389,9 @@ class AutoCartaBridge:
                         rebound = self._persist_rebound_manifest(
                             resolved, data, tid, variant_id=row_vid)
                         return remember(resolved, rebound)
-        entries = self._manifests()
+        # Primero la copia propia `<slug>_t<id>` (sucursales homonimas), luego
+        # el resto de manifests del workspace.
+        entries = self._own_compiled_manifests(tid) + self._manifests()
         tid_matches = [
             entry for entry in entries
             if self._manifest_template_id(entry["manifest"]) == tid
@@ -3791,7 +3817,9 @@ class AutoCartaBridge:
 
         with self._get_template_lock(tid):
             blueprint = PE.load_blueprint_readonly(self.db_path, tid)
-            out_dir = os.path.join(self.compiled_root, _slug(trow["name"] or str(tid)))
+            from autocarta import onboarding as _onb
+            out_dir = _onb.compiled_template_dir(
+                self.compiled_root, _slug(trow["name"] or str(tid)), tid)
 
             if use_native_fast:
                 result = TC.compile_template_preview_native_fast(

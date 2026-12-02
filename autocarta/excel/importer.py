@@ -46,6 +46,22 @@ _MENU_TYPES = ("desayunos", "comidas", "bebidas")
 _TOTAL_LABELS = {"DESAYUNO", "COMIDA", "BEBIDA", "TOTAL GLOBAL", "TOTAL"}
 _HDR_KEYWORDS = ("precio", "producto", "costo", "cantidad", "incremento", "utilidad")
 
+# Hojas de carta con nombres que no son "comidas"/"bebidas" pero sí son menú.
+# Se comparan como palabra completa sobre ``canonical_name`` (sin acentos).
+_MENU_KEYWORDS = {
+    "comidas": ("postres", "postre", "cenas", "cena", "entradas", "entrada",
+                "fuertes", "platos", "platillos", "infantil", "kids", "ninos",
+                "alimentos", "almuerzos", "comida", "menu", "carta",
+                "especialidades", "snacks", "botanas", "ensaladas", "sopas",
+                "tacos", "cortes", "mariscos", "pizzas", "pastas"),
+    "bebidas": ("vinos", "vino", "cocteleria", "cocteles", "bar", "tragos",
+                "licores", "cervezas", "destilados", "cafe", "cafeteria",
+                "jugos", "refrescos", "mixologia"),
+}
+# Pestañas de apoyo que nunca son una carta (ni siquiera en un Excel de 1 hoja).
+_NON_MENU_SHEETS = {"resumen", "notas", "portada", "instrucciones", "config",
+                    "configuracion", "indice", "contenido"}
+
 
 # ---------------------------------------------------------------------- #
 # Normalización de texto                                                  #
@@ -188,7 +204,13 @@ def _heuristic_sheet(name: str, brand_code: str):
     elif "bebida" in norm:
         menu = "bebidas"
     else:
-        return None
+        menu = None
+        for menu_type, words in _MENU_KEYWORDS.items():
+            if any(re.search(r"\b" + w + r"\b", norm) for w in words):
+                menu = menu_type
+                break
+        if menu is None:
+            return None
     return variant, menu
 
 
@@ -398,11 +420,18 @@ def _parse_mvp_rows(rows, hdr_idx, sheet_key, variant, menu_type, brand_code,
 # ---------------------------------------------------------------------- #
 # Parseo                                                                  #
 # ---------------------------------------------------------------------- #
+def _sheet_has_content(ws) -> bool:
+    """¿La hoja trae al menos una celda con algo? (recorrido en streaming)."""
+    return any(c is not None and str(c).strip()
+               for row in ws.iter_rows(values_only=True) for c in row)
+
+
 def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
     """Lee el Excel (solo lectura) y devuelve ``(products, skipped, sheet_counts)``."""
     wb = load_workbook(xlsx_path, data_only=True, read_only=True)
     products, skipped, sheet_counts = [], [], {}
     probe = {"wb": None, "rows": {}}
+    nonempty_titles = None  # se calcula solo si alguna hoja no se puede mapear
 
     def is_formula(sheet_title, row, col):
         """Celda con formula? Lectura diferida del workbook sin ``data_only``.
@@ -428,9 +457,20 @@ def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
             key = ws.title.strip()
             mapping = resolve_sheet(ws.title, brand_code, sheet_map)
             if mapping is None:
-                skipped.append({"sheet": ws.title, "row": 0,
-                                "reason": "unmapped_sheet", "detail": key})
-                continue
+                # Excel de una sola hoja con nombre libre ("Hoja1", "Precios 2026"):
+                # es una carta de comidas, no un archivo inservible.
+                if nonempty_titles is None:
+                    nonempty_titles = [w.title for w in wb.worksheets
+                                       if _sheet_has_content(w)]
+                if len(nonempty_titles) == 1 and \
+                        canonical_name(key) not in _NON_MENU_SHEETS:
+                    variant = BRAND_DEFAULTS.get(brand_code, {}).get(
+                        "default_variant", "Puebla")
+                    mapping = (variant, "comidas")
+                else:
+                    skipped.append({"sheet": ws.title, "row": 0,
+                                    "reason": "unmapped_sheet", "detail": key})
+                    continue
             variant, menu_type = mapping
             rows = [tuple(c) + (None,) * (14 - len(c)) for c in
                     ws.iter_rows(min_row=1, max_col=14, values_only=True)]

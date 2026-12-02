@@ -463,8 +463,29 @@ def _run_d4(app_dir: str, out_dir: str) -> OracleResult:
                     "ORDER BY pp.id LIMIT 1"
                 ).fetchone()
                 tpl = conn.execute(
-                    "SELECT id, name FROM templates WHERE brand_id=5 ORDER BY id LIMIT 1"
+                    "SELECT t.id, t.name FROM templates t "
+                    "JOIN brands b ON b.id=t.brand_id "
+                    "WHERE LOWER(b.code) NOT IN ('puebla', 'miviejop') "
+                    "ORDER BY t.id LIMIT 1"
                 ).fetchone()
+                if tpl is None:
+                    cur_b = conn.execute(
+                        "INSERT INTO brands(code, name, created_at) "
+                        "VALUES ('QATEMP', 'QA Temporal', '2026-12-01T00:00:00Z')"
+                    )
+                    tmp_bid = int(cur_b.lastrowid)
+                    cur_v = conn.execute(
+                        "INSERT INTO variants(brand_id, code, name) VALUES (?, 'General', 'General')",
+                        (tmp_bid,),
+                    )
+                    tmp_vid = int(cur_v.lastrowid)
+                    cur_t = conn.execute(
+                        "INSERT INTO templates(brand_id, variant_id, menu_type, name, file_name, created_at) "
+                        "VALUES (?, ?, 'comidas', 'Carta QA Borrable', 'carta_qa.psd', '2026-12-01T00:00:00Z')",
+                        (tmp_bid, tmp_vid),
+                    )
+                    conn.commit()
+                    tpl = {"id": int(cur_t.lastrowid), "name": "Carta QA Borrable"}
             finally:
                 conn.close()
             if row is None:

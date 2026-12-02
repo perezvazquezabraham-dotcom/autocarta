@@ -875,6 +875,30 @@ def _file_slug(path) -> str:
     return slug or "carta"
 
 
+def compiled_template_dir(compiled_root, base_slug, template_id) -> str:
+    """Carpeta compilada propia de la plantilla, sin pisar a una sucursal homonima.
+
+    Dos sucursales con el mismo nombre de archivo (Puebla/carta.psd y
+    Teziutlan/carta.psd) comparten `_file_slug`. Si `compiled/<slug>` ya tiene
+    un manifest de OTRA plantilla, se usa `compiled/<slug>_t<id>`.
+    """
+    root = os.path.abspath(str(compiled_root))
+    own = os.path.join(root, str(base_slug))
+    try:
+        with open(os.path.join(own, "manifest.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = None
+    try:
+        existing_tid = (data.get("template") or {}).get("id")
+        existing_tid = int(existing_tid) if existing_tid is not None else None
+    except (AttributeError, TypeError, ValueError):
+        existing_tid = None
+    if existing_tid is not None and existing_tid != int(template_id):
+        return os.path.join(root, "%s_t%d" % (base_slug, int(template_id)))
+    return own
+
+
 def _iter_manifests(compiled_root):
     root = os.path.abspath(str(compiled_root))
     if not os.path.isdir(root):
@@ -1513,8 +1537,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in (".tif", ".tiff", ".psd", ".psb", ".ai"):
         return None
-    out_dir = os.path.join(os.path.abspath(str(compiled_root)),
-                           _file_slug(file_path))
+    out_dir = compiled_template_dir(compiled_root, _file_slug(file_path),
+                                    template_id)
     os.makedirs(out_dir, exist_ok=True)
 
     layers_by_index = {
@@ -2764,7 +2788,8 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
 def _attach_preview_manifest(compiled_root, template_id, file_path, template,
                              meta: dict, inspected: dict | None = None,
                              prepared_slots: list | None = None,
-                             grouped_pages: list | None = None) -> str | None:
+                             grouped_pages: list | None = None,
+                             active_tids: set | None = None) -> str | None:
     """Vincula (o crea) el paquete compilado del diseno recien importado."""
     if not compiled_root:
         return None
@@ -2773,14 +2798,22 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
     for path, data in _iter_manifests(compiled_root):
         tpl = data.get("template") or {}
         names = [tpl.get("source_name"), tpl.get("name")]
-        if any(os.path.basename(str(name or "")).casefold() == target
-               for name in names if name):
-            tpl["id"] = int(template_id)
-            data["template"] = tpl
-            _write_manifest_atomic(path, data)
-            meta["compiled_manifest"] = _rel_manifest_path(path, compiled_root)
-            meta["compiled_pages"] = len(data.get("pages") or [])
-            return path
+        if not any(os.path.basename(str(name or "")).casefold() == target
+                   for name in names if name):
+            continue
+        # No robar la carpeta compilada de otra plantilla viva (mismo nombre de
+        # archivo en otra sucursal); solo se adopta un manifest huerfano.
+        existing_tid = tpl.get("id")
+        if (active_tids is not None and existing_tid is not None
+                and int(existing_tid) in active_tids
+                and int(existing_tid) != int(template_id)):
+            continue
+        tpl["id"] = int(template_id)
+        data["template"] = tpl
+        _write_manifest_atomic(path, data)
+        meta["compiled_manifest"] = _rel_manifest_path(path, compiled_root)
+        meta["compiled_pages"] = len(data.get("pages") or [])
+        return path
     return _build_preview_manifest(compiled_root, template_id, file_path,
                                    template, meta, inspected=inspected,
                                    prepared_slots=prepared_slots,
@@ -3872,6 +3905,13 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
     return detections, sections, warnings
 
 
+_WARN_NO_PAGES = ("No se detectaron páginas en este archivo "
+                  "(puede estar vacío, dañado o en un formato no legible).")
+_WARN_NO_TEXT_LAYERS = (
+    "No se detectaron capas de texto editables en este archivo "
+    "(puede estar aplanado, rasterizado, en objeto inteligente o dañado).")
+
+
 def analyze_design_file(file_path) -> dict:
     """Analisis rapido en solo lectura (NO toca SQLite)."""
     file_path = str(file_path)
@@ -3967,6 +4007,11 @@ def analyze_design_file(file_path) -> dict:
 
     prices_count = sum(1 for det in detections
                        if det["price"] is not None and not det.get("duplicate_slot"))
+    if not pages_meta:
+        warnings.append(_WARN_NO_PAGES)
+    elif not any(det.get("slot") or det["price"] is not None
+                 for det in detections):
+        warnings.append(_WARN_NO_TEXT_LAYERS)
     multi_price_dishes = sum(
         1 for dets in unique_dishes.values()
         if sum(1 for d in dets
@@ -4229,6 +4274,11 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
     )
     warnings.extend(det_warnings)
     warnings.extend(_smart_object_warnings(inspected, file_path))
+    if not pages:
+        warnings.append(_WARN_NO_PAGES)
+    elif not any(det.get("slot") or det["price"] is not None
+                 for det in detections):
+        warnings.append(_WARN_NO_TEXT_LAYERS)
     priced_vals = [det["price"] for det in detections if det["price"] is not None]
     if priced_vals and all(p == Decimal("0") for p in priced_vals):
         msg_zero = "Precios en $0.00 (plantilla placeholder)"
@@ -4428,11 +4478,14 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                     extra_created.append(ex_name)
 
             template_id = _save_template_and_slots(conn, template, prepared)
+            active_tids = {int(r[0]) for r in
+                           conn.execute("SELECT id FROM templates").fetchall()}
             try:
                 preview_manifest = _attach_preview_manifest(
                     compiled_root, template_id, file_path, template,
                     template["metadata_json"], inspected=inspected,
-                    prepared_slots=prepared, grouped_pages=pages)
+                    prepared_slots=prepared, grouped_pages=pages,
+                    active_tids=active_tids)
                 if preview_manifest:
                     conn.execute(
                         "UPDATE templates SET metadata_json=? WHERE id=?",

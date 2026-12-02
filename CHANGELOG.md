@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.13 — 2026-12-01 · Certificación integral (1,801/1,801 pytest + 21/21 Fábrica QA) y blindaje final para cartas desconocidas
+
+- **Excels y precios de cartas nuevas (`excel/importer.py`, `blueprint/tokens.py`):** mapea pestañas comunes de restaurante (`Postres`, `Vinos`, `Coctelería`, `Cenas`, `Infantil`, etc.) y libros de 1 sola hoja con cualquier nombre; corrige formato europeo `$1.250,00` (`1250.00`, no `1.25`) y detecta precios con `USD`/`MXN`.
+- **Aislamiento de compilados y avisos claros (`onboarding.py`, `webview_bridge.py`):** evita colisiones de `compiled/<slug>` cuando dos sucursales comparten el mismo nombre de archivo (`carta.psd` → `carta_t<id>`) y emite aviso claro en español si un archivo llega sin páginas o sin capas de texto editables.
+- **Firma de caché de fuentes en vivo (`inspector/fonts_check.py`):** `_fonts_dirs_signature()` ahora incluye `sha256` por archivo (`nombre|tamaño|mtime`), eliminando colisiones en discos con granularidad gruesa de `mtime` al instalar/quitar fuentes.
+- **Suite completa en 0 fallos:** `1,801 passed, 0 failed` en pytest + 6 tests actualizados al blindaje estricto de carpeta de maestros y nuevos helpers JS.
+
+---
+
 ## 1.13.12 — 2026-12-01 · Blindaje para cartas nuevas (borrar Opcion_2 con Ctrl+Z, capas encimadas, Artboard/Vuelta, fuga Arial PDF y Excels de 2 columnas)
 
 - **Borrar solo opción duplicada con `Ctrl+Z` / `Ctrl+Y` (`webview_bridge.py`, `webview_app/app.js`):** nuevo `delete_price_option()` con respaldo completo en `change_batches`; la `×` sobre `Opcion_2` borra únicamente esa opción (sin tocar `default` ni otras sucursales) y se deshace/rehace con `Ctrl+Z` / `Ctrl+Y`.

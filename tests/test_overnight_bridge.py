@@ -236,7 +236,13 @@ class TestOvernightBridge(unittest.TestCase):
             [7], "Puebla",
             formats={"jpg": True, "pdf_cmyk": False, "output_dir": sub},
         )
-        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result.get("blocked"), result)
+        self.assertEqual(result["files"], [])
+        self.assertIn("maestro", result["error"].lower())
+        self.assertIn("bloquead", result["error"].lower())
+        self.assertEqual(os.listdir(sub), [])
+        self.assertEqual(os.listdir(fake_masters), ["sub"])
 
     def test_open_folder_missing_returns_false(self):
         res = self.bridge.open_folder(os.path.join(self.ws, "no_existe_12345"))

@@ -1,6 +1,7 @@
 """UX de exportacion (un archivo, sin carpeta timestamp) y apertura .autocarta."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -157,12 +158,23 @@ def test_export_to_master_folder_is_still_blocked(tmp_path):
     finally:
         conn.close()
 
+    with open(master, "rb") as fh:
+        before_sha = hashlib.sha256(fh.read()).hexdigest()
+
     res = bridge.export_formats([tid], category, formats=_fmt(),
                                 output_dir=str(master_dir))
 
-    assert res["ok"] is True, res
+    assert res["ok"] is False, res
+    assert res.get("blocked") is True, res
+    assert res["files"] == []
+    assert "maestro" in res["error"].lower(), res["error"]
+    assert "bloquead" in res["error"].lower(), res["error"]
     assert os.path.isfile(master)
     assert os.path.getsize(master) > 0
+    with open(master, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == before_sha
+    assert sorted(os.listdir(master_dir)) == ["original.tif"]
+    assert _reports(master_dir) == []
 
 
 def test_initial_archive_is_consumed_once(tmp_path):

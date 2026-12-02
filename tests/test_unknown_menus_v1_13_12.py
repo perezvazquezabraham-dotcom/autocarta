@@ -15,6 +15,7 @@ import pytest
 from openpyxl import Workbook
 from PIL import Image
 
+from autocarta.blueprint.tokens import extract_price_tokens
 from autocarta.excel import importer as IMP
 from autocarta.exporter import icc_profiles as IP
 from autocarta.exporter import standalone_exporter as SE
@@ -120,6 +121,80 @@ def test_simple_two_column_excel_without_header(tmp_path):
     products, _skipped, counts = IMP.parse_workbook(path, "MVC")
     assert counts["Comidas"] == 2
     assert [p["raw_excel_price"] for p in products] == [Decimal("95"), Decimal("110.5")]
+
+
+# --------------------------------------------------------------------------- #
+# 4/5. Hojas de menús con nombres nuevos y precios europeos / con moneda
+# --------------------------------------------------------------------------- #
+def _xlsx_sheets(path, sheets):
+    wb = Workbook()
+    wb.remove(wb.active)
+    for title, rows in sheets.items():
+        ws = wb.create_sheet(title=title)
+        for row in rows:
+            ws.append(row)
+    wb.save(str(path))
+    return str(path)
+
+
+def test_unseen_restaurant_sheet_names_are_mapped(tmp_path):
+    path = _xlsx_sheets(tmp_path / "menus.xlsx", {
+        "Postres": [["Producto", "Precio"], ["Flan napolitano", 60]],
+        "Vinos": [["Producto", "Precio"], ["Tinto de la casa", 180]],
+        "Coctelería": [["Producto", "Precio"], ["Mojito", 120]],
+        "Cenas": [["Producto", "Precio"], ["Filete al carbón", 250]],
+        "Infantil": [["Producto", "Precio"], ["Nuggets de pollo", 90]],
+    })
+    products, skipped, counts = IMP.parse_workbook(path, "MVC")
+
+    assert counts == {"Postres": 1, "Vinos": 1, "Coctelería": 1,
+                      "Cenas": 1, "Infantil": 1}, (counts, skipped)
+    menu = {p["sheet"]: p["menu_type"] for p in products}
+    assert menu["Vinos"] == "bebidas" and menu["Coctelería"] == "bebidas"
+    for sheet in ("Postres", "Cenas", "Infantil"):
+        assert menu[sheet] == "comidas", menu
+    assert not [s for s in skipped if s["reason"] == "unmapped_sheet"], skipped
+
+
+@pytest.mark.parametrize("sheet_name", ["Precios 2026", "Hoja1", "Sheet1"])
+def test_single_unnamed_sheet_defaults_to_comidas(tmp_path, sheet_name):
+    path = _xlsx_sheets(tmp_path / "precios.xlsx", {
+        sheet_name: [["Producto", "Precio"], ["Tacos al pastor", 95]],
+    })
+    products, skipped, counts = IMP.parse_workbook(path, "MVC")
+
+    assert counts == {sheet_name: 1}, (counts, skipped)
+    assert products[0]["menu_type"] == "comidas"
+    assert products[0]["variant"] == "Puebla"
+
+
+def test_multi_sheet_resumen_and_notas_stay_unmapped(tmp_path):
+    path = _xlsx_sheets(tmp_path / "con_resumen.xlsx", {
+        "Resumen": [["Producto", "Precio"], ["Total", 999]],
+        "Notas": [["Producto", "Precio"], ["Ojo", 1]],
+        "Comidas": [["Producto", "Precio"], ["Tacos", 95]],
+    })
+    products, skipped, counts = IMP.parse_workbook(path, "MVC")
+
+    assert counts == {"Comidas": 1}, (counts, skipped)
+    assert [p["display_name"] for p in products] == ["Tacos"]
+    unmapped = {s["sheet"] for s in skipped if s["reason"] == "unmapped_sheet"}
+    assert unmapped == {"Resumen", "Notas"}
+
+
+def test_european_thousands_price_is_not_read_100x_low():
+    toks = extract_price_tokens("$1.250,00")
+    assert len(toks) == 1, toks
+    assert toks[0]["amount_str"] == "1250.00", toks[0]
+
+
+def test_currency_labeled_prices_detected_units_and_negative_ignored():
+    assert [t["amount_str"] for t in extract_price_tokens("USD 18")] == ["18"]
+    assert [t["amount_str"] for t in extract_price_tokens("MXN 120")] == ["120"]
+    assert [t["amount_str"] for t in extract_price_tokens("120 MXN")] == ["120"]
+    assert [t["amount_str"] for t in extract_price_tokens("18 USD")] == ["18"]
+    assert extract_price_tokens("355 ml", pure_column=True) == []
+    assert extract_price_tokens("-50", pure_column=True) == []
 
 
 def test_uncached_formula_surfaces_formula_sin_valor(tmp_path):

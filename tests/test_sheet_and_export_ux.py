@@ -118,14 +118,13 @@ def test_export_into_master_folder_leaves_master_untouched(tmp_path):
         output_dir=str(masters))
     after = _file_state(master)
 
-    assert res["ok"] is True, res
-    assert res["out_dir"] == str(masters)
-    outputs = [f["path"] for f in res["files"]]
-    assert outputs
-    assert all(os.path.isfile(p) for p in outputs)
-    assert all(os.path.dirname(p) == str(masters) for p in outputs)
-    assert master not in outputs
+    assert res["ok"] is False, res
+    assert res.get("blocked") is True, res
+    assert res["files"] == []
+    assert "maestro" in res["error"].lower(), res["error"]
+    assert "bloquead" in res["error"].lower(), res["error"]
     assert after == before
+    assert sorted(os.listdir(masters)) == ["original.tif"]
 
 
 def test_bulk_edit_reports_exact_plus_percent_new_price(tmp_path):

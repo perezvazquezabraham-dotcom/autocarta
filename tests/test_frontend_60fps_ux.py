@@ -47,6 +47,8 @@ def run_node(script):
 
 def test_inline_price_edit_is_optimistic_in_place_and_escape_never_rebuilds(app_js):
     functions = "\n".join(function_source(app_js, name) for name in (
+        "resolveSheetCell",
+        "liveSheetCell",
         "patchSheetCellInPlace",
         "restoreSheetCellInPlace",
         "editedPriceFromResponse",
@@ -380,6 +382,7 @@ const assert = require("node:assert/strict");
 const proofImageCache = new Map();
 const PROOF_IMAGE_CACHE_LIMIT = 24, PROOF_IMAGE_CACHE_MAX_CHARS = 48000000;
 let proofImageCacheChars = 0; let renders = 0; let proofSeq = 0;
+let sheetPriceRev = 0; let lastSheetProofKey = "";
 const image = { src: "", hidden: true }; const empty = { hidden: false };
 const pill = { hidden: true }; const btn = { classList: { toggle() {} } };
 const elements = { previewImage: image, previewEmpty: empty, originalPill: pill, btnCompareOriginal: btn };

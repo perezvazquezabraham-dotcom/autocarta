@@ -373,3 +373,99 @@ def test_import_reuses_variant_ignoring_accents(tmp_path, monkeypatch):
         assert [r["code"] for r in rows] == ["Teziutlan"], rows
     finally:
         repo.close()
+
+
+# --------------------------------------------------------------------------- #
+# Sucursales con el MISMO nombre de archivo (carta.psd)                       #
+# --------------------------------------------------------------------------- #
+def test_sibling_templates_same_filename_get_separate_compiled_dirs(tmp_path):
+    from autocarta import onboarding
+
+    compiled = tmp_path / "compiled"
+    compiled.mkdir(parents=True)
+    db = tmp_path / "db.sqlite"
+    repo = CatalogRepository(str(db))
+    try:
+        brand_id = repo.ensure_brand("MVC", "MVC")
+        variant_id = repo.ensure_variant(brand_id, "Puebla", "Puebla")
+        repo.conn.commit()
+    finally:
+        repo.close()
+
+    tids = []
+    conn = sqlite3.connect(str(db))
+    try:
+        for city in ("Puebla", "Teziutlán"):
+            cur = conn.execute(
+                "INSERT INTO templates(brand_id,variant_id,menu_type,name,"
+                "metadata_json,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                (brand_id, variant_id, "comidas", "carta.psd", "{}"))
+            tid = int(cur.lastrowid)
+            tids.append(tid)
+            out_dir = onboarding.compiled_template_dir(compiled, "carta", tid)
+            os.makedirs(out_dir, exist_ok=True)
+            bg = _cmyk_tif(os.path.join(out_dir, "pag1_bg.tif"), (10, 200, 200, 0))
+            manifest = {
+                "manifest_version": 1,
+                "generated_by": "autocarta.onboarding",
+                "template": {"id": tid, "name": "carta.psd",
+                             "variant_id": variant_id, "city": city},
+                "dpi": 300, "width": WIDTH, "height": HEIGHT,
+                "pages": [{"name": "Pag 1", "slug": "pag1",
+                           "background": os.path.basename(bg),
+                           "background_info": {"dpi": 300, "width": WIDTH,
+                                               "height": HEIGHT},
+                           "price_layers": []}],
+            }
+            with open(os.path.join(out_dir, "manifest.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(manifest, fh)
+        conn.commit()
+    finally:
+        conn.close()
+
+    bridge = _bridge(tmp_path / "ws", db, compiled)
+    resolved = {}
+    for tid in tids:
+        path, data = bridge._find_manifest(tid)
+        assert path is not None, tid
+        assert int(data["template"]["id"]) == tid, data["template"]
+        resolved[tid] = os.path.basename(os.path.dirname(path))
+    assert resolved == {tids[0]: "carta", tids[1]: "carta_t%d" % tids[1]}, resolved
+
+    # Ninguna sucursal pisa el manifest de la otra.
+    for tid in tids:
+        with open(compiled / resolved[tid] / "manifest.json", encoding="utf-8") as fh:
+            assert int(json.load(fh)["template"]["id"]) == tid
+
+
+# --------------------------------------------------------------------------- #
+# Archivo aplanado / rasterizado: aviso claro en espanol                      #
+# --------------------------------------------------------------------------- #
+def _flattened_inspect(name="aplanado.tif"):
+    return {"file": name, "filename": name, "width": 800, "height": 1000,
+            "dpi": 300.0, "layers": [], "text_layers": [], "groups": [],
+            "artboards": [], "smart_objects": [], "warnings": [], "errors": [],
+            "format": "TIFF"}
+
+
+def test_analyze_flattened_file_warns_no_editable_text(tmp_path, monkeypatch):
+    from autocarta import onboarding
+
+    flat = _flattened_inspect()
+    monkeypatch.setattr(onboarding, "inspect_file", lambda p: flat)
+    target = tmp_path / "in" / "aplanado.tif"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"x")
+
+    res = onboarding.analyze_design_file(str(target))
+    assert res["ok"] is True, res
+    assert res["prices_count"] == 0, res
+    assert onboarding._WARN_NO_TEXT_LAYERS in res["warnings"], res["warnings"]
+
+    imp = onboarding.import_new_design_file(
+        str(target), str(tmp_path / "db.sqlite"), brand_name="MVC",
+        category_name="Puebla", menu_type="comidas", compiled_root=None,
+        inspected_cache=flat)
+    assert imp["ok"] is True, imp
+    assert onboarding._WARN_NO_TEXT_LAYERS in imp["warnings"], imp["warnings"]

@@ -24,15 +24,20 @@ _UNIT_RE = re.compile(
 )
 
 _AMOUNT = (
-    r"\d{1,3}(?:,\d{3})+(?:\s*\.\s*\d(?:\s*\d)?)?"
+    # "1.250,00" (miles con punto, decimales con coma) va primero: si no, la
+    # alternativa genérica lo lee como "1.25" y el precio queda 100x más bajo.
+    r"\d{1,3}(?:\.\d{3})+,\d{1,2}(?!\d)"
+    r"|\d{1,3}(?:,\d{3})+(?:\s*\.\s*\d(?:\s*\d)?)?"
     r"|\d+(?:\s*\.\s*\d(?:\s*\d)?|,\d{1,2}(?!\d)|\.\d{1,2}(?!\d))?"
 )
-_PREFIX = r"(?:IND[ \t]+)?(?:\+[ \t]*[$€]|[$€])"
+_CUR_CODE = r"(?:USD|MXN)"
+_PREFIX = r"(?:IND[ \t]+)?(?:\+[ \t]*[$€]|[$€]|" + _CUR_CODE + r")"
 _PREFIX_PRICE_RE = (
     r"(?P<prefix>" + _PREFIX + r")[ \t]*(?P<amount>" + _AMOUNT + r")(?P<suffix>[ \t]*IND\b)?"
 )
 _SUFFIX_PRICE_RE = (
-    r"(?<![\w$€.,-])(?P<s_amount>" + _AMOUNT + r")[ \t]*(?P<s_suffix>[$€](?:[ \t]*IND\b)?)"
+    r"(?<![\w$€.,-])(?P<s_amount>" + _AMOUNT + r")[ \t]*"
+    r"(?P<s_suffix>(?:[$€]|" + _CUR_CODE + r")(?:[ \t]*IND\b)?)"
 )
 _PRICE_RE = re.compile(
     _PREFIX_PRICE_RE + r"|" + _SUFFIX_PRICE_RE,
@@ -40,14 +45,17 @@ _PRICE_RE = re.compile(
 )
 _BARE_RE = re.compile(r"(?P<amount>" + _AMOUNT + r")(?P<suffix>[ \t]*IND\b)?", re.IGNORECASE)
 _PRICE_LINE_RE = re.compile(
-    r"^[ \t]*(?:(?:" + _PREFIX + r")?[ \t]*(?:" + _AMOUNT + r")|(?:" + _AMOUNT + r")[ \t]*[$€])(?:[ \t]*IND)?[ \t]*$",
+    r"^[ \t]*(?:(?:" + _PREFIX + r")?[ \t]*(?:" + _AMOUNT + r")|(?:" + _AMOUNT + r")"
+    r"[ \t]*(?:[$€]|" + _CUR_CODE + r"))(?:[ \t]*IND)?[ \t]*$",
     re.IGNORECASE,
 )
 
 
 def _normalize_amount(raw: str) -> str:
     amt = re.sub(r"\s+", "", raw or "")
-    if re.match(r"^\d+,\d{1,2}$", amt):
+    if re.match(r"^\d{1,3}(?:\.\d{3})+,\d{1,2}$", amt):
+        amt = amt.replace(".", "").replace(",", ".")
+    elif re.match(r"^\d+,\d{1,2}$", amt):
         amt = amt.replace(",", ".")
     return amt
 

@@ -222,7 +222,11 @@ def _registry_cache_signature() -> tuple:
 def _fonts_dirs_signature(dirs: list[str]) -> tuple:
     signature = []
     for directory in dirs:
-        count = max_mtime_ns = total_size = 0
+        count = 0
+        # Huella por archivo (nombre+tamaño+mtime): los agregados solos colisionan
+        # cuando se reemplaza un archivo por otro de igual tamaño con el mismo
+        # mtime (NTFS tiene granularidad de milisegundos).
+        digest = hashlib.sha256()
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -235,13 +239,12 @@ def _fonts_dirs_signature(dirs: list[str]) -> tuple:
                     except OSError:
                         continue
                     count += 1
-                    if st.st_mtime_ns > max_mtime_ns:
-                        max_mtime_ns = st.st_mtime_ns
-                    total_size += st.st_size
+                    digest.update(
+                        f"{os.path.normcase(name)}|{st.st_size}|{st.st_mtime_ns};".encode())
         except OSError:
             pass
         signature.append((os.path.normcase(os.path.abspath(directory)),
-                          count, max_mtime_ns, total_size))
+                          count, digest.hexdigest()))
     return tuple(signature)
 
 
