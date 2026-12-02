@@ -239,6 +239,92 @@ def _mvp_price_columns(header_cells):
     return cols
 
 
+# ---------------------------------------------------------------------- #
+# Formato simple de 2 columnas (A = PRODUCTO, B = PRECIO)                  #
+# ---------------------------------------------------------------------- #
+_SIMPLE_NAME_HEADERS = {
+    "producto", "productos", "platillo", "platillos", "nombre", "nombres",
+    "descripcion", "concepto", "articulo", "menu",
+}
+
+
+def _detect_simple_header(rows):
+    """Indice de la fila-encabezado ``PRODUCTO | PRECIO`` (2 columnas sin cantidad).
+
+    El Excel MVC trae ``cantidad | producto | precio...`` y el MVP
+    ``familia | producto | precio...``: esta deteccion no dispara sobre ellos.
+    """
+    for i, cells in enumerate(rows[:20]):
+        if canonical_name(cells[0]) in _SIMPLE_NAME_HEADERS and \
+                "precio" in canonical_name(cells[1]):
+            return i
+    return None
+
+
+def _looks_like_simple_sheet(rows) -> bool:
+    """Sin encabezado reconocible: ``texto | precio`` en la mayoria de las filas."""
+    data = [c for c in rows if clean_text(c[0]) or clean_text(c[1])]
+    if len(data) < 2:
+        return False
+    hits = 0
+    for cells in data:
+        name = clean_text(cells[0])
+        if (name and any(ch.isalpha() for ch in name)
+                and _as_price(cells[1]) is not None
+                and _as_price(cells[2]) is None):
+            hits += 1
+    return hits >= max(2, int(len(data) * 0.6))
+
+
+def _parse_simple_rows(rows, start_row, sheet_key, variant, menu_type, products,
+                       skipped, is_formula=None):
+    """Parsea hojas de 2 columnas: A = nombre del producto, B = precio."""
+    count = 0
+    for row_idx in range(start_row):
+        cells = rows[row_idx]
+        skipped.append({"sheet": sheet_key, "row": row_idx + 1,
+                        "reason": "header" if clean_text(cells[0]) else "empty",
+                        "detail": clean_text(cells[0]) or ""})
+    for row_idx in range(start_row, len(rows)):
+        cells = rows[row_idx]
+        rn = row_idx + 1
+        name = clean_text(cells[0])
+        price = _as_price(cells[1])
+        if not name:
+            if price is not None:
+                skipped.append({"sheet": sheet_key, "row": rn,
+                                "reason": "summary", "detail": str(price)})
+            continue
+        if name.upper() in _TOTAL_LABELS:
+            skipped.append({"sheet": sheet_key, "row": rn,
+                            "reason": "summary", "detail": name})
+            continue
+        if (canonical_name(name) in _SIMPLE_NAME_HEADERS or _is_header_string(name)
+                or "precio" in canonical_name(cells[1])):
+            skipped.append({"sheet": sheet_key, "row": rn,
+                            "reason": "header", "detail": name})
+            continue
+        if price is None:
+            if cells[1] is None and is_formula is not None and is_formula(rn, 1):
+                reason = "formula_sin_valor"
+            else:
+                reason = "invalid_price"
+            skipped.append({"sheet": sheet_key, "row": rn,
+                            "reason": reason, "detail": name})
+            continue
+        products.append({
+            "sheet": sheet_key, "row": rn, "variant": variant,
+            "menu_type": menu_type, "section": "",
+            "display_name": name, "canonical_name": canonical_name(name),
+            "portion": None, "notes": None,
+            "current_price": None, "raw_excel_price": price,
+            "cost_amount": None, "cost_pct": None, "increment_pct": None,
+            "price_label": "default",
+        })
+        count += 1
+    return count
+
+
 def _variant_explicit(title: str) -> bool:
     norm = _norm_sheet(title)
     return any(m in norm for m in ("teziu", "u.g", "u.p", "ingles", "zacatlan")) or \
@@ -246,7 +332,7 @@ def _variant_explicit(title: str) -> bool:
 
 
 def _parse_mvp_rows(rows, hdr_idx, sheet_key, variant, menu_type, brand_code,
-                    products, skipped):
+                    products, skipped, is_formula=None):
     """Parsea hojas MVP: seccion en FAMILIA, precios multiples por columna.
 
     Sin marcador de variante en el nombre de la hoja, la lista de precios es
@@ -286,6 +372,11 @@ def _parse_mvp_rows(rows, hdr_idx, sheet_key, variant, menu_type, brand_code,
         prices = [(label, _as_price(cells[j])) for j, label in price_cols]
         prices = [(label, p) for label, p in prices if p is not None]
         if not prices:
+            if is_formula is not None and any(
+                    cells[j] is None and is_formula(rn, j) for j, _ in price_cols):
+                skipped.append({"sheet": sheet_key, "row": rn,
+                                "reason": "formula_sin_valor", "detail": name})
+                continue
             skipped.append({"sheet": sheet_key, "row": rn,
                             "reason": "invalid_price", "detail": name})
             continue
@@ -311,6 +402,27 @@ def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
     """Lee el Excel (solo lectura) y devuelve ``(products, skipped, sheet_counts)``."""
     wb = load_workbook(xlsx_path, data_only=True, read_only=True)
     products, skipped, sheet_counts = [], [], {}
+    probe = {"wb": None, "rows": {}}
+
+    def is_formula(sheet_title, row, col):
+        """Celda con formula? Lectura diferida del workbook sin ``data_only``.
+
+        Con ``data_only=True`` una formula que Excel nunca calculo llega como
+        ``None``; sin esta comprobacion el platillo desaparecia en silencio.
+        """
+        if sheet_title not in probe["rows"]:
+            if probe["wb"] is None:
+                probe["wb"] = load_workbook(xlsx_path, data_only=False, read_only=True)
+            ws_f = probe["wb"][sheet_title]
+            probe["rows"][sheet_title] = [
+                tuple(c) + (None,) * (14 - len(c)) for c in
+                ws_f.iter_rows(min_row=1, max_col=14, values_only=True)]
+        rows_f = probe["rows"][sheet_title]
+        if not 0 < row <= len(rows_f) or not 0 <= col < len(rows_f[row - 1]):
+            return False
+        value = rows_f[row - 1][col]
+        return isinstance(value, str) and value.startswith("=")
+
     try:
         for ws in wb.worksheets:
             key = ws.title.strip()
@@ -326,12 +438,28 @@ def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
             if hdr_idx is not None:
                 sheet_counts[key] = _parse_mvp_rows(
                     rows, hdr_idx, key, variant, menu_type, brand_code,
-                    products, skipped)
+                    products, skipped,
+                    is_formula=lambda r, c: is_formula(ws.title, r, c))
+                continue
+            simple_hdr = _detect_simple_header(rows)
+            if simple_hdr is not None or _looks_like_simple_sheet(rows):
+                sheet_counts[key] = _parse_simple_rows(
+                    rows, 0 if simple_hdr is None else simple_hdr + 1,
+                    key, variant, menu_type, products, skipped,
+                    is_formula=lambda r, c: is_formula(ws.title, r, c))
                 continue
             current_section = ""
             count = 0
             for row_idx, cells in enumerate(rows, start=1):
                 kind, data = _classify(cells)
+                if (kind == "section" and cells[_COL_CURRENT] is None
+                        and cells[_COL_FINAL] is None
+                        and (is_formula(ws.title, row_idx, _COL_CURRENT)
+                             or is_formula(ws.title, row_idx, _COL_FINAL))):
+                    skipped.append({"sheet": key, "row": row_idx,
+                                    "reason": "formula_sin_valor",
+                                    "detail": clean_text(cells[_COL_NAME])})
+                    continue
                 if kind == "section":
                     current_section = data
                     skipped.append({"sheet": key, "row": row_idx,
@@ -358,6 +486,8 @@ def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
             sheet_counts[key] = count
     finally:
         wb.close()
+        if probe["wb"] is not None:
+            probe["wb"].close()
     return products, skipped, sheet_counts
 
 

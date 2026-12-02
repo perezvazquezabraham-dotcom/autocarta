@@ -270,6 +270,52 @@ def test_scan_project_folder_single_city_keeps_general_variant(tmp_path):
     assert [d["variant_name"] for d in res["designs"]] == [None, None], res["designs"]
 
 
+def _hidden_page_inspect(pages):
+    """Maestro con roots de pagina OCULTOS (como artboards de Photoshop)."""
+    groups, layers = [], []
+    for root, dishes in pages:
+        groups.append({"path": root, "visible": False})
+        for dish in dishes:
+            layers.append({"path": f"{root} / {dish}",
+                           "text": {"contents": f"{dish} $100"}})
+    return {"groups": groups, "layers": layers, "artboards": []}
+
+
+def test_hidden_named_page_roots_are_detected():
+    from autocarta import onboarding
+
+    for roots in (("Frente", "Vuelta"),
+                  ("Mesa de trabajo 1", "Artboard 2")):
+        insp = _hidden_page_inspect(
+            [(r, ("Platillo Uno", "Platillo Dos")) for r in roots])
+        pages = onboarding._group_pages(insp)
+        assert [p[0] for p in pages] == list(roots), pages
+        assert [len(p[1]) for p in pages] == [2, 2], pages
+
+
+def test_scan_project_folder_cocteleria_is_bebidas_not_variant(tmp_path):
+    root = tmp_path / "MVC"
+    for city in ("Puebla",):
+        (root / city / "Comidas").mkdir(parents=True)
+        (root / city / "Comidas" / "carta.tif").write_bytes(b"x")
+    (root / "Coctelería").mkdir()
+    (root / "Coctelería" / "carta.tif").write_bytes(b"x")
+    (root / "Respaldo" / "Comidas").mkdir(parents=True)
+    (root / "Respaldo" / "Comidas" / "carta.tif").write_bytes(b"x")
+    (root / "03_entregas").mkdir()
+    (root / "03_entregas" / "carta.psd").write_bytes(b"x")
+
+    bridge = _bridge(tmp_path / "ws", tmp_path / "db.sqlite", tmp_path / "compiled")
+    res = bridge.scan_project_folder(str(root))
+    assert res["ok"] is True, res
+    assert res["variants"] == ["Puebla"], res
+    assert [(d["rel_path"], d["menu_type"], d["variant_name"])
+            for d in res["designs"]] == [
+        (os.path.join("Coctelería", "carta.tif"), "bebidas", None),
+        (os.path.join("Puebla", "Comidas", "carta.tif"), "comidas", "Puebla"),
+    ], res["designs"]
+
+
 def test_commit_batch_creates_one_variant_per_city(tmp_path, monkeypatch):
     from autocarta import onboarding
 

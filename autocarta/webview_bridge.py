@@ -216,6 +216,7 @@ _MENU_FOLDER_LABELS = {
 _MENU_HINTS = (
     ("desayuno", "desayunos"), ("comida", "comidas"), ("almuerzo", "comidas"),
     ("bebida", "bebidas"), ("barra", "bebidas"), ("coctel", "bebidas"),
+    ("cocteleria", "bebidas"),
     ("cena", "cenas"), ("postre", "postres"), ("vino", "vinos"),
     ("kids", "kids"), ("infantil", "kids"),
 )
@@ -234,6 +235,18 @@ def _infer_menu_type_from_text(text) -> str | None:
     return None
 
 
+_ARCHIVE_DIR_RE = re.compile(
+    r"^[\d_\-\s]*(?:respaldos?|backups?|viejos?|anteriores?|entregas?|copias?)"
+    r"[\d_\-\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_archive_dir(name) -> bool:
+    """Carpeta de respaldo/entrega: no es ciudad, sucursal ni canal."""
+    return bool(_ARCHIVE_DIR_RE.match(_norm(name).strip()))
+
+
 def _variant_from_rel(rel) -> str | None:
     """Ciudad/sucursal = carpeta mas profunda que NO sea canal (Comidas, Bebidas...).
 
@@ -243,7 +256,7 @@ def _variant_from_rel(rel) -> str | None:
     """
     parts = [p for p in os.path.dirname(str(rel or "")).split(os.sep) if p]
     for part in reversed(parts):
-        if _infer_menu_type_from_text(part):
+        if _is_archive_dir(part) or _infer_menu_type_from_text(part):
             continue
         return part
     return None
@@ -505,6 +518,15 @@ def _evaluate(value, base=None):
             raise ValueError(result.get("error") or "formula invalida")
         result = result.get("value")
     return to_decimal(result)
+
+
+def _insert_snapshot_row(conn, table: str, row: dict) -> None:
+    """Reinserta una fila tal cual se guardó en el snapshot de un batch."""
+    cols = list(row)
+    conn.execute(
+        "INSERT OR REPLACE INTO %s(%s) VALUES(%s)"
+        % (table, ",".join(cols), ",".join("?" * len(cols))),
+        [row[c] for c in cols])
 
 
 class AutoCartaBridge:
@@ -1988,6 +2010,73 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
+    def delete_price_option(self, product_id: int, price_label: str) -> dict:
+        """Baja de una sola opción de precio (p. ej. ``opcion_2``), sin tocar el platillo."""
+        pid = int(product_id)
+        label = str(price_label or "").strip()
+        if not label or label.lower() == "default":
+            return {"ok": False,
+                    "error": "Usa eliminar platillo para borrar la fila principal."}
+        repo = self._repo()
+        try:
+            conn = repo.conn
+            product = conn.execute(
+                "SELECT id, display_name FROM products WHERE id=?", (pid,)).fetchone()
+            if product is None:
+                return {"ok": False, "error": "producto inexistente: %s" % pid}
+            has_bindings = "price_bindings" in self._table_names(conn)
+            # Snapshot completo ANTES de borrar: el undo/redo reconstruye filas exactas.
+            pp_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM product_prices WHERE product_id=?"
+                " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
+            if not pp_rows:
+                return {"ok": False, "error": "No se encontró esa opción de precio."}
+            ids = [int(r["id"]) for r in pp_rows]
+            marks = ",".join("?" * len(ids))
+            hist_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM price_history WHERE product_price_id IN (%s)"
+                " ORDER BY id" % marks, ids)]
+            slot_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM blueprint_slots WHERE product_id=?"
+                " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
+            bind_rows = []
+            if has_bindings:
+                bind_rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM price_bindings WHERE product_id=?"
+                    " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                batch_id = repo.create_batch(
+                    "price_option_delete",
+                    "Eliminar opción %s: %s" % (label, product["display_name"]),
+                    {"kind": "price_option_delete", "product_id": pid,
+                     "price_label": label,
+                     "snapshot": {"product_prices": pp_rows,
+                                  "price_history": hist_rows,
+                                  "blueprint_slots": slot_rows,
+                                  "price_bindings": bind_rows}})
+                conn.execute(
+                    "DELETE FROM price_history WHERE product_price_id IN (%s)" % marks, ids)
+                if has_bindings:
+                    conn.execute(
+                        "DELETE FROM price_bindings WHERE product_id=?"
+                        " AND lower(price_label)=lower(?)", (pid, label))
+                conn.execute(
+                    "DELETE FROM blueprint_slots WHERE product_id=?"
+                    " AND lower(price_label)=lower(?)", (pid, label))
+                conn.execute(
+                    "DELETE FROM product_prices WHERE id IN (%s)" % marks, ids)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            self._session_dirty = True
+            return {"ok": True, "batch_id": batch_id, "product_id": pid,
+                    "price_label": label, "deleted_prices": len(pp_rows)}
+        finally:
+            repo.close()
+
+    @_guard
     def preview_unify_variants(self, brand_code: str, menu_type: str,
                                source_variant_code: str | None = None,
                                target_variant_code: str | None = None) -> dict:
@@ -2701,6 +2790,34 @@ class AutoCartaBridge:
                 return {"ok": True, "rolled_back": None,
                         "message": "No hay cambios pendientes de revertir"}
             batch_id = int(row["id"])
+            if row["source_type"] == "price_option_delete":
+                try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except (ValueError, TypeError):
+                    meta = {}
+                snapshot = meta.get("snapshot") or {}
+                conn = repo.conn
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for key, table in (("product_prices", "product_prices"),
+                                       ("price_history", "price_history"),
+                                       ("blueprint_slots", "blueprint_slots"),
+                                       ("price_bindings", "price_bindings")):
+                        for saved in snapshot.get(key) or []:
+                            _insert_snapshot_row(conn, table, saved)
+                    conn.execute(
+                        "UPDATE change_batches SET rolled_back_at=datetime('now') WHERE id=?",
+                        (batch_id,))
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                self._session_dirty = True
+                return {"ok": True, "rolled_back": batch_id,
+                        "kind": "price_option_delete",
+                        "product_id": meta.get("product_id"),
+                        "price_label": meta.get("price_label"),
+                        "restored_prices": len(snapshot.get("product_prices") or [])}
             if row["source_type"] == "rename":
                 try:
                     meta = json.loads(row["metadata_json"] or "{}")
@@ -2768,6 +2885,40 @@ class AutoCartaBridge:
                 repo.conn.commit()
                 return {"ok": True, "redone": batch_id, "kind": "rename",
                         "product_id": pid, "new_name": new_name}
+            if row["source_type"] == "price_option_delete":
+                snapshot = meta.get("snapshot") or {}
+                ids = [int(r["id"]) for r in snapshot.get("product_prices") or []]
+                pid = int(meta.get("product_id"))
+                label = meta.get("price_label") or ""
+                if not ids:
+                    return {"ok": False,
+                            "error": "Snapshot incompleto: no se puede rehacer la eliminación."}
+                marks = ",".join("?" * len(ids))
+                conn = repo.conn
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM price_history WHERE product_price_id IN (%s)" % marks,
+                        ids)
+                    if "price_bindings" in self._table_names(conn):
+                        conn.execute(
+                            "DELETE FROM price_bindings WHERE product_id=?"
+                            " AND lower(price_label)=lower(?)", (pid, label))
+                    conn.execute(
+                        "DELETE FROM blueprint_slots WHERE product_id=?"
+                        " AND lower(price_label)=lower(?)", (pid, label))
+                    conn.execute(
+                        "DELETE FROM product_prices WHERE id IN (%s)" % marks, ids)
+                    conn.execute(
+                        "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?",
+                        (batch_id,))
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                self._session_dirty = True
+                return {"ok": True, "redone": batch_id, "kind": "price_option_delete",
+                        "product_id": pid, "price_label": label, "count": len(ids)}
 
             entries = repo.conn.execute(
                 "SELECT * FROM price_history WHERE batch_id=? ORDER BY id",
@@ -5813,7 +5964,8 @@ class AutoCartaBridge:
         designs, xlsx, variants = [], [], []
         for base, dirs, names in os.walk(root):
             dirs[:] = sorted(d for d in dirs
-                             if d.lower() not in skip_dirs and not d.startswith("."))
+                             if d.lower() not in skip_dirs and not d.startswith(".")
+                             and not _is_archive_dir(d))
             for name in sorted(names):
                 low = name.lower()
                 if (low.startswith("~$") or low.startswith(".")

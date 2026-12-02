@@ -70,7 +70,7 @@ _GLYPH_MASK_CACHE: dict[tuple, tuple] = {}
 _FILL_ARRAY_CACHE: dict[tuple, np.ndarray] = {}
 _LINE_MASKS_CACHE: dict[tuple, tuple] = {}
 _LINE_MASKS_MAX = 1024
-_LINE_LAYOUT_CACHE: dict[tuple, tuple] = {}
+_LINE_LAYOUT_CACHE: dict[tuple, dict] = {}
 _LINE_LAYOUT_MAX = 2048
 _VISUAL_LINES_CACHE: dict[tuple, tuple] = {}
 _VISUAL_LINES_MAX = 512
@@ -413,6 +413,9 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
         cache_key = (
             line, int(ls), _layout_runs_key(sr, pr),
             round(float(scale), 6), round(float(size_ratio), 6),
+            # Un layout medido con fuente de respaldo (Arial) no puede salir a
+            # imprenta: el modo entra en la clave para no reusar el del JPG.
+            bool(_font_fallback_state().get("allowed")),
         )
     except (TypeError, ValueError):
         cache_key = None
@@ -420,7 +423,12 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
         with _EXPORT_LOCK:
             cached = _LINE_LAYOUT_CACHE.get(cache_key)
         if cached is not None:
-            return cached
+            # Un layout medido con Arial debe seguir avisando aunque venga de cache.
+            if cached["used_fonts"]:
+                _font_fallback_state().setdefault("used", set()).update(
+                    cached["used_fonts"])
+            return cached["result"]
+    fallback_before = set(_font_fallback_state().get("used") or ())
     chars = []
     x = 0.0
     max_size = 0.0
@@ -480,11 +488,14 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
             just = p.get("justification") or _JUST_BY_CODE.get(p.get("justification_code", 0), "left")
             break
     result = (chars, x, max_size, just)
+    used_fonts = tuple(sorted(
+        set(_font_fallback_state().get("used") or ()) - fallback_before))
     if cache_key is not None:
         with _EXPORT_LOCK:
             if len(_LINE_LAYOUT_CACHE) >= _LINE_LAYOUT_MAX:
                 _LINE_LAYOUT_CACHE.pop(next(iter(_LINE_LAYOUT_CACHE)))
-            _LINE_LAYOUT_CACHE[cache_key] = result
+            _LINE_LAYOUT_CACHE[cache_key] = {"result": result,
+                                             "used_fonts": used_fonts}
     return result
 
 
@@ -1938,7 +1949,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             round(ratio, 6),
             dst_digest,
             bool(opts.ascii_arrow),
-            allowed_font_fallback,
+            # Un render con fuente de respaldo (Arial) NUNCA puede compartir entrada
+            # de cache con un export estricto de imprenta: se etiqueta el modo.
+            "fallback" if allowed_font_fallback else "strict",
         )
         return (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
                 inline_arr, use_in_mem_arr, layers, ratio)
@@ -1963,6 +1976,11 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                     _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
 
             if p_entry is not None:
+                if not allowed_font_fallback:
+                    # Preflight estricto: ni siquiera una página cacheada sale a
+                    # imprenta sin confirmar que TODAS sus fuentes existen.
+                    for L in layers:
+                        _validate_layer_fonts(L)
                 arr_final = p_entry["arr_final"]
                 icc_final = p_entry["icc_final"]
                 icc_source_name = p_entry["icc_source_name"]

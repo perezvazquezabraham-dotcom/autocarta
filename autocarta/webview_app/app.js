@@ -5189,6 +5189,7 @@
       if (storedRowH > 0) tr.style.height = `${storedRowH}px`;
       else if (globalRowH > 0) tr.style.height = `${globalRowH}px`;
       const spell = state.spellFlags[row.product_id];
+      const isExtraOption = !!(row.price_label && String(row.price_label).trim() && String(row.price_label).toLowerCase() !== "default");
       const pageJumpBtn = targetMeta
         ? `<button type="button" class="sheet-page-jump-btn" title="Ir a ${escapeHtml(pageBtnLabel)} en la carta y seleccionar este platillo">${escapeHtml(pageBtnLabel)}</button>`
         : "";
@@ -5199,7 +5200,7 @@
       let html = `
         <td class="col-num">
           <span class="row-num-text">${rIdx + 1}</span>
-          <button type="button" class="row-del-btn" title="Eliminar producto">×</button>
+          <button type="button" class="row-del-btn" title="${isExtraOption ? "Eliminar solo esta opción (deshacer con Ctrl+Z)" : "Eliminar producto"}">×</button>
           <span class="row-resize-handle" data-row-key="${escapeHtml(rowKey)}" title="Arrastra para ajustar la altura · Doble clic para restaurar · Shift para todas las filas"></span>
         </td>
         <td class="col-dish-sheet">
@@ -5255,7 +5256,7 @@
       });
 
       const delBtn = tr.querySelector(".row-del-btn");
-      if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); requestDeleteProduct(delBtn, row.product_id); });
+      if (delBtn) delBtn.addEventListener("click", (e) => { e.stopPropagation(); requestDeleteProduct(delBtn, row.product_id, row.price_label); });
       const rowHandle = tr.querySelector(".row-resize-handle");
       if (rowHandle) {
         rowHandle.addEventListener("mousedown", (e) => startRowResize(e, rowHandle, tr));
@@ -5633,7 +5634,7 @@
     window.addEventListener("blur", onCancel);
   }
 
-  function requestDeleteProduct(btn, productId) {
+  function requestDeleteProduct(btn, productId, priceLabel) {
     if (!btn.classList.contains("is-confirming")) {
       btn.classList.add("is-confirming");
       btn.textContent = "¿Borrar?";
@@ -5647,15 +5648,23 @@
     clearTimeout(btn._confirmTimer);
     btn.disabled = true;
     btn.textContent = "…";
-    api("delete_product", productId).then((res) => {
+    const isExtraOption = !!(priceLabel && String(priceLabel).trim() && String(priceLabel).toLowerCase() !== "default");
+    const call = isExtraOption
+      ? api("delete_price_option", productId, priceLabel)
+      : api("delete_product", productId);
+    call.then((res) => {
       if (res && res.ok) {
-        toast("Platillo eliminado");
+        toast(isExtraOption ? "Opción eliminada · Ctrl+Z para deshacer" : "Platillo eliminado");
         refreshActiveContext();
       } else {
         btn.disabled = false;
         btn.classList.remove("is-confirming");
         btn.textContent = "×";
-        toast((res && res.error) || "No se pudo eliminar el platillo", true, "del_product");
+        toast(
+          (res && res.error) || (isExtraOption ? "No se pudo eliminar la opción" : "No se pudo eliminar el platillo"),
+          true,
+          isExtraOption ? "del_price_option" : "del_product"
+        );
       }
     });
   }
@@ -7588,7 +7597,7 @@
     add(`Hoja ${geo.mediaW.toFixed(1)}×${geo.mediaH.toFixed(1)} mm`);
     add(exportPreviewIccLabel());
     const comp = $("expPdfCompression") ? $("expPdfCompression").value : "flate";
-    add(comp === "jpeg" ? "PDF JPEG" : "PDF ZIP sin pérdida");
+    add(comp === "jpeg" ? "PDF ligero (alta calidad)" : "PDF sin pérdida");
   }
 
   function drawExportPreviewCanvas() {

@@ -46,7 +46,12 @@ from autocarta.pricing import RULES, round_price, to_decimal
 _SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _ANALYZE_SUPPORTED = (".psd", ".psb", ".tif", ".tiff", ".ai")
 _PAGE_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
-_FACE_RE = re.compile(r"^(frente|reverso)(?:\s*(\d+))?(?:\b|$)", re.IGNORECASE)
+# Roots de pagina con nombre de cara/arte (Photoshop suele ocultarlos como artboards).
+_FACE_RE = re.compile(
+    r"^(frente|reverso|vuelta|portada|contra\s*portada|interior|"
+    r"artboard|mesa\s+de\s+trabajo)(?:\s*(\d+))?(?:\b|$)",
+    re.IGNORECASE,
+)
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
 _GENERIC_GROUP_RE = re.compile(
     r"^(grupo|group|capa|layer|precios|platos|texto|textos|text|"
@@ -3550,6 +3555,63 @@ def _placeholder_price_slot(slot: dict, layer: dict, active: list[dict]) -> bool
                for other in active if other.get("index") != layer.get("index"))
 
 
+def _bbox_iou(a: dict, b: dict) -> float:
+    ax1, ay1 = float(a.get("left") or 0), float(a.get("top") or 0)
+    ax2, ay2 = float(a.get("right") or 0), float(a.get("bottom") or 0)
+    bx1, by1 = float(b.get("left") or 0), float(b.get("top") or 0)
+    bx2, by2 = float(b.get("right") or 0), float(b.get("bottom") or 0)
+    iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    ih = max(0.0, min(ay2, by2) - max(ay1, by1))
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    union = ((ax2 - ax1) * (ay2 - ay1)) + ((bx2 - bx1) * (by2 - by1)) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _boxes_near_identical(a: dict, b: dict) -> bool:
+    if not a or not b:
+        return False
+    if _bbox_iou(a, b) > 0.45:
+        return True
+    scale = max(float(a.get("right") or 0) - float(a.get("left") or 0),
+                float(b.get("right") or 0) - float(b.get("left") or 0),
+                float(a.get("bottom") or 0) - float(a.get("top") or 0),
+                float(b.get("bottom") or 0) - float(b.get("top") or 0),
+                1.0)
+    tol = max(25.0, scale * 0.05)
+    acx = (float(a.get("left") or 0) + float(a.get("right") or 0)) / 2.0
+    acy = (float(a.get("top") or 0) + float(a.get("bottom") or 0)) / 2.0
+    bcx = (float(b.get("left") or 0) + float(b.get("right") or 0)) / 2.0
+    bcy = (float(b.get("top") or 0) + float(b.get("bottom") or 0)) / 2.0
+    return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5 <= tol
+
+
+def _is_duplicate_stacked_detection(a: dict, b: dict) -> bool:
+    """Capa gemela apilada: dos capas visibles distintas con el mismo precio y texto/caja.
+
+    En Photoshop es facil dejar dos capas de texto identicas encima (MVP Pag 4:
+    ``layer_index`` 32 y 33 con "MOLE DE PANZA $252 (350 ml)"). Deben compartir
+    ``price_label`` para que el precio se actualice en ambas y ninguna quede con
+    un precio fantasma; el usuario solo ve una fila.
+    """
+    if a.get("page") != b.get("page"):
+        return False
+    if a.get("price") is None or a.get("price") != b.get("price"):
+        return False
+    sa, sb = a.get("slot"), b.get("slot")
+    if not sa or not sb:
+        return False
+    if sa.get("layer_index") == sb.get("layer_index"):
+        return False
+    if _boxes_near_identical((sa.get("bbox_json") or {}).get("layer_bbox") or {},
+                             (sb.get("bbox_json") or {}).get("layer_bbox") or {}):
+        return True
+    ta = _clean(sa.get("expected_line_context")).lower()
+    tb = _clean(sb.get("expected_line_context")).lower()
+    return bool(ta) and ta == tb
+
+
 def _extract_detections(inspected: dict, pages: list, menu_type: str,
                         category_name: str) -> tuple[list, list, list]:
     """Extrae (detections, sections, warnings) resolviendo lineas multi-precio."""
@@ -3786,6 +3848,16 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
         else:
             seen_lbls = set()
             for idx, det in enumerate(p_dets):
+                twin = next((prev for prev in p_dets[:idx]
+                             if _is_duplicate_stacked_detection(prev, det)), None)
+                if twin is not None:
+                    # Misma capa duplicada: comparte etiqueta, sin fila extra.
+                    det["duplicate_slot"] = True
+                    lbl = _clean(twin.get("price_label")) or "default"
+                    det["price_label"] = lbl
+                    if det["slot"] is not None:
+                        det["slot"]["price_label"] = lbl
+                    continue
                 lbl = _clean(det.get("price_label")) or "default"
                 if lbl in seen_lbls:
                     lbl = "opcion_%d" % (idx + 1)
@@ -3893,10 +3965,12 @@ def analyze_design_file(file_path) -> dict:
         key = (det["section"], _matcher.normalize_name(det["name"]))
         unique_dishes.setdefault(key, []).append(det)
 
-    prices_count = sum(1 for det in detections if det["price"] is not None)
+    prices_count = sum(1 for det in detections
+                       if det["price"] is not None and not det.get("duplicate_slot"))
     multi_price_dishes = sum(
         1 for dets in unique_dishes.values()
-        if sum(1 for d in dets if d["price"] is not None) > 1
+        if sum(1 for d in dets
+               if d["price"] is not None and not d.get("duplicate_slot")) > 1
         or any(d.get("multi_line") for d in dets)
     )
 
@@ -4247,13 +4321,14 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         occ[sk] = n + 1
                         slot["slot_key"] = "%s::%s::%d" % (det["page"], h, n)
                         prepared.append(slot)
-                    by_detection.append({
-                        "name": det["name"], "section": det["section"],
-                        "page": det["page"],
-                        "price": _price_str(det["price"]),
-                        "price_label": src_plabel,
-                        "product_id": src_pid,
-                    })
+                    if not det.get("duplicate_slot"):
+                        by_detection.append({
+                            "name": det["name"], "section": det["section"],
+                            "page": det["page"],
+                            "price": _price_str(det["price"]),
+                            "price_label": src_plabel,
+                            "product_id": src_pid,
+                        })
             else:
                 for det in detections:
                     if det.get("placeholder"):
@@ -4279,7 +4354,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         result["dishes_created"] += 1
 
                     plabel = _clean(det.get("price_label")) or "default"
-                    if det["price"] is not None:
+                    if det["price"] is not None and not det.get("duplicate_slot"):
                         p_str = _price_str(det["price"])
                         existing = repo.get_price(prod["id"], variant_id, plabel)
                         if existing is None:
@@ -4308,13 +4383,14 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         slot["slot_key"] = "%s::%s::%d" % (det["page"], h, n)
                         prepared.append(slot)
 
-                    by_detection.append({
-                        "name": det["name"], "section": det["section"],
-                        "page": det["page"],
-                        "price": _price_str(det["price"]),
-                        "price_label": plabel,
-                        "product_id": prod["id"],
-                    })
+                    if not det.get("duplicate_slot"):
+                        by_detection.append({
+                            "name": det["name"], "section": det["section"],
+                            "page": det["page"],
+                            "price": _price_str(det["price"]),
+                            "price_label": plabel,
+                            "product_id": prod["id"],
+                        })
 
             extra_created = []
             if extra_categories and share_prices_from_template_id is None:

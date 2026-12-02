@@ -9,6 +9,19 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.13.12 — 2026-12-01 · Blindaje para cartas nuevas (borrar Opcion_2 con Ctrl+Z, capas encimadas, Artboard/Vuelta, fuga Arial PDF y Excels de 2 columnas)
+
+- **Borrar solo opción duplicada con `Ctrl+Z` / `Ctrl+Y` (`webview_bridge.py`, `webview_app/app.js`):** nuevo `delete_price_option()` con respaldo completo en `change_batches`; la `×` sobre `Opcion_2` borra únicamente esa opción (sin tocar `default` ni otras sucursales) y se deshace/rehace con `Ctrl+Z` / `Ctrl+Y`.
+- **Deduplicación de capas encimadas en Photoshop (`onboarding.py`):** detecta capas visibles idénticas apiladas (mismo precio y posición/texto) y las vincula al mismo `default` para evitar filas fantasma `Opcion_2`.
+- **Compresión PDF clara (`webview_app/index.html`, `app.js`):** renombra "ZIP sin pérdida" a *"Sin pérdida · máxima fidelidad (PDF más pesado)"* vs *"Alta calidad · archivo ligero (PDF rápido)"*.
+- **Blindaje para cartas desconocidas (`onboarding.py`, `webview_bridge.py`, `exporter/standalone_exporter.py`, `excel/importer.py`):**
+  - Reconoce carpetas de página ocultas llamadas `Vuelta`, `Portada`, `Contraportada`, `Interior`, `Artboard N` y `Mesa de trabajo N`.
+  - Mapea `Coctelería` a `bebidas` y excluye carpetas de respaldo/copias/entregas para no crear sucursales falsas.
+  - Cierra la fuga de caché (`_LINE_LAYOUT_CACHE` y caché de página) que permitía reutilizar un render con Arial de un JPG de revisión dentro de un PDF de imprenta estricto.
+  - Soporta Excels simples de 2 columnas (`Producto | Precio`, con o sin encabezado) y reporta fórmulas sin valor cacheado como `formula_sin_valor`.
+
+---
+
 ## 1.13.11 — 2026-12-01 · Vista previa de salida en vivo (solo lectura) dentro del modal de Exportar
 
 - **Modal de Exportar en 2 columnas (`webview_app/index.html`, `app.js`, `styles.css`):** agrega un panel derecho **Solo lectura** con vista previa en vivo de cómo sale la carta según el perfil de color ICC CMYK, lista de precios, alcance/páginas, sangría (*Extender bordes* o *Ya incluida en el arte* con zona de corte sombreada), líneas de corte, marcas de registro, info de página, guías punteadas opcionales de corte/sangrado y ficha de medidas en mm al instante.
