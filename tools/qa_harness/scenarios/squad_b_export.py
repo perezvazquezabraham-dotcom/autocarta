@@ -1,7 +1,7 @@
 """Escuadrón B — Exportación e Imprenta 300 DPI (Fábrica de QA Visual, Fase 2).
 
-Cuatro workers aislados, sin Photoshop y sin tocar ``01_AUTOCARTA_APP`` ni los
-maestros originales. Devuelve 4 ``OracleResult`` con el mismo contrato que
+Cinco workers aislados, sin Photoshop y sin tocar ``01_AUTOCARTA_APP`` ni los
+maestros originales. Devuelve 5 ``OracleResult`` con el mismo contrato que
 ``tools/qa_harness/oracles.py``.
 """
 from __future__ import annotations
@@ -514,16 +514,182 @@ def _b4_idempotency_and_master_shield(app_dir: str, out_dir: str) -> OracleResul
                    failures, metrics)
 
 
+# --------------------------------------------------------------------------- #
+# B5 · PDF de preimprenta: sangrado, marcas de corte/registro y página        #
+# --------------------------------------------------------------------------- #
+_MM_TO_PT = 72.0 / 25.4
+_B5_BLEED_MM = 3.0
+_B5_BLEED_PT = 6.0 * _MM_TO_PT           # sangrado total (2 lados de 3 mm)
+
+
+def _pdf_files(res: dict, kind: str) -> list[dict]:
+    return [f for f in (res.get("files") or []) if f.get("type") == kind]
+
+
+def _pdf_probe(path: str) -> dict:
+    """Cajas reales del PDF en puntos (MediaBox/BleedBox/TrimBox) + texto."""
+    import fitz
+    with fitz.open(path) as doc:
+        page = doc[0]
+        med, ble, tri = page.mediabox, page.bleedbox, page.trimbox
+        return {"pages": doc.page_count,
+                "media": [round(med.width, 3), round(med.height, 3)],
+                "bleed": [round(ble.width, 3), round(ble.height, 3)],
+                "trim": [round(tri.width, 3), round(tri.height, 3)],
+                "drawings": len(page.get_drawings()),
+                "text": page.get_text()}
+
+
+def _pdf_png(path: str, png_path: str, dpi: int, corner_px: int = 0) -> None:
+    """Render del PDF exportado para revisión visual (corner_px > 0: esquina
+    inferior izquierda, donde viven las marcas de corte y la franja de página)."""
+    import fitz
+    os.makedirs(os.path.dirname(os.path.abspath(png_path)), exist_ok=True)
+    with fitz.open(path) as doc:
+        pix = doc[0].get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
+    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    if corner_px > 0:
+        img = img.crop((0, max(0, img.height - corner_px), min(img.width, corner_px), img.height))
+    img.save(png_path)
+
+
+def _b5_prepress_pdf_marks_and_per_page(app_dir: str, out_dir: str) -> OracleResult:
+    name = "B5_prepress_pdf_marks_and_per_page"
+    failures: list[str] = []
+    metrics: dict = {}
+    artifacts: list[str] = []
+    try:
+        import fitz  # noqa: F401  (PyMuPDF: se abre el PDF exportado de verdad)
+    except ImportError:
+        return _result(name, False, "PyMuPDF (fitz) no está instalado",
+                       ["No se puede abrir el PDF exportado sin PyMuPDF"], {})
+
+    with IsolatedWorkspace(app_dir, compiled_slugs=[_SLUG_COMIDAS], worker_name="b5_prepress") as ws:
+        from autocarta.webview_bridge import AutoCartaBridge
+        bridge = AutoCartaBridge(workspace_dir=ws)
+        tmp = tempfile.mkdtemp(prefix="autocarta_b5_")
+        try:
+            # --- Export 1: hoja completa con sangrado extendido y todas las marcas.
+            r1 = _export(bridge, [_TEMPLATE_COMIDAS], {
+                "jpg": False, "pdf_cmyk": True, "tif_editable": False,
+                "page_slugs": ["pag1"], "bleed_mm": _B5_BLEED_MM, "bleed_mode": "extend",
+                "crop_marks": True, "registration_marks": True, "page_info": True,
+                "pdf_compression": "jpeg", "per_page_pdf": False,
+            }, _dest(tmp, "prepress_full"))
+            pdfs1 = _pdf_files(r1, "print_pdf")
+            if not r1.get("ok") or not pdfs1:
+                failures.append(f"Export preimprenta falló: {r1.get('error') or 'sin print_pdf'}")
+            else:
+                p1 = str(pdfs1[0]["path"])
+                size_mb = os.path.getsize(p1) / (1 << 20)
+                probe = _pdf_probe(p1)
+                metrics["full_pdf"] = {k: probe[k] for k in ("pages", "media", "bleed", "trim")}
+                metrics["full_pdf_mb"] = round(size_mb, 2)
+                mw, bw, tw = probe["media"][0], probe["bleed"][0], probe["trim"][0]
+                if not (mw > bw > tw):
+                    failures.append(f"PDF: MediaBox {mw} > BleedBox {bw} > TrimBox {tw} no se cumple")
+                delta = bw - tw
+                if abs(delta - _B5_BLEED_PT) > 0.5:
+                    failures.append(f"PDF: sangrado BleedBox-TrimBox = {delta:.2f} pt, "
+                                    f"se esperaban {_B5_BLEED_PT:.2f} pt (6 mm)")
+                # Marcas vectoriales reales: 8 líneas de corte + 4 cruces + 4 círculos.
+                metrics["full_pdf_drawings"] = probe["drawings"]
+                if probe["drawings"] < 12:
+                    failures.append(f"PDF: solo {probe['drawings']} trazos vectoriales; "
+                                    f"faltan marcas de corte/registro")
+                # El dato de página debe ir en mm reales, no en puntos (250.0x350.0 mm).
+                text = probe["text"]
+                m = re.search(r"(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?) mm", text)
+                trim_mm = tw / _MM_TO_PT
+                metrics["page_info_text"] = text.strip()[:200]
+                if not m:
+                    failures.append(f"PDF: la franja de página no muestra medidas en mm: {text.strip()!r}")
+                elif abs(float(m.group(1)) - trim_mm) > 0.5:
+                    failures.append(f"PDF: medida en mm {m.group(1)} mm no coincide con el "
+                                    f"TrimBox real {trim_mm:.1f} mm (¿se imprimieron puntos?)")
+                else:
+                    metrics["trim_mm"] = [float(m.group(1)), float(m.group(2))]
+
+                art = os.path.join(out_dir, "B5_pag1_prepress_3mm_corte_registro.pdf")
+                os.makedirs(out_dir, exist_ok=True)
+                shutil.copy2(p1, art)
+                artifacts.append(art)
+                png = os.path.join(out_dir, "B5_pag1_prepress_preview.png")
+                _pdf_png(p1, png, 150)
+                artifacts.append(png)
+                corner = os.path.join(out_dir, "B5_pag1_prepress_corner_crop.png")
+                _pdf_png(p1, corner, 250, corner_px=1500)
+                artifacts.append(corner)
+
+            # --- Export 2: un PDF por página, arte con sangrado incluido.
+            r2 = _export(bridge, [_TEMPLATE_COMIDAS], {
+                "jpg": False, "pdf_cmyk": True, "tif_editable": False,
+                "page_slugs": ["pag1", "pag3"], "bleed_mm": _B5_BLEED_MM,
+                "bleed_mode": "included", "crop_marks": True, "registration_marks": False,
+                "page_info": False, "pdf_compression": "flate", "per_page_pdf": True,
+            }, _dest(tmp, "prepress_per_page"))
+            pages = _pdf_files(r2, "print_pdf_page")
+            metrics["per_page_count"] = len(pages)
+            if not r2.get("ok") or len(pages) != 2:
+                failures.append(f"PDF por página: se esperaban 2 archivos, hay {len(pages)} "
+                                f"(ok={r2.get('ok')}, error={r2.get('error')})")
+            else:
+                paths2 = [str(p["path"]) for p in pages]
+                nums = sorted(int(p.get("page") or 0) for p in pages)
+                names = [os.path.basename(p) for p in paths2]
+                metrics["per_page_files"] = names
+                metrics["per_page_numbers"] = nums
+                if len(set(paths2)) != 2 or not all(os.path.getsize(p) > 10 * 1024 for p in paths2):
+                    failures.append(f"PDF por página: archivos repetidos o vacíos {names}")
+                if not all("Pag_" in n for n in names):
+                    failures.append(f"PDF por página: nombres sin Pag_NN {names}")
+                if nums != [1, 2]:
+                    # El exportador numera por orden de salida (pag3 -> Pag_02), no por
+                    # página del maestro; se vigila que la numeración siga siendo 1..N.
+                    failures.append(f"PDF por página: numeración inesperada {nums}")
+                # El sangrado incluido se prueba en el archivo de la 2ª página pedida.
+                probe2 = _pdf_probe(paths2[-1])
+                pag3 = paths2[-1]
+                metrics["per_page_drawings"] = probe2["drawings"]
+                metrics["per_page_boxes"] = {k: probe2[k] for k in ("media", "bleed", "trim")}
+                delta2 = probe2["bleed"][0] - probe2["trim"][0]
+                if not (probe2["media"][0] > probe2["bleed"][0] > probe2["trim"][0]):
+                    failures.append(f"PDF por página: cajas desordenadas {probe2['media']} / "
+                                    f"{probe2['bleed']} / {probe2['trim']}")
+                if abs(delta2 - _B5_BLEED_PT) > 0.5:
+                    failures.append(f"PDF por página (sangrado incluido): TrimBox metido "
+                                    f"{delta2:.2f} pt, se esperaban {_B5_BLEED_PT:.2f} pt (6 mm)")
+                if probe2["drawings"] < 8:
+                    failures.append(f"PDF por página: solo {probe2['drawings']} trazos "
+                                    f"vectoriales; faltan las marcas de corte")
+                art2 = os.path.join(out_dir, "B5_pag3_individual_bleed_incluido.pdf")
+                shutil.copy2(pag3, art2)
+                artifacts.append(art2)
+        finally:
+            bridge.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    metrics["artifacts"] = artifacts
+    if not failures:
+        summary = (f"PDF de imprenta real: recorte {metrics.get('trim_mm')} mm, sangrado 3 mm "
+                   f"por lado (6 mm), {metrics.get('full_pdf_mb')} MB; "
+                   f"{metrics.get('per_page_count')} PDFs por página")
+    else:
+        summary = f"{len(failures)} falla(s) B5"
+    return _result(name, not failures, summary, failures, metrics)
+
+
 _WORKERS = (
     ("B1_single_page_300dpi_purity", _b1_single_page_300dpi_purity),
     ("B2_full_menu_pdf_and_pairs", _b2_full_menu_pdf_and_pairs),
     ("B3_moved_links_300dpi", _b3_moved_links_300dpi),
     ("B4_idempotency_and_master_shield", _b4_idempotency_and_master_shield),
+    ("B5_prepress_pdf_marks_and_per_page", _b5_prepress_pdf_marks_and_per_page),
 )
 
 
 def run_squad(app_dir: str, out_dir: str) -> list[OracleResult]:
-    """Ejecuta los 4 workers aislados y devuelve siempre 4 OracleResult."""
+    """Ejecuta los 5 workers aislados y devuelve siempre 5 OracleResult."""
     os.makedirs(out_dir, exist_ok=True)
     results: list[OracleResult] = []
     for name, worker in _WORKERS:
