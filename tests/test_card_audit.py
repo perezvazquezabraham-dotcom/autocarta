@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from autocarta.card_audit import (
@@ -13,7 +14,8 @@ from autocarta.db.schema import init_db
 
 FINDING_KEYS = {
     "id", "kind", "severity", "template_id", "template_name", "page",
-    "layer_index", "layer_path", "layer_name", "excerpt", "message",
+    "page_slug", "layer_index", "layer_path", "layer_name", "excerpt",
+    "excerpt_start", "excerpt_end", "box", "message",
     "start", "end", "old", "new", "auto_fixable",
 }
 
@@ -24,8 +26,13 @@ def _layer(index, path, text, visible=True, name=None):
             "text": {"text": text} if isinstance(text, str) else text}
 
 
-def _inspect(layers, groups=None):
-    return {"layers": layers, "groups": groups or []}
+def _inspect(layers, groups=None, width=None, height=None):
+    out = {"layers": layers, "groups": groups or []}
+    if width is not None:
+        out["width"] = width
+    if height is not None:
+        out["height"] = height
+    return out
 
 
 def _by_kind(findings, kind):
@@ -132,6 +139,51 @@ def test_hidden_layers_and_hidden_groups_are_ignored():
     placeholders = _by_kind(findings, "placeholder_text")
     assert len(placeholders) == 1
     assert placeholders[0]["layer_index"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# Ubicación exacta para el highlight de la Vista Previa                       #
+# --------------------------------------------------------------------------- #
+def test_findings_carry_page_slug_normalized_box_and_excerpt_offsets():
+    raw = "Salsa d ela casa  con espacio doble"
+    layer = _layer(0, "Pag 1 / Salsa", raw)
+    layer["bbox"] = {"top": 100, "left": 50, "bottom": 200, "right": 250}
+    findings = audit_template_texts(
+        _inspect([layer], width=1000, height=500),
+        template_id=7, template_name="Comidas Pag 17")
+
+    typo = _by_kind(findings, "typo")[0]
+    assert typo["page_slug"] == "pag1"
+    assert typo["box"] == {"x": 0.05, "y": 0.2, "w": 0.2, "h": 0.2}
+    assert typo["excerpt"][typo["excerpt_start"]:typo["excerpt_end"]] == "d ela"
+
+    double = _by_kind(findings, "double_space")[0]
+    assert raw[double["start"]:double["end"]] == "  "
+    assert (double["excerpt"][double["excerpt_start"]:double["excerpt_end"]]
+            == "  ")
+    for f in findings:
+        assert 0 <= f["excerpt_start"] <= f["excerpt_end"] <= len(f["excerpt"])
+        assert f["box"]["x"] + f["box"]["w"] <= 1.0
+        assert f["box"]["y"] + f["box"]["h"] <= 1.0
+
+
+def test_finding_page_slug_from_pizza_name_and_box_none_without_bbox():
+    raw = "Lorem ipsum en PIZZA"
+    findings = audit_template_texts(
+        _inspect([_layer(0, "PIZZA / Postres", raw)], width=800, height=600))
+    f = findings[0]
+    assert f["page_slug"] == "pizza"
+    assert f["page"] == "PIZZA"
+    assert f["box"] is None
+
+    layer = _layer(0, "Pag 2 / Postres", "Lorem ipsum")
+    layer["bbox"] = {"top": 10, "left": 10, "bottom": 10, "right": 10}
+    findings = audit_template_texts(_inspect([layer], width=800, height=600))
+    assert findings[0]["box"] is None
+
+    layer["bbox"] = {"top": 10, "left": 10, "bottom": 110, "right": 210}
+    findings = audit_template_texts(_inspect([layer]))
+    assert findings[0]["box"] is None, "sin dimensiones de pagina no hay highlight"
 
 
 # --------------------------------------------------------------------------- #
@@ -250,6 +302,33 @@ def test_catalog_vs_cards_reads_inspect_texts(tmp_path):
     assert issue["kind"] == "placeholder_text"
     assert issue["template_id"] == 10
     assert issue["template_name"] == "Comidas Pag 17"
+
+
+def test_manifest_text_issue_uses_manifest_slug_and_page_dims(tmp_path):
+    db_path = str(tmp_path / "catalogo.sqlite")
+    _build_db(db_path)
+    entry = tmp_path / "compiled" / "comidas"
+    entry.mkdir(parents=True)
+    manifest = {
+        "template": {"id": 10, "name": "Comidas Pag 17"},
+        "pages": [{
+            "slug": "portada", "name": "Pag 1", "width": 1000, "height": 500,
+            "layers": [{
+                "index": 1, "path": "Pag 1 / Postres", "name": "Postres",
+                "visible": True, "text": {"text": "Lorem ipsum"},
+                "bbox": {"top": 100, "left": 100, "bottom": 150, "right": 500},
+            }],
+        }],
+    }
+    (entry / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8")
+    report = audit_catalog_vs_cards(
+        db_path, brand_id=1, variant_id=1,
+        compiled_root=str(tmp_path / "compiled"))
+    issue = report["text_issues"][0]
+    assert issue["page"] == "Pag 1"
+    assert issue["page_slug"] == "portada"
+    assert issue["box"] == {"x": 0.1, "y": 0.2, "w": 0.4, "h": 0.1}
 
 
 # --------------------------------------------------------------------------- #

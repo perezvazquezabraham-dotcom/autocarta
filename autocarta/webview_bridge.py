@@ -3182,36 +3182,69 @@ class AutoCartaBridge:
                 pass
 
         by_pos = slot_info.get("_by_pos") or {}
-        ys = []
+
+        def _edge(src, key, mult=1.0):
+            value = (src or {}).get(key)
+            if value is None:
+                return None
+            try:
+                return float(value) * mult
+            except (TypeError, ValueError):
+                return None
+
+        bbox_scale = pscale if pscale < 0.999 else 1.0
+        pairs_per_layer = {}
+        for pair in group.pairs:
+            key = int(pair.price_layer_index)
+            pairs_per_layer[key] = pairs_per_layer.get(key, 0) + 1
+        # (top, bottom, baseline, font_px, top_es_de_capa)
+        spans = []
         for pair in group.pairs:
             record = (slot_info.get(int(pair.slot_id))
                       or by_pos.get((int(pair.price_layer_index), int(pair.line_index)))
                       or {})
             geom = geom_by_layer.get(int(pair.price_layer_index)) or {}
-            line_y = (geom.get("baselines") or {}).get(int(pair.line_index))
-            if line_y is None:
-                bj = _bbox_json(record)
-                layer = pair.price_bbox or bj.get("layer_bbox") or {}
-                raw_y = bj.get("line_y")
-                if raw_y is None:
-                    raw_y = bj.get("line_top")
-                if raw_y is not None:
-                    line_y = float(raw_y) * (pscale if pscale < 0.999 else 1.0)
-                elif layer.get("top") is not None:
-                    line_y = float(layer["top"]) + float(pair.line_index) * (75.0 * pscale)
-                else:
-                    line_y = float(pair.line_index) * (75.0 * pscale)
-            try:
-                ys.append(float(line_y))
-            except (TypeError, ValueError):
-                ys.append(float(pair.line_index) * (75.0 * pscale))
-        ordered_ys = sorted(ys)
-        diffs = [ordered_ys[i] - ordered_ys[i - 1]
-                 for i in range(1, len(ordered_ys)) if ordered_ys[i] > ordered_ys[i - 1]]
-        half = (_median(diffs) if diffs else (75.0 * pscale)) / 2.0
+            baseline = (geom.get("baselines") or {}).get(int(pair.line_index))
+            font_px = 0.0
+            if baseline is not None:
+                try:
+                    font_px = float(geom.get("font_px") or 0.0)
+                except (TypeError, ValueError):
+                    font_px = 0.0
+            if baseline is not None and font_px > 0.0:
+                spans.append((None, None, float(baseline), font_px, False))
+                continue
+            # Sin geom: line_y / line_top / bbox de capa son BORDE SUPERIOR, nunca el
+            # centro de la linea (restar media linea desplazaba la caja hacia arriba).
+            bj = _bbox_json(record)
+            lb = bj.get("layer_bbox") or {}
+            top = _edge(bj, "line_y", bbox_scale)
+            top_is_layer = False
+            if top is None:
+                top = _edge(bj, "line_top", bbox_scale)
+                top_is_layer = top is not None
+            if top is None:
+                top = _edge(lb, "top", bbox_scale)
+                top_is_layer = top is not None
+            if top is None:
+                top = _edge(pair.price_bbox, "top")
+                top_is_layer = top is not None
+            if top is None:
+                top = float(pair.line_index) * (75.0 * pscale)
+            bottom = _edge(pair.price_bbox, "bottom")
+            if bottom is None:
+                bottom = _edge(bj, "line_bottom", bbox_scale)
+            if bottom is None:
+                bottom = _edge(lb, "bottom", bbox_scale)
+            spans.append((top, bottom, None, 0.0, top_is_layer))
+        ref_ys = sorted(span[2] if span[2] is not None else span[0] for span in spans)
+        diffs = [ref_ys[i] - ref_ys[i - 1]
+                 for i in range(1, len(ref_ys)) if ref_ys[i] > ref_ys[i - 1]]
+        line_h = _median(diffs) if diffs else (75.0 * pscale)
 
         pairs = []
-        for pair, line_y in zip(group.pairs, ys):
+        for pair, span in zip(group.pairs, spans):
+            top, bottom, baseline, font_px, top_is_layer = span
             record = (slot_info.get(int(pair.slot_id))
                       or by_pos.get((int(pair.price_layer_index), int(pair.line_index)))
                       or {})
@@ -3228,8 +3261,21 @@ class AutoCartaBridge:
                               else left + 100.0 * pscale)
             except (TypeError, ValueError):
                 left, right = 0.0, 100.0 * pscale
-            price_bbox = {"top": round(line_y - half, 2),
-                          "bottom": round(line_y + half, 2),
+            if baseline is not None:
+                box_top = baseline - 0.80 * font_px
+                box_bottom = baseline + 0.16 * font_px
+            else:
+                box_top = float(top)
+                if top_is_layer:
+                    box_top += float(pair.line_index) * line_h
+                single_line = pairs_per_layer.get(int(pair.price_layer_index), 1) <= 1
+                if (bottom is not None and single_line
+                        and 0.0 < float(bottom) - box_top <= 2.2 * line_h):
+                    box_bottom = float(bottom)
+                else:
+                    box_bottom = box_top + line_h
+            price_bbox = {"top": round(box_top, 2),
+                          "bottom": round(box_bottom, 2),
                           "left": round(left, 2), "right": round(right, 2)}
             layer = price_layers.get(int(pair.price_layer_index)) or {}
             if links_model.is_integrated_price_layer(layer, pair):
@@ -3351,8 +3397,14 @@ class AutoCartaBridge:
                     measured = dish_columns.get(int(pair.price_layer_index))
                     if measured:
                         pair_dx = float(pair.dx_offset)
-                        dish_x["left"] = measured[0] + pair_dx
-                        dish_x["right"] = measured[1] + pair_dx
+                        m_left = measured[0] + pair_dx
+                        m_right = measured[1] + pair_dx
+                        p_left = price_x.get("left")
+                        if p_left is not None:
+                            m_right = min(m_right, float(p_left) - 2.0)
+                        if m_right > m_left + 4.0:
+                            dish_x["left"] = m_left
+                            dish_x["right"] = m_right
                 price_box = dict(price_x, top=box_top, bottom=box_bottom)
                 dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
                 pairs.append({
@@ -4046,6 +4098,7 @@ class AutoCartaBridge:
             odd_even_mode = "default"
         want_jpg = bool(formats.get("jpg", True))
         allow_font_fallback_jpg = bool(formats.get("allow_font_fallback_jpg", False))
+        force_missing_fonts = bool(formats.get("force_missing_fonts", False))
         want_highlight = bool(formats.get("highlight_changes", False))
         want_pdf = bool(formats.get("pdf_cmyk", True))
         want_editable = bool(formats.get("tif_editable", False))
@@ -4283,7 +4336,13 @@ class AutoCartaBridge:
         missing_fonts = self._collect_missing_fonts(
             tpl_rows, wanted_set or None,
             photoshop_exe=eng_st.get("photoshop_exe") if use_photoshop_editable else None)
-        if missing_fonts and not allow_fallback_here:
+        font_fallback_forced = bool(missing_fonts and force_missing_fonts)
+        if font_fallback_forced:
+            warnings.append(
+                "Exportación forzada bajo tu propio riesgo: falta(n) la(s) fuente(s) %s; "
+                "Windows o Photoshop pueden sustituirlas y desbordar los precios."
+                % ", ".join(missing_fonts))
+        if missing_fonts and not allow_fallback_here and not force_missing_fonts:
             fonts_label = ", ".join(missing_fonts)
             msg = (
                 "Exportación bloqueada: falta instalar la(s) fuente(s) %s en Windows "
@@ -4382,6 +4441,8 @@ class AutoCartaBridge:
                 opts_kwargs["per_page_pdf"] = per_page_pdf
             if "pdf_options" in _opt_params:
                 opts_kwargs["pdf_options"] = dict(pdf_options)
+            if "force_missing_fonts" in _opt_params:
+                opts_kwargs["force_missing_fonts"] = font_fallback_forced
             if user_output:
                 try:
                     if "write_report_json" in inspect.signature(SE.ExportOptions).parameters:
@@ -4930,6 +4991,12 @@ class AutoCartaBridge:
             qa_ok = False
             errors.append("archivos de salida faltantes o vacios")
 
+        font_resolutions = []
+        for entry in reports:
+            report = entry[2]
+            if isinstance(report, dict):
+                font_resolutions.extend(report.get("font_resolutions") or [])
+
         engine_summary = _engine_summary()
         if not user_output and os.path.isdir(out_dir):
             try:
@@ -4976,6 +5043,9 @@ class AutoCartaBridge:
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
+                "missing_fonts": list(missing_fonts),
+                "font_fallback_forced": font_fallback_forced,
+                "font_resolutions": font_resolutions,
                 "text_fixes_applied": text_fixes_applied_total,
                 "dish_removals_applied": dish_removals_applied_total,
                 **engine_summary,
@@ -5211,8 +5281,14 @@ class AutoCartaBridge:
     @_guard
     def get_export_preflight(self, template_ids, category_code: str,
                              page_slugs=None,
-                             icc_profile: str = "Coated FOGRA39") -> dict:
+                             icc_profile: str = "Coated FOGRA39",
+                             formats: dict | None = None) -> dict:
         """Resumen rápido de preflight (solo lectura) antes de exportar."""
+        if isinstance(icc_profile, dict):
+            formats, icc_profile = icc_profile, "Coated FOGRA39"
+        formats = dict(formats or {})
+        force_missing_fonts = bool(formats.get("force_missing_fonts", False))
+        want_editable = bool(formats.get("tif_editable", False))
         if isinstance(template_ids, (int, str)):
             template_ids = [template_ids]
         tids = [int(t) for t in (template_ids or [])]
@@ -5349,8 +5425,16 @@ class AutoCartaBridge:
         except Exception:
             logger.exception("No se pudieron verificar los desbordamientos tipográficos")
 
-        missing_fonts = self._collect_missing_fonts(tpl_rows, wanted or None)
-        blocking_errors = [
+        photoshop_exe = None
+        if want_editable:
+            eng_st = self._resolve_render_engine()
+            if (eng_st.get("effective_engine") == "photoshop"
+                    and eng_st.get("photoshop_available")
+                    and not eng_st.get("photoshop_running")):
+                photoshop_exe = eng_st.get("photoshop_exe") or None
+        missing_fonts = self._collect_missing_fonts(
+            tpl_rows, wanted or None, photoshop_exe=photoshop_exe)
+        blocking_errors = [] if force_missing_fonts else [
             "Exportación bloqueada: falta instalar la fuente '%s' en Windows "
             "(sin ella el texto puede desbordarse y cortar dígitos de precios)."
             % fn
@@ -5364,7 +5448,12 @@ class AutoCartaBridge:
         if missing_compiled:
             pf_warnings.append("Sin compilar: %s" % ", ".join(missing_compiled[:3]))
         if missing_fonts:
-            pf_warnings.append("Fuentes sin instalar: %s" % ", ".join(missing_fonts))
+            if force_missing_fonts:
+                pf_warnings.append(
+                    "Exportarás bajo tu propio riesgo sin la(s) fuente(s): %s"
+                    % ", ".join(missing_fonts))
+            else:
+                pf_warnings.append("Fuentes sin instalar: %s" % ", ".join(missing_fonts))
         if unlinked_products:
             pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
         if overflow_count:
@@ -5377,8 +5466,8 @@ class AutoCartaBridge:
 
         return {
             "ok": True,
-            "blocked": bool(missing_fonts or blocking_overflow_items),
-            "can_export": not bool(missing_fonts or blocking_overflow_items),
+            "blocked": bool(blocking_errors),
+            "can_export": not bool(blocking_errors),
             "blocking_errors": blocking_errors,
             "templates_count": len(tids),
             "compiled_templates": compiled_count,
@@ -5386,6 +5475,8 @@ class AutoCartaBridge:
             "uncompiled_multipage_count": len(uncompiled_multipage),
             "uncompiled_multipage_templates": uncompiled_multipage,
             "missing_fonts": missing_fonts,
+            "can_force_missing_fonts": bool(missing_fonts),
+            "force_missing_fonts": force_missing_fonts,
             "required_fonts": sorted(used_price_fonts),
             "pages_count": pages_count,
             "total_products": total_products,

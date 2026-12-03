@@ -318,8 +318,10 @@ class PreviewCache:
             orig_w, orig_h = im.size
             orig_mode = im.mode
             raw_icc = im.info.get("icc_profile")
+            icc_assumed = False
             if orig_mode == "CMYK" and not raw_icc:
-                raise ValueError("fondo sin perfil ICC: %s" % path)
+                # compiled/ viejo sin perfil: FOGRA39 permite ver/exportar sin reimportar.
+                raw_icc, _icc_name, icc_assumed = SE._ensure_cmyk_icc(None)
             if max_height and orig_h > max_height:
                 scale = max_height / float(orig_h)
                 size = (max(1, int(round(orig_w * scale))), int(max_height))
@@ -329,7 +331,7 @@ class PreviewCache:
 
             if orig_mode == "CMYK":
                 color_mode = "CMYK"
-                icc = (bytes(raw_icc) if IP.icc_color_space(raw_icc) == "CMYK"
+                icc = (bytes(raw_icc) if raw_icc and IP.icc_color_space(raw_icc) == "CMYK"
                        else IP.load_icc_bytes("Coated FOGRA39")[0])
             else:
                 color_mode = "RGB"
@@ -381,6 +383,7 @@ class PreviewCache:
             "cmyk": arr,
             "icc": icc,
             "icc_digest": src_digest,
+            "icc_assumed": bool(icc_assumed),
             "color_mode": color_mode,
             "srgb": srgb_im,
             "srgb_arr": srgb_arr,
@@ -1213,6 +1216,12 @@ def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
         if cached is not None:
             return cached
         res = SE._price_layer_geometry(pl, base_ratio)
+        if res is None:
+            # Fuente no instalada en Windows: la geometria de overlays NO puede
+            # vaciarse (selection rects desfasados). El respaldo se limita a esta
+            # llamada; el export estricto de imprenta sigue intacto.
+            res = SE._price_layer_geometry(
+                pl, base_ratio, allow_font_fallback=True)
         if res is not None:
             with _CACHE._lock:
                 _CACHE._geometries[gkey] = res
@@ -1243,7 +1252,8 @@ def page_price_geometry(manifest: dict, page: dict, db_path: str,
 
 def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
                      f: float, price_left_px: float,
-                     bg_entry: dict | None = None) -> dict | None:
+                     bg_entry: dict | None = None,
+                     x_left_px: float = 0.0) -> dict | None:
     """Mide tira de tinta por plato y banda X del plato, a la izquierda del precio."""
     if not baselines or font_px <= 0:
         return None
@@ -1254,6 +1264,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             round(float(font_px), 2),
             round(float(f), 6),
             round(float(price_left_px), 2),
+            round(float(x_left_px), 2),
         )
         with _CACHE._lock:
             cached = bg_entry.get("dish_layouts", {}).get(cache_key)
@@ -1265,14 +1276,23 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
     if dark is None:
         ink = arr.astype(np.float64).mean(axis=2)
         paper = float(np.median(ink))
-        dark = ink > max(70.0, paper + 55.0)
+        # Soporta tanto texto oscuro sobre fondo claro (paper bajo en CMYK)
+        # como texto claro/blanco sobre fondo oscuro (paper alto en CMYK).
+        if paper > 90.0:
+            dark = ink < max(60.0, paper - 45.0)
+        else:
+            dark = ink > max(70.0, paper + 55.0)
         if bg_entry is not None:
             with _CACHE._lock:
                 bg_entry["_dark_mask"] = dark
 
-    x_right = int(min(w - 1, max(1, price_left_px - max(3.0, 10.0 * f))))
+    price_left_view = float(price_left_px) * float(f)
+    x_right = int(min(w - 1, max(1, price_left_view - max(3.0, 10.0 * f))))
     if x_right < 2:
         return None
+    x_left_min = int(max(0, round(float(x_left_px) * float(f)))) if x_left_px > 0 else 0
+    if x_right <= x_left_min + 2:
+        x_left_min = 0
     font_view = font_px * f
     margin_y = max(2, int(round(0.05 * font_view)))
     gap_limit = max(8, int(round(0.85 * font_view)))
@@ -1291,10 +1311,10 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             max_y = int(min(h, round(yc + 0.9 * font_view)))
         if max_y <= wy0:
             return None
-        # Zona X del texto: primer bloque de columnas con tinta a la izquierda del
-        # precio, para que una foto a la derecha no fabrique bandas falsas.
-        col_ink = dark[wy0:max_y, :x_right].sum(axis=0)
-        ink_cols = np.nonzero(col_ink > 1)[0]
+        # Zona X del texto: bloque de columnas con tinta a la izquierda del
+        # precio dentro de su columna, para no mezclar columnas ni fotos.
+        col_ink = dark[wy0:max_y, x_left_min:x_right].sum(axis=0)
+        ink_cols = np.nonzero(col_ink > 1)[0] + x_left_min
         if ink_cols.size == 0:
             return None
         xa, xb = int(ink_cols[0]), int(ink_cols[0])
@@ -1332,8 +1352,8 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
                      min(h, wy0 + last[1] + margin_y + 1)))
     block0 = min(r[0] for r in rows)
     block1 = max(r[1] for r in rows)
-    col_counts = dark[block0:block1, :x_right].sum(axis=0)
-    ink_cols = np.nonzero(col_counts > 0)[0]
+    col_counts = dark[block0:block1, x_left_min:x_right].sum(axis=0)
+    ink_cols = np.nonzero(col_counts > 0)[0] + x_left_min
     if ink_cols.size == 0:
         return None
     x1 = int(ink_cols[-1])
@@ -1368,7 +1388,8 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
             f = float(bg["scale"])
             base_ratio = _page_base_ratio(manifest, page)
             out = {}
-            for pl in page.get("price_layers") or []:
+            all_pls = list(page.get("price_layers") or [])
+            for pl in all_pls:
                 bbox = pl.get("bbox") or {}
                 left = float(bbox.get("left") or 0.0)
                 right = float(bbox.get("right") if bbox.get("right") is not None else left)
@@ -1379,8 +1400,18 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
                 if not geom:
                     continue
                 baselines = [float(v) for _k, v in sorted(geom["baselines"].items())]
+                # Si existe otra columna de precios estrictamente a la izquierda,
+                # acotar el escaneo del plato desde el borde derecho de esa columna.
+                x_left_px = 0.0
+                for other in all_pls:
+                    if other is pl:
+                        continue
+                    ob = other.get("bbox") or {}
+                    o_right = float(ob.get("right") or 0.0)
+                    if 0.0 < o_right < left - 40.0:
+                        x_left_px = max(x_left_px, o_right + 8.0)
                 layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f,
-                                          left, bg_entry=bg)
+                                          left, bg_entry=bg, x_left_px=x_left_px)
                 if layout:
                     out[int(pl.get("layer_index"))] = (layout["x0"] / f, layout["x1"] / f)
             return out
@@ -2056,9 +2087,17 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                 max(-left0, min(page_w - right0, delta["dx"])) * f
                             ] * len(keys))
                             if not links_model.is_integrated_price_layer(orig_pl):
+                                x_left_px = 0.0
+                                for other in orig_page.get("price_layers") or []:
+                                    if other is orig_pl:
+                                        continue
+                                    ob = other.get("bbox") or {}
+                                    o_right = float(ob.get("right") or 0.0)
+                                    if 0.0 < o_right < left0 - 40.0:
+                                        x_left_px = max(x_left_px, o_right + 8.0)
                                 layout = _dish_ink_layout(bg["cmyk"], baselines,
                                                           geom0["font_px"], f, left0,
-                                                          bg_entry=bg)
+                                                          bg_entry=bg, x_left_px=x_left_px)
                                 if layout:
                                     drect = _move_dish_with_price(
                                         arr, bg["cmyk"], layout, shifts, dx_views,
@@ -2188,6 +2227,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             "font_warnings": font_warnings,
             "cache_hit": False,
             "fast_path": bool(fast_path),
+            "icc_assumed": bool(bg.get("icc_assumed")),
         }
         _CACHE.put_render(render_key, {**result, "font_warnings": list(font_warnings)})
         if prewarm:

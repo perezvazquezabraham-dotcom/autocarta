@@ -859,6 +859,7 @@
   async function switchView(nextView, opts = {}) {
     if (!["preview", "sheet"].includes(nextView) || nextView === state.view) return;
     const dir = nextView === "sheet" ? 1 : -1;
+    if (typeof clearAuditHighlight === "function") clearAuditHighlight();
     exitLinksMode();
     applyAppView(nextView);
     triggerDirectionalSlide(nextView === "sheet" ? $("sheetWorkspace") : $("previewWorkspace"), dir);
@@ -6814,30 +6815,46 @@
     return n;
   }
 
+  function exportBlockState() {
+    const spelling = unresolvedSpellingCount() > 0
+      && !($("expConfirmSpelling") && $("expConfirmSpelling").checked);
+    const missing = (state.lastPreflightMissingFonts || []).filter(Boolean).length > 0;
+    const printFormat = !!($("expFmtPdf") && $("expFmtPdf").checked)
+      || !!($("expFmtTif") && $("expFmtTif").checked);
+    const fonts = missing && printFormat
+      && !($("expConfirmMissingFonts") && $("expConfirmMissingFonts").checked);
+    return { spelling, fonts };
+  }
+
+  function syncExportGate() {
+    const btn = $("btnRunExport");
+    if (!btn) return;
+    const block = exportBlockState();
+    btn.disabled = block.spelling || block.fonts;
+    btn.title = block.fonts
+      ? "Confirma el riesgo de exportar sin las fuentes, o instálalas con Reemplazar fuentes"
+      : (block.spelling ? "Confirma los avisos de ortografía o corrige las palabras" : "");
+  }
+
   function updateExportSpellingGate() {
     const pending = unresolvedSpellingCount();
     const box = $("exportSpellWarning");
-    const btn = $("btnRunExport");
     const chk = $("expConfirmSpelling");
-    if (!box || !btn) return;
+    if (!box) return;
     if (pending > 0) {
       box.hidden = false;
       const text = $("exportSpellWarningText");
       if (text) text.textContent = `Hay ${pending} palabra(s) que podrían estar mal escritas.`;
       if (chk) chk.checked = false;
-      btn.disabled = true;
     } else {
       box.hidden = true;
       if (chk) chk.checked = false;
-      btn.disabled = false;
     }
+    syncExportGate();
   }
 
   function refreshExportGateAfterRun() {
-    const btn = $("btnRunExport");
-    const chk = $("expConfirmSpelling");
-    if (!btn) return;
-    btn.disabled = unresolvedSpellingCount() > 0 && !(chk && chk.checked);
+    syncExportGate();
   }
 
   document.addEventListener("click", (e) => {
@@ -7425,15 +7442,54 @@
       .replace(/^[._\s]+|[._\s]+$/g, "") || "Carta";
   }
 
+  // Página que el usuario está viendo, como índice real en state.pages.
+  // Prioridad determinista: celda de hoja -> filtro de página -> página activa.
+  // Los nombres no numéricos (PIZZA, PASTA) se resuelven por slug/nombre.
+  function pageIndexForRef(slug, templateId, name) {
+    if (!state.pages.length) return -1;
+    const tpl = templateId === null || templateId === undefined || templateId === ""
+      ? null : String(templateId);
+    return state.pages.findIndex((page) => {
+      const sameTpl = tpl === null || String(page.template_id) === tpl;
+      if (slug && sameTpl && String(page.slug) === String(slug)) return true;
+      return Boolean(name) && sameTpl && normalizedPageName(page.name) === normalizedPageName(name);
+    });
+  }
+
+  function currentExportPage() {
+    if (!state.pages.length) return null;
+    if (state.view === "sheet") {
+      const proof = sheetProofMetaForSelection();
+      const meta = proof && proof.meta;
+      if (meta) {
+        const byRef = pageIndexForRef(meta.page_slug, meta.template_id, meta.page_name);
+        if (byRef >= 0) return state.pages[byRef];
+        const num = Number(meta.page_number) || pageNumberFromName(meta.page_name);
+        if (num) {
+          const byNum = state.pages.findIndex((p) => p.page_num === num);
+          if (byNum >= 0) return state.pages[byNum];
+        }
+      }
+      const filter = state.sheetPageFilter || "all";
+      if (filter !== "all") {
+        const byFilter = state.pages.findIndex((p) =>
+          formatSheetPageBtn(p.name) === filter
+          || normalizedPageName(p.name) === normalizedPageName(filter));
+        if (byFilter >= 0) return state.pages[byFilter];
+      }
+    }
+    if (state.activePage) {
+      const byActive = pageIndexForRef(
+        state.activePage.slug, state.activePage.template_id, state.activePage.name);
+      if (byActive >= 0) return state.pages[byActive];
+    }
+    return null;
+  }
+
   function currentPreviewPageNum() {
-    if (state.view === "sheet") return 1;
-    if (!state.pages.length) return 1;
-    const idx = state.pages.findIndex((p) => state.activePage
-      && p.slug === state.activePage.slug
-      && p.template_id === state.activePage.template_id);
-    if (idx < 0) return 1;
-    const match = String(state.pages[idx].name || state.pages[idx].index || "").match(/\d+/);
-    return match ? Number(match[0]) : idx + 1;
+    const page = currentExportPage();
+    const idx = page ? state.pages.indexOf(page) : -1;
+    return idx >= 0 ? idx + 1 : 1;
   }
 
   function suggestExportBaseName() {
@@ -7473,8 +7529,24 @@
   // Geometría espejo de standalone_exporter._pdf_page_layout. Nunca edita precios,
   // ligas ni la BD: solo dibuja cómo saldrá la hoja con el preprensa elegido.
   const EXPORT_PREVIEW_CACHE_MAX = 8;
-  const exportPreviewState = { pages: [], index: 0, seq: 0, img: null, timer: null, raf: 0, cache: new Map() };
+  const exportPreviewState = { pages: [], index: 0, seq: 0, img: null, timer: null, raf: 0, cache: new Map(), focusKey: "" };
   const exportPreviewPagesCache = new Map();
+
+  function exportPreviewPageKey(page) {
+    return page ? `${page.template_id}|${page.slug || ""}` : "";
+  }
+
+  function focusExportPreviewOnCurrentPage() {
+    exportPreviewState.focusKey = exportPreviewPageKey(currentExportPage());
+  }
+
+  function exportPreviewFormatLabel() {
+    const parts = [];
+    if ($("expFmtPdf") && $("expFmtPdf").checked) parts.push("PDF 300 DPI");
+    if ($("expFmtTif") && $("expFmtTif").checked) parts.push("TIF editable");
+    if ($("expFmtJpg") && $("expFmtJpg").checked) parts.push("JPG sRGB");
+    return parts.length ? parts.join(" + ") : "Sin formato seleccionado";
+  }
 
   function exportPreviewPageInfo(page) {
     const dpi = Number(page.source_dpi) || Number(page.dpi) || 300;
@@ -7603,6 +7675,8 @@
   function drawExportPreviewCanvas() {
     const canvas = $("exportPreviewCanvas");
     if (!canvas) return;
+    const formatEl = $("exportPreviewFormat");
+    if (formatEl) formatEl.textContent = exportPreviewFormatLabel();
     const stage = canvas.parentElement;
     const geo = exportPreviewGeometry();
     const empty = $("exportPreviewEmpty");
@@ -7825,6 +7899,13 @@
     drawExportPreviewCanvas();
     const pages = await exportPreviewScopePages();
     st.pages = pages || [];
+    // Al abrir Exportar, la vista previa arranca en la página que el usuario veía.
+    const focusKey = st.focusKey;
+    st.focusKey = "";
+    if (focusKey) {
+      const idx = st.pages.findIndex((p) => exportPreviewPageKey(p) === focusKey);
+      if (idx >= 0) st.index = idx;
+    }
     if (st.index >= st.pages.length) st.index = Math.max(0, st.pages.length - 1);
     renderExportPreviewPager();
     await exportPreviewLoadImage();
@@ -7888,6 +7969,7 @@
     if ($("expFmtTif")) $("expFmtTif").checked = false;
     if ($("expIncludeChangesXlsx")) $("expIncludeChangesXlsx").checked = false;
     if ($("chkAllowFontFallbackJpg")) $("chkAllowFontFallbackJpg").checked = false;
+    if ($("expConfirmMissingFonts")) $("expConfirmMissingFonts").checked = false;
     if ($("exportAdvanced")) $("exportAdvanced").open = false;
     if ($("expOrganizeByMenu")) $("expOrganizeByMenu").checked = false;
     if ($("expOddEvenMode")) $("expOddEvenMode").value = "default";
@@ -7922,13 +8004,15 @@
       $("expPageTo").max = String(total);
     }
     if ($("expPageRangeLabel")) {
-      $("expPageRangeLabel").textContent = `Solo la página actual (Pág. ${pageNum}) o un rango`;
+      const page = currentExportPage();
+      const pageTag = page && page.name ? String(page.name) : `Pág. ${pageNum}`;
+      $("expPageRangeLabel").textContent = `Solo la página actual (${pageTag}) o un rango`;
     }
     if ($("expPageRangeHint")) {
       $("expPageRangeHint").textContent = `Total: ${state.pages.length || 1} página(s)`;
     }
     if ($("expBaseName")) $("expBaseName").value = suggestExportBaseName();
-    if ($("btnRunExport")) $("btnRunExport").disabled = false;
+    syncExportGate();
   }
 
   function resolveExportTargets() {
@@ -7967,6 +8051,8 @@
     const switchBtn = $("btnSwitchJpgOnly");
     const allowLabel = $("lblAllowFontFallbackJpg");
     const allowChk = $("chkAllowFontFallbackJpg");
+    const confirmLabel = $("lblConfirmMissingFonts");
+    const confirmChk = $("expConfirmMissingFonts");
     if (!box) return;
     const missing = Array.isArray(state.lastPreflightMissingFonts)
       ? state.lastPreflightMissingFonts.filter(Boolean)
@@ -7974,6 +8060,8 @@
     if (!missing.length) {
       box.hidden = true;
       if (allowChk) allowChk.checked = false;
+      if (confirmChk) confirmChk.checked = false;
+      syncExportGate();
       return;
     }
     const pdf = !!($("expFmtPdf") && $("expFmtPdf").checked);
@@ -7982,12 +8070,15 @@
     if (msg) {
       msg.textContent = onlyJpg
         ? `Falta instalar ${missing.join(", ")}. Puedes generar el JPG de revisión usando una fuente similar:`
-        : `Falta instalar ${missing.join(", ")} para exportar PDF/TIF de imprenta. Para revisar precios rápido, puedes exportar solo JPG con fuente de respaldo.`;
+        : `Falta instalar ${missing.join(", ")} para exportar PDF/TIF de imprenta. Windows usaría una fuente parecida y puede correr el texto o cortar dígitos.`;
     }
     if (switchBtn) switchBtn.hidden = onlyJpg;
     if (allowLabel) allowLabel.hidden = !onlyJpg;
     if (allowChk && !onlyJpg) allowChk.checked = false;
+    if (confirmLabel) confirmLabel.hidden = onlyJpg;
+    if (confirmChk && onlyJpg) confirmChk.checked = false;
     box.hidden = false;
+    syncExportGate();
   }
 
   // ---------- Reemplazo de fuentes (estilo Photoshop) ----------
@@ -8598,22 +8689,33 @@
   }
 
   function auditPageIdentity(item) {
+    const slug = auditPick(item, ["page_slug", "pageSlug", "slug"]);
     const raw = auditPageValue(item);
-    if (raw === null) return "";
-    const number = pageNumberFromName(raw);
-    return number !== null ? `page:${number}` : `name:${normalizedPageName(raw)}`;
+    if (slug === null && raw === null) return "";
+    const tpl = auditPick(item, ["template_id", "templateId", "tpl_id"]);
+    const number = slug === null ? pageNumberFromName(raw) : null;
+    const pageKey = slug !== null
+      ? `slug:${normalizedPageName(slug)}`
+      : (number !== null ? `page:${number}` : `name:${normalizedPageName(raw)}`);
+    return tpl === null || tpl === "" ? pageKey : `tpl:${tpl}|${pageKey}`;
   }
 
   function auditPageForItem(item) {
-    const identity = auditPageIdentity(item);
-    if (!identity) return null;
+    const slug = auditPick(item, ["page_slug", "pageSlug", "slug"]);
+    const tpl = auditPick(item, ["template_id", "templateId", "tpl_id"]);
+    const raw = auditPageValue(item);
+    const number = pageNumberFromName(raw);
+    const name = normalizedPageName(raw);
     return (state.pages || []).find((page) => {
-      const raw = page.name || page.slug || page.page_num || page.index;
-      if (raw === null || raw === undefined || raw === "") return false;
-      const number = typeof raw === "number" ? raw : pageNumberFromName(raw);
-      return number !== null
-        ? identity === `page:${number}`
-        : identity === `name:${normalizedPageName(raw)}`;
+      const sameTpl = tpl === null || tpl === "" || String(page.template_id) === String(tpl);
+      if (!sameTpl) return false;
+      // El slug identifica la hoja aunque su nombre no tenga número (PIZZA, PASTA).
+      if (slug !== null && String(page.slug) === String(slug)) return true;
+      const rawPage = page.name || page.slug || page.page_num || page.index;
+      if (rawPage === null || rawPage === undefined || rawPage === "") return false;
+      const pageNum = typeof rawPage === "number" ? rawPage : pageNumberFromName(rawPage);
+      if (number !== null && pageNum !== null) return number === pageNum;
+      return Boolean(name) && name === normalizedPageName(rawPage);
     }) || null;
   }
 
@@ -9446,6 +9548,112 @@
     });
   }
 
+  const AUDIT_KIND_LABELS = {
+    double_space: "Doble espacio",
+    typo: "Error de dedo",
+    space_before_punct: "Espacio antes del signo",
+    unit_glued: "Unidad pegada",
+    missing_period: "Falta punto",
+    placeholder_text: "Texto de relleno",
+  };
+
+  function auditHighlightText(item) {
+    const raw = String(auditPick(item, ["old", "excerpt"]) || "").replace(/\s+/g, " ").trim();
+    if (!raw) return "texto marcado";
+    return raw.length > 36 ? `${raw.slice(0, 36)}…` : raw;
+  }
+
+  // Fragmento exacto del error dentro de #auditWalkSummary. Los espacios dobles
+  // se muestran como · · para que se vean aunque el fondo del mark sea tenue.
+  function auditExcerptMarkHtml(item) {
+    const excerpt = String(auditPick(item, ["excerpt"]) || "").trim();
+    if (!excerpt) return "";
+    const kind = String(auditPick(item, ["kind"]) || "");
+    const old = String(auditPick(item, ["old"]) || "");
+    let range = null;
+    const explicitStart = auditPick(item, ["excerpt_start"]);
+    const explicitEnd = auditPick(item, ["excerpt_end"]);
+    if (explicitStart !== null && explicitEnd !== null) {
+      const s = Number(explicitStart);
+      const e = Number(explicitEnd);
+      if (Number.isFinite(s) && Number.isFinite(e) && s >= 0 && e > s && e <= excerpt.length) {
+        range = [s, e];
+      }
+    }
+    if (!range && old) {
+      const at = excerpt.indexOf(old);
+      if (at >= 0) range = [at, at + old.length];
+    }
+    if (!range) {
+      const s = Number(auditPick(item, ["start"]));
+      const e = Number(auditPick(item, ["end"]));
+      if (Number.isFinite(s) && Number.isFinite(e) && s >= 0 && e > s && e <= excerpt.length) {
+        range = [s, e];
+      }
+    }
+    if (!range) {
+      return kind === "double_space"
+        ? `${escapeHtml(excerpt)} <mark class="audit-excerpt-mark">· ·</mark>`
+        : escapeHtml(excerpt);
+    }
+    let inside = excerpt.slice(range[0], range[1]);
+    if (kind === "double_space") inside = inside.replace(/ /g, "·");
+    return `${escapeHtml(excerpt.slice(0, range[0]))}<mark class="audit-excerpt-mark">${escapeHtml(inside)}</mark>${escapeHtml(excerpt.slice(range[1]))}`;
+  }
+
+  function clearAuditHighlight() {
+    const layer = $("auditHighlight");
+    if (!layer) return;
+    layer.innerHTML = "";
+    layer.classList.remove("is-visible");
+  }
+
+  function focusAuditHighlight(item) {
+    const layer = $("auditHighlight");
+    if (!layer || !item) return;
+    layer.innerHTML = "";
+    const box = item.box;
+    const x = Number(box && box.x);
+    const y = Number(box && box.y);
+    const w = Number(box && box.w);
+    const h = Number(box && box.h);
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) {
+      layer.classList.remove("is-visible");
+      return;
+    }
+    // 0.6 % de aire: el marco rodea el texto sin taparlo.
+    const pad = 0.006;
+    const left = Math.max(0, x - pad);
+    const top = Math.max(0, y - pad);
+    const right = Math.min(1, x + w + pad);
+    const bottom = Math.min(1, y + h + pad);
+    const paint = document.createElement("div");
+    paint.className = "audit-highlight-box";
+    paint.style.left = `${left * 100}%`;
+    paint.style.top = `${top * 100}%`;
+    paint.style.width = `${Math.min(100 - left * 100, Math.max(0.8, (right - left) * 100))}%`;
+    paint.style.height = `${Math.min(100 - top * 100, Math.max(0.8, (bottom - top) * 100))}%`;
+    if (y < 0.12) paint.classList.add("is-label-inside");
+    if (x > 0.62) paint.classList.add("is-label-right");
+    const label = document.createElement("span");
+    label.className = "audit-highlight-label";
+    label.textContent = `${AUDIT_KIND_LABELS[String(auditPick(item, ["kind"]) || "")] || "Revisar"}: ${auditHighlightText(item)}`;
+    paint.appendChild(label);
+    layer.appendChild(paint);
+    layer.classList.add("is-visible");
+
+    // Acerca y centra la hoja sobre el error para que se vea al instante.
+    const paper = $("specimenPaper");
+    const paperW = paper ? paper.offsetWidth : 0;
+    const paperH = paper ? paper.offsetHeight : 0;
+    if (paperW > 0 && paperH > 0) {
+      if (state.zoom < 1.35) state.zoom = 1.35;
+      state.panX = -state.zoom * (x + w / 2 - 0.5) * paperW;
+      state.panY = -state.zoom * (y + h / 2 - 0.5) * paperH;
+      applyZoomTransform();
+    }
+  }
+
   function renderAuditWalkBar(entry, position, total) {
     const bar = $("auditWalkBar");
     if (!bar || !entry) return;
@@ -9453,11 +9661,12 @@
     const summary = $("auditWalkSummary");
     const pageLabel = state.activePage && (state.activePage.name || `Pag ${state.activePage.page_num || state.activePage.index}`)
       || auditPageLabel(entry.item);
-    const text = `${pageLabel} · ${auditWalkSummary(state.auditWalk.tab, entry.item)}`;
-    if (counter) counter.textContent = `Error ${position} de ${total}`;
+    const message = auditWalkSummary(state.auditWalk.tab, entry.item);
+    const excerptHtml = auditExcerptMarkHtml(entry.item);
+    if (counter) counter.textContent = `Error ${position} de ${total} (en esta hoja)`;
     if (summary) {
-      summary.textContent = text;
-      summary.title = text;
+      summary.innerHTML = `${escapeHtml(pageLabel)} · ${escapeHtml(message)}${excerptHtml ? ` · <span class="audit-walk-excerpt">${excerptHtml}</span>` : ""}`;
+      summary.title = `${pageLabel} · ${message} · ${String(auditPick(entry.item, ["excerpt"]) || "")}`;
     }
     const prev = $("btnAuditWalkPrev");
     const next = $("btnAuditWalkNext");
@@ -9485,6 +9694,7 @@
     renderPagePaginator();
     renderPreviewTable();
     await renderLiveProof();
+    focusAuditHighlight(entry.item);
     scheduleUiStateSave();
     const identity = auditPageIdentity(entry.item);
     const pageEntries = auditWalkEntries(nextTab).filter((candidate) => auditPageIdentity(candidate.item) === identity);
@@ -9516,6 +9726,7 @@
   function closeAuditWalkBar() {
     const bar = $("auditWalkBar");
     if (bar) bar.hidden = true;
+    if (typeof clearAuditHighlight === "function") clearAuditHighlight();
     state.auditWalk = null;
   }
 
@@ -9700,7 +9911,13 @@
       : [];
     const allowFallbackJpg = Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked);
     const allowFallbackHere = allowFallbackJpg && wantJpg && !wantPdf && !wantTif;
-    if (missingFonts.length > 0 && !allowFallbackHere) {
+    const wantsPrint = wantPdf || wantTif;
+    const forceMissingFonts = Boolean($("expConfirmMissingFonts") && $("expConfirmMissingFonts").checked);
+    if (missingFonts.length > 0 && wantsPrint && !forceMissingFonts) {
+      toast("Confirma que entiendes el riesgo de exportar sin las fuentes, o instálalas con Reemplazar fuentes.", true);
+      return;
+    }
+    if (missingFonts.length > 0 && !wantsPrint && !allowFallbackHere) {
       toast(
         `Exportación bloqueada: falta instalar ${missingFonts.join(", ")} en Windows (sin ella el texto puede desbordarse y cortar precios). Instálala o usa "Reemplazar fuentes...".`,
         true
@@ -9770,6 +9987,7 @@
         tif_editable: wantTif,
         include_changes_xlsx: includeXlsx,
         allow_font_fallback_jpg: Boolean($("chkAllowFontFallbackJpg") && $("chkAllowFontFallbackJpg").checked),
+        force_missing_fonts: Boolean(forceMissingFonts && missingFonts.length > 0),
         organize_by_menu: organizeByMenu,
         odd_even_mode: oddEvenMode,
         bleed_mm: bleedMm,
@@ -9807,9 +10025,17 @@
       box.hidden = false;
       if (res && res.ok) {
         $("exportProgressText").textContent = `Completado en ${res.elapsed_s || 0}s`;
+        const forcedFonts = res.font_fallback_forced
+          ? ((Array.isArray(res.missing_fonts) && res.missing_fonts.length)
+            ? res.missing_fonts : (state.lastPreflightMissingFonts || []))
+          : [];
+        const forcedNote = forcedFonts.length
+          ? `<p class="export-result-risk">Exportado sin ${escapeHtml(forcedFonts.join(", "))}. Windows usó una fuente de respaldo: revisa que no se hayan cortado dígitos.</p>`
+          : "";
         box.innerHTML = `
           <strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/>
           <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
+          ${forcedNote}
           ${res.out_dir ? `<div class="export-result-actions"><button type="button" id="btnOpenExportedDir" class="secondary-btn">Abrir carpeta</button></div>` : ""}
         `;
         const openBtn = $("btnOpenExportedDir");
@@ -11741,6 +11967,7 @@
     // Export modal triggers (avisa si hay faltas de ortografía sin revisar)
     const openExportGuarded = () => {
       resetExportOptions();
+      focusExportPreviewOnCurrentPage();
       openModal("exportModal");
       updateExportSpellingGate();
       syncExportTextFixesNote();
@@ -11749,9 +11976,10 @@
     };
     $("btnOpenExportPreview").addEventListener("click", openExportGuarded);
     $("btnOpenExportSheet").addEventListener("click", openExportGuarded);
-    $("expConfirmSpelling").addEventListener("change", () => {
-      $("btnRunExport").disabled = unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked;
-    });
+    $("expConfirmSpelling").addEventListener("change", syncExportGate);
+    if ($("expConfirmMissingFonts")) {
+      $("expConfirmMissingFonts").addEventListener("change", syncExportGate);
+    }
     document.querySelectorAll('input[name="exportScope"]').forEach((r) => {
       r.addEventListener("change", () => {
         $("pageRangeRow").hidden = r.value !== "page_range" || !r.checked;
@@ -11782,6 +12010,7 @@
       if (el) el.addEventListener("change", () => {
         syncExportFontFallbackBox();
         syncPrepressState();
+        syncExportGate();
       });
     });
 

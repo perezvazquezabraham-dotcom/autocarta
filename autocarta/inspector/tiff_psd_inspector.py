@@ -765,6 +765,27 @@ def _read_rational_tag(f, tags, tag, e, bigtiff):
     return None
 
 
+def read_psd_icc_resource(f, start: int, end: int) -> bytes:
+    """Lee el recurso 1039 (perfil ICC) de la seccion de recursos de un PSD."""
+    pos = start
+    while pos + 12 <= end:
+        f.seek(pos)
+        if f.read(4) != b"8BIM":
+            break
+        rid = struct.unpack(">H", f.read(2))[0]
+        nlen = f.read(1)[0]
+        name_size = nlen + 1
+        if name_size % 2:
+            name_size += 1
+        f.seek(name_size, 1)
+        sz = struct.unpack(">I", f.read(4))[0]
+        data_off = f.tell()
+        if rid == 1039 and 0 < sz < 16 * 1024 * 1024:
+            return f.read(sz)
+        pos = data_off + sz + (sz % 2)
+    return b""
+
+
 def icc_profile_name(data: bytes):
     """Extrae el nombre legible del perfil ICC (tag 'desc' o 'mluc')."""
     if not data or len(data) < 132:
@@ -1598,7 +1619,7 @@ def _count_layers(node):
 # Orquestacion: inspect_file
 # ---------------------------------------------------------------------------
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 _INSPECT_CACHE = {}
 _INSPECT_CACHE_LOCK = threading.Lock()
 _INSPECT_CACHE_MAX_ENTRIES = 32
@@ -1832,6 +1853,9 @@ def _inspect_file_uncached(path, include_linked=True):
                 ir_len = struct.unpack(">I", f.read(4))[0]
                 ir_start = f.tell()
                 ir_blocks = walk_8bim_blocks(f, ir_start, ir_start + ir_len, rev, e)
+                icc = read_psd_icc_resource(f, ir_start, ir_start + ir_len)
+                result["icc_profile_bytes"] = len(icc) if icc else 0
+                result["icc_profile_name"] = icc_profile_name(icc) if icc else None
                 f.seek(ir_start + ir_len)
                 lm_len = struct.unpack(">Q" if psb else ">I", f.read(8 if psb else 4))[0]
                 lm_start = f.tell()
@@ -1864,6 +1888,11 @@ def _inspect_file_uncached(path, include_linked=True):
                 raise ValueError("extension no soportada: %s" % ext)
     except Exception as exc:
         result["errors"].append("fatal: %r" % exc)
+
+    if result.get("color_mode") == "CMYK" and not result.get("icc_profile_bytes"):
+        result["warnings"].append(
+            "Maestro CMYK sin perfil ICC embebido; se asumirá Coated FOGRA39 "
+            "para vista previa y exportación.")
 
     # Arbol de grupos + rutas
     root, group_frames = build_group_tree(layers)

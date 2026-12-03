@@ -333,6 +333,7 @@
               <div id="previewFontWarn" class="preview-font-warn" hidden></div>
               <div id="guidesOverlay" class="guides-overlay" hidden></div>
               <div id="linksOverlay" class="links-overlay"></div>
+              <div id="auditHighlight" class="audit-highlight-overlay" aria-hidden="true"></div>
               <div id="previewLoader" class="preview-loader" hidden>
                 <span class="spinner"></span>
               </div>
@@ -467,49 +468,39 @@
 
       <div class="modal-body">
         <div class="export-controls-col">
-        <div id="exportPreflightBar" class="preflight-bar" hidden></div>
-        <div id="exportTextFixesNote" class="preflight-bar" hidden></div>
-
-        <div id="exportFontFallbackBox" class="spell-warn-box font-fallback-box" hidden>
-          <p id="exportFontFallbackMsg"></p>
-          <div class="font-fallback-controls">
-            <button type="button" id="btnExportFontReplace" class="secondary-btn">Reemplazar fuentes...</button>
-            <button type="button" id="btnSwitchJpgOnly" class="secondary-btn" hidden>Cambiar a solo JPG</button>
-            <label id="lblAllowFontFallbackJpg" class="check-row" hidden>
-              <input type="checkbox" id="chkAllowFontFallbackJpg" />
-              <span>Exportar JPG de revisión con fuente de respaldo</span>
-            </label>
+          <div class="export-quick-status">
+            <div id="exportPreflightBar" class="preflight-bar" hidden></div>
+            <div id="exportTextFixesNote" class="preflight-bar" hidden></div>
           </div>
-        </div>
 
-        <div class="form-block">
-          <label class="form-label">Formatos de salida</label>
-          <div class="check-pill-row">
+          <section class="export-section" aria-labelledby="exportFormatsTitle">
+            <h3 id="exportFormatsTitle" class="export-section-title">Qué archivos generar</h3>
+            <div class="check-pill-row export-format-row">
             <label class="check-card">
               <input type="checkbox" id="expFmtJpg" checked />
               <span class="check-box"></span>
-              <span class="check-text"><strong>JPG</strong><small>Revisión rápida sRGB</small></span>
+              <span class="check-text"><strong>JPG</strong><small>Para revisar en celular o WhatsApp</small></span>
             </label>
             <label class="check-card">
               <input type="checkbox" id="expFmtPdf" checked />
               <span class="check-box"></span>
-              <span class="check-text"><strong>PDF</strong><small>Imprenta 300 DPI</small></span>
+              <span class="check-text"><strong>PDF 300 DPI</strong><small>Para mandar a imprenta</small></span>
             </label>
             <label class="check-card">
               <input type="checkbox" id="expFmtTif" />
               <span class="check-box"></span>
-              <span class="check-text"><strong>TIF</strong><small>Editable por capas</small></span>
+              <span class="check-text"><strong>TIF editable</strong><small>Para seguir editando en Photoshop</small></span>
             </label>
-          </div>
-          <label class="radio-row export-extra-opt">
-            <input type="checkbox" id="expIncludeChangesXlsx" />
-            <span>Incluir <strong>Resumen_Cambios.xlsx</strong> (reporte ejecutivo de precios)</span>
-          </label>
-        </div>
+            </div>
+            <label class="radio-row export-extra-opt">
+              <input type="checkbox" id="expIncludeChangesXlsx" />
+              <span>Incluir <strong>Resumen_Cambios.xlsx</strong> con el reporte de precios</span>
+            </label>
+          </section>
 
-        <div class="form-block">
-          <label class="form-label">¿Qué deseas exportar?</label>
-          <div class="scope-options">
+          <section class="export-section" aria-labelledby="exportScopeTitle">
+            <h3 id="exportScopeTitle" class="export-section-title">Qué páginas y precios usar</h3>
+            <div class="scope-options">
             <label class="radio-row">
               <input type="radio" name="exportScope" value="page_range" checked />
               <span id="expPageRangeLabel">Solo la página actual (Pág. 1) o un rango</span>
@@ -524,34 +515,37 @@
             </label>
           </div>
 
-          <div id="pageRangeRow" class="page-range-row">
-            <label>De página <input type="number" id="expPageFrom" min="1" value="1" /></label>
-            <label>a página <input type="number" id="expPageTo" min="1" value="1" /></label>
-            <span class="range-hint" id="expPageRangeHint"></span>
-          </div>
-        </div>
+            <div id="pageRangeRow" class="page-range-row">
+              <label>De página <input type="number" id="expPageFrom" min="1" value="1" /></label>
+              <label>a página <input type="number" id="expPageTo" min="1" value="1" /></label>
+              <span class="range-hint" id="expPageRangeHint"></span>
+            </div>
+            <div class="form-block">
+              <label class="form-label" for="expCategorySelect">Lista de precios (sucursal)</label>
+              <select id="expCategorySelect" class="modal-select"></select>
+            </div>
+          </section>
 
-        <div class="form-block" id="exportBaseNameBlock">
-          <label class="form-label" for="expBaseName">Nombre base del archivo</label>
-          <input type="text" id="expBaseName" class="modal-input" value="Carta_Pag_1" />
-          <span class="muted-note">Se usa al exportar varios archivos; con un solo archivo eliges carpeta y nombre en el diálogo Guardar como…</span>
-        </div>
+          <section class="export-section" aria-labelledby="exportNameTitle">
+            <h3 id="exportNameTitle" class="export-section-title">Nombre y color</h3>
+            <div class="export-grid-2">
+              <div class="form-block" id="exportBaseNameBlock">
+                <label class="form-label" for="expBaseName">Nombre base del archivo</label>
+                <input type="text" id="expBaseName" class="modal-input" value="Carta_Pag_1" />
+              </div>
+              <div class="form-block">
+                <label class="form-label" for="expIccSelect">Perfil ICC CMYK</label>
+                <select id="expIccSelect" class="modal-select"></select>
+              </div>
+            </div>
+            <span class="muted-note">Se usa cuando exportas varios archivos. Con un solo archivo eliges carpeta y nombre en Guardar como.</span>
+          </section>
 
-        <div class="form-block two-col">
-          <div>
-            <label class="form-label" for="expCategorySelect">Lista de precios / Sucursal</label>
-            <select id="expCategorySelect" class="modal-select"></select>
-          </div>
-          <div>
-            <label class="form-label" for="expIccSelect">Perfil ICC CMYK</label>
-            <select id="expIccSelect" class="modal-select"></select>
-          </div>
-        </div>
-
-        <details id="exportAdvanced" class="export-advanced">
-          <summary class="export-advanced-summary">Ajustes adicionales</summary>
-          <div class="export-advanced-body">
-            <label class="check-row">
+          <details id="exportAdvanced" class="export-advanced">
+            <summary class="export-advanced-summary">Preprensa, marcas de corte y carpetas</summary>
+            <div class="export-advanced-body">
+              <p class="export-advanced-note">La sangría es el margen extra que se recorta al imprimir. Las marcas de corte le dicen a la imprenta dónde cortar.</p>
+              <label class="check-row">
               <input type="checkbox" id="expOrganizeByMenu" />
               <span>Organizar carpetas por menú (Desayunos / Comidas / Bebidas)</span>
             </label>
@@ -619,9 +613,26 @@
               </div>
             </div>
           </div>
-        </details>
+          </details>
 
-        <div id="exportSpellWarning" class="export-spell-warning" hidden>
+          <div class="export-risk-zone">
+            <div id="exportFontFallbackBox" class="spell-warn-box font-fallback-box" hidden>
+              <p id="exportFontFallbackMsg"></p>
+              <label id="lblConfirmMissingFonts" class="check-row export-risk-check">
+                <input type="checkbox" id="expConfirmMissingFonts" />
+                <span>Entiendo el riesgo: exportar igual aunque falten fuentes (pueden cambiar anchos o cortarse dígitos)</span>
+              </label>
+              <div class="font-fallback-controls">
+                <button type="button" id="btnExportFontReplace" class="secondary-btn">Reemplazar fuentes...</button>
+                <button type="button" id="btnSwitchJpgOnly" class="secondary-btn" hidden>Cambiar a solo JPG</button>
+                <label id="lblAllowFontFallbackJpg" class="check-row" hidden>
+                  <input type="checkbox" id="chkAllowFontFallbackJpg" />
+                  <span>Exportar JPG de revisión con fuente de respaldo</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="exportSpellWarning" class="export-spell-warning" hidden>
           <strong id="exportSpellWarningText">Hay palabras que podrían estar mal escritas.</strong>
           <p class="export-spell-explain">
             Si exportas así, esas palabras saldrán con ese error en tu carta impresa y podrían no coincidir cuando actualices precios desde Excel.
@@ -633,9 +644,10 @@
           <div class="export-spell-actions">
             <button type="button" id="btnGoFixSpelling" class="secondary-btn">Ir a corregir ahora</button>
           </div>
-        </div>
+            </div>
+          </div><!-- /export-risk-zone -->
 
-        <div id="exportProgressBox" class="progress-box" hidden>
+          <div id="exportProgressBox" class="progress-box" hidden>
           <div class="progress-bar"><div class="progress-fill" id="exportProgressFill"></div></div>
           <p id="exportProgressText">Generando archivos…</p>
         </div>
@@ -645,8 +657,10 @@
 
         <div id="exportPreviewPane" class="export-preview-col">
           <div class="export-preview-topbar">
-            <span class="export-preview-title">Vista previa de salida</span>
-            <span class="export-preview-pill">Solo lectura</span>
+            <div class="export-preview-heading">
+              <span class="export-preview-title">Vista previa de salida</span>
+              <span id="exportPreviewFormat" class="export-preview-format"></span>
+            </div>
             <div class="export-preview-pager">
               <button type="button" id="exportPreviewPrev" aria-label="Página anterior">‹</button>
               <span id="exportPreviewPageLabel">Pág. 1 / 1</span>

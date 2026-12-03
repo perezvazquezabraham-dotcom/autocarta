@@ -19,6 +19,7 @@ import gc
 import io
 import math
 import os
+import re
 import struct
 import zlib
 from functools import lru_cache
@@ -1420,6 +1421,7 @@ class LayeredDocument:
         self.bps = 8
         self.dpi = 300.0
         self.icc_profile: bytes | None = None
+        self.icc_assumed = False
         self.rev = False
         self.fe = ">"
         self.wide = False
@@ -1448,6 +1450,7 @@ class LayeredDocument:
                 if xres:
                     self.dpi = round(xres * 2.54, 2) if resunit == 3 else round(xres, 2)
                 self.icc_profile = INSP._read_tag_data(f, tags, 34675, e_tif, bigtiff)
+                self._ensure_cmyk_icc()
                 if 37724 not in tags:
                     return
                 _typ, cnt, isd_off = tags[37724]
@@ -1484,6 +1487,7 @@ class LayeredDocument:
                 ir_len = struct.unpack(">I", f.read(4))[0]
                 ir_start = f.tell()
                 self._extract_psd_resources(f, ir_start, ir_start + ir_len)
+                self._ensure_cmyk_icc()
                 f.seek(ir_start + ir_len)
 
                 lm_len = struct.unpack(">Q" if psb else ">I", f.read(8 if psb else 4))[0]
@@ -1508,6 +1512,14 @@ class LayeredDocument:
                 g["mask"] = fr.get("mask")
                 g["vector_mask"] = fr.get("vector_mask")
         self.groups = out_groups
+
+    def _ensure_cmyk_icc(self) -> None:
+        """Un CMYK sin ICC se asume FOGRA39: nunca pintar sin perfil de impresion."""
+        if self.color_mode != "CMYK":
+            return
+        from autocarta.exporter import icc_profiles
+        self.icc_profile, _name, self.icc_assumed = icc_profiles.ensure_cmyk_icc(
+            self.icc_profile)
 
     def _extract_psd_resources(self, f, start: int, end: int) -> None:
         """Lee DPI (resource 1005) y perfil ICC (resource 1039) de PSD/PSB."""
@@ -2481,14 +2493,22 @@ def _render_children(
         del col, alpha
 
 
+_PAGE_LAYER_RE = re.compile(r"^p[aá]g\.?\s*(\d+)\b", re.IGNORECASE)
+_FACE_PAGE_WORDS = ("portada", "contraportada", "frente", "vuelta")
+
+
 def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tuple[list[dict], bool]:
     """Selecciona que nodos raiz/subgrupo deben renderizarse para ``page_name``.
 
-    Emula exactamente el comportamiento de ``batch_update.jsx``:
+    Emula el comportamiento de ``batch_update.jsx``:
       * Capas raiz fuera de grupos de pagina (p.ej. ``Fondo``) se conservan si son visibles.
       * El grupo ``page_name`` se fuerza visible aunque en el archivo este oculto.
       * Los demas grupos de pagina (``all_page_names - {page_name}``) y los grupos
         legacy (``viejo``/``antiguos``) se ocultan.
+      * Una capa raiz rasterizada con nombre de pagina (``Pag 6 copia``) solo se
+        conserva si es la pagina pedida y no hay grupo editable que la reemplace.
+      * Dentro de un contenedor con paginas anidadas, las capas sueltas hermanas
+        (flattenings como ``NONNA / 1``) se excluyen salvo fondos compartidos.
     """
     legacy_words = ("viejo", "antiguo", "old", "baja")
 
@@ -2499,15 +2519,57 @@ def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tu
     def _norm(s) -> str:
         return str(s or "").strip().casefold()
 
+    def _is_background(nm: str) -> bool:
+        low = _norm(nm)
+        return "fondo" in low or "background" in low
+
     page_norm = _norm(page_name)
     pages_norm = {_norm(n) for n in (all_page_names or ()) if _norm(n)}
+    has_faces = any(n.startswith(w) for n in pages_norm for w in _FACE_PAGE_WORDS)
+    target_m = _PAGE_LAYER_RE.search(str(page_name or ""))
+    target_num = int(target_m.group(1)) if target_m else None
+
+    def _page_layer(name: str):
+        """('num', 6) para 'Pag 6 copia', ('face', 'portada') o None."""
+        clean = str(name or "").strip()
+        m = _PAGE_LAYER_RE.match(clean)
+        if m:
+            return ("num", int(m.group(1)))
+        low = _norm(clean)
+        if has_faces and any(low.startswith(w) for w in _FACE_PAGE_WORDS):
+            return ("face", low)
+        return None
+
+    def _tree_has_page(children: list[dict], prefix: tuple[str, ...]) -> bool:
+        for ch in children:
+            if ch.get("kind") != "group":
+                continue
+            nm = (ch.get("name") or "").strip()
+            path = prefix + (nm,)
+            if _norm(nm) == page_norm or _norm(" / ".join(path)) == page_norm:
+                return True
+            if _tree_has_page(ch.get("children") or [], path):
+                return True
+        return False
+
+    page_group_exists = _tree_has_page(tree["children"], ())
 
     def _clone_for_page(children: list[dict], prefix: tuple[str, ...],
                         matched_flag: list[bool]) -> tuple[list[dict], bool]:
         out: list[dict] = []
         has_page_group = False
+        contributes = False
         for ch in children:
             if ch.get("kind") != "group":
+                if prefix == ():
+                    info = _page_layer(ch.get("name"))
+                    if info is not None:
+                        kind, value = info
+                        same_page = (value == target_num if kind == "num"
+                                     else page_norm == value
+                                     or page_norm.endswith("/ " + value))
+                        if not same_page or page_group_exists:
+                            continue
                 out.append(ch)
                 continue
             nm = (ch.get("name") or "").strip()
@@ -2518,6 +2580,7 @@ def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tu
             if nm_norm == page_norm or full_norm == page_norm:
                 matched_flag[0] = True
                 has_page_group = True
+                contributes = True
                 cp = dict(ch)
                 cp["visible"] = True
                 out.append(cp)
@@ -2530,6 +2593,7 @@ def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tu
                 if sub_match[0]:
                     matched_flag[0] = True
                     has_page_group = True
+                    contributes = True
                     cp = dict(ch)
                     cp["visible"] = True
                     cp["children"] = sub_children
@@ -2539,6 +2603,11 @@ def _find_page_nodes(tree: dict, page_name: str, all_page_names: set[str]) -> tu
                     has_page_group = True
                 elif ch.get("visible", True):
                     out.append(ch)
+        if prefix != () and contributes:
+            # Un rasterizado suelto del contenedor (p.ej. 'NONNA / 1') taparia
+            # la pagina pedida: solo sobreviven los fondos compartidos.
+            out = [n for n in out
+                   if n.get("kind") == "group" or _is_background(n.get("name"))]
         return out, has_page_group
 
     matched = [False]
@@ -2712,8 +2781,8 @@ def save_cmyk_tiff(arr: np.ndarray, out_path: str, color_mode: str = "CMYK",
     """
     out_path = os.path.abspath(out_path)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    from autocarta.exporter import icc_profiles
     if color_mode == "RGB" and arr.ndim == 3 and arr.shape[-1] == 3:
-        from autocarta.exporter import icc_profiles
         im = Image.fromarray(np.asarray(arr, dtype=np.uint8), mode="RGB")
         icc_to_save = icc_profile or icc_profiles.get_srgb_icc_bytes()
     else:
@@ -2723,6 +2792,8 @@ def save_cmyk_tiff(arr: np.ndarray, out_path: str, color_mode: str = "CMYK",
         else:
             cmyk_arr = arr
             icc_to_save = icc_profile
+        # Nunca escribir un fondo CMYK sin perfil: si falta o no es CMYK, FOGRA39.
+        icc_to_save, _icc_name, _icc_assumed = icc_profiles.ensure_cmyk_icc(icc_to_save)
         im = Image.fromarray(cmyk_arr, mode="CMYK")
 
     save_kw: dict[str, Any] = {

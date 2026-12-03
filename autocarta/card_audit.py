@@ -99,16 +99,67 @@ def _page_name(layer: dict) -> str:
     return path.split(" / ")[0].strip()
 
 
-def _excerpt(raw: str, start: int, end: int) -> str:
+def _excerpt(raw: str, start: int, end: int) -> tuple[str, int, int]:
+    """Recorte + offsets del fragmento culpable dentro del recorte (para <mark>)."""
     lo = max(0, start - 20)
     hi = min(len(raw), end + 20)
-    return raw[lo:hi].replace("\r", " ").strip()
+    segment = raw[lo:hi].replace("\r", " ")
+    lead = len(segment) - len(segment.lstrip())
+    excerpt = segment.strip()
+    excerpt_start = min(max(0, start - lo - lead), len(excerpt))
+    excerpt_end = min(max(excerpt_start, end - lo - lead), len(excerpt))
+    return excerpt, excerpt_start, excerpt_end
+
+
+_PAGE_SLUG_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
+
+
+def _page_slug(layer: dict) -> str:
+    slug = layer.get("_page_slug") or layer.get("page_slug")
+    if slug:
+        return str(slug).strip().lower()
+    name = _page_name(layer)
+    match = _PAGE_SLUG_RE.match(name)
+    if match:
+        return "pag%d" % int(match.group(1))
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def _positive_float(value) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return out if out > 0 else 0.0
+
+
+def _normalized_box(layer: dict, page_size: tuple[float, float]) -> dict | None:
+    """bbox de la capa normalizado 0..1 contra la pagina (highlight en Vista Previa)."""
+    width = _positive_float(layer.get("_page_width")) or page_size[0]
+    height = _positive_float(layer.get("_page_height")) or page_size[1]
+    bb = layer.get("bbox") or {}
+    try:
+        left, top = float(bb["left"]), float(bb["top"])
+        right, bottom = float(bb["right"]), float(bb["bottom"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0 or right <= left or bottom <= top:
+        return None
+    x = min(max(0.0, left / width), 1.0)
+    y = min(max(0.0, top / height), 1.0)
+    w = min(max(0.0, (right - left) / width), 1.0 - x)
+    h = min(max(0.0, (bottom - top) / height), 1.0 - y)
+    if w <= 0 or h <= 0:
+        return None
+    return {"x": round(x, 6), "y": round(y, 6), "w": round(w, 6), "h": round(h, 6)}
 
 
 def _finding(kind: str, severity: str, layer: dict, raw: str, start: int,
              end: int, old: str, new: str, auto_fixable: bool,
-             template_id, template_name: str, message: str | None = None) -> dict:
+             template_id, template_name: str, message: str | None = None,
+             page_size: tuple[float, float] = (0.0, 0.0)) -> dict:
     idx = layer.get("index")
+    excerpt, excerpt_start, excerpt_end = _excerpt(raw, start, end)
     return {
         "id": f"{kind}:{idx}:{start}:{end}",
         "kind": kind,
@@ -116,10 +167,14 @@ def _finding(kind: str, severity: str, layer: dict, raw: str, start: int,
         "template_id": template_id,
         "template_name": template_name,
         "page": _page_name(layer),
+        "page_slug": _page_slug(layer),
         "layer_index": idx,
         "layer_path": layer.get("path") or "",
         "layer_name": layer.get("name") or "",
-        "excerpt": _excerpt(raw, start, end),
+        "excerpt": excerpt,
+        "excerpt_start": excerpt_start,
+        "excerpt_end": excerpt_end,
+        "box": _normalized_box(layer, page_size),
         "message": message or _MESSAGES[kind],
         "start": start,
         "end": end,
@@ -177,14 +232,15 @@ def _missing_period_candidates(lines: list) -> list:
     return out
 
 
-def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str) -> list:
+def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str,
+                      page_size: tuple[float, float] = (0.0, 0.0)) -> list:
     found = []
 
     for m in _UNIT_GLUED_RE.finditer(raw):
         found.append(_finding(
             "unit_glued", "warning", layer, raw, m.start(), m.end(),
             m.group(0), f"{m.group(1)} {m.group(2)}", True,
-            template_id, template_name))
+            template_id, template_name, page_size=page_size))
 
     for offset, line in _line_spans(raw):
         if "$" in line or line.lstrip().startswith("..."):
@@ -195,7 +251,7 @@ def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str) ->
             found.append(_finding(
                 "double_space", "warning", layer, raw,
                 offset + m.start(), offset + m.end(), m.group(0), " ", True,
-                template_id, template_name))
+                template_id, template_name, page_size=page_size))
 
     for m in _SPACE_BEFORE_PUNCT_RE.finditer(raw):
         punct = m.group(1)
@@ -204,7 +260,7 @@ def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str) ->
         found.append(_finding(
             "space_before_punct", "warning", layer, raw,
             m.start(), m.end(), m.group(0), punct, True,
-            template_id, template_name))
+            template_id, template_name, page_size=page_size))
 
     for m in _TYPO_RE.finditer(raw):
         src = m.group(0)
@@ -214,20 +270,21 @@ def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str) ->
         found.append(_finding(
             "typo", "warning", layer, raw, m.start(), m.end(),
             src, _match_case(src, repl), True, template_id, template_name,
-            f"Posible error de dedo: '{src}' -> '{_match_case(src, repl)}'."))
+            f"Posible error de dedo: '{src}' -> '{_match_case(src, repl)}'.",
+            page_size=page_size))
 
     m = _LOREM_RE.search(raw)
     if m:
         found.append(_finding(
             "placeholder_text", "error", layer, raw,
             m.start(), m.end(), m.group(0), "", False,
-            template_id, template_name))
+            template_id, template_name, page_size=page_size))
 
     for idx, ch in _missing_period_candidates(_line_spans(raw)):
         found.append(_finding(
             "missing_period", "warning", layer, raw,
             idx, idx + 1, ch, ch + ".", True,
-            template_id, template_name))
+            template_id, template_name, page_size=page_size))
 
     return found
 
@@ -237,6 +294,8 @@ def audit_template_texts(inspect_result: dict, template_id: int | None = None,
     """Hallazgos de texto en capas de texto activas de una inspección."""
     inspect_result = inspect_result or {}
     groups = inspect_result.get("groups")
+    page_size = (_positive_float(inspect_result.get("width")),
+                 _positive_float(inspect_result.get("height")))
     findings = []
     for layer in inspect_result.get("layers") or []:
         if not isinstance(layer, dict):
@@ -246,7 +305,8 @@ def audit_template_texts(inspect_result: dict, template_id: int | None = None,
         raw = _raw_text(layer)
         if not raw:
             continue
-        findings.extend(_scan_layer_texts(layer, raw, template_id, template_name))
+        findings.extend(_scan_layer_texts(
+            layer, raw, template_id, template_name, page_size))
     findings.sort(key=lambda f: (f.get("layer_index") or 0, f["start"], f["kind"]))
     return findings
 
@@ -490,6 +550,9 @@ def _gather_texts(inspect_by_template, compiled_root, templates, slots,
                 for layer in page.get(key) or []:
                     adapted = dict(layer)
                     adapted.setdefault("page", page.get("name") or "")
+                    adapted.setdefault("_page_slug", page.get("slug"))
+                    adapted.setdefault("_page_width", page.get("width"))
+                    adapted.setdefault("_page_height", page.get("height"))
                     layers.append(adapted)
             issues.extend(audit_template_texts(
                 {"layers": layers, "groups": []}, tid, name))

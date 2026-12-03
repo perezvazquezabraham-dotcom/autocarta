@@ -9,6 +9,17 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.14.0 — 2026-12-03 · Soporte integral para Nonamore, Hospitales y San Pedro + rediseño de Exportar, check de fuentes bajo riesgo, highlight del Revisor y página activa
+
+- **ICC CMYK de respaldo determinista (`icc_profiles.py`, `native_compositor.py`, `preview_engine.py`, `standalone_exporter.py`, `onboarding.py`, `tiff_psd_inspector.py`):** maestros CMYK sin perfil ICC embebido (como `MENÚ NONNA PIZZA 2026.tif`) asumen `Coated FOGRA39` con aviso visible en vez de fallar en vista previa o exportación 0-PSD.
+- **Páginas anidadas por sección y aislamiento de copias raíz (`onboarding.py`, `visibility.py`, `native_compositor.py`):** detecta todas las páginas hermanas dentro de contenedores visibles (las 8 páginas y 48 precios de Nonamore, ignorando `NONNA FINE` y `NONNA / 1`) y excluye capas raíz con nombre de página (como `Pag 6 copia` en Hospitales y San Pedro Pares) para que nunca contaminen Pag 2 ni Pag 4.
+- **Emparejamiento en 2 columnas, recorte de overflow y rectángulos alineados (`blueprint/matcher.py`, `preview_engine.py`, `standalone_exporter.py`, `webview_bridge.py`, `fonts_check.py`):** prioriza proximidad horizontal de columna (0 duplicados en Hospitales/San Pedro Pag 1 y Pag 2), descarta precios desbordados fuera de `box_bounds`, mantiene baselines exactas de ligas aun cuando falta la fuente instalada, corrige bandas de platillo sobre fondos oscuros y escanea carpetas de fuentes de Adobe.
+- **Exportar sin fuente instalada bajo riesgo (`webview_bridge.py`, `standalone_exporter.py`, `webview_app/`):** nuevo check explícito `#expConfirmMissingFonts` (`force_missing_fonts`) con clave de caché separada (`forced`) para exportar JPG, PDF 300 DPI o TIF editable asumiendo sustitución de fuente, conservando el bloqueo estricto por defecto.
+- **Revisor con highlight visual y página activa en Exportar (`card_audit.py`, `webview_app/`):** cada hallazgo devuelve `box` normalizado, `page_slug` y offsets del fragmento para resaltar el error en la vista previa con zoom/centrado y `<mark>` en el banner; abrir Exportar desde Hoja de cálculo o Vista previa conserva la página activa.
+- **Rediseño de la pantalla Exportar (`webview_app/index.html`, `styles.css`, `app.js`):** controles divididos en secciones claras y escaneables con descripciones en español llano y mejor aprovechamiento de pantallas anchas.
+
+---
+
 ## 1.13.13 — 2026-12-01 · Certificación integral (1,801/1,801 pytest + 21/21 Fábrica QA) y blindaje final para cartas desconocidas
 
 - **Excels y precios de cartas nuevas (`excel/importer.py`, `blueprint/tokens.py`):** mapea pestañas comunes de restaurante (`Postres`, `Vinos`, `Coctelería`, `Cenas`, `Infantil`, etc.) y libros de 1 sola hoja con cualquier nombre; corrige formato europeo `$1.250,00` (`1250.00`, no `1.25`) y detecta precios con `USD`/`MXN`.

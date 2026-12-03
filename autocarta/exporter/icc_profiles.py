@@ -544,6 +544,39 @@ def load_icc_bytes(profile_ref: str | bytes) -> tuple[bytes, str]:
     return res
 
 
+_FOGRA39_BYTES: bytes | None = None
+FOGRA39_NAME = "Coated FOGRA39 (ISO 12647-2:2004)"
+
+
+def _icc_header_valid(icc: bytes) -> bool:
+    """Valida cabecera ICC sin LittleCMS (barato y determinista)."""
+    if not icc or len(icc) < 128:
+        return False
+    declared = struct.unpack(">I", icc[0:4])[0]
+    return 128 <= declared <= len(icc) and icc[36:40] == b"acsp"
+
+
+def cmyk_fallback_icc() -> bytes:
+    """Bytes del FOGRA39 incluido en el repo (cacheado; <1 ms en tibio)."""
+    global _FOGRA39_BYTES
+    if _FOGRA39_BYTES is not None:
+        return _FOGRA39_BYTES
+    with _ICC_LOCK:
+        if _FOGRA39_BYTES is None:
+            data, _name = load_icc_bytes("Coated FOGRA39")
+            _FOGRA39_BYTES = bytes(data)
+    return _FOGRA39_BYTES
+
+
+def ensure_cmyk_icc(icc_bytes: bytes | None) -> tuple[bytes, str, bool]:
+    """Garantiza un ICC CMYK: usa el embebido o asume FOGRA39 (``True``)."""
+    if icc_bytes:
+        data = bytes(icc_bytes)
+        if _icc_header_valid(data) and icc_color_space(data) == "CMYK":
+            return data, icc_name(data), False
+    return cmyk_fallback_icc(), FOGRA39_NAME, True
+
+
 def _apply_cms_locked(xform: ImageCms.ImageCmsTransform,
                       source: Image.Image, target: Image.Image) -> None:
     # LittleCMS2 comparte buffers internos incluso con cmsFLAGS_NOCACHE.

@@ -8,6 +8,7 @@ archivos TTF/OTF/TTC para obtener el nombre PostScript (nameID 6) y la familia
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
@@ -253,10 +254,7 @@ def fast_fonts_signature() -> tuple:
 
     Detecta en vivo cuando el usuario instala o quita una fuente sin reiniciar.
     """
-    dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")]
-    local = os.environ.get("LOCALAPPDATA")
-    if local:
-        dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
+    dirs = _base_font_dirs()
     dir_sig = []
     for d in dirs:
         try:
@@ -333,11 +331,41 @@ def _write_fonts_disk_cache(path: str, signature: str, result: dict) -> None:
                 pass
 
 
-def scan_installed_fonts() -> dict:
+def _base_font_dirs() -> list[str]:
+    """Carpetas de fuentes fijas: sistema, usuario y Adobe."""
     dirs = [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Fonts")]
     local = os.environ.get("LOCALAPPDATA")
     if local:
         dirs.append(os.path.join(local, "Microsoft", "Windows", "Fonts"))
+        dirs.append(os.path.join(local, "Adobe", "Fonts"))
+    roaming = os.environ.get("APPDATA")
+    if roaming:
+        dirs.append(os.path.join(roaming, "Adobe", "CoreSync", "plugins", "livetype", "r"))
+    for root in (os.environ.get("ProgramFiles", r"C:\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+        dirs.append(os.path.join(root, "Common Files", "Adobe", "Fonts"))
+    return dirs
+
+
+def _font_dirs() -> list[str]:
+    """_base_font_dirs + las carpetas Required de cada Photoshop instalado."""
+    dirs = _base_font_dirs()
+    for root in (os.environ.get("ProgramFiles", r"C:\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
+        for pattern in ("Required/Fonts", "Required/PDFL/Resource/Fonts"):
+            dirs.extend(sorted(glob.glob(os.path.join(
+                root, "Adobe", "Adobe Photoshop*", *pattern.split("/")))))
+    seen, out = set(), []
+    for directory in dirs:
+        key = os.path.normcase(os.path.abspath(directory))
+        if key not in seen:
+            seen.add(key)
+            out.append(directory)
+    return out
+
+
+def scan_installed_fonts() -> dict:
+    dirs = _font_dirs()
     signature = (tuple(dirs), _fonts_dirs_signature(dirs), _registry_cache_signature())
     signature_text = json.dumps(signature, ensure_ascii=False, separators=(",", ":"))
     ram_key = (signature, parse_font_file, os.listdir, _registry_fonts)

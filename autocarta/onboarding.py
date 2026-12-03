@@ -488,40 +488,118 @@ def _page_root_label(name: str) -> str:
     return nm
 
 
-def _nested_pag_groups(inspect_result) -> list[tuple[str, str]]:
-    """``[(etiqueta, ruta), ...]`` de grupos ``Parent / Pag N`` a profundidad 1.
+def _child_text_layers(parent: str, child: str, layers: list) -> list:
+    prefix = "%s / %s" % (parent, child)
+    return [l for l in layers
+            if l.get("text") and (_clean(l.get("path")) == prefix
+                                  or _clean(l.get("path")).startswith(prefix + " / "))]
 
-    Solo aplica cuando NO existe ningun root nominal de pagina en nivel 0;
-    devuelve las paginas ordenadas naturalmente por numero (Pag 11, Pag 12...).
+
+def _is_full_page_child(parent: str, child: str, layers: list,
+                        width: float, height: float) -> bool:
+    """Grupo hermano que es una pagina completa (estilo artboard) del menu."""
+    texts = _child_text_layers(parent, child, layers)
+    if not texts:
+        return False
+    if not any(extract_price_tokens((l.get("text") or {}).get("text") or "")
+               for l in texts):
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    prefix = "%s / %s" % (parent, child)
+    xs, ys = [], []
+    for l in layers:
+        path = _clean(l.get("path"))
+        if path != prefix and not path.startswith(prefix + " / "):
+            continue
+        bb = l.get("bbox") or {}
+        if not bb:
+            continue
+        xs.extend((float(bb.get("left", 0)), float(bb.get("right", 0))))
+        ys.extend((float(bb.get("top", 0)), float(bb.get("bottom", 0))))
+    if not xs or not ys:
+        return False
+    return ((max(xs) - min(xs)) / width >= 0.65
+            and (max(ys) - min(ys)) / height >= 0.65)
+
+
+def _nested_pag_groups(inspect_result) -> list[tuple[str, str]]:
+    """``[(etiqueta, ruta), ...]`` de paginas dentro de contenedores nivel 0.
+
+    Casos:
+      * ``Parent / Pag N`` clasico (Bebidas Impares / Pag 11).
+      * Menus con secciones anidadas estilo Nonamore: un root visible
+        ``NONNA`` con hermanos ocultos ``PORTADA``, ``PIZZA``, ``PASTA``...
+        y un borrador oculto ``NONNA FINE`` que debe ignorarse. Las secciones
+        hermanas de ``PORTADA``/``CONTRAPORTADA`` cuentan como paginas cuando
+        cubren el lienzo y traen precios.
     """
     if not isinstance(inspect_result, dict):
         return []
     groups = inspect_result.get("groups") or []
+    layers = inspect_result.get("layers") or []
     depth0 = [_clean(g.get("path")) for g in groups]
-    depth0 += [_first_segment(l) for l in (inspect_result.get("layers") or [])
-               if " / " in (l.get("path") or "")]
+    depth0 += [_first_segment(l) for l in layers if " / " in (l.get("path") or "")]
     if any(_is_named_page_root(n) for n in depth0 if n and " / " not in n):
         return []
-    out, seen = [], set()
+
+    children: OrderedDict[str, list] = OrderedDict()
+    parent_visible: dict[str, bool] = {}
     for g in groups:
         path = _clean(g.get("path"))
         parts = path.split(" / ") if path else []
+        if len(parts) == 1:
+            parent_visible[parts[0]] = bool(g.get("visible", True))
+            continue
         if len(parts) != 2:
             continue
         parent, child = parts
-        if _LEGACY_RE.search(parent) or not _is_named_page_root(child):
+        if _LEGACY_RE.search(parent) or _LEGACY_RE.search(child):
             continue
-        full = "%s / %s" % (parent, child)
-        if full in seen:
-            continue
-        seen.add(full)
-        out.append((_page_root_label(child), full))
+        children.setdefault(parent, []).append((child, bool(g.get("visible", True))))
 
-    def _sort_key(item):
-        m = re.search(r"\d+", item[0])
-        return (int(m.group(0)) if m else 10 ** 9, item[0])
+    width = float(inspect_result.get("width") or 0)
+    height = float(inspect_result.get("height") or 0)
+    candidates = []
+    for parent, kids in children.items():
+        has_face = any(_FACE_RE.match(child) for child, _vis in kids)
+        pages = []
+        for child, _vis in kids:
+            if _is_named_page_root(child):
+                pages.append(child)
+            elif has_face and not _GENERIC_GROUP_RE.fullmatch(child) \
+                    and _is_full_page_child(parent, child, layers, width, height):
+                pages.append(child)
+        if pages:
+            candidates.append((parent, pages))
+    if not candidates:
+        return []
+    visible = [c for c in candidates if parent_visible.get(c[0], True)]
+    chosen = visible or candidates
 
-    return sorted(out, key=_sort_key)
+    def _face_rank(name: str) -> int:
+        m = _FACE_RE.match(name)
+        face = (m.group(1) or "").replace(" ", "").lower() if m else ""
+        if face in ("portada", "frente"):
+            return 0
+        if face in ("contraportada", "reverso", "vuelta"):
+            return 2
+        return 1
+
+    out, seen = [], set()
+    for parent, pages in chosen:
+        def _page_key(item):
+            pos, name = item
+            m = _PAGE_RE.match(_clean(name))
+            return (_face_rank(name), int(m.group(1)) if m else 0, pos)
+
+        for _pos, child in sorted(enumerate(pages), key=_page_key):
+            full = "%s / %s" % (parent, child)
+            if full in seen:
+                continue
+            seen.add(full)
+            out.append((_page_root_label(child), full))
+    return out
 
 
 def _detect_structure(inspect_result: dict | None) -> str:
@@ -722,19 +800,7 @@ def _group_pages(inspect_result: dict, page_mode=None, page_folders=None) -> lis
 
 def _layer_active(layer: dict, groups: list, page_root) -> bool:
     """Visibilidad efectiva; un root de pagina explicito se exime aunque este oculto."""
-    eff_groups = groups
-    if page_root is not None:
-        exempt = {page_root}
-        parent = (page_root or "").split(" / ")[0].strip()
-        if parent and parent != page_root:
-            exempt.add(parent)
-        eff_groups = [
-            {**g, "visible": True}
-            if _clean(g.get("path")) in exempt and not g.get("visible", True)
-            else g
-            for g in (groups or [])
-        ]
-    if not is_layer_active_in_page(layer, eff_groups):
+    if not is_layer_active_in_page(layer, groups, page_root=page_root):
         return False
     if page_root is None:
         first = _first_segment(layer)
@@ -928,6 +994,15 @@ def _write_manifest_atomic(path: str, data: dict) -> None:
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+def _source_signature(file_path: str) -> dict:
+    """Firma del maestro para invalidar manifests viejos (tamano + mtime)."""
+    try:
+        st = os.stat(file_path)
+    except OSError:
+        return {}
+    return {"source_size": int(st.st_size), "source_mtime_ns": int(st.st_mtime_ns)}
 
 
 def _default_cmyk_icc():
@@ -1387,6 +1462,7 @@ def _slot_manifest_dict(slot: dict) -> dict:
         "amount_start", "amount_end", "prefix", "original_token", "original_amount",
         "detected_amount", "suffix", "expected_line_context", "layer_text_sha256", "product_id",
         "price_label", "confidence", "status", "matched_dish_text", "dish_layer_path",
+        "bbox_json",
     )
     return {k: slot.get(k) for k in keep}
 
@@ -1399,6 +1475,7 @@ def _build_price_layers_for_page(
     offset_y: float = 0.0,
     clean_background: bool = False,
     groups: list | None = None,
+    page_root: str | None = None,
 ) -> list[dict]:
     if not page_slots:
         return []
@@ -1412,7 +1489,8 @@ def _build_price_layers_for_page(
     price_layers: list[dict] = []
     for li, l_slots in slots_by_layer.items():
         layer = layers_by_index.get(li)
-        if layer is None or not is_layer_active_in_page(layer, groups or []):
+        if layer is None or not is_layer_active_in_page(
+                layer, groups or [], page_root=page_root):
             continue
         t_obj = layer.get("text") or {}
         eng = t_obj.get("engine") or {}
@@ -1533,7 +1611,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                             meta: dict, inspected: dict | None = None,
                             prepared_slots: list | None = None,
                             grouped_pages: list | None = None,
-                            compile_multipage_native: bool = False) -> str | None:
+                            compile_multipage_native: bool = False,
+                            warnings: list | None = None) -> str | None:
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in (".tif", ".tiff", ".psd", ".psb", ".ai"):
         return None
@@ -1579,6 +1658,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         manifest = {
             "manifest_version": 1,
             "generated_by": "autocarta.onboarding",
+            **_source_signature(file_path),
             "template": {
                 "id": int(template_id),
                 "name": os.path.basename(file_path),
@@ -1657,6 +1737,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         manifest = {
             "manifest_version": 1,
             "generated_by": "autocarta.onboarding",
+            **_source_signature(file_path),
             "template": {
                 "id": int(template_id),
                 "name": os.path.basename(file_path),
@@ -1700,8 +1781,18 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     all_page_roots = {str(pr or pn) for pn, _, pr in grouped_pages}
                     manifest_pages = []
                     used_slugs = set()
-                    icc_name = (inspected or {}).get("icc_profile_name") or "Coated FOGRA39"
                     color_mode = doc.color_mode or (inspected or {}).get("color_mode") or "CMYK"
+                    icc_bytes = getattr(doc, "icc_profile", None)
+                    icc_name = str((inspected or {}).get("icc_profile_name") or "")
+                    icc_assumed = False
+                    if str(color_mode).upper() == "CMYK":
+                        ensure_icc = getattr(_icc, "ensure_cmyk_icc", None)
+                        if callable(ensure_icc):
+                            icc_bytes, icc_name, icc_assumed = ensure_icc(icc_bytes)
+                        elif not icc_name:
+                            icc_name, icc_assumed = "Coated FOGRA39", True
+                    elif not icc_name:
+                        icc_name = "Coated FOGRA39"
                     dpi_val = float(doc.dpi or (inspected or {}).get("dpi") or 300.0)
                     preview_scale = (
                         float(_PREVIEW_MAX_PX) / float(max(doc.width, doc.height))
@@ -1722,6 +1813,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         p_layers = _build_price_layers_for_page(
                             p_slots, layers_by_index, preview_scale, clean_background=True,
                             groups=(inspected or {}).get("groups") or [],
+                            page_root=str(page_root or page_name),
                         )
                         slug = _page_slug(page_name, idx)
                         base_slug, dup = slug, 2
@@ -1744,7 +1836,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         bg_path = os.path.join(out_dir, bg_name)
                         NC.save_cmyk_tiff(
                             bg_arr, bg_path, color_mode=doc.color_mode,
-                            dpi=preview_dpi, icc_profile=doc.icc_profile,
+                            dpi=preview_dpi, icc_profile=icc_bytes,
                         )
                         del bg_arr
                         gc.collect()
@@ -1775,6 +1867,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     manifest = {
                         "manifest_version": 1,
                         "generated_by": "autocarta.exporter.native_compositor",
+                        **_source_signature(file_path),
                         "template": {
                             "id": int(template_id),
                             "name": os.path.basename(file_path),
@@ -1787,10 +1880,17 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         "source_width": int(doc.width), "source_height": int(doc.height),
                         "dpi": preview_dpi, "source_dpi": dpi_val,
                         "color_mode": color_mode, "icc_profile_name": icc_name,
+                        "icc_assumed": bool(icc_assumed),
                         "preview_scale": round(preview_scale, 6),
                         "all_page_roots": sorted(all_page_roots),
                         "pages": manifest_pages,
                     }
+                    if icc_assumed:
+                        message = ("Maestro CMYK sin perfil ICC embebido; "
+                                   "se asumió Coated FOGRA39.")
+                        manifest["warnings"] = [message]
+                        if warnings is not None and not any("sin perfil ICC" in str(w) for w in warnings):
+                            warnings.append(message)
                     manifest_path = os.path.join(out_dir, "manifest.json")
                     _write_manifest_atomic(manifest_path, manifest)
                     meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
@@ -1806,6 +1906,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             info = _extract_preview_background(file_path, out_dir,
                                                inspected=inspected, status=bg_status)
             color_mode = info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
+            icc_assumed = (str(color_mode).upper() == "CMYK"
+                           and not (inspected or {}).get("icc_profile_name"))
             manifest_pages = []
             used_slugs = set()
             for idx, (page_name, _page_layers, _page_root) in enumerate(grouped_pages, start=1):
@@ -1813,6 +1915,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 p_layers = _build_price_layers_for_page(
                     p_slots, layers_by_index, float(info.get("scale") or 1.0),
                     groups=(inspected or {}).get("groups") or [],
+                    page_root=str(_page_root or page_name),
                 )
                 slug = _page_slug(page_name, idx)
                 base_slug, dup = slug, 2
@@ -1838,6 +1941,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             manifest = {
                 "manifest_version": 1,
                 "generated_by": "autocarta.onboarding",
+                **_source_signature(file_path),
                 "template": {
                     "id": int(template_id),
                     "name": os.path.basename(file_path),
@@ -1848,6 +1952,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 },
                 "width": info["width"], "height": info["height"], "dpi": info["dpi"],
                 "color_mode": color_mode, "icc_profile_name": info["icc_name"],
+                "icc_assumed": bool(icc_assumed),
                 **_preview_scale_meta(info),
                 "all_page_roots": sorted({str(pr or pn) for pn, _, pr in grouped_pages}),
                 "source_width": int((inspected or {}).get("width") or info["width"]),
@@ -1858,6 +1963,12 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     % len(manifest_pages)
                 ),
             }
+            if icc_assumed:
+                message = ("Maestro CMYK sin perfil ICC embebido; "
+                           "se asumió Coated FOGRA39.")
+                manifest.setdefault("warnings", []).append(message)
+                if warnings is not None and message not in warnings:
+                    warnings.append(message)
             _apply_blank_background_status(manifest, bg_status)
             manifest_path = os.path.join(out_dir, "manifest.json")
             _write_manifest_atomic(manifest_path, manifest)
@@ -1877,6 +1988,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     manifest = {
         "manifest_version": 1,
         "generated_by": "autocarta.onboarding",
+        **_source_signature(file_path),
         "template": {
             "id": int(template_id),
             "name": os.path.basename(file_path),
@@ -2789,17 +2901,25 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
                              meta: dict, inspected: dict | None = None,
                              prepared_slots: list | None = None,
                              grouped_pages: list | None = None,
-                             active_tids: set | None = None) -> str | None:
+                             active_tids: set | None = None,
+                             warnings: list | None = None) -> str | None:
     """Vincula (o crea) el paquete compilado del diseno recien importado."""
     if not compiled_root:
         return None
     os.makedirs(str(compiled_root), exist_ok=True)
     target = os.path.basename(str(template.get("file_name") or file_path)).casefold()
+    signature = _source_signature(file_path)
     for path, data in _iter_manifests(compiled_root):
         tpl = data.get("template") or {}
         names = [tpl.get("source_name"), tpl.get("name")]
         if not any(os.path.basename(str(name or "")).casefold() == target
                    for name in names if name):
+            continue
+        # El manifest es de otra version del maestro: no reusar fondos ni
+        # coordenadas viejas. Sin firma completa se regenera.
+        if not signature or (
+                data.get("source_size") != signature["source_size"]
+                or data.get("source_mtime_ns") != signature["source_mtime_ns"]):
             continue
         # No robar la carpeta compilada de otra plantilla viva (mismo nombre de
         # archivo en otra sucursal); solo se adopta un manifest huerfano.
@@ -2817,7 +2937,8 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
     return _build_preview_manifest(compiled_root, template_id, file_path,
                                    template, meta, inspected=inspected,
                                    prepared_slots=prepared_slots,
-                                   grouped_pages=grouped_pages)
+                                   grouped_pages=grouped_pages,
+                                   warnings=warnings)
 
 
 # --------------------------------------------------------------------------- #
@@ -4485,7 +4606,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                     compiled_root, template_id, file_path, template,
                     template["metadata_json"], inspected=inspected,
                     prepared_slots=prepared, grouped_pages=pages,
-                    active_tids=active_tids)
+                    active_tids=active_tids, warnings=warnings)
                 if preview_manifest:
                     conn.execute(
                         "UPDATE templates SET metadata_json=? WHERE id=?",

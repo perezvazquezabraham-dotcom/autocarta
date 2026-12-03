@@ -41,11 +41,14 @@ def _group_visibility(groups) -> dict:
     return out
 
 
-def is_layer_active_in_page(layer: dict, groups) -> bool:
+def is_layer_active_in_page(layer: dict, groups, page_root: str | None = None) -> bool:
     """Verdad unica de visibilidad (ver docstring del modulo).
 
     ``groups`` acepta la lista ``inspect_result["groups"]`` (o un dict
-    ``path -> visible``). Sin ``groups`` solo se exige ``layer.visible``.
+    ``path -> visible``). ``page_root`` es la frontera de pagina completa
+    (``Pag 13`` o ``NONNA / PIZZA``): ese grupo y sus contenedores pueden estar
+    ocultos porque son artboards; los subgrupos DENTRO de la pagina siguen
+    sujetos a la regla (un ``NONNA / PIZZA / Grupo 1`` oculto desactiva).
     """
     if not isinstance(layer, dict):
         return False
@@ -56,9 +59,20 @@ def is_layer_active_in_page(layer: dict, groups) -> bool:
     if len(parts) == 1:
         return True
     vis = _group_visibility(groups)
-    if not is_page_root(parts[0]) and not bool(vis.get(parts[0], True)):
-        return False
-    for k in range(2, len(parts)):
+    root_parts = [p for p in (page_root or "").split(" / ") if p]
+    if root_parts and parts[:len(root_parts)] == root_parts:
+        # Frontera de pagina: exenta junto con sus contenedores.
+        first = len(root_parts)
+    else:
+        first = 1
+        if root_parts:
+            # Con pagina explicita, cualquier OTRO root oculto (p. ej. el
+            # borrador `NONNA FINE`) se respeta estrictamente.
+            if not bool(vis.get(parts[0], True)):
+                return False
+        elif not is_page_root(parts[0]) and not bool(vis.get(parts[0], True)):
+            return False
+    for k in range(first + 1, len(parts)):
         ancestor = " / ".join(parts[:k])
         if not bool(vis.get(ancestor, True)):
             return False

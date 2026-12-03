@@ -1168,12 +1168,22 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             for i, b in enumerate(baselines)
         ]
 
-    # Texto sobrante bajo la caja que Photoshop recorta: no se dibuja.
-    if (not deltas and not rendered_lines and bb.get("bottom") is not None
-            and bb.get("top") is not None and float(bb["bottom"]) > float(bb["top"])
-            and len(vlines) >= 3):
+    # Lineas fuera de la caja (o sobrantes bajo el bbox) que Photoshop recorta:
+    # no se dibujan, aunque la calibracion traiga rendered_lines/deltas.
+    bottom_limits = []
+    if (bb.get("bottom") is not None and bb.get("top") is not None
+            and float(bb["bottom"]) > float(bb["top"])):
+        bottom_limits.append(float(bb["bottom"]))
+    box_bounds = layer.get("box_bounds")
+    if (layer.get("shape_type") == 1 and isinstance(box_bounds, (list, tuple))
+            and len(box_bounds) >= 4):
+        bottom_limits.append(
+            ty + abs(float(box_bounds[3]) - float(box_bounds[1])) * scale * size_ratio)
+    clip_to_box = bool(rendered_lines) or layer.get("shape_type") == 1
+    if bottom_limits and (clip_to_box or len(vlines) >= 3):
+        limit = min(bottom_limits)
         keep = [k for k, v in enumerate(vlines)
-                if baselines[k] <= float(bb["bottom"]) + 0.35 * v["max_size"]]
+                if baselines[k] <= limit + 0.35 * v["max_size"]]
         if keep:
             vlines = [vlines[k] for k in keep]
             baselines = [baselines[k] for k in keep]
@@ -1775,6 +1785,7 @@ class ExportOptions:
     size_ratio: float = 1.0
     ascii_arrow: bool = False
     allow_font_fallback: bool = False
+    force_missing_fonts: bool = False
     temp_background_dirs: list = field(default_factory=list)
     preserve_page_order: bool = False
     write_report_json: bool = True
@@ -1826,6 +1837,21 @@ def _guard_out_dir(out_dir: str, protected_files: list, protected_dirs: list) ->
     return out
 
 
+def _ensure_cmyk_icc(raw_icc: bytes | None) -> tuple[bytes, str, bool]:
+    """Perfil CMYK garantizado: conserva el real o asume Coated FOGRA39.
+
+    Un ``compiled/`` viejo sin perfil embebido se renderiza con FOGRA39 en vez
+    de abortar la página; el llamador reporta ``assumed``.
+    """
+    if raw_icc and icc_profiles.icc_color_space(raw_icc) == "CMYK":
+        return bytes(raw_icc), icc_profiles.icc_name(bytes(raw_icc)), False
+    ensure = getattr(icc_profiles, "ensure_cmyk_icc", None)
+    if callable(ensure):
+        return ensure(raw_icc)
+    icc, name = icc_profiles.load_icc_bytes("Coated FOGRA39")
+    return icc, name, True
+
+
 def _cmyk_background_for_export(bg_entry: dict, dst_icc: bytes) -> tuple[dict, bytes]:
     rgb_arr = bg_entry["cmyk"]
     is_rgb = (bg_entry.get("color_mode") == "RGB"
@@ -1856,6 +1882,15 @@ def _cmyk_background_for_export(bg_entry: dict, dst_icc: bytes) -> tuple[dict, b
     return export_entry, cmyk_icc
 
 
+def _font_fallback_mode(opts: ExportOptions) -> str:
+    """strict: fuentes reales; fallback: solo JPG de revisión; forced: riesgo aceptado."""
+    if opts.force_missing_fonts:
+        return "forced"
+    if opts.allow_font_fallback and not opts.export_print_pdf and not opts.export_flat_tiff:
+        return "fallback"
+    return "strict"
+
+
 def export_manifest(manifest: dict | str, out_dir: str,
                     options: ExportOptions | None = None,
                     pdf_options: dict | None = None,
@@ -1863,8 +1898,7 @@ def export_manifest(manifest: dict | str, out_dir: str,
     previous = getattr(_FONT_FALLBACK_STATE, "state", None)
     opts = options or ExportOptions()
     _FONT_FALLBACK_STATE.state = {
-        "allowed": bool(opts.allow_font_fallback and not opts.export_print_pdf
-                        and not opts.export_flat_tiff),
+        "allowed": _font_fallback_mode(opts) != "strict",
         "used": set(),
     }
     try:
@@ -1915,12 +1949,15 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     regions_by_page: dict = {}
     prices_changed = 0
     icc_source_name = icc_final_name = ""
+    icc_assumed_any = False
     page_size = []
     srgb_icc_bytes = icc_profiles.get_srgb_icc_bytes()
 
     allowed_font_fallback = bool(
-        opts.allow_font_fallback and not opts.export_print_pdf and not opts.export_flat_tiff
+        opts.force_missing_fonts
+        or (opts.allow_font_fallback and not opts.export_print_pdf and not opts.export_flat_tiff)
     )
+    fallback_mode = _font_fallback_mode(opts)
 
     def _page_identity(page):
         bg_path = page["background"]
@@ -1951,7 +1988,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             bool(opts.ascii_arrow),
             # Un render con fuente de respaldo (Arial) NUNCA puede compartir entrada
             # de cache con un export estricto de imprenta: se etiqueta el modo.
-            "fallback" if allowed_font_fallback else "strict",
+            fallback_mode,
         )
         return (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
                 inline_arr, use_in_mem_arr, layers, ratio)
@@ -1960,6 +1997,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         previous_fallback = getattr(_FONT_FALLBACK_STATE, "state", None)
         _FONT_FALLBACK_STATE.state = {"allowed": allowed_font_fallback, "used": set()}
         page_stages = {k: 0.0 for k in stages}
+        icc_assumed_page = False
 
         def page_tick(key, t0):
             page_stages[key] = round(page_stages[key] + time.perf_counter() - t0, 3)
@@ -1990,6 +2028,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                 w, h = p_entry["w"], p_entry["h"]
                 bg_entry = p_entry["bg_entry"]
                 merged_dirty = p_entry["merged_dirty"]
+                icc_assumed_page = bool(p_entry.get("icc_assumed"))
                 if p_entry.get("used_fonts"):
                     _font_fallback_state().setdefault("used", set()).update(p_entry["used_fonts"])
             else:
@@ -2016,9 +2055,11 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                         }
                     else:
                         if not in_mem_icc:
-                            raise ValueError("fondo en memoria sin perfil ICC")
-                        src_icc = bytes(in_mem_icc)
-                        icc_source_name = icc_profiles.icc_name(src_icc)
+                            src_icc, icc_src_name, icc_assumed_page = _ensure_cmyk_icc(None)
+                            icc_source_name = icc_src_name
+                        else:
+                            src_icc = bytes(in_mem_icc)
+                            icc_source_name = icc_profiles.icc_name(src_icc)
                         bg_entry = icc_profiles.register_memory_background(
                             "inline_%d_%d" % (id(in_mem_arr), len(src_icc)),
                             None, rgb_arr.copy(), src_icc, dpi, icc_source_name,
@@ -2032,7 +2073,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                             dpi = float(page.get("dpi") or (bg_im.info.get("dpi") or (300.0,))[0])
                             if bg_mode == "CMYK":
                                 if not raw_icc:
-                                    raise ValueError("fondo sin perfil ICC: %s" % bg_path)
+                                    raw_icc, icc_src_name, icc_assumed_page = \
+                                        _ensure_cmyk_icc(None)
+                                    icc_source_name = icc_src_name
                                 src_icc = bytes(raw_icc)
                                 raw_bg_arr = np.asarray(bg_im).copy()
                                 color_mode = "CMYK"
@@ -2054,8 +2097,11 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                             eff_key, bg_path, raw_bg_arr, src_icc, dpi, icc_source_name,
                         )
                         bg_entry["color_mode"] = color_mode
+                        if icc_assumed_page:
+                            bg_entry["icc_assumed"] = True
                     else:
                         src_icc = bg_entry["icc"]
+                        icc_assumed_page = bool(bg_entry.get("icc_assumed"))
                         dpi = float(page.get("dpi") or bg_entry["dpi"] or 300.0)
                         icc_source_name = bg_entry["icc_name"] or icc_profiles.icc_name(src_icc)
 
@@ -2148,6 +2194,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                     "rgb_arr": None,
                     "pdf_stream": None,
                     "used_fonts": tuple(sorted(_font_fallback_state().get("used") or ())),
+                    "icc_assumed": bool(icc_assumed_page),
                 }
                 with _EXPORT_LOCK:
                     while len(_RENDERED_PAGE_CACHE) >= _RENDERED_PAGE_MAX:
@@ -2189,6 +2236,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                 "regions": regions, "changed": changed, "dpi": dpi,
                 "w": w, "h": h, "rgb_arr": rgb_arr,
                 "used_fonts": set(_font_fallback_state().get("used") or ()),
+                "icc_assumed": bool(icc_assumed_page),
                 "stages": page_stages,
             }
         finally:
@@ -2305,6 +2353,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         w, h = prepared["w"], prepared["h"]
         prices_changed += changed
         page_size.append([w, h])
+        icc_assumed_any = icc_assumed_any or bool(prepared.get("icc_assumed"))
 
         if opts.export_print_pdf:
             pdf_pages.append((arr_final, dpi))
@@ -2349,10 +2398,19 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                   for k in ("unchanged", "blocked", "unconfirmed"))
     total = round(time.perf_counter() - t_total, 3)
     used_fonts = sorted(_font_fallback_state().get("used") or set())
-    report_warnings = (
-        ["JPG de revisión generado con fuente de respaldo para: %s"
-         % ", ".join(used_fonts)] if used_fonts else []
-    )
+    report_warnings = []
+    if used_fonts:
+        if opts.force_missing_fonts:
+            report_warnings.append(
+                "Exportado bajo riesgo del usuario con fuente de respaldo para: %s"
+                % ", ".join(used_fonts))
+        else:
+            report_warnings.append(
+                "JPG de revisión generado con fuente de respaldo para: %s"
+                % ", ".join(used_fonts))
+    if icc_assumed_any:
+        report_warnings.append(
+            "Fondo sin perfil ICC: se asumió Coated FOGRA39 (ISO 12647-2:2004).")
     report = ExportReport(
         ok=True, slug=slug, out_dir=out, pages=len(pages), files=files,
         prices_changed=prices_changed, prices_skipped=skipped,
@@ -2424,8 +2482,18 @@ def _scale_manifest_calibration(cal: dict, transform) -> dict:
 
 
 def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
-                          cal_override: dict | None = None) -> dict | None:
-    """Baselines exactas (px pagina 300 DPI) y tamano de fuente de una capa de precio."""
+                          cal_override: dict | None = None,
+                          allow_font_fallback: bool = False) -> dict | None:
+    """Baselines exactas (px pagina 300 DPI) y tamano de fuente de una capa de precio.
+
+    ``allow_font_fallback`` lo usa SOLO la vista previa (overlays/ligas): la
+    geometria debe salir aunque la fuente no este instalada en Windows. El
+    estado se restaura en ``finally`` (thread-local) y jamas toca imprenta.
+    """
+    fb_state = _font_fallback_state() if allow_font_fallback else None
+    prev_allowed = fb_state.get("allowed") if fb_state is not None else None
+    if fb_state is not None:
+        fb_state["allowed"] = True
     try:
         cal = cal_override if cal_override is not None else (pl.get("calibration") or {})
         size_ratio = float(cal.get("size_ratio") or pl.get("size_ratio") or base_ratio)
@@ -2474,6 +2542,9 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                 "font_px": font_px, "y0": y0, "fit_ratio": fit_ratio}
     except Exception:
         return None
+    finally:
+        if fb_state is not None:
+            fb_state["allowed"] = prev_allowed
 
 
 def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,

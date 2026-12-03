@@ -470,6 +470,41 @@ def line_records(layer: dict) -> list:
     return recs
 
 
+def _visible_line_limit(layer: dict, recs: list) -> int | None:
+    """Ultima linea visible de una caja de parrafo recortada por Photoshop.
+
+    En las capas ``shape_type == 1`` el texto puede seguir en ``EngineData``
+    mucho mas alla de la caja (``box_bounds``) y del raster (``bbox``): esas
+    lineas no se ven en la carta y no deben crear slots fantasma. Devuelve
+    ``None`` cuando la capa no tiene recorte conocido (se conserva todo).
+    """
+    eng = (layer.get("text") or {}).get("engine") or {}
+    if eng.get("shape_type") != 1 or not eng.get("box_bounds") or not recs:
+        return None
+    bb = layer.get("bbox") or {}
+    try:
+        bottom = float(bb.get("bottom"))
+    except (TypeError, ValueError):
+        return None
+    if bottom <= 0:
+        return None
+    limit = len(recs)
+    box = eng.get("box_bounds")
+    tr = (layer.get("text") or {}).get("transform") or [1, 0, 0, 1, 0, 0]
+    sy = abs(float(tr[3] or 1.0)) or 1.0
+    ty = float(tr[5] or 0.0)
+    # box_bounds es [left, top, right, bottom] en coordenadas locales.
+    height = (float(box[3]) - float(box[1])) if len(box) == 4 else 0.0
+    for i, r in enumerate(recs):
+        if float(r.get("y", 0.0)) > bottom:
+            limit = i
+            break
+        if height > 0 and (float(r.get("y", 0.0)) - ty) / sy > height + 1.0:
+            limit = i
+            break
+    return max(0, limit)
+
+
 def _document_body_size(records: list) -> float:
     sizes = []
     for r in records:
@@ -864,11 +899,15 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
     price_boxes = _price_boxes(layers)
     for l, recs in records:
         text = (l.get("text") or {}).get("text") or ""
+        limit = _visible_line_limit(l, recs)
+        vrecs = recs if limit is None else recs[:limit]
         toks = extract_price_tokens(text)
-        heading = _is_heading_layer(l, recs, body_size, price_boxes)
-        headings = [r["text"].strip() for r in recs if r["text"].strip()] if heading else []
+        if limit is not None:
+            toks = [t for t in toks if int(t.get("line_index", 0)) < limit]
+        heading = _is_heading_layer(l, vrecs, body_size, price_boxes)
+        headings = [r["text"].strip() for r in vrecs if r["text"].strip()] if heading else []
         info[l["index"]] = {"layer": l, "recs": recs, "tokens": toks,
-                            "titles": [] if toks or heading else _titles_of(recs),
+                            "titles": [] if toks or heading else _titles_of(vrecs),
                             "headings": headings,
                             "pure": is_pure_price_column(text) if toks else False}
     heading_layers = [v for v in info.values() if v["headings"]]
@@ -980,6 +1019,7 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
             continue
         groups.setdefault(nv["layer"]["index"], []).append(pv)
 
+    used_names = set(groups)
     for ni, pvs in groups.items():
         nv = info[ni]
         titles = nv["titles"]
@@ -1024,6 +1064,18 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
             e = entries[ei]
             pv, t = e["pv"], e["t"]
             if ti is None:
+                alt = _nearby_title(e, pv["layer"]["bbox"], name_layers,
+                                    exclude=used_names)
+                if alt is not None:
+                    nv_alt, title = alt
+                    used_names.add(nv_alt["layer"]["index"])
+                    slots.append(_make_slot(
+                        pv, t, title["text"], nv_alt["layer"]["path"], False,
+                        _headings_for(page, nv_alt["layer"], heading_layers, pv,
+                                      extra=_subgroup_headings(nv_alt["layer"])),
+                        None, catalog, menu_type, title_y=title["y"],
+                        description=" ".join(title.get("desc") or [])))
+                    continue
                 slots.append(_make_slot(pv, t, "", "", False, [], None,
                                         catalog, menu_type, no_dish=True))
                 continue
@@ -1081,6 +1133,8 @@ def _pair_name_layer(pv: dict, name_layers: list):
     for nv in name_layers:
         nl = nv["layer"]
         nb = nl["bbox"]
+        if not normalize_name(" ".join(t["text"] for t in nv["titles"])):
+            continue
         if nb["right"] > pb["left"] + 150 and not standalone:
             continue
         ov = _overlap_y(pb, nb)
@@ -1097,16 +1151,52 @@ def _pair_name_layer(pv: dict, name_layers: list):
             dist = (dx * dx + dy * dy) ** 0.5
             if dist > 800:
                 continue
+            # Primero la banda vertical (un precio suelto vive al lado de su
+            # nombre), luego la distancia: evita robar el nombre de la fila de
+            # arriba cuando hay dos columnas.
             score = (0 if parent_group(nl["path"]) == parent_group(pl["path"]) else 1,
-                     0 if nl.get("visible") else 1, dist)
+                     0 if nl.get("visible") else 1, dy, dist)
         else:
             if ov < 0.15 * max(1, pb["bottom"] - pb["top"]):
                 continue
+            # Cartas a 2 columnas: una columna izquierda mas alta no debe robar
+            # los precios de la derecha. Manda la cercania horizontal de columna
+            # y el traslape vertical solo desempata (gap = hueco hasta el nombre).
+            gap = max(0.0, float(pb["left"]) - float(nb["right"]))
             score = (0 if parent_group(nl["path"]) == parent_group(pl["path"]) else 1,
-                     0 if nl.get("visible") else 1, -ov,
+                     0 if nl.get("visible") else 1, gap, -ov,
                      abs(nb["right"] - pb["left"]))
         if best_score is None or score < best_score:
             best, best_score = nv, score
+    return best
+
+
+def _nearby_title(entry: dict, price_bbox: dict, name_layers: list,
+                  exclude: set) -> tuple | None:
+    """Nombre mas cercano para un precio que quedo sin pareja en su capa.
+
+    Cubre columnas donde una capa de precios abarca dos bloques de nombres
+    (p. ej. 4 expressos + 1 caramel macchiato). Solo mira capas de nombre
+    libres, a la izquierda del precio y dentro del mismo tope vertical.
+    """
+    y = float(entry.get("y") or 0.0)
+    best, best_score = None, None
+    for nv in name_layers:
+        if nv["layer"]["index"] in exclude:
+            continue
+        nb = nv["layer"]["bbox"]
+        if float(nb["right"]) > float(price_bbox["left"]) + 150:
+            continue
+        title = min(nv["titles"], key=lambda t: abs(float(t["y"]) - y))
+        if not normalize_name(title["text"]) or title["text"].strip().endswith("/"):
+            continue
+        dy = abs(float(title["y"]) - y)
+        if dy > 165:
+            continue
+        gap = max(0.0, float(price_bbox["left"]) - float(nb["right"]))
+        score = (dy, gap)
+        if best_score is None or score < best_score:
+            best, best_score = (nv, title), score
     return best
 
 
