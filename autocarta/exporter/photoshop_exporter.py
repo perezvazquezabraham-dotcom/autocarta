@@ -381,14 +381,58 @@ def _round_sig_value(val):
     return val
 
 
+_RUN_IMPLICIT_DEFAULTS = {
+    "tracking": 0,
+    "faux_bold": False,
+    "faux_italic": False,
+    "horizontal_scale": 1.0,
+    "vertical_scale": 1.0,
+    "baseline_shift": 0.0,
+    "underline": False,
+    "strikethrough": False,
+    "font_caps": 0,
+    "auto_leading": False,
+}
+
+
 def _norm_run_sig(run: dict, *, include_font: bool = True) -> dict:
     skip = _RUN_POS if include_font else (_RUN_POS | {"font_name", "font_index"})
-    sig = {k: _round_sig_value(v) for k, v in run.items() if k not in skip}
+    sig = {}
+    for k, v in run.items():
+        if k in skip:
+            continue
+        if v is None and k in _RUN_IMPLICIT_DEFAULTS:
+            v = _RUN_IMPLICIT_DEFAULTS[k]
+        # Photoshop a veces guarda 0 vs 0.0 o 1 vs 1.0 en campos numericos.
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            v = round(float(v), 2)
+        else:
+            v = _round_sig_value(v)
+        sig[k] = v
+    for k, default_v in _RUN_IMPLICIT_DEFAULTS.items():
+        if k not in sig:
+            sig[k] = round(float(default_v), 2) if isinstance(default_v, (int, float)) and not isinstance(default_v, bool) else default_v
     # Con auto_leading=True Photoshop ignora el campo numerico `leading` y al
     # guardar puede arrastrar el leading del run previo sin cambiar el layout.
     if sig.get("auto_leading"):
         sig.pop("leading", None)
     return sig
+
+
+def _describe_fmt_diff(old_fmt: list, new_fmt: list) -> str:
+    osigs = [_fmt_sig(r) for r in old_fmt]
+    nsigs = [_fmt_sig(r) for r in new_fmt]
+    if len(osigs) != len(nsigs):
+        return "runs %d!=%d" % (len(osigs), len(nsigs))
+    for i, (a, b) in enumerate(zip(osigs, nsigs)):
+        if a != b:
+            diffs = [
+                "%s:%r!=%r" % (k, a.get(k), b.get(k))
+                for k in sorted(set(a) | set(b))
+                if a.get(k) != b.get(k)
+            ]
+            return "run %d (%s)" % (i, ", ".join(diffs[:4]))
+    return ""
 
 
 def _merge_style_runs(runs: list, text: str | None = None, *,
@@ -769,7 +813,9 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
         old_fmt = _merge_style_runs(proj_old, text=new_text, skip_whitespace=True, include_font=False)
         new_fmt = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True, include_font=False)
         if [_fmt_sig(r) for r in old_fmt] != [_fmt_sig(r) for r in new_fmt]:
-            problems.append("style_runs (formato) distinto en %s" % upd["layer_path"])
+            detail = _describe_fmt_diff(old_fmt, new_fmt)
+            suffix = (" [%s]" % detail) if detail else ""
+            problems.append("style_runs (formato) distinto en %s%s" % (upd["layer_path"], suffix))
         mapped_old = _apply_font_map_to_runs(proj_old, font_map)
         old_runs = _merge_style_runs(mapped_old, text=new_text, skip_whitespace=True, include_font=True)
         new_runs = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True, include_font=True)

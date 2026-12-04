@@ -337,13 +337,13 @@ def test_style_runs_verification_accepts_unified_font_override_and_float_jitter(
     se fusionan en Photoshop y floats como 41.02551->41.02552 no deben disparar fallo."""
     txt = "Pastel de queso fresa (1 pza.)\r"
     raw_old = [
-        {"start": 0, "end": 10, "font_index": 0, "font_name": "Futura-75Bold", "font_size": 50.0, "leading": 74.59184},
-        {"start": 10, "end": 22, "font_index": 1, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.59184},
+        {"start": 0, "end": 10, "font_index": 0, "font_name": "Futura-75Bold", "font_size": 50.0, "leading": 74.59184, "faux_bold": None, "horizontal_scale": None, "tracking": None},
+        {"start": 10, "end": 22, "font_index": 1, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.59184, "faux_bold": False, "horizontal_scale": 1.0, "tracking": 0},
         {"start": 22, "end": 31, "font_index": 2, "font_name": "Futura", "font_size": 41.02551, "leading": 74.59184},
     ]
     raw_new = [
-        {"start": 0, "end": 22, "font_index": 0, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.59183},
-        {"start": 22, "end": 31, "font_index": 1, "font_name": "Futura", "font_size": 41.02552, "leading": 74.59183},
+        {"start": 0, "end": 22, "font_index": 0, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.59183, "faux_bold": False, "horizontal_scale": 1.0, "tracking": 0.0},
+        {"start": 22, "end": 31, "font_index": 1, "font_name": "Futura", "font_size": 41.02552, "leading": 74.59183, "faux_bold": False, "horizontal_scale": 1.0, "tracking": 0},
     ]
     base = {
         "color_mode": "CMYK", "dpi": 300.0, "icc_profile_name": "Coated FOGRA39",
