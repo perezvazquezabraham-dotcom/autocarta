@@ -368,7 +368,7 @@ def _occurrence_rank(layers: list, path: str, layer_index):
     return None
 
 
-_RUN_POS = {"index", "start", "end", "substring"}
+_RUN_POS = {"index", "start", "end", "substring", "font_index", "_orig_font_name"}
 
 
 def _round_sig_value(val):
@@ -429,7 +429,13 @@ def _apply_font_map_to_runs(runs: list, font_map: dict) -> list:
     for r in runs:
         nr = dict(r)
         of = nr.get("font_name")
-        mapped = (font_map.get(of) or {}).get("postscript") if of else None
+        mapped = None
+        if of:
+            entry = font_map.get(of) or font_map.get(fonts_check._strip_subset(str(of)))
+            if isinstance(entry, dict):
+                mapped = entry.get("postscript")
+            elif isinstance(entry, str):
+                mapped = entry
         if mapped:
             nr["_orig_font_name"] = of
             nr["font_name"] = mapped

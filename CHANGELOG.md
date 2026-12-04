@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.6 — 2026-12-04 · Fusión completa de `old_runs` tras reemplazo de fuente (`font_index` y `_orig_font_name`)
+
+- **Verificación de fuentes tras fusión de runs (`exporter/photoshop_exporter.py`):** se agregan `font_index` y `_orig_font_name` a `_RUN_POS` (y soporte subset en `_apply_font_map_to_runs`) para que dos runs contiguos que pasaron de `Futura-75Bold` + `Futura-Bold` a `Futura-Bold` se fusionen en `old_runs` exactamente igual que en el TIFF guardado por Photoshop, evitando falsos errores `fuente: {'run': N, 'new': None}` (como en `Pag 15 / Bebidas Calientes / NUEVOS1`).
+
+---
+
 ## 1.16.5 — 2026-12-04 · Paridad de `style_runs` al unificar fuentes reemplazadas (`Futura-75Bold → Futura-Bold`) y tolerancia de decimales
 
 - **Paridad de formato tras reemplazo de fuente (`exporter/photoshop_exporter.py`):** `verify_editable` ahora fusiona runs adyacentes de formato idéntico sin depender de `font_name` (`include_font=False`) al validar formato, proyecta `font_map` sobre los runs originales antes de verificar fuentes y redondea floats a 2 decimales en `_norm_run_sig` (p. ej. `41.02551` vs `41.02552`), eliminando falsos bloqueos *"style_runs (formato) distinto"* cuando Photoshop unifica runs contiguos de `Futura-75Bold` + `Futura-Bold`.
