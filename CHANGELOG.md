@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.1 — 2026-12-04 · Reemplazo de fuente faltante con misma familia (`Futura-75Bold → Futura Bold`) y paridad 1-a-1 en títulos duplicados
+
+- **Fuentes faltantes con mismo nombre de familia (`webview_app/app.js`):** `collectPendingFontOverrides`, `refreshFontRowStatus` y `buildFontReplaceRow` ya solo consideran "sin cambio" una selección cuando la fuente original **sí está instalada** (`font.installed`). Reemplazar una fuente faltante como `Futura-75Bold` por una instalada de la misma familia y estilo (`Futura` → `Bold · Bold`) ahora marca `"Reemplazada"` y se guarda al primer clic en lugar de decir *"Sin cambios de fuente"*.
+- **Paridad de visibilidad 1-a-1 (`exporter/photoshop_exporter.py`):** `_match_parity_layer` y `_visibility_problems` ahora emparejan capas 1-a-1 (`used_new`), filtran capas legacy antes de calcular orden y nunca descartan coincidencias de ruta exacta para cruzar duplicados visible/oculto con el mismo texto (evitando falsos fallos `flipo True->False` en títulos duplicados como `Pag 6 / CLÁSICOS NUEVO DORADO`), manteniendo estricto cualquier flip real.
+
+---
+
 ## 1.16.0 — 2026-12-04 · Mejoras de producción en oficina: JSX sin cruces de rango, Fuentes al exportar, Excel multi-sucursal, Revisor, Vista Previa en pantalla dividida, Redondeo al pegar, Tab y .zip 4× más rápido
 
 - **Exportación Photoshop `.tif` blindada (`engines/jsx/batch_update.jsx`, `exporter/photoshop_exporter.py`):**

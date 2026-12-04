@@ -414,39 +414,81 @@ def _bbox_center(bbox: dict):
             (bbox.get("top", 0) + bbox.get("bottom", 0)) / 2.0)
 
 
+def _bbox_dist(a: dict | None, b: dict | None) -> float:
+    if not a or not b:
+        return 1e18
+    ca = _bbox_center(a)
+    cb = _bbox_center(b)
+    return max(abs(cb[0] - ca[0]), abs(cb[1] - ca[1]))
+
+
+def _pick_best_candidate(old: dict, cands: list, expected_rank: int | None):
+    """Elige el candidato equivalente 1-a-1 priorizando bbox, bit visible y orden."""
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    ov = bool(old.get("visible", True))
+    ob = old.get("bbox")
+    best, best_key = None, None
+    for idx, cand in enumerate(cands):
+        dist = _bbox_dist(ob, cand.get("bbox"))
+        # En capas no movidas, bbox coincide dentro de pocos pixeles; desempatamos
+        # por coincidencia del bit visible (evita cruzar duplicados visible/oculto
+        # con el mismo nombre/texto) y por orden relativo.
+        dist_bucket = round(dist, 1) if dist <= 40 else 1e9
+        vis_penalty = 0 if bool(cand.get("visible", True)) == ov else 1
+        rank_diff = abs(idx - expected_rank) if expected_rank is not None else idx
+        key = (dist_bucket, vis_penalty, rank_diff, idx)
+        if best_key is None or key < best_key:
+            best, best_key = cand, key
+    return best
+
+
 def _match_parity_layer(old: dict, new_layers: list, resolved: dict,
-                        source_layers: list):
-    """Capa editable equivalente a una del maestro (incluye capas editadas)."""
+                        source_layers: list, used_new: set | None = None):
+    """Capa editable equivalente a una del maestro (incluye capas editadas).
+
+    Hace emparejamiento 1-a-1 (``used_new``) y nunca descarta coincidencias
+    de ruta exacta para cruzarlas con otra capa del mismo padre/texto (p. ej.
+    'Pag 6 / CLÁSICOS' oculta vs 'Pag 6 / CLÁSICOS NUEVO DORADO' visible).
+    """
     li = old.get("index")
     if li in resolved:
         return resolved[li]
+    avail = [l for l in new_layers if used_new is None or id(l) not in used_new]
     path = old.get("path") or ""
-    hits = [l for l in new_layers if (l.get("path") or "") == path]
+    want = _norm_cr(((old.get("text") or {}).get("text")) or "")
+    non_legacy_src = [l for l in source_layers
+                      if not _is_legacy_path(l.get("path") or "")]
+
+    hits = [l for l in avail if (l.get("path") or "") == path]
     if len(hits) == 1:
         return hits[0]
-    want = _norm_cr(((old.get("text") or {}).get("text")) or "")
+    if len(hits) > 1:
+        same_txt = [l for l in hits
+                    if _norm_cr(((l.get("text") or {}).get("text")) or "") == want]
+        pool = same_txt if same_txt else hits
+        rank = _occurrence_rank(non_legacy_src, path, li)
+        return _pick_best_candidate(old, pool, rank)
+
     parent = _parent_path(path)
-    cands = [l for l in new_layers
+    cands = [l for l in avail
              if _parent_path(l.get("path") or "") == parent
              and _norm_cr(((l.get("text") or {}).get("text")) or "") == want]
     if len(cands) == 1:
         return cands[0]
     if len(cands) > 1:
-        rank = _occurrence_rank(source_layers, path, li)
-        if rank is not None and rank < len(cands):
-            return cands[rank]
-    if old.get("bbox") and cands:
-        oc = _bbox_center(old["bbox"])
-        best, best_d = None, 1e18
-        for cand in cands:
-            if not cand.get("bbox"):
-                continue
-            cc = _bbox_center(cand["bbox"])
-            d = max(abs(cc[0] - oc[0]), abs(cc[1] - oc[1]))
-            if d < best_d:
-                best, best_d = cand, d
-        if best is not None and best_d <= 40:
-            return best
+        same_pt_rank = None
+        pos = 0
+        for src in non_legacy_src:
+            if (_parent_path(src.get("path") or "") == parent
+                    and _norm_cr(((src.get("text") or {}).get("text")) or "") == want):
+                if src.get("index") == li:
+                    same_pt_rank = pos
+                    break
+                pos += 1
+        return _pick_best_candidate(old, cands, same_pt_rank)
     return None
 
 
@@ -464,12 +506,16 @@ def _visibility_problems(source_inspect: dict, new: dict, resolved: dict,
     source_layers = source_inspect.get("layers") or []
     new_layers = [l for l in new.get("layers") or []
                   if not _is_legacy_path(l.get("path") or "")]
+    used_new = {id(l) for l in (resolved or {}).values() if l is not None}
     checked = 0
     for old in source_layers:
         if not old.get("text") or _is_legacy_path(old.get("path") or ""):
             continue
         checked += 1
-        matched = _match_parity_layer(old, new_layers, resolved, source_layers)
+        matched = _match_parity_layer(old, new_layers, resolved, source_layers,
+                                      used_new=used_new)
+        if matched is not None:
+            used_new.add(id(matched))
         ov = bool(old.get("visible", True))
         nv = bool(matched.get("visible", True)) if matched is not None else False
         if matched is None:

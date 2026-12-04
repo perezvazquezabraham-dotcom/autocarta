@@ -8713,7 +8713,7 @@
     const family = (tr.querySelector(".font-row-family") || {}).value || "";
     const style = (tr.querySelector(".font-row-style") || {}).value || "";
     const originalFamily = font.matched_name || font.family_base || "";
-    const unchanged = family && family === originalFamily
+    const unchanged = Boolean(font.installed) && family && family === originalFamily
       && String(style).toLowerCase() === String(font.style_key || "").toLowerCase();
     const replaced = !!family && !unchanged;
     badge.className = "font-status-badge "
@@ -8756,7 +8756,7 @@
     });
     const defaultFamily = override && override.target_family
       ? override.target_family
-      : (font.matched_name && fontInstalledByFamily()[font.matched_name] ? font.matched_name : "");
+      : (font.installed && font.matched_name && fontInstalledByFamily()[font.matched_name] ? font.matched_name : "");
     famSelect.value = defaultFamily;
     tdFamily.appendChild(famSelect);
 
@@ -8834,7 +8834,9 @@
       if (!entry) return;
       const originalFamily = font.matched_name || font.family_base || "";
       const sameStyle = String(styleKey).toLowerCase() === String(font.style_key || "").toLowerCase();
-      if (family === originalFamily && sameStyle) {
+      // Solo es "sin cambio" cuando la fuente original YA esta instalada en esta PC;
+      // si falta (ej. Futura-75Bold -> Futura / Bold), reemplazarla por la instalada SI es un cambio real.
+      if (font.installed && family === originalFamily && sameStyle) {
         // Volver a la fuente original también quita el reemplazo guardado.
         if (hadOverride) pending[font.source_font] = null;
         return;
