@@ -11126,6 +11126,10 @@
     while (state.miniGridRows.length < MINI_GRID_MIN_ROWS) {
       state.miniGridRows.push({ name: "", price: "" });
     }
+    const last = state.miniGridRows[state.miniGridRows.length - 1];
+    if (last && (String(last.name || "").trim() || String(last.price || "").trim())) {
+      state.miniGridRows.push({ name: "", price: "" });
+    }
   }
 
   function hasMiniGridData() {
@@ -11159,6 +11163,12 @@
       .filter((row) => row.name || row.price)
       .map((row) => (row.name && row.price ? `${row.name}\t${row.price}` : (row.name || row.price)));
     ta.value = lines.join("\n");
+    const hintEl = $("miniGridHint");
+    if (hintEl) {
+      hintEl.textContent = lines.length
+        ? `${lines.length} filas listas · vuelve a pegar con Ctrl+V para agregar otro menú (Comidas, Desayunos, Bebidas).`
+        : "Pega desde Excel con Ctrl+V (puedes pegar varios bloques seguidos: Comidas, Desayunos, Bebidas).";
+    }
     if (!lines.length && state.pendingPriceSource === "paste") state.pendingPriceSource = null;
     updateQuickApplyState();
     return ta.value;
@@ -11690,9 +11700,9 @@
     resetMiniGrid();
   }
 
-  function fillMiniGridFromText(text) {
+  function fillMiniGridFromText(text, opts) {
     const lines = String(text || "").replace(/\r/g, "").split("\n").filter((line) => line.trim() !== "");
-    if (!lines.length) return;
+    if (!lines.length) return null;
     const isPriceText = (value) => {
       const clean = String(value || "").replace(/[$€\s]/g, "");
       return /^[\d.,]+$/.test(clean) && /\d/.test(clean);
@@ -11737,7 +11747,7 @@
         if (data.some((cells) => isPriceText(cells[col]))) { priceCol = col; break; }
       }
     }
-    state.miniGridRows = data.map((cells) => {
+    const parsedRows = data.map((cells) => {
       if (priceCol < 0) {
         const only = String(cells[0] || "").trim();
         return isPriceText(only)
@@ -11749,11 +11759,27 @@
         price: String(cells[priceCol] || "").replace(/[$€\s]/g, "").trim(),
       };
     }).filter((row) => row.name || row.price);
-    if (!state.miniGridRows.length) return;
+    if (!parsedRows.length) return null;
+    const replaceMode = Boolean(opts && opts.replace);
+    const existing = replaceMode
+      ? []
+      : (state.miniGridRows || []).filter(
+        (row) => String(row && row.name || "").trim() || String(row && row.price || "").trim()
+      );
+    state.miniGridRows = existing.concat(parsedRows);
     ensureMiniGridRows();
     state.pendingPriceSource = "paste";
     renderMiniGrid();
     syncPasteTextarea();
+    if (typeof document !== "undefined") {
+      const wrap = document.querySelector(".price-panel[data-price-panel='paste'] .mini-grid-wrap");
+      if (wrap) wrap.scrollTop = wrap.scrollHeight;
+    }
+    return {
+      added: parsedRows.length,
+      total: existing.length + parsedRows.length,
+      appended: existing.length > 0,
+    };
   }
 
   function updateQuickApplyState() {
@@ -13296,8 +13322,15 @@
       $("pasteMiniGrid").addEventListener("paste", (e) => {
         const text = (e.clipboardData || window.clipboardData).getData("text");
         if (!text || !text.trim()) return;
+        const singleCellPaste = !/\t|\n|\r/.test(text.trim())
+          && e.target && e.target.closest("[data-mini-field]")
+          && hasMiniGridData();
+        if (singleCellPaste) return;
         e.preventDefault();
-        fillMiniGridFromText(text);
+        const info = fillMiniGridFromText(text);
+        if (info && info.appended) {
+          toast(`Se agregaron ${info.added} filas (total: ${info.total}). Puedes pegar otro bloque o aplicar.`);
+        }
       });
     }
 

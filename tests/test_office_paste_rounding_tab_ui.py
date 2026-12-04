@@ -193,3 +193,36 @@ def test_preview_table_tab_moves_between_price_inputs():
     assert 'document.querySelectorAll("#previewTableBody .price-input")' in body
     assert "e.shiftKey ? -1 : 1" in body
     assert "e.preventDefault();" in body
+
+
+# --------------------------------------------------------------------------- #
+# 6) Pegar columnas acumulativo (Comidas + Desayunos + Bebidas en varios Ctrl+V)
+# --------------------------------------------------------------------------- #
+def test_fill_mini_grid_appends_multiple_pastes_in_order():
+    js = APP_JS.read_text(encoding="utf-8")
+    body = _function_body(js, "fillMiniGridFromText")
+    script = """
+const assert = require("node:assert/strict");
+""" + body + """
+const state = { miniGridRows: [{ name: "", price: "" }], pendingPriceSource: null };
+const ensureMiniGridRows = () => {
+  const last = state.miniGridRows[state.miniGridRows.length - 1];
+  if (last && (last.name || last.price)) state.miniGridRows.push({ name: "", price: "" });
+};
+const renderMiniGrid = () => {};
+const syncPasteTextarea = () => "";
+const r1 = fillMiniGridFromText("Enchiladas\\t145\\nMole poblano\\t189");
+const r2 = fillMiniGridFromText("Platillo\\tPrecio final\\nChilaquiles\\t129\\nHot cakes\\t98");
+const r3 = fillMiniGridFromText("Americano\\t45\\nCapuchino\\t81");
+const nonEmpty = state.miniGridRows.filter((r) => r.name || r.price);
+assert.equal(r1.appended, false);
+assert.equal(r2.appended, true);
+assert.equal(r3.appended, true);
+assert.equal(r3.total, 6);
+assert.deepEqual(nonEmpty.map((r) => r.name), [
+  "Enchiladas", "Mole poblano", "Chilaquiles", "Hot cakes", "Americano", "Capuchino"
+]);
+assert.equal(state.miniGridRows[state.miniGridRows.length - 1].name, "");
+console.log(JSON.stringify({ total: nonEmpty.length }));
+"""
+    assert _run_node(script) == {"total": 6}

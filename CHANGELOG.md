@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.3 — 2026-12-04 · Pegar columnas acumulativo (Comidas + Desayunos + Bebidas en varios Ctrl+V)
+
+- **Pegado acumulativo en "Pegar columnas" (`webview_app/app.js`, `index.html`):** pegar un segundo o tercer bloque desde Excel (`Ctrl+V`) ahora **agrega** las filas nuevas debajo de las que ya estaban en lugar de borrar las anteriores (ideal para pegar Comidas, luego Desayunos y luego Bebidas antes de aplicar), mantiene siempre una fila libre al final, desplaza la lista hacia abajo y muestra el conteo vivo de filas acumuladas (conservando **Borrar todo** para empezar de cero y el pegado normal de una sola celda).
+
+---
+
 ## 1.16.2 — 2026-12-04 · Tolerancia a capas borradas/reordenadas en Photoshop (desfase de `layer_index` en validación y verificación post-guardado)
 
 - **Validación de duplicados con índice recorrido (`blueprint/validator.py`):** `_find_layer` ahora desempata capas con ruta duplicada (p. ej. dos `Pag 7 / $196`) por SHA-256 de texto, visibilidad activa y proximidad de `bbox` cuando el diseñador borró o movió capas ocultas en Photoshop sin reimportar la carta.
