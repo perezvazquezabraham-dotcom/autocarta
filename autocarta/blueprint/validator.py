@@ -15,6 +15,7 @@ Solo ``auto_matched`` / ``confirmed`` son elegibles para actualizacion.
 from __future__ import annotations
 
 import hashlib
+import json
 from decimal import Decimal
 
 from .tokens import split_lines
@@ -27,8 +28,35 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _slot_bbox(slot: dict) -> dict | None:
+    raw = slot.get("bbox_json") or slot.get("bbox")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return None
+    if not isinstance(raw, dict):
+        return None
+    if all(k in raw for k in ("left", "top", "right", "bottom")):
+        return raw
+    for sub_key in ("layer_bbox", "bbox", "price_bbox"):
+        sub = raw.get(sub_key)
+        if isinstance(sub, dict) and all(k in sub for k in ("left", "top", "right", "bottom")):
+            return sub
+    return None
+
+
+def _bbox_center_dist(a: dict, b: dict) -> float:
+    ax = (float(a["left"]) + float(a["right"])) / 2.0
+    ay = (float(a["top"]) + float(a["bottom"])) / 2.0
+    bx = (float(b["left"]) + float(b["right"])) / 2.0
+    by = (float(b["top"]) + float(b["bottom"])) / 2.0
+    return max(abs(bx - ax), abs(by - ay))
+
+
 def _find_layer(slot: dict, inspect_result: dict):
     layers = inspect_result.get("layers") or []
+    groups = inspect_result.get("groups") or []
     exact = [l for l in layers if l.get("path") == slot["layer_path"]
              and l.get("index") == slot.get("layer_index")]
     if len(exact) == 1:
@@ -37,6 +65,32 @@ def _find_layer(slot: dict, inspect_result: dict):
     if len(exact) == 1:
         return exact[0], "path"
     if len(exact) > 1:
+        # Si se borraron o movieron capas ocultas en Photoshop, el layer_index
+        # guardado se recorre; desempatamos rutas duplicadas (p. ej. dos "$196")
+        # por sha256 de texto, visibilidad activa y bbox exacta sin arriesgar cruces.
+        pool = exact
+        sha_want = slot.get("layer_text_sha256")
+        if sha_want:
+            sha_hits = [l for l in pool
+                        if l.get("text") and _sha(l["text"].get("text") or "") == sha_want]
+            if sha_hits:
+                pool = sha_hits
+        if len(pool) == 1:
+            return pool[0], "path+sha"
+        active_hits = [l for l in pool if is_layer_active_in_page(l, groups)]
+        if len(active_hits) == 1:
+            return active_hits[0], "path+active"
+        if active_hits:
+            pool = active_hits
+        sb = _slot_bbox(slot)
+        if sb is not None:
+            scored = sorted(
+                ((_bbox_center_dist(sb, l["bbox"]), l) for l in pool if l.get("bbox")),
+                key=lambda item: item[0],
+            )
+            if scored and scored[0][0] <= 40.0 and (
+                    len(scored) == 1 or scored[1][0] - scored[0][0] > 5.0):
+                return scored[0][1], "path+bbox"
         return None, "path_ambiguous"
     cands = [l for l in layers
              if l.get("text") and l.get("name") == slot["layer_name"]

@@ -158,3 +158,118 @@ def test_visibility_parity_still_catches_genuine_true_to_false_flip():
     assert len(failures) == 1
     assert "flipo True->False" in failures[0]
     assert flips[0]["kind"] == "disappeared"
+
+
+def test_shifted_layer_indices_after_deleting_hidden_layers_verify_cleanly():
+    """Borrar capas ocultas en Pag 6 recorre layer_index en Pag 6 y Pag 7; plan + verify + specs pasan."""
+    import hashlib
+    from autocarta.blueprint import validator
+    from autocarta.exporter import template_compiler as TC
+
+    def sha(txt):
+        return hashlib.sha256(txt.encode("utf-8")).hexdigest()
+
+    # Blueprint guardado ANTES de borrar 3 capas ocultas en Pag 6 (indices 50, 60, 61)
+    p6_text = "$195\r$202\r"
+    p7_text = "$196\r"
+    blueprint = {
+        "slots": [
+            {
+                "id": 139, "slot_key": "s139", "page_name": "Pag 6",
+                "layer_index": 50, "layer_path": "Pag 6 / CLASICOS MVC / $195 $202",
+                "layer_name": "$195 $202", "line_index": 0,
+                "token_start": 0, "token_end": 4, "amount_start": 1, "amount_end": 4,
+                "original_token": "$195", "original_amount": "195",
+                "prefix": "$", "suffix": "", "layer_text_sha256": sha(p6_text),
+                "product_id": 1, "price_label": "default", "status": "auto_matched",
+                "expected_line_context": "$195",
+                "bbox_json": {"left": 2200, "top": 400, "right": 2400, "bottom": 600},
+            },
+            {
+                "id": 140, "slot_key": "s140", "page_name": "Pag 6",
+                "layer_index": 50, "layer_path": "Pag 6 / CLASICOS MVC / $195 $202",
+                "layer_name": "$195 $202", "line_index": 1,
+                "token_start": 5, "token_end": 9, "amount_start": 6, "amount_end": 9,
+                "original_token": "$202", "original_amount": "202",
+                "prefix": "$", "suffix": "", "layer_text_sha256": sha(p6_text),
+                "product_id": 2, "price_label": "default", "status": "auto_matched",
+                "expected_line_context": "$202",
+                "bbox_json": {"left": 2200, "top": 400, "right": 2400, "bottom": 600},
+            },
+            # Dos capas duplicadas con el mismo path "Pag 7 / $196" en posiciones distintas
+            {
+                "id": 145, "slot_key": "s145", "page_name": "Pag 7",
+                "layer_index": 60, "layer_path": "Pag 7 / $196",
+                "layer_name": "$196", "line_index": 0,
+                "token_start": 0, "token_end": 4, "amount_start": 1, "amount_end": 4,
+                "original_token": "$196", "original_amount": "196",
+                "prefix": "$", "suffix": "", "layer_text_sha256": sha(p7_text),
+                "product_id": 3, "price_label": "default", "status": "auto_matched",
+                "expected_line_context": "$196",
+                "bbox_json": {"left": 1000, "top": 500, "right": 1150, "bottom": 560},
+            },
+            {
+                "id": 146, "slot_key": "s146", "page_name": "Pag 7",
+                "layer_index": 61, "layer_path": "Pag 7 / $196",
+                "layer_name": "$196", "line_index": 0,
+                "token_start": 0, "token_end": 4, "amount_start": 1, "amount_end": 4,
+                "original_token": "$196", "original_amount": "196",
+                "prefix": "$", "suffix": "", "layer_text_sha256": sha(p7_text),
+                "product_id": 4, "price_label": "default", "status": "auto_matched",
+                "expected_line_context": "$196",
+                "bbox_json": {"left": 1000, "top": 900, "right": 1150, "bottom": 960},
+            },
+        ]
+    }
+    # Despues de borrar 3 capas ocultas en Photoshop, todos los indices se recorren -3 (47, 57, 58)
+    def make_layer(idx, path, name, txt, bbox):
+        return {
+            "index": idx, "path": path, "name": name, "visible": True,
+            "bbox": bbox,
+            "text": {
+                "text": txt,
+                "engine": {"style_runs": [{"start": 0, "end": len(txt), "font_name": "Futura-Bold", "font_size": 14.0}]},
+            },
+        }
+
+    src_inspect = {
+        "color_mode": "CMYK", "dpi": 300.0, "icc_profile_name": "Coated FOGRA39",
+        "icc_profile_bytes": 1234, "width": 2500, "height": 3500, "errors": [],
+        "groups": [
+            {"path": "Pag 6", "visible": True},
+            {"path": "Pag 6 / CLASICOS MVC", "visible": True},
+            {"path": "Pag 7", "visible": True},
+        ],
+        "layers": [
+            make_layer(47, "Pag 6 / CLASICOS MVC / $195 $202", "$195 $202", p6_text,
+                       {"left": 2200, "top": 400, "right": 2400, "bottom": 600}),
+            make_layer(57, "Pag 7 / $196", "$196", p7_text,
+                       {"left": 1000, "top": 500, "right": 1150, "bottom": 560}),
+            make_layer(58, "Pag 7 / $196", "$196", p7_text,
+                       {"left": 1000, "top": 900, "right": 1150, "bottom": 960}),
+        ],
+    }
+    db_prices = {1: "167", 2: "181", 3: "168", 4: "194"}
+    plan = validator.plan_updates(blueprint, db_prices, src_inspect)
+    assert plan["blocked"] == [], plan["blocked"]
+    assert len(plan["ready_updates"]) == 3
+
+    # Simulamos el TIFF editable ya guardado por Photoshop con los precios nuevos
+    new_inspect = dict(src_inspect, layers=[
+        make_layer(47, "Pag 6 / CLASICOS MVC / $195 $202", "$195 $202", "$167\r$181\r",
+                   {"left": 2200, "top": 400, "right": 2400, "bottom": 600}),
+        make_layer(57, "Pag 7 / $168", "$168", "$168\r",
+                   {"left": 1000, "top": 500, "right": 1150, "bottom": 560}),
+        make_layer(58, "Pag 7 / $194", "$194", "$194\r",
+                   {"left": 1000, "top": 900, "right": 1150, "bottom": 960}),
+    ])
+    ver = PE.verify_editable(
+        "dummy.tif", src_inspect, blueprint, plan, db_prices,
+        new_inspect=new_inspect,
+    )
+    assert ver["ok"] is True, ver["problems"]
+    assert ver["prices"]["verified"] == 4
+
+    specs_p7 = TC.price_layer_specs(src_inspect, blueprint, "Pag 7")
+    assert [s["layer_index"] for s in specs_p7] == [57, 58]
+

@@ -176,6 +176,7 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
     ocultan, activan ni renderizan.
     Orden ascendente por indice = orden del inspector (bottom-to-top).
     """
+    from autocarta.blueprint import validator as _val
     layers_by_index = {l["index"]: l for l in inspect_result.get("layers") or []}
     groups = inspect_result.get("groups") or []
     specs, seen = [], set()
@@ -183,11 +184,16 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
         page = _slot_page(slot)
         if not _same_page_name(page, page_name):
             continue
-        li = slot.get("layer_index")
-        if li in seen:
-            continue
-        layer = layers_by_index.get(li)
+        layer, _how = _val._find_layer(slot, inspect_result)
+        if layer is None:
+            cand = layers_by_index.get(slot.get("layer_index"))
+            if cand is not None and (not slot.get("layer_path")
+                                     or cand.get("path") == slot.get("layer_path")):
+                layer = cand
         if layer is None or not is_layer_active_in_page(layer, groups):
+            continue
+        li = layer.get("index")
+        if li in seen:
             continue
         seen.add(li)
         specs.append({

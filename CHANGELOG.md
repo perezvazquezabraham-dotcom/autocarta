@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.2 — 2026-12-04 · Tolerancia a capas borradas/reordenadas en Photoshop (desfase de `layer_index` en validación y verificación post-guardado)
+
+- **Validación de duplicados con índice recorrido (`blueprint/validator.py`):** `_find_layer` ahora desempata capas con ruta duplicada (p. ej. dos `Pag 7 / $196`) por SHA-256 de texto, visibilidad activa y proximidad de `bbox` cuando el diseñador borró o movió capas ocultas en Photoshop sin reimportar la carta.
+- **Verificación post-guardado y compilación con índices actualizados (`exporter/photoshop_exporter.py`, `exporter/template_compiler.py`):** `verify_editable` y `price_layer_specs` ahora resuelven el `layer_index` actual de cada slot mediante `validator._find_layer` (y `ready_by_slot_id`) en lugar de depender del índice viejo guardado antes de borrar capas ocultas, evitando falsos errores *"precio no verificado slot …"* en páginas posteriores.
+
+---
+
 ## 1.16.1 — 2026-12-04 · Reemplazo de fuente faltante con misma familia (`Futura-75Bold → Futura Bold`) y paridad 1-a-1 en títulos duplicados
 
 - **Fuentes faltantes con mismo nombre de familia (`webview_app/app.js`):** `collectPendingFontOverrides`, `refreshFontRowStatus` y `buildFontReplaceRow` ya solo consideran "sin cambio" una selección cuando la fuente original **sí está instalada** (`font.installed`). Reemplazar una fuente faltante como `Futura-75Bold` por una instalada de la misma familia y estilo (`Futura` → `Bold · Bold`) ahora marca `"Reemplazada"` y se guarda al primer clic en lugar de decir *"Sin cambios de fuente"*.

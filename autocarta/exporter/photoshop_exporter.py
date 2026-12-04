@@ -715,10 +715,12 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
     # Un slot bloqueado (p. ej. STYLERUN_BOUNDARY_CROSS) NO se aplica: se verifica
     # que conserve su monto original, no el precio 2027 (0 cambios a ciegas).
     applied_ids = set()
+    ready_by_slot_id = {}
     for u in plan.get("ready_updates") or []:
         for r in u.get("replacements") or []:
             if r.get("slot_id") is not None:
                 applied_ids.add(r["slot_id"])
+                ready_by_slot_id[r["slot_id"]] = u
     price_details = []
     verified = 0
     groups = source_inspect.get("groups") or []
@@ -730,8 +732,22 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
             price = db_prices.get(slot["product_id"])
         if price is None:
             continue
-        li = slot["layer_index"]
-        hidden = not is_layer_active_in_page(source_by_index.get(li) or {}, groups)
+        # Resolver la capa ACTUAL por _find_layer (no solo por slot["layer_index"]):
+        # si el disenador borro o movio capas en Photoshop sin reimportar, el indice
+        # se recorre pero plan_updates ya aplico el precio sobre la capa resuelta.
+        src_layer, _how = validator._find_layer(slot, source_inspect)
+        upd = ready_by_slot_id.get(slot.get("id"))
+        if src_layer is not None:
+            li = src_layer["index"]
+        elif upd is not None:
+            li = upd["layer_index"]
+            src_layer = source_by_index.get(li)
+        else:
+            li = slot["layer_index"]
+            src_layer = source_by_index.get(li)
+        if upd is None:
+            upd = ready_by_index.get(li)
+        hidden = not is_layer_active_in_page(src_layer or {}, groups)
         if hidden:
             # capa oculta: se ignoro por completo; debe conservar su monto original
             expected = slot["original_amount"]
@@ -739,15 +755,13 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
             expected = validator._format_amount(price, slot["original_amount"])
         else:
             expected = slot["original_amount"]
-        li = slot["layer_index"]
-        upd = ready_by_index.get(li)
         if upd is not None:
             text = upd["new_text"]
             adj = adjust_ranges([{"from": slot["amount_start"], "to": slot["amount_end"]}],
                                 upd["replacements"])[0]
             as_, ae = adj["from"], adj["to"]
         else:
-            text = ((source_by_index.get(li) or {}).get("text") or {}).get("text") or ""
+            text = ((src_layer or {}).get("text") or {}).get("text") or ""
             as_, ae = slot["amount_start"], slot["amount_end"]
         ok = text[as_:ae] == expected
         new_layer = resolved_by_index.get(li)
