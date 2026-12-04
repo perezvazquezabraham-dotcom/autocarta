@@ -9,6 +9,19 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.17.0 — 2026-12-04 · Mejoras estructurales de oficina: Photoshop sin cerrar/reabrir, verificador sin falsos bloqueos, parche ligero ~2 MB, versión visible y reconexión de maestros en 1 clic
+
+- **Verificador post-guardado inteligente (`exporter/photoshop_exporter.py`):** separa bloqueos críticos reales (precios no verificados, CMYK/ICC roto, texto distinto, flips de visibilidad o corrupción grave de tamaño >25%/color) de **avisos amarillos** no bloqueantes (`style_runs` cosmético), entregando siempre el `.tif` bien exportado con avisos claros en lugar de secuestrarlo.
+- **Photoshop abierto sin cerrar ni reabrir por cada archivo (`engines/photoshop_bridge.py`, `engines/jsx/batch_update.jsx`, `webview_bridge.py`):**
+  - Nueva autodetección `is_photoshop_running()` + bandera `keep_open` en el lote: si Photoshop ya está abierto, nunca lo cierra; si estaba cerrado, lo abre **1 sola vez** para todas las cartas del lote y solo lo cierra al terminar la última.
+  - Protección de pestañas abiertas: si el diseñador ya tenía ese `.tif` abierto en Photoshop, el script trabaja sobre una copia temporal `_tmp_open_src.tif` y la limpia al terminar sin cerrar ni pisar su pestaña.
+- **Parche ligero de actualización (`scripts/build_patch_update.py`):** genera `AutoCarta_Parche_v<VERSION>_<fecha>.zip` (`~2.2 MB`, ~92 archivos) con `Actualizar_AutoCarta.cmd` (0 admin, respaldo automático a `backups\app_prev\`, solo actualiza `app\` y `VERSION.txt` dejando `data\`, `compiled\`, `config.json` y `runtime\` intactos byte a byte).
+- **Versión visible y botón 1-clic "Ubicar carpeta de maestros…" (`webview_bridge.py`, `webview_app/`):**
+  - Pastilla **`v1.17.0`** siempre visible junto al logo de AutoCarta (Inicio y Editor) y en el título de ventana.
+  - Nuevos endpoints `pick_masters_folder()` + `relink_template_masters()` y botón **"Ubicar carpeta de maestros…"** al abrir `.autocarta` o en Exportar cuando falte alguna ruta de maestro, reconectando todos los `.tif`/`.psd` en 1 clic.
+
+---
+
 ## 1.16.6 — 2026-12-04 · Fusión completa de `old_runs` tras reemplazo de fuente (`font_index` y `_orig_font_name`)
 
 - **Verificación de fuentes tras fusión de runs (`exporter/photoshop_exporter.py`):** se agregan `font_index` y `_orig_font_name` a `_RUN_POS` (y soporte subset en `_apply_font_map_to_runs`) para que dos runs contiguos que pasaron de `Futura-75Bold` + `Futura-Bold` a `Futura-Bold` se fusionen en `old_runs` exactamente igual que en el TIFF guardado por Photoshop, evitando falsos errores `fuente: {'run': N, 'new': None}` (como en `Pag 15 / Bebidas Calientes / NUEVOS1`).

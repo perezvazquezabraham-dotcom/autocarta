@@ -17,6 +17,7 @@ Seguridad:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -534,6 +535,57 @@ def _fmt_sig(run: dict) -> dict:
     return _norm_run_sig(run, include_font=False)
 
 
+def _same_fill_color(a: dict, b: dict) -> bool:
+    """Mismo color con la tolerancia de re-guardado de Photoshop (canales)."""
+    if not a or not b:
+        return True  # sin dato no se puede afirmar que el color cambio
+    va, vb = a.get("Values"), b.get("Values")
+    if not isinstance(va, list) or not isinstance(vb, list) or len(va) != len(vb):
+        return a == b
+    try:
+        return all(abs(float(x) - float(y)) <= 2 for x, y in zip(va, vb))
+    except (TypeError, ValueError):
+        return va == vb
+
+
+def _is_severe_style_corruption(old_fmt: list, new_fmt: list) -> bool:
+    """True solo si un run VISIBLE perdio >25% de tamano o cambio de color.
+
+    Photoshop re-segmenta los runs al escribir texto (Anexo C, trampa 2) y mueve
+    tracking/leading sin tocar el diseno: eso es cosmetico y solo se avisa. Un
+    titulo de 50 pt que queda en 12 pt, o un precio que cambio de color, SI es
+    corrupcion real y bloquea el .tif.
+    """
+    old_sizes = [float(r["font_size"]) for r in old_fmt
+                 if isinstance(r.get("font_size"), (int, float))]
+    if not old_sizes:
+        return False
+    new_sizes = [float(r["font_size"]) for r in new_fmt
+                 if isinstance(r.get("font_size"), (int, float))]
+    if not new_sizes:
+        return True
+    pool = sorted(new_sizes)
+    for size in sorted(old_sizes):
+        hit = next((i for i, n in enumerate(pool) if n >= size * 0.75), None)
+        if hit is None:
+            return True  # algun run visible encogio mas de 25%
+        pool.pop(hit)
+    if any(s < 4 for s in new_sizes) and not any(s < 4 for s in old_sizes):
+        return True  # texto visible ilegible
+    old_colors = [r.get("fill_color") for r in old_fmt if r.get("fill_color")]
+    if old_colors:
+        new_colors = [r.get("fill_color") for r in new_fmt if r.get("fill_color")]
+        if not new_colors:
+            return True
+        pool_c = list(new_colors)
+        for col in old_colors:
+            hit = next((i for i, nc in enumerate(pool_c) if _same_fill_color(col, nc)), None)
+            if hit is None:
+                return True  # un run visible cambio de color
+            pool_c.pop(hit)
+    return False
+
+
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
 
 
@@ -759,6 +811,7 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
     font_map = font_map or {}
     new = new_inspect if new_inspect is not None else inspect_file(editable_path)
     problems = []
+    warnings = []
     if new.get("errors"):
         problems.append("inspect: %s" % "; ".join(new["errors"]))
 
@@ -815,7 +868,13 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
         if [_fmt_sig(r) for r in old_fmt] != [_fmt_sig(r) for r in new_fmt]:
             detail = _describe_fmt_diff(old_fmt, new_fmt)
             suffix = (" [%s]" % detail) if detail else ""
-            problems.append("style_runs (formato) distinto en %s%s" % (upd["layer_path"], suffix))
+            msg = "style_runs (formato) distinto en %s%s" % (upd["layer_path"], suffix)
+            if _is_severe_style_corruption(old_fmt, new_fmt):
+                problems.append(msg)
+            else:
+                warnings.append(
+                    msg + " - cambio cosmetico (texto y precios exactos): "
+                    "revisa el estilo en Photoshop; el .tif NO se bloquea")
         mapped_old = _apply_font_map_to_runs(proj_old, font_map)
         old_runs = _merge_style_runs(mapped_old, text=new_text, skip_whitespace=True, include_font=True)
         new_runs = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True, include_font=True)
@@ -933,6 +992,7 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
     return {
         "ok": not problems,
         "problems": problems,
+        "warnings": warnings,
         "editable_tiff": os.path.abspath(editable_path),
         "integrity": integrity,
         "prices": {"bound": bound, "verified": verified,
@@ -978,7 +1038,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
                         actions: dict | None = None, editable_name: str | None = None,
                         timeout_s: float = 900.0, inspect_result: dict | None = None,
                         text_fixes: list[dict] | None = None,
-                        dish_removals: list[dict] | None = None) -> dict:
+                        dish_removals: list[dict] | None = None,
+                        keep_open: bool | None = None) -> dict:
     """Corrida combinada real: compila + edita + reviews + TIFF editable + certifica."""
     source_tif = os.path.abspath(source_tif)
     out_dir = os.path.abspath(out_dir)
@@ -1051,8 +1112,17 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
                "stages": {}, "compiled_pages": [], "edited_layers": [],
                "font_resolutions": [], "removed_groups": []}
     else:
+        bridge_kwargs = {}
+        try:
+            accepts_keep_open = "keep_open" in inspect.signature(
+                PB.run_photoshop_job).parameters
+        except (TypeError, ValueError):
+            accepts_keep_open = False
+        if keep_open is not None and accepts_keep_open:
+            bridge_kwargs["keep_open"] = keep_open
         res = PB.run_photoshop_job(job, out_dir, timeout_s=timeout_s,
-                                   script_path=BATCH_JSX, sentinel_path=sentinel)
+                                   script_path=BATCH_JSX, sentinel_path=sentinel,
+                                   **bridge_kwargs)
     runner = res.get("runner") or {}
     report = {
         "ok": False,
@@ -1109,6 +1179,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
                                        # copia byte a byte: mismo contenido, 0 parse extra de 1 GB
                                        new_inspect=inspect_result if fast_copy else None)
         report["verification"] = verification
+        report["warnings"] = list(dict.fromkeys(
+            report["warnings"] + list(verification.get("warnings") or [])))
         report["ok"] = bool(verification["ok"])
         if not verification["ok"]:
             report["error"] = "verificacion post-guardado fallida: %s" % verification["problems"]
@@ -1116,6 +1188,18 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         report["ok"] = True
     _write_report(report, out_dir)
     return report
+
+
+def export_template_photoshop(source_tif: str, db_path: str, template_id: int,
+                              out_dir: str, keep_open: bool | None = None,
+                              **kwargs) -> dict:
+    """Exporta el TIFF editable de la plantilla (alias de ``export_updated_tiff``).
+
+    ``keep_open`` (v1.17.0): deja Photoshop abierto al terminar cuando el bridge
+    lo soporta; ``None`` = lo decide el bridge (p. ej. si ya estaba abierto).
+    """
+    return export_updated_tiff(source_tif, db_path, template_id, out_dir,
+                               keep_open=keep_open, **kwargs)
 
 
 def _write_report(report: dict, out_dir: str) -> str:

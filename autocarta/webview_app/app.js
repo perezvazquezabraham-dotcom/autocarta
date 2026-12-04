@@ -106,6 +106,7 @@
     homeShowingAll: false,
     hasCompletedInitialBoot: false,
     lastPreflightMissingFonts: [],
+    lastUnlinkedMasters: [],
 
     // Revisor de carta antes de exportar
     approvedTextFixes: [],
@@ -913,6 +914,9 @@
     showCenterSuccess("Proyecto cargado");
     await loadBootstrap({ openEditor: true });
     if (res.brand_code) await selectBrand(res.brand_code, true);
+    if (Array.isArray(res.unlinked_masters) && res.unlinked_masters.length) {
+      notifyUnlinkedMasters(res.unlinked_masters.length);
+    }
   }
 
   async function exportProjectArchive(brandCode, brandName) {
@@ -1172,6 +1176,19 @@
       return;
     }
     state.bootstrap = res;
+    const appVersion = res.app_version || res.version;
+    if (appVersion) {
+      const badge = $("appVersionBadge");
+      if (badge) {
+        badge.textContent = `v${appVersion}`;
+        badge.title = `Versión instalada de AutoCarta: v${appVersion}`;
+      }
+      document.title = `AutoCarta v${appVersion}`;
+    }
+    if (res.archive_opened && Array.isArray(res.archive_opened.unlinked_masters)
+        && res.archive_opened.unlinked_masters.length) {
+      notifyUnlinkedMasters(res.archive_opened.unlinked_masters.length);
+    }
     applyBranding(res.branding);
 
     state.brands = res.brands || [];
@@ -8972,6 +8989,43 @@
     if (state.view === "sheet" && state.sheetProofOpen) scheduleSheetProof(0, true);
   }
 
+  function notifyUnlinkedMasters(count) {
+    if (!count) return;
+    toast(`Faltan ubicar ${count} archivo(s) maestro(s) .tif/.psd. Puedes exportar JPG/PDF ya mismo; para TIF en Photoshop usa "Ubicar carpeta de maestros…".`);
+  }
+
+  function renderExportRelinkNotice(count) {
+    const box = $("exportRelinkNotice");
+    if (!box) return;
+    const total = Number(count) || 0;
+    if (!total) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = `<div class="preflight-row relink-row">
+        <span class="relink-text">Faltan ubicar ${total} archivo(s) maestro(s) (.tif/.psd) en esta PC para exportar en Photoshop.</span>
+        <button type="button" id="btnRelinkMastersExport" class="secondary-btn relink-btn">Ubicar carpeta de maestros…</button>
+      </div>`;
+  }
+
+  async function relinkMastersFromExport() {
+    const picked = await api("pick_masters_folder");
+    if (!picked || !picked.ok || !picked.path) return;
+    const brandId = state.activeBrand ? state.activeBrand.id : null;
+    const res = await api("relink_template_masters", picked.path, brandId);
+    if (!res || !res.ok) {
+      toast((res && res.error) || "No se pudieron vincular los maestros", true);
+      return;
+    }
+    const linked = Number(res.linked_count) || 0;
+    const total = linked + (Number(res.missing_count) || 0);
+    toast(`Se vincularon ${linked} de ${total} archivos maestros`);
+    await loadBootstrap({ openEditor: true });
+    await refreshExportPreflight();
+  }
+
   async function refreshExportPreflight() {
     const bar = $("exportPreflightBar");
     if (!bar) return;
@@ -8981,6 +9035,8 @@
       bar.hidden = true;
       bar.innerHTML = "";
       state.lastPreflightMissingFonts = [];
+      state.lastUnlinkedMasters = [];
+      renderExportRelinkNotice(0);
       syncExportFontFallbackBox();
       return;
     }
@@ -8990,9 +9046,18 @@
       bar.hidden = true;
       bar.innerHTML = "";
       state.lastPreflightMissingFonts = [];
+      state.lastUnlinkedMasters = [];
+      renderExportRelinkNotice(0);
       syncExportFontFallbackBox();
       return;
     }
+
+    const unlinkedMasters = Array.isArray(res.unlinked_masters)
+      ? res.unlinked_masters.filter(Boolean)
+      : [];
+    state.lastUnlinkedMasters = unlinkedMasters;
+    const hasUnlinked = res.has_unlinked_masters === true || unlinkedMasters.length > 0;
+    renderExportRelinkNotice(hasUnlinked ? (unlinkedMasters.length || 1) : 0);
 
     const badges = [];
     const pageCount = Number(res.pages_count) || 0;
@@ -10549,10 +10614,15 @@
         const forcedNote = forcedFonts.length
           ? `<p class="export-result-risk">Exportado sin ${escapeHtml(forcedFonts.join(", "))}. Windows usó una fuente de respaldo: revisa que no se hayan cortado dígitos.</p>`
           : "";
+        const saveWarnings = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
+        const warningsNote = saveWarnings.length
+          ? `<ul class="export-result-warnings">${saveWarnings.map((warn) => `<li>${escapeHtml(warn)}</li>`).join("")}</ul>`
+          : "";
         box.innerHTML = `
           <strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/>
           <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
           ${forcedNote}
+          ${warningsNote}
           ${res.out_dir ? `<div class="export-result-actions"><button type="button" id="btnOpenExportedDir" class="secondary-btn">Abrir carpeta</button></div>` : ""}
         `;
         const openBtn = $("btnOpenExportedDir");
@@ -10568,7 +10638,13 @@
         $("exportProgressBox").hidden = true;
         $("exportProgressFill").style.width = "0%";
         box.innerHTML = `<strong style="color:var(--danger)">Error:</strong> ${escapeHtml((res && res.error) || "Fallo desconocido")}`;
-        toast((res && res.error) || "Error al exportar", true);
+        const exportErrors = Array.isArray(res && res.errors) ? res.errors : [];
+        if (exportErrors.some((item) => /maestro no vinculado/i.test(String(item)))) {
+          renderExportRelinkNotice((state.lastUnlinkedMasters || []).length || 1);
+          toast("Falta ubicar los maestros. Usa «Ubicar carpeta de maestros…» y vuelve a exportar.", true);
+        } else {
+          toast((res && res.error) || "Error al exportar", true);
+        }
       }
     } catch (err) {
       $("exportProgressBox").hidden = true;
@@ -13107,6 +13183,14 @@
     $("expCategorySelect").addEventListener("change", refreshExportPreflight);
     $("expIccSelect").addEventListener("change", refreshExportPreflight);
     $("btnRunExport").addEventListener("click", runExport);
+    if ($("exportRelinkNotice")) {
+      // El botón se repinta con el preflight: delegamos el clic en el contenedor.
+      $("exportRelinkNotice").addEventListener("click", (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest("#btnRelinkMastersExport")) {
+          relinkMastersFromExport();
+        }
+      });
+    }
     bindExportPreviewUI();
     if ($("btnGoFixSpelling")) $("btnGoFixSpelling").addEventListener("click", goFixFirstSpelling);
 
@@ -13122,6 +13206,7 @@
         syncExportFontFallbackBox();
         syncPrepressState();
         syncExportGate();
+        if (id === "expFmtTif") refreshExportPreflight();
       });
     });
 

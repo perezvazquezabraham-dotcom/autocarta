@@ -1033,10 +1033,32 @@ function findVisibleLayerInContainer(container, targetName) {
     return null;
 }
 
+// ---- Proteccion del Photoshop del usuario (Pilar 2 / v1.17.0) --------------
+// Normaliza rutas para comparar fullName.fsName entre unidades/separadores.
+function normFsPath(p) {
+    return String(p).replace(/\\/g, "/").toLowerCase();
+}
+
+// Devuelve el documento YA ABIERTO con ese mismo archivo, o null.
+function findOpenDocumentByPath(path) {
+    var target = normFsPath(path), i, d;
+    try {
+        for (i = 0; i < app.documents.length; i++) {
+            d = app.documents[i];
+            try {
+                if (d.fullName && normFsPath(d.fullName.fsName) === target) { return d; }
+            } catch (eFull) {}
+        }
+    } catch (eDocs) {}
+    return null;
+}
+
 // =============================================================================
 // MAIN
 // =============================================================================
 var doc = null;
+var openedByJob = false;
+var tmpOpenSrc = null;
 try {
     app.displayDialogs = DialogModes.NO;
     app.preferences.rulerUnits = Units.PIXELS;
@@ -1046,8 +1068,25 @@ try {
     log("indice de fuentes diferido (getByName primero)");
 
     // ---------------- ABRIR (solo lectura: nunca se guarda sobre JOB.source) ---
+    // Si el usuario YA tiene ese .tif abierto, se abre una copia temporal para
+    // no cerrarle su pestana ni pisar sus cambios sin guardar.
     var tOpen = nowS();
-    doc = app.open(new File(JOB.source));
+    var openSrc = JOB.source;
+    if (findOpenDocumentByPath(JOB.source)) {
+        tmpOpenSrc = OUT_DIR + "/_tmp_open_src.tif";
+        var tmpOpenFile = new File(tmpOpenSrc);
+        if (tmpOpenFile.exists) { tmpOpenFile.remove(); }
+        if (!new File(JOB.source).copy(tmpOpenFile)) {
+            throw new Error("no se pudo copiar el maestro ya abierto: " + JOB.source);
+        }
+        openSrc = tmpOpenSrc;
+        log("maestro ya abierto en Photoshop; se usa copia temporal " + tmpOpenSrc);
+    }
+    doc = app.open(new File(openSrc));
+    try {
+        openedByJob = !!(doc && doc.fullName &&
+                         normFsPath(doc.fullName.fsName) === normFsPath(openSrc));
+    } catch (eOwn) { openedByJob = false; }
     RESULT.stages.open_s = round3(nowS() - tOpen);
     var docProfileName = "";
     try { docProfileName = String(doc.colorProfileName || ""); } catch (eProf) { docProfileName = ""; }
@@ -1287,11 +1326,23 @@ try {
 }
 
 try {
-    if (doc) { doc.close(SaveOptions.DONOTSAVECHANGES); }
+    if (doc && openedByJob) { doc.close(SaveOptions.DONOTSAVECHANGES); }
 } catch (e) { log("close error " + e); }
 
+// Borra la copia temporal, nunca el maestro que el usuario tenia abierto.
+if (tmpOpenSrc) {
+    try {
+        var tmpCleanup = new File(tmpOpenSrc);
+        if (tmpCleanup.exists) { tmpCleanup.remove(); }
+    } catch (eTmp) { log("tmp cleanup error " + eTmp); }
+}
+
 try { writeResult(); } catch (e) {}
-log("fin; saliendo de Photoshop");
-try {
-    executeAction(charIDToTypeID("quit"), new ActionDescriptor(), DialogModes.NO);
-} catch (e) {}
+if (JOB.keep_open === true) {
+    log("fin; Photoshop queda abierto (keep_open=true)");
+} else {
+    log("fin; saliendo de Photoshop");
+    try {
+        executeAction(charIDToTypeID("quit"), new ActionDescriptor(), DialogModes.NO);
+    } catch (eQuit) {}
+}

@@ -113,6 +113,7 @@ def set_configured_photoshop_exe(exe_path: str | None) -> str:
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 JSX_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsx")
 SURGICAL_JSX = os.path.join(JSX_DIR, "surgical_replace.jsx")
+BATCH_JSX = os.path.join(JSX_DIR, "batch_update.jsx")
 
 
 def fwd(p: str) -> str:
@@ -338,6 +339,18 @@ def write_launcher(ps_dir: str, job_data: str, script: str = SURGICAL_JSX) -> st
     return launcher
 
 
+def is_photoshop_running() -> bool:
+    """True si hay algun ``Photoshop.exe`` abierto (el del usuario o uno previo)."""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Photoshop.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, encoding="latin-1", errors="replace",
+            timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return "photoshop.exe" in (out.stdout or "").lower()
+    except Exception:  # noqa: BLE001 - deteccion best-effort: sin Photoshop -> False
+        return False
+
+
 def _kill_tree(pid: int) -> None:
     subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                    capture_output=True, check=False,
@@ -356,7 +369,8 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                       exit_grace_s: float = 90.0, exe: str = PS_EXE,
                       script_path: str | None = None,
                       sentinel_path: str | None = None,
-                      ps_exe: str | None = None) -> dict:
+                      ps_exe: str | None = None,
+                      keep_open: bool | None = None) -> dict:
     """Ejecuta el JSX en Photoshop y devuelve el centinela JSON (+ metricas).
 
     ``script_path``/``sentinel_path`` (Fase 3, aditivos): permiten lanzar otro
@@ -364,6 +378,11 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
     el comportamiento de Fase 0 (surgical_replace.jsx + ps/ps_result.json) es
     identico. ``ps_exe`` permite pasar el ejecutable explictamente sin
     monkeypatches globales.
+
+    ``keep_open`` (Pilar 2, v1.17.0): si es True el JSX deja Photoshop abierto y
+    este runner NO espera a que el proceso salga ni lo mata jamas; el centinela
+    ya confirma que el documento se cerro. None = autodetectar si Photoshop ya
+    estaba abierto (solo para ``batch_update.jsx``).
 
     Seguridad (H4): solo se cierran los PIDs creados por esta llamada; un
     Photoshop del usuario que ya estuviera abierto NUNCA se toca.
@@ -374,6 +393,14 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         exe = PS_EXE
     elif not exe:
         exe = _discover_photoshop_exe()
+    # Solo el lote batch_update.jsx puede dejar Photoshop abierto; el JSX
+    # quirurgico de Fase 0 siempre sale con quit (comportamiento intacto).
+    is_batch = bool(script_path) and os.path.basename(
+        str(script_path)).lower() == "batch_update.jsx"
+    if keep_open is None:
+        keep_open = is_photoshop_running() if is_batch else False
+    keep_open = bool(keep_open)
+    job["keep_open"] = keep_open
     ps_dir = os.path.join(out_dir, "ps")
     os.makedirs(ps_dir, exist_ok=True)
     os.makedirs(os.path.join(out_dir, "compiled"), exist_ok=True)
@@ -382,6 +409,11 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         os.remove(sentinel)
     job_data = os.path.join(ps_dir, "job_data.jsx")
     write_job_data(job, job_data)
+    if is_batch:
+        # Copia legible del job (incluye keep_open) antes de invocar Photoshop.
+        with open(os.path.join(ps_dir, "ps_batch_job.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(job, f, ensure_ascii=True)
     launcher = write_launcher(ps_dir, job_data, script=script_path or SURGICAL_JSX)
 
     pre_existing = set(ps_pids())
@@ -425,6 +457,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         th.start()
 
         status = "ok"
+        last_pre_check = 0.0
         while True:
             elapsed = time.perf_counter() - t0
             result = _read_json_when_ready(sentinel) if os.path.exists(sentinel) else None
@@ -434,6 +467,24 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                 status = "timeout"
                 break
             if proc.poll() is not None and not os.path.exists(sentinel):
+                # En Windows Photoshop es single-instance: cuando ya habia una
+                # instancia abierta (pre_existing), el proceso stub entrega el
+                # .jsx a esa instancia viva y sale al instante (con codigo 0 o
+                # distinto de 0 segun la version de Photoshop). Mientras siga
+                # viva alguna instancia preexistente seguimos esperando el
+                # centinela en lugar de abortar prematuramente.
+                if pre_existing:
+                    now_t = time.perf_counter()
+                    if now_t - last_pre_check >= 1.0:
+                        last_pre_check = now_t
+                        pre_alive = bool(pre_existing & set(ps_pids()))
+                    else:
+                        pre_alive = True
+                    if pre_alive:
+                        time.sleep(0.15)
+                        continue
+                    if os.path.exists(sentinel):
+                        continue
                 status = "exited_without_result"
                 break
             time.sleep(0.15)
@@ -460,18 +511,32 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
             if dialog_texts:
                 parts.append("diálogos visibles: " + " | ".join(dialog_texts))
             timeout_detail = ". ".join(parts)
-        # salida limpia (el JSX ejecuta quit); si no, forzar solo el PID propio
-        exit_deadline = time.perf_counter() + exit_grace_s
-        while proc.poll() is None and time.perf_counter() < exit_deadline:
-            time.sleep(0.1)
-        clean_exit = proc.poll() is not None
-        if not clean_exit:
-            _kill_tree(proc.pid)
+        # Salida limpia (el JSX ejecuta quit); si no, forzar solo el PID propio.
+        # Con keep_open el JSX NO sale de Photoshop: el centinela ya confirma que
+        # termino, asi que no se espera al proceso y jamas se mata (puede ser el
+        # Photoshop que el usuario ya tenia abierto).
+        if not keep_open:
+            exit_deadline = time.perf_counter() + exit_grace_s
+            while proc.poll() is None and time.perf_counter() < exit_deadline:
+                time.sleep(0.1)
+            clean_exit = proc.poll() is not None
+            if not clean_exit:
+                _kill_tree(proc.pid)
+            elif status == "ok" and is_batch and pre_existing and exit_grace_s > 0:
+                # Si reutilizamos una instancia previa (stub salio con 0) y el
+                # ultimo archivo del lote pidio keep_open=False, damos unos
+                # segundos a que el quit del JSX cierre limpiamente, SIN matar
+                # nunca un PID preexistente (H4).
+                pre_deadline = time.perf_counter() + min(exit_grace_s, 15.0)
+                while (pre_existing & set(ps_pids())) and time.perf_counter() < pre_deadline:
+                    time.sleep(0.25)
+        else:
+            clean_exit = proc.poll() is not None
     finally:
         stop.set()
         if th is not None:
             th.join(timeout=2)
-        if proc is not None and proc.poll() is None:
+        if proc is not None and proc.poll() is None and not keep_open:
             _kill_tree(proc.pid)
         # el centinela siempre existe, incluso si el JSX fallo o hubo excepcion
         if not os.path.exists(sentinel):
@@ -485,6 +550,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         "wall_to_result_s": round(t_result, 3),
         "wall_total_s": round(time.perf_counter() - t0, 3),
         "clean_exit": clean_exit,
+        "keep_open": keep_open,
         "dialogs_dismissed": dismissed,
         "remaining_photoshop_pids": ps_pids(),
         "exe": exe,
@@ -493,6 +559,24 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
     if status == "timeout" and not out.get("error"):
         out["error"] = timeout_detail
     return out
+
+
+def run_batch_job(job: dict, out_dir: str, timeout_s: float = 900.0,
+                  keep_open: bool | None = None, **kwargs) -> dict:
+    """Ejecuta ``batch_update.jsx`` (centinela ``ps_batch_result.json``).
+
+    Guarda ``"keep_open"`` en ``ps_batch_job.json`` antes de invocar Photoshop.
+    Si ``keep_open`` es None se autodetecta si Photoshop ya estaba abierto; en
+    ese caso el JSX no ejecuta ``quit`` y el runner no espera ni mata el proceso.
+    """
+    if keep_open is None:
+        keep_open = is_photoshop_running()
+    keep_open = bool(keep_open)
+    job["keep_open"] = keep_open
+    return run_photoshop_job(
+        job, out_dir, timeout_s=timeout_s, keep_open=keep_open,
+        script_path=BATCH_JSX,
+        sentinel_path=os.path.join(out_dir, "ps_batch_result.json"), **kwargs)
 
 
 def main(argv=None) -> int:

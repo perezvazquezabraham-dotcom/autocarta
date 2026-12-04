@@ -248,6 +248,16 @@ def _is_archive_dir(name) -> bool:
     return bool(_ARCHIVE_DIR_RE.match(_norm(name).strip()))
 
 
+_MASTER_FILE_EXTS = (".tif", ".tiff", ".psd", ".psb", ".ai")
+
+
+def _master_stem_key(value) -> str:
+    """Nombre comparable sin acentos, sufijos (_editable, -copia) ni separadores."""
+    stem = os.path.splitext(os.path.basename(str(value or "")))[0]
+    stem = re.sub(r"(?:[\s_-]+(?:editable|copia|copy))+$", "", _norm(stem))
+    return re.sub(r"[^a-z0-9]+", "", stem)
+
+
 def _variant_from_rel(rel) -> str | None:
     """Ciudad/sucursal = carpeta mas profunda que NO sea canal (Comidas, Bebidas...).
 
@@ -1802,10 +1812,13 @@ class AutoCartaBridge:
         return {"ok": bool(result.get("ok")), "archive": pending,
                 "brand_code": result.get("brand_code"),
                 "brand_name": result.get("brand_name"),
+                "unlinked_masters": result.get("unlinked_masters") or [],
                 "error": result.get("error")}
 
     @_guard
     def get_bootstrap(self) -> dict:
+        from autocarta import __version__ as app_version
+
         archive_open = self.consume_initial_archive()
         repo = self._repo()
         try:
@@ -1943,6 +1956,7 @@ class AutoCartaBridge:
         )
         return {
             "ok": True,
+            "app_version": app_version,
             "photoshop_available": photoshop_available,
             "branding": branding.load_branding(self.workspace_dir),
             "brands": brands,
@@ -4141,6 +4155,25 @@ class AutoCartaBridge:
             payload["warning"] = warning
         return payload
 
+    def _missing_master_rows(self, tpl_rows) -> list[dict]:
+        """Plantillas cuyo maestro (.tif/.psd) no existe en esta PC."""
+        masters_root = str(self._settings().get("masters_root") or "").strip()
+        missing = []
+        for row in tpl_rows or []:
+            file_path = str(row["file_path"] or "").strip()
+            if file_path and os.path.isfile(file_path):
+                continue
+            rel_path = str(row["rel_path"] or "").strip()
+            if masters_root and rel_path and os.path.isfile(
+                    os.path.join(masters_root, rel_path.replace("/", os.sep))):
+                continue
+            expected = (str(row["file_name"] or "").strip()
+                        or os.path.basename(file_path))
+            missing.append({"template_id": int(row["id"]),
+                            "name": str(row["name"] or ""),
+                            "file_name": expected})
+        return missing
+
     def _collect_missing_fonts(self, tpl_rows, wanted_slugs: set[str] | None = None,
                                photoshop_exe: str | None = None) -> list[str]:
         """Devuelve la lista exacta (sin truncar) de fuentes sin instalar usadas en precios."""
@@ -4702,6 +4735,23 @@ class AutoCartaBridge:
 
         text_fixes_applied_total: list[dict] = []
         dish_removals_applied_total = 0
+        ps_total = 0
+        ps_seen = 0
+        was_ps_open = False
+        ps_accepts_keep_open = False
+        if use_photoshop_editable:
+            for _trow in tpl_rows:
+                if workspace.resolve_template_path(
+                        _trow, self._settings().get("masters_root")).get("exists"):
+                    ps_total += 1
+            from autocarta.engines import photoshop_bridge as _ps_bridge
+            was_ps_open = bool(getattr(
+                _ps_bridge, "is_photoshop_running", lambda: False)())
+            try:
+                ps_accepts_keep_open = "keep_open" in inspect.signature(
+                    PE.export_updated_tiff).parameters
+            except (TypeError, ValueError):
+                ps_accepts_keep_open = False
         try:
             for trow in tpl_rows:
                 tid = int(trow["id"])
@@ -4755,6 +4805,12 @@ class AutoCartaBridge:
                             compiled_dir and os.path.isfile(os.path.join(compiled_dir, "manifest.json"))
                         )
                         need_compile_bg = (not has_compiled) or bool(tpl_fixes) or bool(tpl_removals)
+                        ps_kwargs = {}
+                        if ps_accepts_keep_open:
+                            # Deja Photoshop abierto entre archivos del lote; el último cierra.
+                            ps_kwargs["keep_open"] = bool(
+                                was_ps_open or ps_seen < ps_total - 1)
+                        ps_seen += 1
                         report = PE.export_updated_tiff(
                             master["path"], self.db_path, tid, editable_out,
                             compiled_dir=compiled_dir,
@@ -4767,7 +4823,8 @@ class AutoCartaBridge:
                                       "apply_edits": True,
                                       "export_originals": False},
                             text_fixes=tpl_fixes or None,
-                            dish_removals=tpl_removals or None)
+                            dish_removals=tpl_removals or None,
+                            **ps_kwargs)
                         reports.append(("photoshop", trow, report))
                         warnings.extend(report.get("warnings") or [])
                         engines_used.append("photoshop")
@@ -5674,6 +5731,7 @@ class AutoCartaBridge:
         )
 
         pf_warnings = []
+        unlinked_masters = self._missing_master_rows(tpl_rows)
         if missing_compiled:
             pf_warnings.append("Sin compilar: %s" % ", ".join(missing_compiled[:3]))
         if missing_fonts:
@@ -5704,6 +5762,8 @@ class AutoCartaBridge:
             "uncompiled_multipage_count": len(uncompiled_multipage),
             "uncompiled_multipage_templates": uncompiled_multipage,
             "missing_fonts": missing_fonts,
+            "unlinked_masters": unlinked_masters,
+            "has_unlinked_masters": bool(unlinked_masters),
             "can_force_missing_fonts": bool(missing_fonts),
             "force_missing_fonts": force_missing_fonts,
             "required_fonts": sorted(used_price_fonts),
@@ -6174,6 +6234,95 @@ class AutoCartaBridge:
             self.db_path, folder_path, self.workspace_dir)}
 
     @_guard
+    def relink_template_masters(self, folder_path: str, brand_id=None,
+                                template_ids=None) -> dict:
+        """Revincula maestros por nombre exacto (y único) desde una carpeta local."""
+        root = os.path.abspath(str(folder_path or "").strip())
+        if not root or not os.path.isdir(root):
+            return {"ok": False, "error": "Carpeta no encontrada"}
+        if isinstance(template_ids, (int, str)):
+            template_ids = [template_ids]
+        try:
+            tids = [int(t) for t in (template_ids or [])]
+        except (TypeError, ValueError):
+            tids = []
+
+        skip_dirs = {".git", "__pycache__", "node_modules", "exports",
+                     "compiled", "backups"}
+        by_name: dict[str, list[str]] = {}
+        by_stem: dict[str, list[str]] = {}
+        for base, dirs, names in os.walk(root):
+            dirs[:] = sorted(d for d in dirs
+                             if d.lower() not in skip_dirs and not d.startswith("."))
+            for name in sorted(names):
+                if (name.startswith((".", "~$"))
+                        or os.path.splitext(name)[1].lower() not in _MASTER_FILE_EXTS):
+                    continue
+                full = os.path.join(base, name)
+                by_name.setdefault(name.casefold(), []).append(full)
+                stem_key = _master_stem_key(name)
+                if stem_key:
+                    by_stem.setdefault(stem_key, []).append(full)
+
+        repo = self._repo()
+        try:
+            where, params = [], []
+            if brand_id not in (None, ""):
+                try:
+                    bid = int(brand_id)
+                except (TypeError, ValueError):
+                    brand = repo.conn.execute(
+                        "SELECT id FROM brands WHERE lower(code)=lower(?)",
+                        (str(brand_id),)).fetchone()
+                    bid = int(brand["id"]) if brand else -1
+                where.append("brand_id=?")
+                params.append(bid)
+            if tids:
+                where.append("id IN (%s)" % ",".join("?" for _ in tids))
+                params.extend(tids)
+            sql = ("SELECT * FROM templates"
+                   + (" WHERE " + " AND ".join(where) if where else "")
+                   + " ORDER BY id")
+            rows = repo.conn.execute(sql, params).fetchall()
+
+            linked, still_missing = [], []
+            for row in self._missing_master_rows(rows):
+                targets = [row["file_name"],
+                           os.path.basename(str(row["file_name"] or "")),
+                           row["name"]]
+                candidates: list[str] = []
+                for target in targets:
+                    for key in (str(target or "").casefold(),
+                                os.path.basename(str(target or "")).casefold()):
+                        candidates = by_name.get(key) or []
+                        if candidates:
+                            break
+                    if candidates:
+                        break
+                if not candidates:
+                    candidates = by_stem.get(
+                        _master_stem_key(row["file_name"] or row["name"])) or []
+                # Nunca vincular a ciegas: solo si hay exactamente un archivo.
+                if len(candidates) == 1:
+                    full = os.path.abspath(candidates[0])
+                    repo.conn.execute(
+                        "UPDATE templates SET file_path=? WHERE id=?",
+                        (full, int(row["template_id"])))
+                    linked.append({"template_id": row["template_id"],
+                                   "name": row["name"], "file_path": full})
+                else:
+                    still_missing.append({
+                        "template_id": row["template_id"],
+                        "name": row["name"],
+                        "expected": row["file_name"] or row["name"],
+                    })
+            repo.conn.commit()
+        finally:
+            repo.close()
+        return {"ok": True, "linked": linked, "still_missing": still_missing,
+                "linked_count": len(linked), "missing_count": len(still_missing)}
+
+    @_guard
     def pick_photoshop_exe(self) -> dict:
         return self._dialog(
             "file",
@@ -6300,6 +6449,15 @@ class AutoCartaBridge:
     @_guard
     def pick_project_folder(self, directory: str | None = None) -> dict:
         return self.pick_folder(directory=directory)
+
+    @_guard
+    def pick_masters_folder(self, directory: str | None = None) -> dict:
+        start_dir = (directory or self._settings().get("masters_root")
+                     or (self._settings().get("ui_state") or {}).get("last_export_dir"))
+        res = self._dialog("folder", directory=start_dir)
+        if not res.get("ok") or not res.get("path"):
+            return {"ok": False, "cancelled": True}
+        return {"ok": True, "path": res["path"]}
 
     @_guard
     def scan_project_folder(self, folder_path: str) -> dict:
@@ -6463,6 +6621,21 @@ class AutoCartaBridge:
         result = project_archive.import_project_archive(
             self.db_path, self.compiled_root, str(archive_path))
         if result.get("ok"):
+            try:
+                repo = self._repo()
+                try:
+                    brand = repo.conn.execute(
+                        "SELECT id FROM brands WHERE lower(code)=lower(?)",
+                        (str(result.get("brand_code") or ""),)).fetchone()
+                    rows = (repo.conn.execute(
+                        "SELECT * FROM templates WHERE brand_id=? ORDER BY id",
+                        (int(brand["id"]),)).fetchall() if brand else [])
+                finally:
+                    repo.close()
+                result["unlinked_masters"] = self._missing_master_rows(rows)
+            except Exception:
+                logger.exception("No se pudieron listar los maestros sin vincular")
+                result.setdefault("unlinked_masters", [])
             try:
                 saved = self._settings().get("recent_projects")
                 recents = [r for r in saved if isinstance(r, dict)] \

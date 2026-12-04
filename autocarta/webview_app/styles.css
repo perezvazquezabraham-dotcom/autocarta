@@ -242,6 +242,23 @@ body[data-view="home"] .sheet-only { display: none !important; }
   letter-spacing: -0.02em;
   color: var(--ink-primary);
 }
+.app-version-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--ink-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  white-space: nowrap;
+}
+.app-version-badge:empty { display: none; }
 
 /* Selectores desplegables: todo el ancho (incluida la flecha ▾) dispara el select */
 .select-pill {
@@ -4494,6 +4511,26 @@ body[data-reduced-motion="true"] *::after {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.relink-notice {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+.relink-row {
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.relink-text {
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--warn);
+}
+.relink-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 
 /* ==========================================================================
    NUEVA TARIFA / SUCURSAL / CANAL
@@ -5053,6 +5090,16 @@ body[data-reduced-motion="true"] *::after {
   font-size: 12px;
   line-height: 1.4;
   color: var(--warn);
+}
+.export-result-warnings {
+  margin: 8px 0 0;
+  padding: 8px 10px 8px 26px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.45;
 }
 @media (min-width: 1220px) {
   #exportModal .modal-card.modal-export-preview {
