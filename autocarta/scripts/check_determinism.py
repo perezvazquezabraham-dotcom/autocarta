@@ -512,7 +512,7 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
         if entry is None:
             failures.append(
                 "PARIDAD VISUAL %s: no existe manifest compilado para '%s' en out/phase5/compiled_all. "
-                "Regenera los fondos con generate_mvc_2027_delivery.py." % (tif, master_name))
+                "Recompila los fondos desde AutoCarta." % (tif, master_name))
             continue
         manifest, man_dir = entry
         pages = manifest.get("pages") or []

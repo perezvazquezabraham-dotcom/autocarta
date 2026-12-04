@@ -13,7 +13,6 @@ import numpy as np
 from PIL import Image
 
 from autocarta.engines import standalone_renderer as SR
-from autocarta.engines import poc_verify as V
 from autocarta.engines.text_edit import (apply_replacements, adjust_ranges,
                                          build_replacements)
 

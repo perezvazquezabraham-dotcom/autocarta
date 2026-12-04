@@ -389,41 +389,6 @@ class TestCalibrationAndPortability(unittest.TestCase):
             self.assertEqual(captured["pages"][0]["background"], legacy_bg)
 
 
-class TestEnsureEditableMoved(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        path = os.path.join(ROOT, "autocarta", "scripts", "generate_mvc_2027_delivery.py")
-        spec = importlib.util.spec_from_file_location("gen_mvc_phaseA", path)
-        cls.mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.mod)
-
-    def test_atomic_idempotent_overwrites_stale(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "ps")
-            dst_dir = os.path.join(tmp, "entrega")
-            os.makedirs(out_dir)
-            src = os.path.join(out_dir, "carta_editable.tif")
-            final = os.path.join(dst_dir, "carta_editable.tif")
-            os.makedirs(dst_dir)
-            with open(src, "wb") as f:
-                f.write(b"nuevo")
-            with open(final, "wb") as f:
-                f.write(b"obsoleto")
-            with mock.patch.object(self.mod, "carta_dir", return_value=dst_dir):
-                got = self.mod.ensure_editable_moved({"slug": "x"}, "Puebla",
-                                                     out_dir, "carta_editable.tif")
-                self.assertEqual(got, final)
-                with open(final, "rb") as f:
-                    self.assertEqual(f.read(), b"nuevo")
-                self.assertFalse(os.path.exists(final + ".tmp"))
-                self.assertFalse(os.path.exists(src))
-                again = self.mod.ensure_editable_moved({"slug": "x"}, "Puebla",
-                                                       out_dir, "carta_editable.tif")
-            self.assertEqual(again, final)
-            with open(final, "rb") as f:
-                self.assertEqual(f.read(), b"nuevo")
-
-
 if __name__ == "__main__":
     unittest.main()
 

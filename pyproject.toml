@@ -31,4 +31,4 @@ dev = ["pytest==9.2.0"]
 include = ["autocarta*"]
 
 [tool.setuptools.package-data]
-autocarta = ["assets/**/*", "engines/jsx/*.jsx", "webview_app/**/*", "ui/static/*"]
+autocarta = ["assets/**/*", "engines/jsx/*.jsx", "webview_app/**/*"]
