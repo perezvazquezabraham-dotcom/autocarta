@@ -957,9 +957,11 @@ try {
     var tOpen = nowS();
     doc = app.open(new File(JOB.source));
     RESULT.stages.open_s = round3(nowS() - tOpen);
+    var docProfileName = "";
+    try { docProfileName = String(doc.colorProfileName || ""); } catch (eProf) { docProfileName = ""; }
     RESULT.doc = {
         name: doc.name, width: doc.width.as("px"), height: doc.height.as("px"),
-        resolution: doc.resolution, mode: String(doc.mode), profile: doc.colorProfileName,
+        resolution: doc.resolution, mode: String(doc.mode), profile: docProfileName,
         top_layers: doc.layers.length
     };
     log("abierto " + doc.name + " " + RESULT.doc.width + "x" + RESULT.doc.height + " " + RESULT.doc.mode + " " + RESULT.doc.profile);

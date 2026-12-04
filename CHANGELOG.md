@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.14.1 — 2026-12-03 · Correcciones de pruebas integrales en las 36 páginas y Photoshop real (Nonamore, Pag 8 y Pag 10)
+
+- **Photoshop real en maestros sin ICC y páginas anidadas (`engines/jsx/batch_update.jsx`, `blueprint/visibility.py`):** protege `doc.colorProfileName` cuando el TIFF no tiene perfil embebido (Nonamore) y reconoce automáticamente páginas anidadas bajo un contenedor visible (`NONNA / PIZZA`) desde `is_layer_active_in_page` para que `validator` y `photoshop_exporter` apliquen los cambios manteniendo `NONNA FINE` y subgrupos ocultos intactos (`0` flips de visibilidad).
+- **Pag 10 (Sándwiches) con espacio final en Photoshop (`blueprint/visibility.py`):** normaliza espacios finales al comparar `page_root` (`'Pag 10 '` ↔ `'Pag 10'`), recuperando los `7/7` sándwiches en Hospitales Pares y San Pedro Pares.
+- **Pag 8 (Antojos de la Sierra) títulos grandes junto al precio (`blueprint/matcher.py`):** `_is_heading_layer` ya no clasifica como encabezado un título de platillo que tiene un precio alineado a su derecha en la misma fila, recuperando los `4/4` platillos.
+
+---
+
 ## 1.14.0 — 2026-12-03 · Soporte integral para Nonamore, Hospitales y San Pedro + rediseño de Exportar, check de fuentes bajo riesgo, highlight del Revisor y página activa
 
 - **ICC CMYK de respaldo determinista (`icc_profiles.py`, `native_compositor.py`, `preview_engine.py`, `standalone_exporter.py`, `onboarding.py`, `tiff_psd_inspector.py`):** maestros CMYK sin perfil ICC embebido (como `MENÚ NONNA PIZZA 2026.tif`) asumen `Coated FOGRA39` con aviso visible en vez de fallar en vista previa o exportación 0-PSD.

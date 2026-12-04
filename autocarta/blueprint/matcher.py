@@ -556,13 +556,19 @@ def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
     max_size = max(float(r.get("size") or 0) for r in nonempty)
     box = layer.get("bbox") or {}
     near_price = False
+    paired_price_right = False
     if price_boxes is not None:
         for pb in price_boxes:
             gap = max(float(pb.get("left", 0)) - float(box.get("right", 0)),
                       float(box.get("left", 0)) - float(pb.get("right", 0)), 0.0)
             if _overlap_y(box, pb) > 0 and gap <= 3000.0:
                 near_price = True
-                break
+                # Precio en la misma fila a la derecha del texto (título de platillo,
+                # nunca encabezado de sección).
+                right_gap = float(pb.get("left", 0)) - float(box.get("right", 0))
+                if -40.0 <= right_gap <= 900.0:
+                    paired_price_right = True
+                    break
     if group_header and not near_price:
         return True
     if title_group and section_text:
@@ -571,10 +577,12 @@ def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
         ratio = max_size / body_size
         if section_text and (ratio >= 1.18 or not near_price):
             return True
-        if styled and ratio >= 1.80 and len(text.split()) <= 8:
+        if not paired_price_right and styled and ratio >= 1.80 and len(text.split()) <= 8:
             return True
-        if ratio >= 3.0 and len(text.split()) <= 2:
+        if not paired_price_right and ratio >= 3.0 and len(text.split()) <= 2:
             return True
+    if paired_price_right:
+        return False
     return all(r["bold"] and r["size"] >= 80 for r in nonempty)
 
 

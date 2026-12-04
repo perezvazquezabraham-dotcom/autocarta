@@ -230,3 +230,53 @@ def test_manifest_without_signature_is_not_adopted(tmp_path):
         inspected=inspected, prepared_slots=[],
         grouped_pages=[("Pag 1", [], "Pag 1")])
     assert os.path.abspath(path) != os.path.abspath(str(legacy))
+
+
+def test_visibility_tolerates_trailing_space_in_page_group_name():
+    from autocarta.blueprint import visibility
+    groups = [{"path": "Pag 10 ", "visible": False}]
+    layer = {"path": "Pag 10  / $197", "visible": True}
+    assert visibility.is_layer_active_in_page(layer, groups, page_root="Pag 10") is True
+
+
+def test_visibility_nested_pages_without_explicit_page_root():
+    from autocarta.blueprint import visibility
+    groups = [
+        {"path": "NONNA", "visible": True},
+        {"path": "NONNA / PORTADA", "visible": False},
+        {"path": "NONNA / PIZZA", "visible": False},
+        {"path": "NONNA / PIZZA / PIZZA", "visible": True},
+        {"path": "NONNA / PIZZA / Grupo 1", "visible": False},
+        {"path": "NONNA FINE", "visible": False},
+        {"path": "NONNA FINE / PIZZA", "visible": True},
+    ]
+    assert visibility.is_layer_active_in_page(
+        {"path": "NONNA / PIZZA / PIZZA / $218", "visible": True}, groups
+    ) is True
+    assert visibility.is_layer_active_in_page(
+        {"path": "NONNA / PIZZA / Grupo 1 / $228", "visible": True}, groups
+    ) is False
+    assert visibility.is_layer_active_in_page(
+        {"path": "NONNA FINE / PIZZA / $218", "visible": True}, groups
+    ) is False
+
+
+def test_heading_layer_does_not_exclude_large_dish_with_price_to_right():
+    dish_layer = {
+        "path": "Pag 8 / Bistec con Tlayoyos",
+        "bbox": {"top": 872, "left": 239, "bottom": 938, "right": 763},
+        "text": {"text": "Bistec con Tlayoyos\r"},
+    }
+    recs = [{"text": "Bistec con Tlayoyos", "bold": True, "size": 90.0, "font": "Futura-Bold"}]
+    price_boxes = [{"top": 880, "left": 877, "bottom": 932, "right": 1010}]
+    assert matcher._is_heading_layer(dish_layer, recs, body_size=45.0, price_boxes=price_boxes) is False
+
+
+def test_batch_update_jsx_guards_untagged_color_profile_name():
+    jsx_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "autocarta", "engines", "jsx", "batch_update.jsx",
+    )
+    with open(jsx_path, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    assert "try { docProfileName = String(doc.colorProfileName" in src
