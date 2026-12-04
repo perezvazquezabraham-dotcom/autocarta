@@ -287,7 +287,8 @@ const api = () => new Promise((resolve) => { resolveRender = resolve; });
 def test_sheet_proof_preference_defaults_and_persists(app_js):
     script = """
 const assert = require("node:assert/strict");
-const SHEET_LAYOUT_KEY = "autocarta.sheet.layout.v1";
+const SHEET_LAYOUT_KEY = "autocarta.sheet.layout.v2";
+const LEGACY_KEY = "autocarta.sheet.layout.v1";
 """ + function_source(app_js, "loadSheetLayout") + "\n" + function_source(app_js, "saveSheetLayout") + """
 const storage = new Map();
 const window = {
@@ -307,23 +308,34 @@ saveSheetLayout();
 const saved = JSON.parse(storage.get(SHEET_LAYOUT_KEY));
 assert.equal(saved.sheetProofOpen, false);
 assert.equal(saved.sheetProofWidth, 780);
-window.innerWidth = 1200;
+// Persiste la decisión manual aunque la ventana sea angosta; ya no se cierra sola.
+window.innerWidth = 800;
 loadSheetLayout();
 assert.equal(state.sheetProofOpen, false);
 assert.equal(state.sheetProofWidth, 780);
-storage.set(SHEET_LAYOUT_KEY, JSON.stringify({ sheetProofWidth: 900 }));
-loadSheetLayout();
-assert.equal(state.sheetProofWidth, 780);
+// v1 -> v2: rescata el false automático del bug y conserva ancho/zoom.
 storage.delete(SHEET_LAYOUT_KEY);
-loadSheetLayout();
-assert.equal(state.sheetProofOpen, false);
-assert.equal(state.sheetProofWidth, 360);
-window.innerWidth = 1360;
+storage.set(LEGACY_KEY, JSON.stringify({ sheetProofOpen: false, sheetProofWidth: 640, zoom: 1.1 }));
 loadSheetLayout();
 assert.equal(state.sheetProofOpen, true);
-console.log(JSON.stringify({ wideDefault: true, narrowDefault: false, persisted: false, widthPersisted: true, widthClamped: true }));
+assert.equal(state.sheetProofWidth, 640);
+assert.equal(state.sheetZoom, 1.1);
+// v2 con solo ancho: nace abierta y el ancho se limita a 780.
+storage.set(SHEET_LAYOUT_KEY, JSON.stringify({ sheetProofWidth: 900 }));
+loadSheetLayout();
+assert.equal(state.sheetProofOpen, true);
+assert.equal(state.sheetProofWidth, 780);
+// Sin nada guardado: abierta y ancho base 360.
+storage.delete(SHEET_LAYOUT_KEY);
+storage.delete(LEGACY_KEY);
+state.sheetProofOpen = false;
+state.sheetProofWidth = 500;
+loadSheetLayout();
+assert.equal(state.sheetProofOpen, true);
+assert.equal(state.sheetProofWidth, 360);
+console.log(JSON.stringify({ openDefault: true, manualFalsePersists: true, legacyRescued: true, widthPersisted: true, widthClamped: true }));
 """
-    assert run_node(script) == {"wideDefault": True, "narrowDefault": False, "persisted": False, "widthPersisted": True, "widthClamped": True}
+    assert run_node(script) == {"openDefault": True, "manualFalsePersists": True, "legacyRescued": True, "widthPersisted": True, "widthClamped": True}
 
 
 def test_sheet_proof_markup_styles_and_edit_hooks(app_js):

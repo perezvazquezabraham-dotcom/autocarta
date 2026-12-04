@@ -3712,6 +3712,95 @@ body.is-resizing .sheet-table .row-resize-handle::after {
   color: var(--danger);
 }
 
+/* Excel multi-hoja / multi-sucursal */
+.xlsx-sheets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-muted);
+}
+.xlsx-sheets[hidden], .xlsx-result[hidden], .xlsx-sheet-row[hidden] { display: none; }
+.xlsx-sheets-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+.xlsx-sheets-count { font-size: 11.5px; color: var(--ink-muted); }
+.xlsx-price-cols { display: flex; flex-wrap: wrap; gap: 10px; }
+.xlsx-price-col {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.xlsx-price-col select {
+  height: 26px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-white);
+  color: var(--ink-primary);
+}
+.xlsx-price-col-sheet { font-weight: 400; color: var(--ink-muted); }
+.xlsx-sheet-list { display: flex; flex-direction: column; gap: 4px; }
+.xlsx-sheet-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-white);
+  cursor: pointer;
+  font-size: 12px;
+}
+.xlsx-sheet-row.is-on { border-color: var(--brand-primary-tint); background: var(--brand-primary-tint); }
+.xlsx-sheet-row.is-other { opacity: 0.72; }
+.xlsx-sheet-row input { accent-color: var(--brand-primary); margin: 0; }
+.xlsx-sheet-name { font-weight: 700; color: var(--ink-primary); }
+.xlsx-sheet-rows { color: var(--ink-secondary); }
+.xlsx-branch {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-hairline);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--brand-primary);
+}
+.xlsx-branch.is-base { color: var(--ink-muted); font-weight: 600; }
+.xlsx-sheet-reason { flex: 1 1 220px; min-width: 0; font-size: 11.5px; color: var(--ink-muted); }
+
+.xlsx-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-white);
+  font-size: 12px;
+}
+.xlsx-result-head { font-weight: 600; color: var(--ink-primary); }
+.xlsx-result-head.is-warn { color: var(--danger); }
+.xlsx-result-block { display: flex; flex-direction: column; gap: 4px; }
+.xlsx-result-block > strong { font-size: 11px; text-transform: uppercase; letter-spacing: 0.02em; color: var(--ink-secondary); }
+.xlsx-result-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; color: var(--ink-secondary); }
+.xlsx-result-list strong { color: var(--ink-primary); }
+.xlsx-result-actions { display: flex; justify-content: flex-end; }
+
 .diff-preview-list {
   max-height: 190px;
   overflow-y: auto;
@@ -3982,6 +4071,11 @@ body.is-resizing .sheet-table .row-resize-handle::after {
   font-weight: 700;
   color: var(--ink-primary);
 }
+.font-table-hint {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
 .font-quick-actions {
   display: flex;
   align-items: center;
@@ -4225,7 +4319,18 @@ body.is-resizing .sheet-table .row-resize-handle::after {
 @media (max-width: 1140px) {
   .shortcut-hint { display: none; }
 }
+/* Mitad de pantalla (960px en 1080p): Hoja y Vista Previa lado a lado,
+   con la previsualización estrecha para no tapar la columna de precios. */
 @media (max-width: 1199px) {
+  .sheet-proof-panel { min-width: 0; }
+}
+@media (min-width: 760px) and (max-width: 1199px) {
+  .sheet-main-split.is-proof-open {
+    grid-template-columns: minmax(0, 1fr) 1px min(var(--sheet-proof-width, 320px), 42vw);
+  }
+}
+/* Ventanas muy estrechas: cajón lateral compacto, nunca pantalla completa. */
+@media (max-width: 759px) {
   .sheet-main-split.is-proof-open { grid-template-columns: minmax(0, 1fr); }
   .sheet-proof-splitter { display: none; }
   .sheet-proof-panel {
@@ -4233,7 +4338,7 @@ body.is-resizing .sheet-table .row-resize-handle::after {
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(var(--sheet-proof-width, 360px), 100%);
+    width: min(var(--sheet-proof-width, 320px), 54vw, 100%);
     z-index: 8;
     box-shadow: -12px 0 28px rgba(23, 33, 29, 0.16);
   }
@@ -6165,6 +6270,32 @@ body[data-reduced-motion="true"] *::after {
   color: var(--ink-secondary);
 }
 .audit-name { color: var(--ink-primary); font-size: 12.5px; }
+.audit-dish-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+.audit-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.audit-bulk-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface-white);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+.audit-bulk-btn:hover {
+  border-color: var(--brand-primary);
+  color: var(--brand-primary);
+}
 .audit-tag {
   font-size: 10.5px;
   font-weight: 600;
@@ -6347,6 +6478,17 @@ body[data-reduced-motion="true"] *::after {
   font-weight: 700;
   line-height: 1;
 }
+.esync-branch {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-white);
+  border: 1px solid var(--border-hairline);
+  color: var(--brand-primary);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.esync-branch.is-base { color: var(--ink-muted); font-weight: 600; }
 
 .esync-summary-row {
   display: grid;

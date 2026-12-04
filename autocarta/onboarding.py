@@ -965,7 +965,12 @@ def _smart_object_warnings(inspect_result: dict, file_path: str) -> list:
                     for c in resolved)
         if not found:
             label = so.get("linked_filename") or so.get("layer_name") or "(sin nombre)"
-            warnings.append("Smart Object externo '%s' no existe en disco" % label)
+            warnings.append(
+                "Objeto inteligente enlazado faltante ('%s'): es un arte "
+                "vinculado desde otro archivo que no está en esta PC (si es un "
+                "logo o adorno ignóralo si ya se ve; si contiene precios o falta "
+                "en el arte, copia '%s' junto a la carta o en Photoshop usa "
+                "Capa > Objeto inteligente > Incrustar)." % (label, label))
     return warnings
 
 
@@ -1897,8 +1902,8 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         os.path.basename(file_path), doc.width, doc.height,
                         preview_w, preview_h, len(grouped_pages),
                     )
+                    page_specs = []
                     for idx, (page_name, _page_layers, page_root) in enumerate(grouped_pages, start=1):
-                        t_p0 = time.perf_counter()
                         p_slots = [s for s in all_slots if s.get("page_name") == page_name]
                         p_layers = _build_price_layers_for_page(
                             p_slots, layers_by_index, preview_scale, clean_background=True,
@@ -1913,16 +1918,44 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         used_slugs.add(slug)
                         hide_idx = {int(pl["layer_index"]) for pl in p_layers
                                     if pl.get("layer_index") is not None}
+                        page_specs.append({
+                            "idx": idx, "page_name": page_name,
+                            "page_root": str(page_root or page_name),
+                            "slug": slug, "price_layers": p_layers,
+                            "hide_idx": hide_idx,
+                        })
+                    jobs = [{"key": str(spec["idx"]), "page_name": spec["page_root"],
+                             "hide_layer_indices": spec["hide_idx"]}
+                            for spec in page_specs]
+                    rendered: dict[str, np.ndarray] = {}
+                    parallel = getattr(NC, "render_pages_preview_parallel", None)
+                    if len(jobs) > 1 and callable(parallel):
+                        # 3 hilos: ~2x mas rapido y cabe en PCs de oficina (8-16 GB).
+                        try:
+                            _, rendered = parallel(
+                                str(file_path), jobs, all_page_roots,
+                                max_dim=_PREVIEW_MAX_PX, max_workers=3, doc=doc)
+                        except Exception:  # noqa: BLE001 - cae a secuencial
+                            _onb_log.exception(
+                                "Fallo render paralelo de vista previa; se usa secuencial")
+                            rendered = {}
+                    for job in jobs:
+                        if job["key"] in rendered:
+                            continue
                         bg_arr, _orig_arr = NC.render_page_bg_and_orig_native(
                             doc,
-                            page_name=str(page_root or page_name),
+                            page_name=job["page_name"],
                             all_page_names=all_page_roots,
-                            hide_layer_indices=hide_idx,
+                            hide_layer_indices=job["hide_layer_indices"],
                             also_render_orig=False,
                             max_dim=_PREVIEW_MAX_PX,
                         )
+                        rendered[job["key"]] = bg_arr
+                    for spec in page_specs:
+                        t_p0 = time.perf_counter()
+                        bg_arr = rendered[str(spec["idx"])]
                         actual_h, actual_w = int(bg_arr.shape[0]), int(bg_arr.shape[1])
-                        bg_name = "%s_bg_cmyk.tif" % slug
+                        bg_name = "%s_bg_cmyk.tif" % spec["slug"]
                         bg_path = os.path.join(out_dir, bg_name)
                         NC.save_cmyk_tiff(
                             bg_arr, bg_path, color_mode=doc.color_mode,
@@ -1932,13 +1965,13 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         gc.collect()
                         _onb_log.info(
                             "  pagina %d/%d (%s) lista en %.2fs (%dx%d)",
-                            idx, len(grouped_pages), page_name,
+                            spec["idx"], len(grouped_pages), spec["page_name"],
                             time.perf_counter() - t_p0, actual_w, actual_h,
                         )
                         manifest_pages.append({
-                            "name": page_name,
-                            "page_root": str(page_root or page_name),
-                            "slug": slug,
+                            "name": spec["page_name"],
+                            "page_root": spec["page_root"],
+                            "slug": spec["slug"],
                             "compositor_version": COMPOSITOR_VERSION,
                             "background": bg_name,
                             "background_exists": True,
@@ -1949,7 +1982,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                                 "source_dpi": dpi_val,
                                 "preview_scale": round(preview_scale, 6),
                             },
-                            "price_layers": p_layers,
+                            "price_layers": spec["price_layers"],
                         })
                     _onb_log.info(
                         "Vista previa multipagina %s completada en %.2fs",
@@ -5429,18 +5462,72 @@ def _header_index(rows: list) -> int:
     return 0
 
 
+def _excel_header_row(rows: list) -> tuple[int, str]:
+    """Fila real de encabezado y formato, reusando la deteccion de excel_sync."""
+    from autocarta import excel_sync as _es
+
+    mvp = _es._detect_mvp_header(rows)
+    if mvp is not None:
+        return mvp, "mvp"
+    mvc = _es._detect_mvc_header(rows)
+    if mvc is not None:
+        return mvc, "mvc"
+    # MVC real (B=platillo, C=precio actual, J=precio final): la fila de
+    # encabezado trae "precio" aunque B no diga "Producto".
+    for i, cells in enumerate(rows[:20]):
+        if len(cells) < 10:
+            continue
+        if not any("precio" in _es.canonical_name(c) for c in cells):
+            continue
+        if any(len(rows[k]) >= 10 and _clean(rows[k][1]) and
+               _es._as_price(rows[k][9]) is not None
+               for k in range(i + 1, min(i + 4, len(rows)))):
+            return i, "mvc"
+    if _es._looks_like_mvc(rows):
+        for i, cells in enumerate(rows[:20]):
+            if len(cells) >= 10 and _clean(cells[1]) and \
+                    _es._as_price(cells[9]) is not None:
+                return i, "mvc"
+    generic = _es._detect_generic_header(rows)
+    if generic is not None:
+        return generic[0], "generic"
+    return _header_index(rows), ""
+
+
+def _price_col_label(value, index: int) -> str:
+    text = _clean(value) or get_column_letter(index + 1)
+    if text.isupper() or text.islower():
+        text = text[:1].upper() + text[1:].lower()
+    return text
+
+
+def _price_col_rank(label: str) -> int:
+    from autocarta import excel_sync as _es
+
+    norm = _es.canonical_name(label)
+    if "final" in norm or "2027" in norm or "nuevo" in norm:
+        return 3
+    if "s/pq" in norm or "sin paquete" in norm:
+        return 2
+    if "actual" in norm:
+        return 1
+    return 0
+
+
 def preview_excel_columns(xlsx_path, sheet_name=None) -> dict:
     """Devuelve hojas, fila de encabezado, columnas y 5 filas de muestra."""
+    from autocarta import excel_sync as _es
+
     wb = load_workbook(xlsx_path, data_only=True, read_only=True)
     try:
         sheets = list(wb.sheetnames)
         if not sheets:
             return {"ok": False, "sheets": [], "error": "libro sin hojas"}
         target = sheet_name if sheet_name in sheets else sheets[0]
-        rows = [tuple(r) for r in wb[target].iter_rows(max_row=30, values_only=True)]
+        rows = [tuple(r) for r in wb[target].iter_rows(max_row=40, values_only=True)]
     finally:
         wb.close()
-    hdr_idx = _header_index(rows)
+    hdr_idx, fmt = _excel_header_row(rows)
     header = rows[hdr_idx] if hdr_idx < len(rows) else ()
     width = max([len(header)] + [len(r) for r in rows]) if rows else 0
     columns = [{"index": j, "letter": get_column_letter(j + 1),
@@ -5460,13 +5547,220 @@ def preview_excel_columns(xlsx_path, sheet_name=None) -> dict:
                 return j
         return None
 
+    name_col = None
+    for j, cell in enumerate(header):
+        norm = _es.canonical_name(cell)
+        if any(k in norm for k in ("producto", "platillo", "nombre", "dish",
+                                   "name", "item")):
+            name_col = j
+            break
+    if name_col is None and fmt in ("mvc", "mvp"):
+        # MVC/MVP: el platillo siempre vive en B aunque el encabezado no lo diga.
+        name_col = 1
+    if name_col is None:
+        name_col, _inferred_price = _es._infer_columns(rows)
+
+    below = rows[hdr_idx + 1:hdr_idx + 16]
+    price_col_options = []
+
+    def _price_option(j):
+        label = _price_col_label(header[j] if j < len(header) else None, j)
+        return {"index": j, "letter": get_column_letter(j + 1),
+                "name": label, "label": label, "value": str(j)}
+
+    for j, cell in enumerate(header):
+        norm = _es.canonical_name(cell)
+        if not re.search(r"precio|price|pvp|s\s*/\s*pq|sin paquete", norm):
+            continue
+        if j == name_col:
+            continue
+        numeric = sum(1 for r in below
+                      if j < len(r) and _es._as_price(r[j]) is not None)
+        if numeric <= 0:
+            continue
+        price_col_options.append(_price_option(j))
+    if not price_col_options:
+        for j in range(width):
+            if j == name_col:
+                continue
+            if any(j < len(r) and _es._as_price(r[j]) is not None for r in below):
+                price_col_options.append(_price_option(j))
+
+    # En empate gana la ultima columna numerica: el precio 2027 vive a la
+    # derecha del 2026 y ambas suelen llamarse "precio actual".
+    best_price = max(price_col_options,
+                     key=lambda o: (_price_col_rank(o["name"]), o["index"]),
+                     default=None)
+
     pkg_pat = r"c\s*/\s*pq|paquete|combo"
     return {"ok": True, "sheets": sheets, "sheet_name": target,
             "header_row": hdr_idx + 1, "columns": columns, "samples": samples,
             "header": list(header),
-            "price_col": _find(r"precio|price", exclude=pkg_pat),
+            "name_col": name_col,
+            "price_col": best_price["index"] if best_price else
+            _find(r"precio|price", exclude=pkg_pat),
+            "price_col_label": best_price["label"] if best_price else None,
+            "price_col_options": price_col_options,
             "package_price_col": _find(pkg_pat),
             "family_col": _find(r"familia|categoria|seccion|grupo|tipo")}
+
+
+def _excel_sheet_variant_hint(sheet_name: str) -> str:
+    from autocarta import excel_sync as _es
+
+    hint = _es._variant_hint(sheet_name)
+    if hint:
+        return hint
+    if "puebla" in _norm_tokens(sheet_name):
+        return "Puebla"
+    return ""
+
+
+def _read_brand_variants(db_path, brand_code: str) -> list[dict]:
+    """Variantes reales de la marca en la BD (solo lectura)."""
+    if not db_path or not os.path.isfile(str(db_path)):
+        return []
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        brand = None
+        needle = _lookup_norm(brand_code)
+        if needle:
+            for row in conn.execute("SELECT id, code, name FROM brands ORDER BY id"):
+                if any(_lookup_norm(row[k]) == needle for k in ("code", "name")):
+                    brand = row
+                    break
+        if brand is None:
+            brand = conn.execute(
+                "SELECT id, code, name FROM brands ORDER BY id LIMIT 1").fetchone()
+        if brand is None:
+            return []
+        return [dict(r) for r in conn.execute(
+            "SELECT id, code, name FROM variants WHERE brand_id=? ORDER BY id",
+            (brand["id"],))]
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _find_variant_by_text(variants, value):
+    needle = _lookup_norm(value)
+    if not needle:
+        return None
+    for v in variants:
+        if any(_lookup_norm(v.get(k)) == needle for k in ("code", "name")):
+            return v
+    return None
+
+
+def _base_variant_for(variants, active_variant):
+    """Variante que representa la carta base para una hoja sin sucursal."""
+    if not variants:
+        return None
+    active = _find_variant_by_text(variants, active_variant)
+    if active is not None and (not _variant_branch(active)
+                               or _is_base_variant_name(active)):
+        return active
+    base = [v for v in variants if _is_base_variant_name(v)]
+    if base:
+        return base[0]
+    if not any(_variant_branch(v) for v in variants):
+        # Proyecto por menú/canal sin sucursales: cualquier variante es base.
+        return active or variants[0]
+    return None
+
+
+def _is_base_variant_name(v) -> bool:
+    from autocarta import excel_sync as _es
+
+    return any(_es._is_base_variant(v.get(k) or "") for k in ("code", "name"))
+
+
+def _variant_branch(variant) -> str | None:
+    return _branch_key("%s %s" % (variant.get("code") or "",
+                                  variant.get("name") or ""))
+
+
+def inspect_excel_for_import(xlsx_path, db_path=None, brand_code="",
+                             active_variant="") -> dict:
+    """Vista previa por hoja con sucursal, columnas y motivo en español."""
+    from autocarta import excel_sync as _es
+
+    inspection = _es.inspect_excel_sheets(
+        xlsx_path, brand_code=brand_code, active_variant=active_variant)
+    if not inspection.get("ok"):
+        return {"ok": False, "error": inspection.get("error", "")}
+
+    variants = _read_brand_variants(db_path, brand_code)
+    active = _find_variant_by_text(variants, active_variant)
+    base = _base_variant_for(variants, active_variant)
+    active_label = (active or {}).get("name") or active_variant or "otra carta"
+
+    def _same_variant(left, right):
+        if left is None or right is None:
+            return left is right
+        if int(left.get("id") or 0) == int(right.get("id") or 0):
+            return True
+        lb, rb = _variant_branch(left), _variant_branch(right)
+        return bool(lb and rb and lb == rb)
+
+    sheets_out = []
+    for sheet in inspection.get("sheets", []):
+        sh = sheet["sheet_name"]
+        sheet_hint = sheet.get("variant_hint") or ""
+        file_hint = sheet.get("file_variant_hint") or ""
+        hint = sheet_hint or file_hint
+
+        matched = None
+        if variants and sheet_hint:
+            matched = _match_sheet_variant(sh, variants)
+        elif variants and file_hint:
+            matched = _match_sheet_variant(file_hint, variants)
+        if matched is None and variants and not sheet_hint:
+            matched = base
+
+        if sheet_hint:
+            if matched is None:
+                reason = ("No existe la sucursal %s en esta marca" % sheet_hint
+                          if variants else "Hoja de %s (sin catálogo para "
+                          "verificar la marca)" % sheet_hint)
+            elif not active or _same_variant(matched, active):
+                reason = "Coincide con tu carta %s" % matched["name"]
+            else:
+                reason = "Es de %s; estás editando %s" % (
+                    matched["name"], active_label)
+        elif base is not None:
+            if not active or _same_variant(base, active):
+                reason = "Hoja sin sucursal; se toma como %s (carta base)" % \
+                    base["name"]
+            else:
+                reason = ("Hoja sin sucursal; es de la carta base %s y estás "
+                          "editando %s" % (base["name"], active_label))
+        else:
+            reason = "Hoja sin sucursal (carta base)"
+
+        pv = preview_excel_columns(xlsx_path, sh)
+        if not pv.get("ok"):
+            pv = {}
+        sheets_out.append({
+            "sheet_name": sh,
+            "variant_hint": hint,
+            "matched_variant": (matched or {}).get("code") or "",
+            "menu_hint": sheet.get("suggested_menu_type") or
+            _infer_menu_from_text(sh) or "",
+            "row_count": int(sheet.get("row_count") or 0),
+            "selected_by_default": bool(sheet.get("selected_by_default")),
+            "reason": reason,
+            "name_col": pv.get("name_col"),
+            "price_col": pv.get("price_col"),
+            "price_col_label": pv.get("price_col_label"),
+            "price_col_options": pv.get("price_col_options") or [],
+        })
+    return {"ok": True, "file_name": os.path.basename(str(xlsx_path)),
+            "active_variant": active_variant, "sheets": sheets_out}
 
 
 def _resolve_column(value, header: tuple) -> int:
@@ -5687,6 +5981,8 @@ def _sheet_columns(pv, name_col, price_col, package_price_col, family_col):
     pkg_pat = r"c\s*/\s*pq|paquete|combo"
     ni = _try(name_col)
     if ni is None:
+        ni = pv.get("name_col")
+    if ni is None:
         ni = _find(r"producto|platillo|nombre|name|dish|item")
     pi = _try(price_col)
     if pi is None:
@@ -5707,28 +6003,57 @@ def _sheet_columns(pv, name_col, price_col, package_price_col, family_col):
 def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                            name_col, price_col, sheet_name=None, menu_type=None,
                            dry_run=True, all_sheets: bool = False,
-                           package_price_col=None, family_col=None) -> dict:
+                           package_price_col=None, family_col=None,
+                           selected_sheets: list[str] | None = None,
+                           rounding_rule: str | None = None) -> dict:
     """Mapea columnas arbitrarias al catalogo por nombre fuzzy y aplica precios."""
     sheets = []
-    if all_sheets:
+    ignored_sheets = []
+    wanted = set(selected_sheets) if selected_sheets is not None else None
+    forced_name = name_col if name_col not in (None, "") else None
+    forced_price = price_col if price_col not in (None, "") else None
+    if all_sheets or wanted is not None:
         base = preview_excel_columns(xlsx_path)
         if not base.get("ok"):
-            return {"ok": False, "error": base.get("error")}
+            return {"ok": False, "error": base.get("error"),
+                    "applied_sheets": [], "ignored_sheets": ignored_sheets,
+                    "skipped_sheets": []}
         for sh in (base.get("sheets") or []):
+            if wanted is not None and sh not in wanted:
+                ignored_sheets.append({"sheet": sh, "reason": "No seleccionada"})
+                continue
             pv = preview_excel_columns(xlsx_path, sh)
-            cols = _sheet_columns(pv, name_col, price_col, package_price_col, family_col)
-            if pv.get("ok") and cols:
+            if not pv.get("ok"):
+                ignored_sheets.append({"sheet": sh,
+                                       "reason": pv.get("error") or "Hoja ilegible"})
+                continue
+            cols = _sheet_columns(pv, forced_name, forced_price,
+                                  package_price_col, family_col)
+            if cols:
                 sheets.append((sh, pv, cols))
+            elif not (pv.get("samples") or []):
+                ignored_sheets.append({"sheet": sh, "reason": "Hoja vacía"})
+            else:
+                ignored_sheets.append({"sheet": sh,
+                                       "reason": "Sin columnas de nombre/precio"})
     else:
         pv = preview_excel_columns(xlsx_path, sheet_name)
         if not pv.get("ok"):
-            return {"ok": False, "error": pv.get("error")}
-        cols = _sheet_columns(pv, name_col, price_col, package_price_col, family_col)
+            return {"ok": False, "error": pv.get("error"),
+                    "applied_sheets": [], "ignored_sheets": [],
+                    "skipped_sheets": []}
+        cols = _sheet_columns(pv, forced_name, forced_price,
+                              package_price_col, family_col)
         if not cols:
-            return {"ok": False, "error": "columnas de nombre/precio no encontradas"}
+            return {"ok": False, "applied_sheets": [], "ignored_sheets": [],
+                    "skipped_sheets": [],
+                    "error": "columnas de nombre/precio no encontradas"}
         sheets.append((pv["sheet_name"], pv, cols))
     if not sheets:
-        return {"ok": False, "error": "ninguna hoja con columnas de nombre/precio"}
+        return {"ok": False,
+                "error": "ninguna hoja con columnas de nombre/precio",
+                "applied_sheets": [], "ignored_sheets": ignored_sheets,
+                "skipped_sheets": []}
 
     report = {
         "ok": True, "dry_run": bool(dry_run), "sheet_name": sheets[0][0],
@@ -5736,7 +6061,9 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         "name_col": sheets[0][2][0], "price_col": sheets[0][2][1],
         "package_price_col": sheets[0][2][2], "family_col": sheets[0][2][3],
         "matched": 0, "changed": [], "unchanged": [], "unmatched": [],
+        "unmatched_names": [],
         "collisions": [], "sheet_routing": [], "skipped_sheets": [],
+        "applied_sheets": [], "ignored_sheets": ignored_sheets,
         "skipped": 0, "batch_id": None, "menu_counts": {}, "dual_prices": 0,
     }
     repo = CatalogRepository(db_path)
@@ -5833,22 +6160,34 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         try:
             for sh, pv, cols in sheets:
                 ni, pi, pki, fi = cols
-                matched_var = _match_sheet_variant(sh, all_variants) if all_sheets else None
+                sheet_hint = _excel_sheet_variant_hint(sh)
+                matched_var = _match_sheet_variant(sh, all_variants) \
+                    if sheet_hint else None
                 sh_branch = sheet_branches.get(sh)
+                skip_reason = None
                 if (all_sheets and matched_var is None and len(all_variants) == 1
                         and sh_branch and brand_branch and sh_branch != brand_branch
                         and has_own_branch_sheet):
+                    skip_reason = "sucursal distinta (%s vs %s)" % (
+                        sh_branch, brand_branch)
+                elif sheet_hint and matched_var is None:
+                    # Nunca volcar una hoja de otra sucursal sobre la carta base.
+                    skip_reason = "No existe la sucursal %s en esta marca" % \
+                        sheet_hint
+                if skip_reason:
                     report["skipped_sheets"].append({
-                        "sheet": sh,
-                        "reason": "sucursal distinta (%s vs %s)" % (sh_branch, brand_branch),
-                    })
+                        "sheet": sh, "reason": skip_reason})
+                    report["ignored_sheets"].append({
+                        "sheet": sh, "reason": skip_reason})
                     continue
 
                 target_var = matched_var or dict(default_variant)
                 target_vid = int(target_var["id"])
                 var_products = products_by_variant.get(target_vid) or {}
                 var_prices = price_rows_by_variant.get(target_vid) or {}
-                if not var_products and target_vid != int(default_variant["id"]):
+                if (not var_products
+                        and target_vid != int(default_variant["id"])
+                        and not sheet_hint):
                     target_var = dict(default_variant)
                     target_vid = int(target_var["id"])
                     var_products = products_by_variant.get(target_vid) or {}
@@ -5866,7 +6205,9 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                 for excel_row, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
                     name = _clean(row[ni]) if ni < len(row) else ""
                     price = _price_value(row[pi]) if pi < len(row) else None
-                    if not name or price is None:
+                    # Precio <= 0 = encabezado de seccion (JUGOS, SOPAS, ...),
+                    # no un platillo sin match.
+                    if not name or price is None or price <= 0:
                         report["skipped"] += 1
                         continue
                     pkg_price = None
@@ -5980,10 +6321,13 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                         report["dual_prices"] += 1
                     for pr, new_price in targets:
                         raw_excel = new_price
-                        if whole_peso_catalog and raw_excel is not None \
-                                and raw_excel != int(raw_excel):
-                            new_price = raw_excel.quantize(
-                                Decimal("1"), rounding=ROUND_HALF_UP)
+                        if raw_excel is not None and raw_excel > 0:
+                            if rounding_rule and rounding_rule != "none":
+                                new_price = round_price(raw_excel, rounding_rule)
+                            elif rounding_rule is None and whole_peso_catalog \
+                                    and raw_excel != int(raw_excel):
+                                new_price = round_price(
+                                    raw_excel, "psychological_mvc")
                         old = _price_value(pr["final_price"] or pr["current_price"])
                         pfit = _price_fit(new_price, old)
                         entry = {
@@ -6054,6 +6398,17 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
             else:
                 report["unchanged"].append(entry)
 
+        changed_by_sheet: dict[str, int] = {}
+        for entry in report["changed"]:
+            changed_by_sheet[entry["sheet"]] = \
+                changed_by_sheet.get(entry["sheet"], 0) + 1
+        report["applied_sheets"] = [
+            {"sheet": routing["sheet"], "variant": routing["variant"],
+             "menu": routing["menu_hint"], "matched": routing["matched"],
+             "changed": changed_by_sheet.get(routing["sheet"], 0)}
+            for routing in report["sheet_routing"]
+        ]
+
         if changes and not dry_run:
             conn = repo.conn
             conn.execute("BEGIN IMMEDIATE")
@@ -6085,4 +6440,12 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                 raise
     finally:
         repo.close()
+    seen = set()
+    for item in report["unmatched"]:
+        nm = _clean(item.get("excel_name"))
+        if nm and nm not in seen:
+            seen.add(nm)
+            report["unmatched_names"].append(nm)
+            if len(report["unmatched_names"]) >= 50:
+                break
     return report

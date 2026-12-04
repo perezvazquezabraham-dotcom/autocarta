@@ -975,25 +975,35 @@ def _page_snapshot(db_path: str, manifest_key: tuple, manifest: dict, page: dict
                              for run in (pl.get("style_runs") or [])
                              if run.get("font_name") or run.get("font")})
         font_overrides = {}
+        font_resolution = []
         if used_fonts and "font_overrides" in tables:
-            font_marks = ",".join("?" for _ in used_fonts)
+            # Tabla completa (pocas filas): el override pudo guardarse con o sin
+            # prefijo subset ("ABCDEF+") y no casaría por igualdad exacta en SQL.
+            all_overrides = {}
             for row in conn.execute(
-                    "SELECT source_font,target_postscript,target_family,target_style,rule_broken,updated_at"
-                    " FROM font_overrides WHERE source_font IN (%s) ORDER BY source_font" % font_marks,
-                    used_fonts):
-                font_overrides[str(row["source_font"])] = {
+                    "SELECT source_font,target_postscript,target_family,target_style,"
+                    "rule_broken,updated_at FROM font_overrides ORDER BY source_font"):
+                all_overrides[str(row["source_font"])] = {
                     "source_font": str(row["source_font"]),
                     "target_postscript": str(row["target_postscript"]),
                     "target_family": row["target_family"], "target_style": row["target_style"],
                     "rule_broken": bool(row["rule_broken"]), "updated_at": row["updated_at"],
                 }
+            for font in used_fonts:
+                target = fonts_check.resolve_font_override(font, all_overrides)
+                if target:
+                    font_resolution.append(
+                        [fonts_check._strip_subset(str(font)), target])
+            if font_resolution:
+                font_overrides = all_overrides
+        font_resolution.sort()
     finally:
         if db_conn is None:
             conn.close()
 
     static_state = {"manifest": manifest_key, "background": bg_key, "slots": slots,
                     "layout_moves": link_payloads, "text_fixes": portion_fixes,
-                    "font_overrides": font_overrides}
+                    "font_overrides": font_resolution}
     static_hash = _state_digest(static_state)
     price_state = sorted((product, label, str(value))
                          for (product, label), value in effective_prices.items())

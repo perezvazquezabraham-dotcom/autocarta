@@ -108,6 +108,30 @@ def _variant_hint(title: str) -> str:
     return ""
 
 
+# Variantes que se consideran "carta base": una hoja sin sucursal se marca
+# cuando se edita una de ellas y se descarta al editar Teziutlán/Zacatlán.
+_BASE_VARIANTS = frozenset({"general", "puebla", "u.g.", "ug", "u. g.", "matriz"})
+
+
+def _file_variant_hint(xlsx_path) -> str:
+    """Sucursal por nombre de archivo (p. ej. ``...desayunos puebla.xlsx``).
+
+    Se usa solo cuando la hoja no declara sucursal propia; evita que un libro
+    Puebla marque sus hojas al editar Teziutlán.
+    """
+    stem = os.path.splitext(os.path.basename(str(xlsx_path or "")))[0]
+    hint = _variant_hint(stem)
+    if hint:
+        return hint
+    if "puebla" in canonical_name(stem):
+        return "Puebla"
+    return ""
+
+
+def _is_base_variant(name: str) -> bool:
+    return canonical_name(name) in _BASE_VARIANTS
+
+
 def _read_rows(ws, max_col: int = 20) -> list:
     rows = []
     for row in ws.iter_rows(min_row=1, max_col=max_col, values_only=True):
@@ -287,18 +311,29 @@ def inspect_excel_sheets(xlsx_path: str, brand_code: str = "",
     except Exception as exc:  # noqa: BLE001 - reporte al usuario, nunca raise
         return {"ok": False, "error": str(exc)}
     sheets = []
+    file_hint = _file_variant_hint(xlsx_path)
+    active_norm = canonical_name(active_variant)
     try:
         for title in wb.sheetnames:
             fmt, products = _parse_sheet_rows(_read_rows(wb[title]))
-            hint = _variant_hint(title)
-            selected = bool(products) and (
-                not hint or (bool(active_variant) and
-                             hint.casefold() == active_variant.casefold()))
+            sheet_hint = _variant_hint(title)
+            hint = sheet_hint or file_hint
+            if sheet_hint:
+                selected = bool(products) and (
+                    not active_norm or canonical_name(sheet_hint) == active_norm)
+            elif hint:
+                selected = bool(products) and (
+                    not active_norm or canonical_name(hint) == active_norm)
+            else:
+                # Hoja base sin sucursal: solo vale si se edita la carta base.
+                selected = bool(products) and (
+                    not active_norm or _is_base_variant(active_variant))
             sheets.append({
                 "sheet_name": title,
                 "format": fmt,
                 "suggested_menu_type": _menu_type(title),
-                "variant_hint": hint,
+                "variant_hint": sheet_hint,
+                "file_variant_hint": file_hint,
                 "selected_by_default": selected,
                 "row_count": len(products),
                 "sample_names": [p["display_name"] for p in products[:3]],

@@ -732,23 +732,32 @@ def reset_font_overrides(conn, source_font: str | None = None) -> dict:
     return _load_font_overrides_from_conn(conn)
 
 
-def resolve_font_override(font_name, overrides: dict) -> str | None:
-    """PostScript destino para un nombre de fuente (acepta prefijo subset)."""
+def find_font_override(font_name, overrides: dict) -> dict | None:
+    """Entrada de override para un nombre, tolerando subset/capitalizacion/guiones."""
     if not overrides or not font_name:
         return None
-    clean = _strip_subset(str(font_name))
-    for key in (str(font_name), clean):
+    raw = str(font_name)
+    clean = _strip_subset(raw)
+    for key in (raw, clean):
         entry = overrides.get(key)
         if entry:
-            target = entry.get("target_postscript") if isinstance(entry, dict) else entry
-            if target:
-                return str(target)
+            return entry
+    wanted = _norm(clean)
+    low = clean.lower()
     for key, entry in overrides.items():
-        if _strip_subset(str(key)) == clean:
-            target = entry.get("target_postscript") if isinstance(entry, dict) else entry
-            if target:
-                return str(target)
+        skey = _strip_subset(str(key))
+        if skey == clean or skey.lower() == low or (wanted and _norm(skey) == wanted):
+            return entry
     return None
+
+
+def resolve_font_override(font_name, overrides: dict) -> str | None:
+    """PostScript destino para un nombre de fuente (acepta prefijo subset)."""
+    entry = find_font_override(font_name, overrides)
+    if not entry:
+        return None
+    target = entry.get("target_postscript") if isinstance(entry, dict) else entry
+    return str(target) if target else None
 
 
 def apply_font_overrides_to_runs(style_runs: list, overrides: dict) -> list:

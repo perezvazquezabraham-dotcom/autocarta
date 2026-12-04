@@ -9,6 +9,25 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.0 — 2026-12-04 · Mejoras de producción en oficina: JSX sin cruces de rango, Fuentes al exportar, Excel multi-sucursal, Revisor, Vista Previa en pantalla dividida, Redondeo al pegar, Tab y .zip 4× más rápido
+
+- **Exportación Photoshop `.tif` blindada (`engines/jsx/batch_update.jsx`, `exporter/photoshop_exporter.py`):**
+  - `adjustFromTo` ahora reparte de forma contigua cualquier reemplazo que cruce límites de `textStyleRange`/`paragraphStyleRange`, eliminando para siempre el error *"reemplazo cruza el limite de un rango (line 489)"*.
+  - `photoshop_exporter` inyecta los `font_overrides` guardados en `JOB.font_map` y `resolveAppFont` aplica primero los reemplazos del usuario (incluso con prefijos subset `ABCDEF+` o diferencias de capitalización).
+- **Fuentes más simples e inmediatas (`inspector/fonts_check.py`, `preview_engine.py`, `webview_bridge.py`, `webview_app/`):**
+  - El modal de Fuentes muestra primero las **fuentes faltantes de toda la marca** en una sola tabla clara (incluyendo capas sin `style_runs`), autoselecciona el estilo más parecido, guarda en 1 clic para fuentes faltantes y refresca de inmediato Vista Previa, el banner de aviso y el preflight de Exportar sin cambiar de página.
+- **Excel multi-hoja / multi-sucursal y Redondeo al pegar (`onboarding.py`, `excel_sync.py`, `spreadsheet.py`, `webview_bridge.py`, `webview_app/`):**
+  - Al elegir un `.xlsx` multi-sucursal (ej. Puebla + Teziutlán en MVC), se listan todas las hojas con casillas, sucursal destino, motivo, selector de columna de precio (`C · Precio actual` / `J · Precio final`) y resumen explícito **Se aplicaron / Se ignoraron**, sin mezclar sucursales ni contar encabezados `$0` como no coincidentes.
+  - Pegar columnas (`Ctrl+V` y *Pegar columnas*) e importar Excel aplican automáticamente el **Redondeo** activo (`124.32 → 124`, `88.60 → 89`, `199.50 → 199`), limpian gramajes al emparejar y detectan platillo + precio final en pegados anchos; botón renombrado a **Redondeo** con tooltip explicativo.
+- **Revisor de carta, Vista Previa en pantalla dividida y `Tab` (`card_audit.py`, `webview_app/`):**
+  - El Revisor cambia automáticamente de menú/variante/carta al pulsar "Ver en carta" (adiós *"No se encontró página en esta carta"*), agrega botones **Seleccionar todos / Deseleccionar todos** y muestra el **platillo/producto exacto, carta y página** en cada hallazgo.
+  - En Hoja de Cálculo se quitó el auto-cierre `<1200 px` (con migración `v1→v2`): la Vista Previa sigue visible lado a lado en mitad de pantalla (`760–1199 px`), como cajón compacto en `<760 px` y regresa íntegra a pantalla completa.
+  - En la lista de productos de Vista Previa, `Tab` / `Shift+Tab` salta directo al precio de abajo/arriba guardando el actual.
+- **Velocidad y claridad (`onboarding.py`, `scripts/build_portable_psf.py`):**
+  - Importación multipágina en paralelo (`3` hilos, `~2×` más rápido), aviso de **SmartObjects enlazados** en español claro y empaquetador portable `.zip` reducido de `2,710` a **`643` archivos** (−76%, `~4×` más rápido al descomprimir).
+
+---
+
 ## 1.15.0 — 2026-12-04 · Blindaje universal de cartas (TIFF multipágina, PSD, PSB, AI y Excel), Escáner de salud al importar y compuerta QA automatizada
 
 - **Fondos propios por página al importar TIFF/PSD/PSB multipágina (`onboarding.py`, `exporter/native_compositor.py`, `exporter/template_compiler.py`, `webview_bridge.py`):**

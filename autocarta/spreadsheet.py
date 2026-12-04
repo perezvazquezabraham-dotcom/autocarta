@@ -97,6 +97,9 @@ _HEADER_TOKENS = (
 _PRICE_HEADER_RE = re.compile(
     r"precio|price|final|puebla|teziutlan|2027|actual", re.IGNORECASE
 )
+# Gramajes/porciones: "(200 g)", "355 ml", "200gr", "1.5 lt", "8 oz", "2 pzas".
+_PORTION_RE = re.compile(
+    r"\b\d+(?:[.,]\d+)?\s*(?:g|gr|grs|gramos?|kg|ml|l|lt|lts|litros?|oz|pz|pza|pzas)\b")
 
 
 def _to_decimal(value) -> Decimal:
@@ -653,8 +656,12 @@ def _single_column_plan(data_rows, target_rows, start_row, rounding_rule, warnin
     }
 
 
+def _strip_portion(norm: str) -> str:
+    return " ".join(_PORTION_RE.sub(" ", norm).split())
+
+
 def _match_name(name, targets_norm, used):
-    norm = _normalize(name)
+    norm = _strip_portion(_normalize(name))
     if not norm:
         return None
     for i, target_norm in enumerate(targets_norm):
@@ -682,10 +689,29 @@ def _multi_column_plan(data_rows, target_rows, header, rounding_rule, warnings) 
 
     price_col = None
     if header:
-        for col, cell in enumerate(header[1]):
-            if _PRICE_HEADER_RE.search(_normalize(cell)):
-                price_col = col
-                break
+        priced = [col for col, cell in enumerate(header[1])
+                  if _PRICE_HEADER_RE.search(_normalize(cell))]
+
+        def _header_rank(col):
+            norm = _normalize(header[1][col])
+            if re.search(r"\b(final|2027|nuevo)\b", norm):
+                return 3
+            if re.search(r"precio|price|pvp|s/pq|sin paquete", norm):
+                return 2
+            if re.search(r"\bactual\b", norm):
+                return 1
+            return 0
+
+        if priced:
+            best_rank = max(_header_rank(col) for col in priced)
+            tied = [col for col in priced if _header_rank(col) == best_rank]
+            with_data = [
+                col for col in tied
+                if any(col < len(cells) and _looks_like_price(cells[col])
+                       for _, cells in data_rows)
+            ]
+            # En empate de encabezado gana la ultima columna con numeros.
+            price_col = max(with_data or tied)
 
     if price_col is None:
         scores = []

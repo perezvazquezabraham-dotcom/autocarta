@@ -98,6 +98,15 @@ FORBIDDEN_SITE_PACKAGES = (
 )
 PIP_CROSS = ["--python-version", "3.12", "--implementation", "cp",
              "--abi", "cp312", "--platform", "win_amd64", "--only-binary=:all:"]
+# Paquetes 100% Python puro: se sirven desde python312_libs.zip (menos archivos
+# sueltos en el .zip externo). Nunca meter aqui PIL/cv2/numpy/fitz/webview/
+# cffi/clr_loader/pythonnet: cargan DLLs o datos desde disco.
+PURE_PYTHON_PACKAGES = ("openpyxl", "pypdf", "et_xmlfile")
+PURE_PYTHON_LIBS_ZIP = "python312_libs.zip"
+SITE_PACKAGES_BLOAT_DIRS = frozenset(
+    {"tests", "test", "testing", "docs", "examples", "__pycache__"})
+SITE_PACKAGES_BLOAT_SUFFIXES = (".pyc", ".pyi", ".c", ".h", ".hpp", ".pxd",
+                                ".pyx", ".typed")
 
 LEEME_TEXT = """================================================================================
   AUTOCARTA PORTABLE PSF — GUIA PARA LA PC DE LA OFICINA (DISENO2)
@@ -538,7 +547,7 @@ def write_runtime_clr_config(runtime_dir):
 
 
 def write_pth(runtime_dir, with_app=True):
-    lines = ["python312.zip", "."]
+    lines = ["python312.zip", PURE_PYTHON_LIBS_ZIP, "."]
     if with_app:
         lines.append("..\\app")
     lines += ["Lib\\site-packages", "import site"]
@@ -577,7 +586,7 @@ def download_wheels(skip_download=False):
 
 def install_wheels(runtime_dir, packages):
     target = os.path.join(runtime_dir, "Lib", "site-packages")
-    _run([sys.executable, "-m", "pip", "install", "--no-index",
+    _run([sys.executable, "-m", "pip", "install", "--no-compile", "--no-index",
           "--find-links", WHEELS, "--target", target, *PIP_CROSS,
           "--upgrade", *packages])
 
@@ -600,6 +609,79 @@ def verify_no_bloat_packages(runtime_dir) -> None:
             "Dependencias no autorizadas detectadas en site-packages: %s"
             % ", ".join(found)
         )
+
+
+def strip_site_packages_bloat(runtime_dir) -> int:
+    """Retira de site-packages tests/docs/stubs/cabeceras y metadata redundante.
+
+    Conserva numpy/_core, los .pyd/.dll/.so/.json/.icc/.pem/.crt y todo archivo
+    que webview/clr_loader necesiten; el smoke test del build lo confirma.
+    """
+    site_dir = os.path.join(runtime_dir, "Lib", "site-packages")
+    if not os.path.isdir(site_dir):
+        return 0
+    removed = 0
+    for base, dirs, files in os.walk(site_dir, topdown=True):
+        for name in [d for d in dirs if d.lower() in SITE_PACKAGES_BLOAT_DIRS]:
+            path = os.path.join(base, name)
+            removed += sum(len(found) for _root, _subdirs, found in os.walk(path))
+            shutil.rmtree(path)
+            dirs.remove(name)
+        dirs.sort()
+        if os.path.basename(base).lower().endswith(".dist-info"):
+            for name in dirs:
+                path = os.path.join(base, name)
+                removed += sum(len(found) for _root, _subdirs, found in os.walk(path))
+                shutil.rmtree(path)
+            dirs[:] = []
+            for name in files:
+                if name.lower() not in ("metadata", "entry_points.txt"):
+                    os.remove(os.path.join(base, name))
+                    removed += 1
+            continue
+        for name in files:
+            if name.lower().endswith(SITE_PACKAGES_BLOAT_SUFFIXES):
+                os.remove(os.path.join(base, name))
+                removed += 1
+    for base, _dirs, _files in os.walk(site_dir, topdown=False):
+        if os.path.abspath(base) != os.path.abspath(site_dir) and not os.listdir(base):
+            os.rmdir(base)
+    return removed
+
+
+def pack_pure_python_libs(runtime_dir) -> int:
+    """Empaqueta openpyxl/pypdf/et_xmlfile en python312_libs.zip (ZIP_STORED).
+
+    Entradas ordenadas y ZIP_TIMESTAMP fijo para no romper el determinismo
+    byte a byte; python312._pth lo importa junto a python312.zip.
+    """
+    site_dir = os.path.join(runtime_dir, "Lib", "site-packages")
+    archive = os.path.join(runtime_dir, PURE_PYTHON_LIBS_ZIP)
+    entries = []
+    for package in PURE_PYTHON_PACKAGES:
+        root = os.path.join(site_dir, package)
+        if not os.path.isdir(root):
+            continue
+        for base, dirs, files in os.walk(root):
+            dirs.sort()
+            for name in sorted(files):
+                full = os.path.join(base, name)
+                entries.append((os.path.relpath(full, site_dir).replace(os.sep, "/"),
+                                full))
+    entries.sort()
+    _remove_path(archive)
+    if not entries:
+        return 0
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as zf:
+        for rel, full in entries:
+            info = zipfile.ZipInfo(rel, date_time=ZIP_TIMESTAMP)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            with open(full, "rb") as src, zf.open(info, "w") as dst:
+                shutil.copyfileobj(src, dst)
+    for package in PURE_PYTHON_PACKAGES:
+        _remove_path(os.path.join(site_dir, package))
+    return len(entries)
 
 
 _COMPILE_BYTECODE_PY = '''
@@ -896,6 +978,10 @@ def build_portable(target_dir=TARGET_DIR, output_dir=DEFAULT_OUTPUT_DIR,
         download_wheels(skip_download=skip_download)
         install_wheels(runtime, PACKAGES)
         verify_no_bloat_packages(runtime)
+        stripped = strip_site_packages_bloat(runtime)
+        packed = pack_pure_python_libs(runtime)
+        print("site-packages optimizado: %d archivos retirados, %d en %s"
+              % (stripped, packed, PURE_PYTHON_LIBS_ZIP), flush=True)
         copy_app(staging, runtime_dir=runtime, require_license=True, bytecode_only=True)
         db_report = _write_distribution_data(staging, clean_day0)
         print("BD sanitizada: %s" % db_report, flush=True)

@@ -87,7 +87,7 @@
           <button type="button" id="btnMinus" class="tool-btn icon-only" title="Restar monto fijo" aria-label="Restar">
             <svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8H12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
           </button>
-          <button type="button" id="btnRounding" class="tool-btn is-toggled" title="Redondeo psicológico MVC">Redondeo MVC</button>
+          <button type="button" id="btnRounding" class="tool-btn is-toggled" title="Redondeo a peso entero: 124.32 → 124 y 88.60 → 89. Si el entero termina en 9, se queda (199.50 → 199, no 200). Se aplica al editar, pegar e importar.">Redondeo</button>
           <button type="button" id="btnUndo" class="tool-btn icon-only" title="Deshacer último lote (Ctrl+Z)" aria-label="Deshacer">
             <svg viewBox="0 0 16 16" fill="none"><path d="M4.5 6.5H10.5C12.2 6.5 13.5 7.8 13.5 9.5C13.5 11.2 12.2 12.5 10.5 12.5H7.5M4.5 6.5L7.2 3.8M4.5 6.5L7.2 9.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
@@ -428,7 +428,7 @@
         </aside>
       </div>
 
-      <!-- Pie de estadísticas de selección (sin redundar Redondeo MVC) -->
+      <!-- Pie de estadísticas de selección (sin redundar Redondeo) -->
       <footer class="sheet-footer">
         <div class="sheet-stats" id="sheetSelectionStats">
           <span class="stat-chip">Listo para editar o pegar desde Excel (Ctrl+V)</span>
@@ -853,6 +853,8 @@
               <button type="button" id="btnClearXlsx" class="xlsx-clear-btn" hidden>Quitar</button>
             </div>
             <div id="xlsxAutoHint" class="xlsx-auto-hint"></div>
+            <div id="xlsxSheets" class="xlsx-sheets" hidden></div>
+            <div id="xlsxImportResult" class="xlsx-result" role="status" aria-live="polite" hidden></div>
           </div>
 
           <div class="price-panel" data-price-panel="paste" hidden>
@@ -1018,7 +1020,7 @@
             <label class="form-label" for="variantRounding">Redondeo</label>
             <select id="variantRounding" class="modal-select">
               <option value="none" selected>Sin redondeo</option>
-              <option value="psychological_mvc">Redondeo MVC</option>
+              <option value="psychological_mvc">Redondeo (peso entero, tope en 9)</option>
               <option value="nearest">Entero</option>
             </select>
           </div>
@@ -1155,14 +1157,32 @@
       <div class="modal-head">
         <div>
           <h2 id="fontReplaceTitle" class="modal-title">Reemplazar fuentes</h2>
-          <p class="modal-sub">Cambia una fuente de la carta por otra instalada en tu PC conservando su peso (Bold con Bold, Medium con Medium). Los cambios se ven en Vista Previa y al exportar JPG/PDF.</p>
+          <p class="modal-sub">Elige una fuente instalada en tu PC para cada fuente faltante (aparecen primero arriba) y pulsa <strong>Aplicar cambios</strong>. Se aplica de inmediato en Vista Previa, JPG/PDF y Photoshop (.tif).</p>
         </div>
         <button type="button" class="icon-close" data-close-modal="fontReplaceModal" aria-label="Cerrar">×</button>
       </div>
 
       <div class="modal-body">
-        <section class="font-quick-block">
-          <h3 class="font-block-title">Reemplazo rápido por familia completa</h3>
+        <section class="font-table-block">
+          <h3 class="font-block-title">Fuentes del proyecto</h3>
+          <p class="font-table-hint">Elige la familia destino y su estilo se ajusta solo al más parecido. Selecciona "Sin reemplazo" para volver a la original.</p>
+          <div class="font-replace-table-wrap">
+            <table class="font-replace-table">
+              <thead>
+                <tr>
+                  <th>Fuente original (estilo)</th>
+                  <th>Estado</th>
+                  <th>Familia destino</th>
+                  <th>Estilo destino</th>
+                </tr>
+              </thead>
+              <tbody id="fontReplaceTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <details class="font-quick-block font-quick-details">
+          <summary class="font-block-title">Reemplazo rápido por familia completa (opcional)</summary>
           <div class="form-block two-col">
             <div>
               <label class="form-label" for="fontSourceFamily">Familia de origen</label>
@@ -1179,26 +1199,9 @@
               <input type="checkbox" id="fontBreakRule" />
               <span>Romper regla de estilo (ej. Medium → Bold)</span>
             </label>
-            <button type="button" id="btnApplyFamilyMapping" class="secondary-btn" disabled>Preparar reemplazo de la familia</button>
+            <button type="button" id="btnApplyFamilyMapping" class="secondary-btn" disabled>Aplicar familia a la tabla</button>
           </div>
-        </section>
-
-        <section class="font-table-block">
-          <h3 class="font-block-title">Fuentes usadas en la carta</h3>
-          <div class="font-replace-table-wrap">
-            <table class="font-replace-table">
-              <thead>
-                <tr>
-                  <th>Fuente original (estilo)</th>
-                  <th>Estado</th>
-                  <th>Familia destino</th>
-                  <th>Estilo destino</th>
-                </tr>
-              </thead>
-              <tbody id="fontReplaceTableBody"></tbody>
-            </table>
-          </div>
-        </section>
+        </details>
 
         <div id="fontStyleBreakWarn" class="font-style-break-warn" hidden>
           <p>Vas a cambiar el grosor/estilo tipográfico (por ejemplo Medium → Bold). Esto cambia el aspecto visual y puede hacer que algunos textos ocupen más ancho o salten de línea. ¿Confirmas aplicar este reemplazo?</p>

@@ -70,6 +70,7 @@
     priceTab: "xlsx",
     pickedXlsxPath: null,
     pendingXlsxImport: null,
+    xlsxInspection: null, // hojas detectadas del Excel (sucursal, columnas de precio)
     pendingPriceSource: null, // "xlsx" | "paste"
     pickedDesignFiles: [],
     autoDetectedXlsxList: [],
@@ -124,29 +125,45 @@
   };
 
   // ---------- Layout persistente de la Hoja de Cálculo ----------
-  const SHEET_LAYOUT_KEY = "autocarta.sheet.layout.v1";
+  // v2: la Vista Previa nace abierta y ya no se auto-cierra al achicar la ventana.
+  const SHEET_LAYOUT_KEY = "autocarta.sheet.layout.v2";
 
   function loadSheetLayout() {
-    try {
-      const raw = JSON.parse(window.localStorage.getItem(SHEET_LAYOUT_KEY) || "{}");
-      state.sheetColWidths = raw.cols && typeof raw.cols === "object" ? raw.cols : {};
-      state.sheetRowHeights = raw.rows && typeof raw.rows === "object" ? raw.rows : {};
-      const z = Number(raw.zoom);
-      state.sheetZoom = Number.isFinite(z) ? Math.max(0.8, Math.min(1.35, z)) : 1;
-      const proofWidth = Number(raw.sheetProofWidth);
-      state.sheetProofWidth = Number.isFinite(proofWidth)
-        ? Math.max(300, Math.min(780, Math.round(proofWidth)))
-        : 360;
-      state.sheetProofOpen = typeof raw.sheetProofOpen === "boolean"
-        ? raw.sheetProofOpen
-        : window.innerWidth >= 1360;
-    } catch (_e) {
-      state.sheetColWidths = {};
-      state.sheetRowHeights = {};
-      state.sheetZoom = 1;
-      state.sheetProofWidth = 360;
-      state.sheetProofOpen = window.innerWidth >= 1360;
+    const readRaw = (key) => {
+      try {
+        const raw = JSON.parse(window.localStorage.getItem(key) || "{}");
+        return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+      } catch (_e) {
+        return null;
+      }
+    };
+    // v1 -> v2: rescata a quien ya se le guardó sheetProofOpen=false por el bug.
+    const legacyKey = SHEET_LAYOUT_KEY.replace(/\.v2$/, ".v1");
+    let raw = readRaw(SHEET_LAYOUT_KEY);
+    if (!raw || !Object.keys(raw).length) {
+      const v1 = readRaw(legacyKey);
+      raw = v1 && Object.keys(v1).length
+        ? {
+          cols: v1.cols,
+          rows: v1.rows,
+          zoom: v1.zoom,
+          sheetProofWidth: v1.sheetProofWidth,
+          sheetProofOpen: true,
+        }
+        : {};
     }
+    state.sheetColWidths = raw.cols && typeof raw.cols === "object" ? raw.cols : {};
+    state.sheetRowHeights = raw.rows && typeof raw.rows === "object" ? raw.rows : {};
+    const z = Number(raw.zoom);
+    state.sheetZoom = Number.isFinite(z) ? Math.max(0.8, Math.min(1.35, z)) : 1;
+    const proofWidth = Number(raw.sheetProofWidth);
+    state.sheetProofWidth = Number.isFinite(proofWidth)
+      ? Math.max(300, Math.min(780, Math.round(proofWidth)))
+      : 360;
+    state.sheetProofOpen = typeof raw.sheetProofOpen === "boolean"
+      ? raw.sheetProofOpen
+      : true;
+    saveSheetLayout();
   }
 
   function saveSheetLayout() {
@@ -356,19 +373,21 @@
     } catch (_) {}
   }
 
-  function applyPreviewSplit(rawPct, animate = false, persist = true, rect = null) {
+  function applyPreviewSplit(rawPct, animate = false, persist = true, rect = null, paintedOnly = false) {
     const ws = $("previewWorkspace");
     const splitter = $("previewSplitter");
     if (!ws) return;
     const pct = clampPreviewSplitPct(rawPct, rect);
-    state.previewSplitPct = Number(pct.toFixed(2));
+    // paintedOnly: solo recorta el CSS de la ventana actual; conserva la
+    // proporción del usuario para restaurarla al volver a pantalla completa.
+    if (!paintedOnly) state.previewSplitPct = Number(pct.toFixed(2));
     if (animate && !prefersReducedMotion()) {
       ws.classList.add("is-resetting-split");
       setTimeout(() => ws.classList.remove("is-resetting-split"), 250);
     }
-    ws.style.setProperty("--preview-split", `${state.previewSplitPct}%`);
+    ws.style.setProperty("--preview-split", `${pct.toFixed(2)}%`);
     if (splitter) {
-      splitter.setAttribute("aria-valuenow", String(Math.round(state.previewSplitPct)));
+      splitter.setAttribute("aria-valuenow", String(Math.round(pct)));
     }
     if (persist) persistPreviewSplit();
   }
@@ -468,7 +487,7 @@
 
     // Re-clamp seguro si cambia el tamaño de la ventana de Windows
     window.addEventListener("resize", () => {
-      applyPreviewSplit(state.previewSplitPct, false, false);
+      applyPreviewSplit(state.previewSplitPct, false, false, null, true);
     });
   }
 
@@ -4209,6 +4228,18 @@
           input.select();
         });
         input.addEventListener("keydown", (e) => {
+          if (e.key === "Tab") {
+            const inputs = Array.from(document.querySelectorAll("#previewTableBody .price-input"));
+            const pos = inputs.indexOf(input);
+            const target = inputs[pos + (e.shiftKey ? -1 : 1)];
+            if (target) {
+              e.preventDefault();
+              input.blur();
+              target.focus();
+              target.select();
+            }
+            return;
+          }
           if (e.key === "Enter") {
             const inputs = Array.from(document.querySelectorAll("#previewTableBody .price-input"));
             const pos = inputs.indexOf(input);
@@ -6167,7 +6198,7 @@
       new_price: String(u.new_price),
       valid: true,
     }));
-    const res = await api("apply_paste", matches);
+    const res = await api("apply_paste", matches, state.roundingRule);
     if (!res || !res.ok) {
       toast((res && res.error) || "No se pudo pegar desde Excel", true);
       return true;
@@ -8400,7 +8431,12 @@
 
   function fontMissingCount() {
     const overrides = (state.fontsOverview && state.fontsOverview.overrides) || {};
-    return fontUsedList().filter((f) => !f.installed && !f.override && !overrides[f.source_font]).length;
+    return fontUsedList().filter((f) => {
+      if (f.installed || f.effective_installed || f.override) return false;
+      const raw = String(f.source_font || "");
+      const clean = raw.replace(/^[A-Z]{6}\+/, "");
+      return !overrides[raw] && !overrides[clean];
+    }).length;
   }
 
   function fontOverrideCount() {
@@ -8432,7 +8468,17 @@
       updateFontReplaceIndicator();
       return null;
     }
-    const res = await api("get_project_fonts_and_installed", state.activeTemplate.id);
+    const brandTemplates = (state.templates || []).filter(
+      (t) => state.activeBrand && Number(t.brand_id) === Number(state.activeBrand.id)
+    );
+    const brandTids = new Set(brandTemplates.map((t) => Number(t.id)));
+    const askAll = brandTids.size > 1;
+    const res = await api("get_project_fonts_and_installed", askAll ? null : state.activeTemplate.id);
+    if (res && res.ok && askAll && Array.isArray(res.used_fonts)) {
+      res.used_fonts = res.used_fonts.filter((f) =>
+        Array.isArray(f.template_ids) && f.template_ids.some((tid) => brandTids.has(Number(tid)))
+      );
+    }
     state.fontsOverview = res && res.ok ? res : null;
     updateFontReplaceIndicator();
     const warnEl = $("previewFontWarn");
@@ -8606,7 +8652,7 @@
     select.innerHTML = "";
     const fam = fontInstalledByFamily()[family];
     const styles = fam && fam.styles ? fam.styles : null;
-    if (!styles) {
+    if (!styles || !Object.keys(styles).length) {
       select.disabled = true;
       if (noteEl) noteEl.textContent = "";
       return;
@@ -8618,39 +8664,43 @@
       return wa === wb ? a.localeCompare(b) : wa - wb;
     });
     const sourceStyle = String(font.style_key || "regular");
-    const hasSame = keys.some((k) => k.toLowerCase() === sourceStyle.toLowerCase());
-    if (!hasSame) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = `Sin estilo ${sourceStyle}`;
-      opt.disabled = !ruleBroken;
-      select.appendChild(opt);
-    }
+    const sourceWeight = Number(font.weight) || 400;
     keys.forEach((k) => {
       const opt = document.createElement("option");
       opt.value = k;
       const entry = styles[k] || {};
       const weight = entry.weight ? ` · ${entry.weight}` : "";
       opt.textContent = `${fontStyleLabel(k, entry)}${weight}`;
-      const sameStyle = k.toLowerCase() === sourceStyle.toLowerCase();
-      opt.disabled = !ruleBroken && !sameStyle;
       select.appendChild(opt);
     });
-    const preferred = preferredStyle || (hasSame ? sourceStyle : "");
-    if (preferred && keys.some((k) => k.toLowerCase() === String(preferred).toLowerCase())) {
-      const match = keys.find((k) => k.toLowerCase() === String(preferred).toLowerCase());
-      select.value = match;
+    const sameKey = keys.find((k) => k.toLowerCase() === sourceStyle.toLowerCase()) || "";
+    // Nunca deja el estilo vacío: mismo estilo, el más cercano en peso, o el primero.
+    let chosen = "";
+    if (preferredStyle && keys.some((k) => k.toLowerCase() === String(preferredStyle).toLowerCase())) {
+      chosen = keys.find((k) => k.toLowerCase() === String(preferredStyle).toLowerCase());
+    } else if (sameKey) {
+      chosen = sameKey;
     } else {
-      select.value = "";
+      let bestScore = Infinity;
+      keys.forEach((k) => {
+        const entry = styles[k] || {};
+        const label = `${k} ${entry.subfamily || ""} ${entry.postscript || ""}`.toLowerCase();
+        const italicPenalty = font.italic && !/italic|oblique/.test(label) ? 60 : 0;
+        const regularPenalty = /regular|normal|book/.test(label) ? 0 : 10;
+        const score = Math.abs((Number(entry.weight) || 400) - sourceWeight) + italicPenalty + regularPenalty;
+        if (score < bestScore) {
+          bestScore = score;
+          chosen = k;
+        }
+      });
+      chosen = chosen || keys[0];
     }
+    select.value = chosen;
     if (noteEl) {
-      if (!hasSame) {
-        noteEl.textContent = ruleBroken
-          ? `La familia ${family} no tiene el estilo ${sourceStyle}. Se aplicará el estilo que elijas (cambia el grosor tipográfico).`
-          : `La familia ${family} no tiene el estilo ${sourceStyle}. Elige otro estilo o activa "Romper regla de estilo".`;
-      } else {
-        noteEl.textContent = "";
-      }
+      const changed = chosen && chosen.toLowerCase() !== sourceStyle.toLowerCase();
+      noteEl.textContent = changed
+        ? `La familia ${family} no tiene «${sourceStyle}»: se usará «${fontStyleLabel(chosen, styles[chosen] || {})}».${ruleBroken ? "" : " Revísalo si el peso no te cuadra."}`
+        : "";
     }
   }
 
@@ -8749,12 +8799,23 @@
       tbody.appendChild(tr);
       return;
     }
-    used.forEach((font) => tbody.appendChild(buildFontReplaceRow(font, pending)));
+    const rankFont = (f) => {
+      const hasOv = Boolean(f.override || pending[f.source_font]);
+      if (!f.installed && !f.effective_installed && !hasOv) return 0; // faltantes primero
+      if (hasOv) return 1; // ya reemplazadas después
+      return 2; // instaladas al final
+    };
+    const sortedUsed = used.slice().sort((a, b) =>
+      rankFont(a) - rankFont(b) || String(a.source_font || "").localeCompare(String(b.source_font || ""))
+    );
+    sortedUsed.forEach((font) => tbody.appendChild(buildFontReplaceRow(font, pending)));
   }
 
   function collectPendingFontOverrides() {
     const pending = {};
     const installed = fontInstalledByFamily();
+    // Base = overrides YA guardados (no los preparados sin aplicar).
+    const existing = { ...((state.fontsOverview && state.fontsOverview.overrides) || {}) };
     document.querySelectorAll("#fontReplaceTableBody tr[data-source-font]").forEach((tr) => {
       const font = fontUsedList().find((f) => f.source_font === tr.dataset.sourceFont);
       if (!font) return;
@@ -8762,19 +8823,35 @@
       const styleSelect = tr.querySelector(".font-row-style");
       const family = famSelect ? famSelect.value : "";
       const styleKey = styleSelect ? styleSelect.value : "";
-      if (!family || !styleKey) return;
+      const hadOverride = Boolean(existing[font.source_font]);
+      if (!family || !styleKey) {
+        // "Sin reemplazo": borra el override que ya existía para esta fuente.
+        if (hadOverride) pending[font.source_font] = null;
+        return;
+      }
       const fam = installed[family];
       const entry = fam && fam.styles ? fam.styles[styleKey] : null;
       if (!entry) return;
       const originalFamily = font.matched_name || font.family_base || "";
       const sameStyle = String(styleKey).toLowerCase() === String(font.style_key || "").toLowerCase();
-      if (family === originalFamily && sameStyle) return;
-      pending[font.source_font] = {
+      if (family === originalFamily && sameStyle) {
+        // Volver a la fuente original también quita el reemplazo guardado.
+        if (hadOverride) pending[font.source_font] = null;
+        return;
+      }
+      const next = {
         target_postscript: entry.postscript || "",
         target_family: family,
         target_style: styleKey,
         rule_broken: !sameStyle,
       };
+      const prev = existing[font.source_font];
+      if (prev && prev.target_postscript === next.target_postscript
+          && prev.target_family === next.target_family
+          && prev.target_style === next.target_style) {
+        return; // sin cambio real: no lo cuentes como aplicado
+      }
+      pending[font.source_font] = next;
     });
     return pending;
   }
@@ -8829,7 +8906,14 @@
     if (!state.activeTemplate) return;
     const pending = collectPendingFontOverrides();
     state.pendingFontOverrides = pending;
-    const breaking = Object.values(pending).filter((o) => o.rule_broken);
+    const usedByName = new Map(fontUsedList().map((f) => [f.source_font, f]));
+    // Solo pedir doble confirmación si el usuario cambia el estilo de una fuente que YA está instalada.
+    // Para fuentes faltantes, aplicar en 1 clic sin bloquear con advertencias confusas.
+    const breaking = Object.entries(pending).filter(([src, o]) => {
+      if (!o || !o.rule_broken) return false;
+      const meta = usedByName.get(src);
+      return Boolean(meta && meta.installed);
+    });
     if (breaking.length && !confirmed && !state.fontBreakConfirmed) {
       if ($("fontStyleBreakWarn")) {
         $("fontStyleBreakWarn").hidden = false;
@@ -8846,15 +8930,22 @@
     }
     state.fontBreakConfirmed = false;
     if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
-    state.pendingFontOverrides = { ...(res.overrides || pending) };
+    state.pendingFontOverrides = { ...(res.overrides || {}) };
     if (state.fontsOverview) state.fontsOverview.overrides = state.pendingFontOverrides;
     updateFontReplaceIndicator();
     closeModal("fontReplaceModal");
     const count = Number(res.count) || Object.keys(state.pendingFontOverrides).length;
-    toast(count
-      ? `Fuentes reemplazadas: ${count}. Se ven en Vista Previa y al exportar.`
-      : "Sin reemplazos activos. Se usarán las fuentes originales.");
+    const applied = Number.isFinite(Number(res.applied_count))
+      ? Number(res.applied_count) : Object.keys(pending).length;
+    toast(applied
+      ? `Cambios de fuente guardados: ${applied}. Activos ahora: ${count}. Se ven en Vista Previa y al exportar.`
+      : "Sin cambios de fuente. Se usarán las fuentes originales.");
+    // Refresca todo lo que muestra "Falta fuente" sin cambiar de página.
+    await refreshFontOverview();
+    await refreshExportPreflight();
+    clearProofImageCache();
     await renderLiveProof();
+    if (state.view === "sheet" && state.sheetProofOpen) scheduleSheetProof(0, true);
   }
 
   async function resetFontOverrides() {
@@ -8871,9 +8962,12 @@
     if ($("fontBreakRule")) $("fontBreakRule").checked = false;
     if ($("fontStyleBreakWarn")) $("fontStyleBreakWarn").hidden = true;
     await refreshFontOverview();
+    await refreshExportPreflight();
     renderFontReplaceModal();
     toast("Fuentes originales restablecidas", false, "fonts_reset");
+    clearProofImageCache();
     await renderLiveProof();
+    if (state.view === "sheet" && state.sheetProofOpen) scheduleSheetProof(0, true);
   }
 
   async function refreshExportPreflight() {
@@ -8983,7 +9077,14 @@
 
   function auditPageLabel(item) {
     const page = auditPageValue(item);
-    return page !== null ? `Página ${page}` : "Página sin identificar";
+    if (page === null) return "Página sin identificar";
+    const text = String(page).trim();
+    if (!text) return "Página sin identificar";
+    // Nunca "Página Pag 1": si ya trae número (Pag 2 / Página 2 / 2) se limpia.
+    if (/^(p[áa]gina|p[áa]g\.?|page)?\.?\s*\d+$/i.test(text)) {
+      return `Página ${pageNumberFromName(text)}`;
+    }
+    return `Página ${text}`;
   }
 
   function auditPageIdentity(item) {
@@ -9267,8 +9368,13 @@
     const chips = sheets.map((s, i) => {
       const menu = s.menu_type || "";
       const opts = ESYNC_MENU_OPTIONS.map((o) => `<option value="${o.value}"${o.value === menu ? " selected" : ""}>${o.label}</option>`).join("");
+      const branch = s.matched_variant || s.variant_hint || "";
+      const branchTag = branch
+        ? `<span class="esync-branch" title="Esta hoja es de la sucursal ${escapeHtml(branch)}">→ ${escapeHtml(branch)}</span>`
+        : `<span class="esync-branch is-base">Base / sin sucursal</span>`;
       return `<div class="esync-sheet-chip${s.checked ? " is-on" : ""}">
         <label><input type="checkbox" data-esync-sheet="${i}"${s.checked ? " checked" : ""} /> <span>${escapeHtml(s.sheet_name || "Hoja")}</span></label>
+        ${branchTag}
         <span class="esync-count">${Number(s.row_count) || 0}</span>
         <select data-esync-sheet-menu="${i}" title="Canal de esta hoja">${opts}</select>
       </div>`;
@@ -9414,6 +9520,8 @@
       row_count: s.row_count,
       menu_type: s.suggested_menu_type || "",
       checked: Boolean(s.selected_by_default),
+      variant_hint: s.variant_hint || s.file_variant_hint || "",
+      matched_variant: s.matched_variant || "",
     }));
     es.preview = null;
     es.removals = new Set();
@@ -9586,13 +9694,47 @@
     }
   }
 
+  function auditItemContext(item) {
+    const dish = auditPick(item, ["dish_name", "product_name", "display_name"]);
+    const tpl = auditPick(item, ["template_name", "template", "card_name", "menu_name"]);
+    const layer = auditPick(item, ["layer_name", "layer"]);
+    return {
+      dish: dish !== null && dish !== undefined ? String(dish) : "",
+      tpl: tpl !== null && tpl !== undefined ? String(tpl) : "",
+      layer: layer !== null && layer !== undefined ? String(layer) : "",
+    };
+  }
+
+  function auditContextLine(item) {
+    const ctx = auditItemContext(item);
+    const bits = [];
+    if (ctx.tpl) bits.push(ctx.tpl);
+    bits.push(auditPageLabel(item));
+    if (ctx.layer) bits.push(`Capa: ${ctx.layer}`);
+    return bits.join(" · ");
+  }
+
+  function auditTextHeadHtml(item) {
+    const ctx = auditItemContext(item);
+    const page = auditContextLine(item);
+    const dish = ctx.dish ? `<span class="audit-dish-name">${escapeHtml(ctx.dish)}</span>` : "";
+    return `<div class="audit-head-main">${dish}<span class="audit-page">${escapeHtml(page)}</span></div>`;
+  }
+
+  function auditBulkBarHtml() {
+    return `<div class="audit-bulk-bar">
+      <button type="button" class="audit-bulk-btn" data-audit-bulk="select-text">Seleccionar todos</button>
+      <button type="button" class="audit-bulk-btn" data-audit-bulk="clear-text">Deseleccionar todos</button>
+    </div>`;
+  }
+
   function renderAuditText(report) {
     const issues = Array.isArray(report.text_issues) ? report.text_issues : [];
     if (!issues.length) {
       return `<div class="audit-empty">No encontramos errores de dedo ni textos pegados. ¡Todo se lee bien!</div>`;
     }
+    const autoCount = issues.filter((item) => auditIsAutoFix(item)).length;
     const items = issues.map((item, idx) => {
-      const page = escapeHtml(auditPageLabel(item));
       const message = escapeHtml(auditTextMessage(item));
       const oldText = auditPick(item, ["old", "before", "original", "current", "texto_actual"]);
       const newText = auditPick(item, ["new", "after", "suggested", "fix", "replacement", "texto_corregido"]);
@@ -9608,7 +9750,7 @@
         return `
           <div class="audit-item audit-alert">
             <div class="audit-item-head">
-              <div class="audit-head-main"><span class="audit-page">${escapeHtml(page)}</span><span class="audit-tag is-alert">Revisar a mano</span></div>
+              ${auditTextHeadHtml(item)}<span class="audit-tag is-alert">Revisar a mano</span>
               ${actions ? `<div class="audit-text-actions">${actions}</div>` : ""}
             </div>
             <p class="audit-msg">${escapeHtml(message)}</p>
@@ -9622,7 +9764,7 @@
           <input type="checkbox" class="audit-check" data-audit-idx="${idx}" ${checked} aria-label="Aplicar corrección de texto" />
           <div class="audit-item-main">
             <div class="audit-item-head">
-              <div class="audit-head-main"><span class="audit-page">${escapeHtml(page)}</span><span class="audit-tag">Se corrige solo</span></div>
+              ${auditTextHeadHtml(item)}<span class="audit-tag">Se corrige solo</span>
               ${actions ? `<div class="audit-text-actions">${actions}</div>` : ""}
             </div>
             <p class="audit-msg">${escapeHtml(message)}</p>
@@ -9631,7 +9773,7 @@
           </div>
         </label>`;
     });
-    return `<div class="audit-list">${items.join("")}</div>`;
+    return `${autoCount ? auditBulkBarHtml() : ""}<div class="audit-list">${items.join("")}</div>`;
   }
 
   function renderAuditDiff(report) {
@@ -9643,18 +9785,21 @@
     const missingHtml = missing.length
       ? missing.map((item) => {
           const matches = auditMatches(item);
+          const ctx = auditItemContext(item);
+          const where = [ctx.tpl, auditPick(item, ["section", "menu_type", "menu", "seccion"])]
+            .filter(Boolean).join(" · ");
           const probable = matches.length
             ? `<p class="audit-probable">Puede estar aquí: ${escapeHtml(matches.join(" · "))}</p>`
             : "";
           return `<div class="audit-item${matches.length ? " is-probable" : ""}">
-            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span></div>
+            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span>${where ? `<span class="audit-page">${escapeHtml(where)}</span>` : ""}</div>
             ${probable}
           </div>`;
         }).join("")
       : `<p class="audit-hint">Nada falta en la carta.</p>`;
     const extraHtml = extra.length
       ? extra.map((item, idx) => `<div class="audit-item">
-            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span><span class="audit-page">${escapeHtml(auditPageLabel(item))}</span>${auditJumpButton("diff", idx, item)}</div>
+            <div class="audit-item-head"><span class="audit-name">${escapeHtml(auditItemName(item))}</span><span class="audit-page">${escapeHtml(auditContextLine(item))}</span>${auditJumpButton("diff", idx, item)}</div>
           </div>`).join("")
       : `<p class="audit-hint">Nada sobra en la carta.</p>`;
     return `
@@ -9765,6 +9910,10 @@
           <input type="checkbox" data-dish-reflow ${state.dishRemovalReflow ? "checked" : ""} />
           <span>En cartas MVP, subir los demás platillos automáticamente</span>
         </label>
+      </div>
+      <div class="audit-bulk-bar">
+        <button type="button" class="audit-bulk-btn" data-audit-bulk="select-dish">Seleccionar todos</button>
+        <button type="button" class="audit-bulk-btn" data-audit-bulk="clear-dish">Deseleccionar todos</button>
       </div>
       <div class="audit-dish-groups">${blocks}</div>`;
   }
@@ -9977,9 +10126,50 @@
     const nextTab = AUDIT_TAB_KEYS.includes(tab) ? tab : "text";
     const entry = auditWalkEntries(nextTab).find((candidate) => candidate.idx === Number(idx));
     if (!entry) return;
-    const targetPage = auditPageForItem(entry.item);
+    let targetPage = auditPageForItem(entry.item);
     if (!targetPage) {
-      toast(`No se encontró ${auditPageLabel(entry.item).toLowerCase()} en esta carta`, true);
+      // El hallazgo puede vivir en otra carta (plantilla) o menú: cambia el
+      // contexto igual que el salto desde la hoja y vuelve a buscar la página.
+      const tplId = auditPick(entry.item, ["template_id", "templateId", "tpl_id"]);
+      const tpl = tplId !== null && tplId !== ""
+        ? (state.templates || []).find((t) => String(t.id) === String(tplId))
+        : null;
+      if (tpl) {
+        let contextChanged = false;
+        const targetCat = tpl.variant_id !== null && tpl.variant_id !== undefined
+          ? state.categories.find((cat) => String(cat.id) === String(tpl.variant_id))
+          : null;
+        if (targetCat && (!state.activeCategory || String(state.activeCategory.id) !== String(targetCat.id))) {
+          state.activeCategory = targetCat;
+          renderCategoryPills();
+          if ($("expCategorySelect")) $("expCategorySelect").value = targetCat.code;
+          contextChanged = true;
+        }
+        const targetMenu = String(tpl.menu_type || "").toLowerCase();
+        if (targetMenu && targetMenu !== String(state.activeMenu || "").toLowerCase()) {
+          const menu = state.menus.find((item) => String(item).toLowerCase() === targetMenu);
+          state.activeMenu = menu || tpl.menu_type;
+          if (!menu) state.menus = sortMenus([...state.menus, state.activeMenu]);
+          renderMenuPills(true);
+          contextChanged = true;
+        }
+        if (contextChanged) await refreshActiveContext({ skipRender: true });
+        targetPage = auditPageForItem(entry.item);
+      }
+    }
+    if (!targetPage) {
+      const tplId = auditPick(entry.item, ["template_id", "templateId", "tpl_id"]);
+      const tpl = tplId !== null && tplId !== ""
+        ? (state.templates || []).find((t) => String(t.id) === String(tplId))
+        : null;
+      const tplName = auditPick(entry.item, ["template_name", "card_name"])
+        || (tpl && (tpl.name || tpl.display_name))
+        || "la carta";
+      const catName = state.activeCategory
+        ? (state.activeCategory.name || state.activeCategory.code) : "";
+      const menuName = state.activeMenu ? prettyMenu(state.activeMenu) : "";
+      const where = [catName, menuName].filter(Boolean).join(" · ");
+      toast(`No se encontró ${auditPageLabel(entry.item)} en «${tplName}»${where ? ` (${where})` : ""}. Revisa que la plantilla esté importada.`, true);
       return;
     }
     state.auditWalk = { tab: nextTab, idx: entry.idx };
@@ -10041,6 +10231,33 @@
   }
 
   function onAuditActionClick(e) {
+    const bulk = e.target.closest("[data-audit-bulk]");
+    if (bulk) {
+      e.preventDefault();
+      const action = bulk.dataset.auditBulk || "";
+      if (action === "select-text" || action === "clear-text") {
+        const report = state.lastAuditReport || {};
+        const issues = Array.isArray(report.text_issues) ? report.text_issues : [];
+        issues.forEach((item, idx) => {
+          if (action === "select-text" && auditIsAutoFix(item)) auditSelected.add(idx);
+          else auditSelected.delete(idx);
+        });
+        renderAudit();
+        return;
+      }
+      if (action === "select-dish" || action === "clear-dish") {
+        if (action === "clear-dish") {
+          dishRemovalSelected = new Set();
+        } else {
+          (state.removableDishes || []).forEach((item, idx) => {
+            dishRemovalSelected.add(dishKey(item, idx));
+          });
+        }
+        renderAudit();
+        return;
+      }
+      return;
+    }
     const jump = e.target.closest("[data-audit-jump-tab]");
     if (jump) {
       e.preventDefault();
@@ -10974,6 +11191,361 @@
     if ($("pickedXlsxPath")) $("pickedXlsxPath").textContent = "Ningún archivo seleccionado";
     if ($("btnClearXlsx")) $("btnClearXlsx").hidden = true;
     if ($("xlsxAutoHint")) $("xlsxAutoHint").innerHTML = "";
+    state.xlsxInspection = null;
+    if ($("xlsxSheets")) {
+      $("xlsxSheets").hidden = true;
+      $("xlsxSheets").innerHTML = "";
+    }
+    hideXlsxImportResult();
+  }
+
+  // ---------- Excel mult-hoja: sucursal, columnas de precio y resumen ----------
+  function xlsxActiveVariantName() {
+    const cat = state.activeCategory;
+    if (!cat) return "";
+    return String(cat.name || cat.code || "");
+  }
+
+  function xlsxNormText(value) {
+    return String(value || "")
+      .trim().toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  }
+
+  function normalizeXlsxPriceOptions(raw) {
+    const list = Array.isArray(raw) ? raw : [];
+    const out = [];
+    list.forEach((opt) => {
+      if (opt === null || opt === undefined || opt === "") return;
+      if (typeof opt === "string") {
+        out.push({ value: opt, label: opt, letter: "", index: null, rawLabel: opt });
+        return;
+      }
+      if (typeof opt !== "object") return;
+      const index = opt.index !== undefined && opt.index !== null && opt.index !== ""
+        ? opt.index : null;
+      const letter = String(opt.letter || "").trim();
+      const rawLabel = String(opt.label || opt.name || opt.column || letter
+        || (index !== null ? index : "")).trim();
+      if (!rawLabel && index === null && !letter) return;
+      // La letra o el índice identifican la columna aunque dos etiquetas se repitan.
+      const explicit = opt.value !== undefined && opt.value !== null && opt.value !== ""
+        ? String(opt.value).trim() : "";
+      const value = explicit || letter || (index !== null ? String(index) : "")
+        || rawLabel;
+      out.push({ value, label: rawLabel || value, letter, index, rawLabel: rawLabel || value });
+    });
+    const counts = {};
+    out.forEach((opt) => { counts[opt.label] = (counts[opt.label] || 0) + 1; });
+    out.forEach((opt) => {
+      if (counts[opt.label] > 1 && opt.letter) opt.label = `${opt.letter} · ${opt.label}`;
+    });
+    return out;
+  }
+
+  function xlsxSheetBranch(sheet) {
+    return String(sheet.matched_variant_name || sheet.matched_variant
+      || sheet.variant_hint || sheet.branch || "").trim();
+  }
+
+  function xlsxSheetReason(sheet, activeName) {
+    if (sheet.reason) return String(sheet.reason);
+    const branch = xlsxSheetBranch(sheet);
+    if (!branch) return "Base / sin sucursal";
+    if (activeName && xlsxNormText(branch) === xlsxNormText(activeName)) {
+      return `Coincide con tu carta ${activeName}`;
+    }
+    if (activeName) return `Es de ${branch}; estás editando ${activeName}`;
+    return `Es de ${branch}`;
+  }
+
+  function normalizeXlsxInspection(res, prev, path, brandCode, variantName) {
+    const rawSheets = res && Array.isArray(res.sheets)
+      ? res.sheets.filter((s) => s && (s.sheet_name || s.sheet || s.name))
+      : [];
+    const fallbackNames = prev && Array.isArray(prev.sheets) ? prev.sheets : [];
+    const source = rawSheets.length
+      ? rawSheets
+      : fallbackNames.map((name) => ({ sheet_name: name }));
+    const activeName = variantName || "";
+    const sheets = source.map((s, idx) => {
+      const name = String(s.sheet_name || s.sheet || s.name || `Hoja ${idx + 1}`);
+      const rowCount = Number(s.row_count ?? s.rows ?? s.dish_count ?? 0) || 0;
+      const options = normalizeXlsxPriceOptions(s.price_col_options || s.price_columns);
+      let priceCol = String(s.recommended_price_col || "").trim();
+      if (!priceCol && s.price_col_label) priceCol = String(s.price_col_label).trim();
+      if (!priceCol && typeof s.price_col === "string") priceCol = s.price_col.trim();
+      if (!priceCol && options.length) {
+        const finalOpt = options.find((o) => /final/i.test(o.label));
+        priceCol = (finalOpt || options[0]).value;
+      }
+      if (priceCol && options.length) {
+        const byLabel = options.find((o) => String(o.rawLabel) === String(priceCol));
+        if (byLabel) priceCol = byLabel.value;
+      }
+      const nameColRaw = s.name_col !== undefined ? s.name_col
+        : (s.name_column !== undefined ? s.name_column : "");
+      const nameCol = nameColRaw === null || nameColRaw === undefined ? "" : nameColRaw;
+      const checked = typeof s.selected_by_default === "boolean"
+        ? s.selected_by_default && rowCount !== 0
+        : rowCount !== 0;
+      return {
+        sheet_name: name,
+        row_count: rowCount,
+        name_col: nameCol,
+        nameCol,
+        matched_variant: String(s.matched_variant || ""),
+        matched_variant_name: String(s.matched_variant_name || ""),
+        variant_hint: String(s.variant_hint || s.file_variant_hint || ""),
+        reason: s.reason ? String(s.reason) : "",
+        price_col_options: options,
+        priceCol,
+        checked,
+      };
+    });
+    // Si el backend no marcó ninguna, propone las de la sucursal activa o la primera.
+    if (sheets.length && !sheets.some((s) => s.checked)) {
+      const active = activeName ? sheets.filter((s) => xlsxNormText(xlsxSheetBranch(s)) === xlsxNormText(activeName) && s.row_count) : [];
+      const pool = active.length
+        ? active
+        : sheets.filter((s) => !xlsxSheetBranch(s) && s.row_count).slice(0, 1);
+      (pool.length ? pool : sheets.slice(0, 1)).forEach((s) => { s.checked = s.row_count !== 0; });
+    }
+    return { ok: !res || res.ok !== false, path, brandCode, variantName,
+      sheets, error: res && res.error ? String(res.error) : "" };
+  }
+
+  async function inspectXlsxBook(path, brandCode, variantName) {
+    const prev = await api("preview_excel_columns", path);
+    const variantArg = brandCode ? (variantName || "") : "";
+    const res = await api("inspect_excel_for_import", path, brandCode || "", variantArg);
+    const usable = res && res.ok && Array.isArray(res.sheets) && res.sheets.length
+      ? res
+      : (prev && prev.ok ? { ok: true, sheets: (prev.sheets || []).map((name) => ({ sheet_name: name, row_count: 1 })), fallback: true } : res);
+    return normalizeXlsxInspection(usable, prev, path, brandCode || "", variantName || "");
+  }
+
+  function renderXlsxSheetSummary() {
+    const box = $("xlsxSheets");
+    const insp = state.xlsxInspection;
+    if (!box || !insp) return;
+    const sheets = insp.sheets || [];
+    const checked = sheets.filter((s) => s.checked).length;
+    const activeName = insp.variantName || xlsxActiveVariantName();
+    const summary = $("xlsxSheetsSummary");
+    if (summary) {
+      summary.innerHTML = `<strong>Carta destino: ${escapeHtml(activeName || "sin sucursal activa")}</strong>
+        <span class="xlsx-sheets-count">El Excel trae ${sheets.length} ${sheets.length === 1 ? "hoja" : "hojas"} · ${checked} marcada${checked === 1 ? "" : "s"}</span>`;
+    }
+  }
+
+  function renderXlsxSheets() {
+    const box = $("xlsxSheets");
+    if (!box) return;
+    const insp = state.xlsxInspection;
+    if (!insp || !(insp.sheets || []).length) {
+      box.hidden = true;
+      box.innerHTML = "";
+      return;
+    }
+    const sheets = insp.sheets || [];
+    const activeName = insp.variantName || xlsxActiveVariantName();
+    const priceSelects = sheets.map((sheet, idx) => {
+      if (!sheet.price_col_options || sheet.price_col_options.length < 2) return "";
+      const opts = sheet.price_col_options.map((opt) => {
+        const selected = String(opt.value) === String(sheet.priceCol) ? " selected" : "";
+        return `<option value="${escapeHtml(opt.value)}"${selected}>${escapeHtml(opt.label)}</option>`;
+      }).join("");
+      return `<label class="xlsx-price-col">Columna de precio${sheets.length > 1 ? ` <span class="xlsx-price-col-sheet">(${escapeHtml(sheet.sheet_name)})</span>` : ""}:
+        <select data-xlsx-price-col="${idx}" title="Qué columna del Excel se usará como precio">${opts}</select>
+      </label>`;
+    }).join("");
+    const rows = sheets.map((sheet, idx) => {
+      const branch = xlsxSheetBranch(sheet);
+      const branchTag = branch
+        ? `<span class="xlsx-branch">→ ${escapeHtml(branch)}</span>`
+        : `<span class="xlsx-branch is-base">Base / sin sucursal</span>`;
+      const isOther = branch && activeName && xlsxNormText(branch) !== xlsxNormText(activeName);
+      const disabled = Number(sheet.row_count) === 0 ? " disabled" : "";
+      const checked = sheet.checked && !disabled ? " checked" : "";
+      return `<label class="xlsx-sheet-row${sheet.checked ? " is-on" : ""}${isOther ? " is-other" : ""}">
+        <input type="checkbox" data-xlsx-sheet="${idx}"${checked}${disabled} />
+        <span class="xlsx-sheet-name">${escapeHtml(sheet.sheet_name)}</span>
+        <span class="xlsx-sheet-rows">${Number(sheet.row_count) || 0} platillo${Number(sheet.row_count) === 1 ? "" : "s"}</span>
+        ${branchTag}
+        <span class="xlsx-sheet-reason">${escapeHtml(xlsxSheetReason(sheet, activeName))}</span>
+      </label>`;
+    }).join("");
+    box.innerHTML = `<div class="xlsx-sheets-head" id="xlsxSheetsSummary"></div>
+      ${priceSelects ? `<div class="xlsx-price-cols">${priceSelects}</div>` : ""}
+      <div class="xlsx-sheet-list">${rows}</div>`;
+    box.hidden = false;
+    renderXlsxSheetSummary();
+  }
+
+  function onXlsxSheetsChange(e) {
+    const insp = state.xlsxInspection;
+    if (!insp) return;
+    const check = e.target.closest("[data-xlsx-sheet]");
+    if (check) {
+      const sheet = insp.sheets[Number(check.dataset.xlsxSheet)];
+      if (sheet) sheet.checked = Boolean(check.checked);
+      const row = check.closest(".xlsx-sheet-row");
+      if (row) row.classList.toggle("is-on", Boolean(check.checked));
+      renderXlsxSheetSummary();
+      updateQuickApplyState();
+      return;
+    }
+    const select = e.target.closest("[data-xlsx-price-col]");
+    if (select) {
+      const sheet = insp.sheets[Number(select.dataset.xlsxPriceCol)];
+      if (sheet) sheet.priceCol = select.value;
+    }
+  }
+
+  function selectedXlsxSheets() {
+    const insp = state.xlsxInspection;
+    if (!insp) return [];
+    return (insp.sheets || []).filter((s) => s.checked && Number(s.row_count) !== 0);
+  }
+
+  function hideXlsxImportResult() {
+    const box = $("xlsxImportResult");
+    if (!box) return;
+    box.hidden = true;
+    box.innerHTML = "";
+  }
+
+  function xlsxImportResultHtml(summary) {
+    const applied = Array.isArray(summary.applied) ? summary.applied : [];
+    const ignored = Array.isArray(summary.ignored) ? summary.ignored : [];
+    const errors = Array.isArray(summary.errors) ? summary.errors : [];
+    const unmatched = Array.isArray(summary.unmatched) ? summary.unmatched : [];
+    const unmatchedCount = Math.max(Number(summary.unmatchedCount) || 0, unmatched.length);
+    const matched = Number(summary.matched) || 0;
+    const changes = Number(summary.changes) || 0;
+    const noMatch = matched === 0;
+    const rows = (list, emptyText) => list.length
+      ? `<ul class="xlsx-result-list">${list.map((line) => `<li>${line}</li>`).join("")}</ul>`
+      : `<p class="muted-note">${escapeHtml(emptyText)}</p>`;
+    const appliedList = applied.map((row) => {
+      const branch = row.variant ? ` · → ${escapeHtml(row.variant)}` : "";
+      return `<strong>${escapeHtml(row.sheet)}</strong>${branch} · ${Number(row.matched) || 0} coincidencia${Number(row.matched) === 1 ? "" : "s"}, ${Number(row.changes) || 0} cambio${Number(row.changes) === 1 ? "" : "s"}`;
+    });
+    const ignoredList = ignored.map((row) => `<strong>${escapeHtml(row.sheet)}</strong> · ${escapeHtml(row.reason || "sin motivo")}`);
+    const errorsList = errors.map((err) => escapeHtml(err));
+    const unmatchedPreview = unmatched.slice(0, 8).join(", ");
+    const unmatchedRest = unmatchedCount - Math.min(unmatched.length, 8);
+    const unmatchedDetail = unmatchedPreview
+      ? `${unmatchedPreview}${unmatchedRest > 0 ? ` y ${unmatchedRest} más` : ""}`
+      : "Revisa nombres y columnas de esas filas del Excel.";
+    return `
+      <div class="xlsx-result-head${noMatch ? " is-warn" : ""}">
+        ${noMatch
+          ? "No se encontró ningún platillo coincidente. Revisa la hoja o la columna de precio."
+          : `Se aplicaron ${changes} cambio${changes === 1 ? "" : "s"} en ${matched} platillo${matched === 1 ? "" : "s"} coincidente${matched === 1 ? "" : "s"}.`}
+      </div>
+      <div class="xlsx-result-block"><strong>Se aplicaron</strong>
+        ${rows(appliedList, noMatch ? "Ninguna hoja coincidió con la carta." : "Sin cambios de precio (ya estaban igual).")}
+      </div>
+      ${unmatchedCount ? `<div class="xlsx-result-block"><strong>${unmatchedCount} platillo${unmatchedCount === 1 ? "" : "s"} sin coincidencia</strong>
+        <p class="muted-note">${escapeHtml(unmatchedDetail)}</p>
+      </div>` : ""}
+      ${(ignoredList.length || errorsList.length) ? `<div class="xlsx-result-block"><strong>Se ignoraron</strong>${rows([...ignoredList, ...errorsList], "Nada que ignorar.")}</div>` : ""}
+      ${(noMatch || unmatchedCount || ignoredList.length || errorsList.length) ? `<div class="xlsx-result-actions"><button type="button" class="secondary-btn" data-xlsx-close>Entendido, cerrar</button></div>` : ""}
+    `;
+  }
+
+  function renderXlsxImportResult(summary) {
+    const box = $("xlsxImportResult");
+    if (!box || !summary) return;
+    box.innerHTML = xlsxImportResultHtml(summary);
+    box.hidden = false;
+  }
+
+  async function importXlsxBook(path, brandCode, categoryCode, inspection) {
+    const insp = inspection || await inspectXlsxBook(path, brandCode, xlsxActiveVariantName());
+    const sheets = (insp.sheets || []).filter((s) => s.checked && Number(s.row_count) !== 0);
+    if (!sheets.length) {
+      return { ok: false, error: "Marca al menos una hoja del Excel.", matched: 0, changes: 0,
+        applied: [], ignored: [], errors: [], unmatched: [], unmatchedCount: 0 };
+    }
+    const prev = await api("preview_excel_columns", path);
+    const base = prev && prev.ok ? pickExcelNamePriceColumns(prev.columns) : { nameCol: null, priceCol: null };
+    const fallbackPrice = base.priceCol ? (base.priceCol.name || base.priceCol.letter) : "";
+    const pending = state.pendingXlsxImport && state.pendingXlsxImport.path === path
+      ? state.pendingXlsxImport : null;
+    let matched = 0;
+    let changes = 0;
+    let unmatchedCount = 0;
+    const applied = [];
+    const ignored = [];
+    const errors = [];
+    const unmatched = [];
+    const addUnmatched = (list) => {
+      (Array.isArray(list) ? list : []).forEach((item) => {
+        const name = typeof item === "string" ? item
+          : (item && (item.excel_name || item.name || item.display_name));
+        if (name && !unmatched.includes(String(name))) unmatched.push(String(name));
+      });
+    };
+    for (const sheet of sheets) {
+      const priceCol = sheet.priceCol || fallbackPrice || (pending && pending.priceCol) || "";
+      // Sin columna de nombre explícita se manda "" para que el backend use su
+      // detección por hoja (normalmente la B) y no una "A" forzada.
+      const sheetNameCol = sheet.nameCol !== undefined && sheet.nameCol !== null
+        ? sheet.nameCol : "";
+      const res = await api(
+        "import_universal_excel",
+        path, brandCode, categoryCode,
+        sheetNameCol, priceCol, sheet.sheet_name, null, false, false,
+        null, null, [sheet.sheet_name], state.roundingRule
+      );
+      if (!res || !res.ok) {
+        errors.push(`${sheet.sheet_name}: ${(res && res.error) || "no se pudo leer la hoja"}`);
+        continue;
+      }
+      const nMatched = Number(res.matched) || 0;
+      const nChanges = Array.isArray(res.changed) ? res.changed.length : 0;
+      matched += nMatched;
+      changes += nChanges;
+      addUnmatched(res.unmatched);
+      addUnmatched(res.unmatched_names);
+      unmatchedCount += Math.max(
+        Array.isArray(res.unmatched) ? res.unmatched.length : 0,
+        Array.isArray(res.unmatched_names) ? res.unmatched_names.length : 0,
+        Number(res.unmatched_count) || 0,
+        typeof res.unmatched === "number" ? res.unmatched : 0
+      );
+      const routed = Array.isArray(res.sheet_routing) ? res.sheet_routing[0] : null;
+      applied.push({
+        sheet: sheet.sheet_name,
+        variant: xlsxSheetBranch(sheet) || (routed && routed.variant) || "",
+        matched: nMatched,
+        changes: nChanges,
+      });
+      (Array.isArray(res.skipped_sheets) ? res.skipped_sheets : []).forEach((skip) => {
+        ignored.push({
+          sheet: skip.sheet || skip.sheet_name || sheet.sheet_name,
+          reason: skip.reason || "",
+        });
+      });
+    }
+    (insp.sheets || []).filter((s) => !sheets.includes(s)).forEach((sheet) => {
+      ignored.push({
+        sheet: sheet.sheet_name,
+        reason: Number(sheet.row_count) === 0
+          ? "No tiene platillos con precio"
+          : `No la marcaste (${xlsxSheetReason(sheet, insp.variantName || xlsxActiveVariantName())})`,
+      });
+    });
+    const ok = errors.length === 0;
+    return {
+      ok,
+      error: errors.length ? errors.join(" · ") : "",
+      matched, changes, applied, ignored, errors, unmatched,
+      unmatchedCount: Math.max(unmatchedCount, unmatched.length),
+    };
   }
 
   function renderAutoXlsxList() {
@@ -11071,6 +11643,20 @@
     if ($("xlsxAutoHint") && !(state.autoDetectedXlsxList || []).length) {
       $("xlsxAutoHint").innerHTML = `<span class="muted-note">Platillo: ${escapeHtml(nameValue)} · Precio: ${escapeHtml(priceValue)}</span>`;
     }
+    hideXlsxImportResult();
+    state.xlsxInspection = null;
+    renderXlsxSheets();
+    updateQuickApplyState();
+    // En el asistente de proyecto nuevo no hay "sucursal activa" real: no
+    // marcamos hojas por la carta vieja que quedó abierta detrás del modal.
+    const inWizard = state.importView === "wizard";
+    const brandCode = !inWizard && state.activeBrand ? state.activeBrand.code : "";
+    const variantName = !inWizard ? xlsxActiveVariantName() : "";
+    const inspection = await inspectXlsxBook(path, brandCode, variantName);
+    // Descarta la inspección si el usuario ya cambió de archivo mientras cargaba.
+    if (state.pickedXlsxPath !== path) return true;
+    state.xlsxInspection = inspection;
+    renderXlsxSheets();
     updateQuickApplyState();
     return true;
   }
@@ -11105,20 +11691,63 @@
   function fillMiniGridFromText(text) {
     const lines = String(text || "").replace(/\r/g, "").split("\n").filter((line) => line.trim() !== "");
     if (!lines.length) return;
-    state.miniGridRows = lines.map((line) => {
-      const cells = line.split("\t");
-      if (cells.length >= 2) {
-        return {
-          name: String(cells[0] || "").trim(),
-          price: String(cells[1] || "").replace(/[$€\s]/g, "").trim(),
-        };
+    const isPriceText = (value) => {
+      const clean = String(value || "").replace(/[$€\s]/g, "");
+      return /^[\d.,]+$/.test(clean) && /\d/.test(clean);
+    };
+    const norm = (value) => String(value || "").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const priceScore = (label) => {
+      const t = norm(label);
+      if (!/precio|price|pvp|importe|actual|final|nuevo|2027/.test(t)) return -1;
+      if (/final|2027|nuevo/.test(t)) return 3;
+      if (/actual/.test(t)) return 1;
+      return 2;
+    };
+    const headerHint = /cantidad|platillo|producto|nombre|descripcion|precio|price|pvp|importe|actual|final|nuevo|2027/;
+    const matrix = lines.map((line) => line.split("\t").map((cell) => String(cell || "").trim()));
+    const width = Math.max(...matrix.map((cells) => cells.length));
+    // Encabezado solo si al menos dos celdas lo parecen; así "Huevos\t90" sigue siendo dato.
+    const hasHeader = matrix.length > 1
+      && matrix[0].filter((cell) => headerHint.test(norm(cell))).length >= 2;
+    const data = hasHeader ? matrix.slice(1) : matrix;
+    if (!data.length) return;
+    // Platillo = columna con más texto no numérico.
+    const nameCount = new Array(width).fill(0);
+    data.forEach((cells) => cells.forEach((cell, col) => {
+      if (cell && !isPriceText(cell) && /[a-z]/i.test(norm(cell))) nameCount[col] += 1;
+    }));
+    let nameCol = 0;
+    nameCount.forEach((count, col) => { if (count > nameCount[nameCol]) nameCol = col; });
+    // Precio: con encabezado gana "final/2027/nuevo" sobre "actual"; sin encabezado, la última numérica.
+    let priceCol = -1;
+    if (hasHeader) {
+      let bestScore = -1;
+      matrix[0].forEach((label, col) => {
+        if (col === nameCol) return;
+        const score = priceScore(label);
+        if (score >= 0 && score >= bestScore) { priceCol = col; bestScore = score; }
+      });
+    }
+    if (priceCol < 0) {
+      for (let col = width - 1; col >= 0; col -= 1) {
+        if (col === nameCol) continue;
+        if (data.some((cells) => isPriceText(cells[col]))) { priceCol = col; break; }
       }
-      const only = String(cells[0] || "").trim();
-      if (/^[$€]?\s*[\d.,]+$/.test(only)) {
-        return { name: "", price: only.replace(/[$€\s]/g, "") };
+    }
+    state.miniGridRows = data.map((cells) => {
+      if (priceCol < 0) {
+        const only = String(cells[0] || "").trim();
+        return isPriceText(only)
+          ? { name: "", price: only.replace(/[$€\s]/g, "") }
+          : { name: only, price: "" };
       }
-      return { name: only, price: "" };
-    });
+      return {
+        name: String(cells[nameCol] || "").trim(),
+        price: String(cells[priceCol] || "").replace(/[$€\s]/g, "").trim(),
+      };
+    }).filter((row) => row.name || row.price);
+    if (!state.miniGridRows.length) return;
     ensureMiniGridRows();
     state.pendingPriceSource = "paste";
     renderMiniGrid();
@@ -11128,9 +11757,16 @@
   function updateQuickApplyState() {
     const btn = $("btnApplyPrices");
     if (!btn) return;
-    const has = state.priceTab === "xlsx"
-      ? !!(state.pendingXlsxImport && state.pendingXlsxImport.path)
-      : hasMiniGridData();
+    let has;
+    if (state.priceTab === "xlsx") {
+      has = !!(state.pendingXlsxImport && state.pendingXlsxImport.path);
+      const insp = state.xlsxInspection;
+      if (has && insp && (insp.sheets || []).length) {
+        has = (insp.sheets || []).some((s) => s.checked && Number(s.row_count) !== 0);
+      }
+    } else {
+      has = hasMiniGridData();
+    }
     btn.disabled = !state.activeBrand || !has;
   }
 
@@ -11141,33 +11777,30 @@
       const pending = state.pendingXlsxImport;
       const autoFiles = state.autoDetectedXlsxList || [];
       if (autoFiles.length > 1) {
-        const imported = [];
+        const merged = { ok: true, matched: 0, changes: 0,
+          applied: [], ignored: [], errors: [], error: "",
+          unmatched: [], unmatchedCount: 0 };
         for (const path of autoFiles) {
-          const prev = await api("preview_excel_columns", path);
-          if (!prev || !prev.ok) {
-            return { ok: false, error: (prev && prev.error) || `No se pudo leer ${startOfFile(path)}` };
-          }
-          const { nameCol, priceCol } = pickExcelNamePriceColumns(prev.columns);
-          if (!nameCol || !priceCol) {
-            return { ok: false, error: `No se detectaron columnas de platillo y precio en ${startOfFile(path)}` };
-          }
-          const res = await api(
-            "import_universal_excel",
-            path, brandCode, categoryCode,
-            nameCol.name || nameCol.letter, priceCol.name || priceCol.letter, null, null, false, true
-          );
-          if (!res || !res.ok) {
-            return res || { ok: false, error: `No se pudieron aplicar los precios de ${startOfFile(path)}` };
-          }
-          imported.push(res);
+          const insp = state.pickedXlsxPath === path && state.xlsxInspection
+            ? state.xlsxInspection
+            : await inspectXlsxBook(path, "", "");
+          const res = await importXlsxBook(path, brandCode, categoryCode, insp);
+          merged.matched += Number(res.matched) || 0;
+          merged.changes += Number(res.changes) || 0;
+          merged.applied.push(...(res.applied || []));
+          merged.ignored.push(...(res.ignored || []));
+          merged.errors.push(...(res.errors || []));
+          merged.unmatched.push(...(res.unmatched || []));
+          merged.unmatchedCount = Math.max(merged.unmatchedCount,
+            Number(res.unmatchedCount) || 0, merged.unmatched.length);
+          merged.ok = merged.ok && Boolean(res.ok);
+          if (!merged.error && res.error) merged.error = res.error;
         }
-        return { ok: true, results: imported };
+        return merged;
       }
-      return await api(
-        "import_universal_excel",
-        pending.path, brandCode, categoryCode,
-        pending.nameCol, pending.priceCol, pending.sheetName, null, false, true
-      );
+      const insp = state.xlsxInspection && state.xlsxInspection.path === pending.path
+        ? state.xlsxInspection : null;
+      return await importXlsxBook(pending.path, brandCode, categoryCode, insp);
     }
     if (state.pendingPriceSource === "paste") {
       const raw = syncPasteTextarea();
@@ -11176,7 +11809,7 @@
       if (!prev || !prev.ok) return prev || { ok: false, error: "No se pudo previsualizar el pegado" };
       const matches = (prev.matches || []).filter((match) => match.valid !== false);
       if (!matches.length) return { ok: false, error: "No se encontraron precios para actualizar" };
-      return await api("apply_paste", matches);
+      return await api("apply_paste", matches, state.roundingRule);
     }
     return null;
   }
@@ -11196,43 +11829,71 @@
         toast("Elige un archivo .xlsx", true);
         return;
       }
+      if (state.xlsxInspection && (state.xlsxInspection.sheets || []).length
+          && !selectedXlsxSheets().length) {
+        toast("Marca al menos una hoja del Excel.", true);
+        updateQuickApplyState();
+        return;
+      }
       if (btn) { btn.disabled = true; btn.textContent = "Aplicando…"; }
-      const res = await api(
-        "import_universal_excel",
-        pending.path, brand.code, category.code,
-        pending.nameCol, pending.priceCol, pending.sheetName, null, false, true
+      const insp = state.xlsxInspection && state.xlsxInspection.path === pending.path
+        ? state.xlsxInspection : null;
+      const summary = await importXlsxBook(pending.path, brand.code, category.code, insp);
+      if (btn) btn.textContent = "Aplicar precios";
+      if ((!summary || !summary.applied.length) && !(summary && summary.matched)) {
+        const msg = (summary && summary.error) || "No se encontró ningún platillo coincidente. Revisa la hoja o columna de precio.";
+        renderXlsxImportResult(summary || { matched: 0, changes: 0, applied: [], ignored: [], errors: [msg] });
+        toast(msg, true);
+        updateQuickApplyState();
+        return;
+      }
+      await refreshActiveContext();
+      renderXlsxImportResult(summary);
+      const hasIssues = Boolean(
+        (summary.ignored && summary.ignored.length) || (summary.errors && summary.errors.length)
+        || Number(summary.matched) === 0 || Number(summary.unmatchedCount) > 0
       );
-      if (btn) btn.textContent = "Aplicar precios";
-      if (!res || !res.ok) {
-        toast((res && res.error) || "No se pudieron aplicar los precios", true);
-        updateQuickApplyState();
-        return;
+      updateQuickApplyState();
+      if (hasIssues) {
+        toast(`Se aplicaron ${Number(summary.changes) || 0} cambio(s). Revisa abajo qué quedó fuera.`, false);
+        return; // deja leer el resumen dentro del modal
       }
-      const nCols = Array.isArray(res.collisions) ? res.collisions.length : 0;
-      const nSheets = Array.isArray(res.sheet_routing) ? res.sheet_routing.length : 0;
-      const parts = [];
-      if (nSheets > 1) parts.push(`${nSheets} hojas`);
-      if (nCols > 0) parts.push(`${nCols} duplicado${nCols === 1 ? "" : "s"} revisable${nCols === 1 ? "" : "s"}`);
-      if (parts.length) quickToast += ` (${parts.join(" · ")})`;
-    } else {
-      const raw = syncPasteTextarea();
-      if (!raw.trim()) {
-        toast("Pega o escribe los precios", true);
-        return;
-      }
-      if (btn) { btn.disabled = true; btn.textContent = "Aplicando…"; }
-      const prev = await api("preview_paste", raw, brand.code, category.code, null, 0);
-      const matches = prev && prev.ok ? (prev.matches || []).filter((match) => match.valid !== false) : [];
-      const res = matches.length ? await api("apply_paste", matches) : prev;
-      if (btn) btn.textContent = "Aplicar precios";
-      if (!res || !res.ok || !matches.length) {
-        toast((res && res.error) || "No se encontraron precios para actualizar", true);
-        updateQuickApplyState();
-        return;
-      }
+      closeModal("importModal");
+      toast(`${quickToast} · ${Number(summary.matched) || 0} coincidencias, ${Number(summary.changes) || 0} cambios`);
+      return;
+    }
+    const raw = syncPasteTextarea();
+    if (!raw.trim()) {
+      toast("Pega o escribe los precios", true);
+      return;
+    }
+    if (btn) { btn.disabled = true; btn.textContent = "Aplicando…"; }
+    const prev = await api("preview_paste", raw, brand.code, category.code, null, 0);
+    const allMatches = prev && prev.ok ? (prev.matches || []) : [];
+    const matches = allMatches.filter((match) => match.valid !== false);
+    const unmatched = allMatches.filter((match) => match.valid === false);
+    const res = matches.length ? await api("apply_paste", matches, state.roundingRule) : prev;
+    if (btn) btn.textContent = "Aplicar precios";
+    if (!res || !res.ok || !matches.length) {
+      const names = unmatched.slice(0, 5)
+        .map((match) => match.display_name || match.name || `#${match.product_price_id}`)
+        .filter(Boolean);
+      const msg = unmatched.length
+        ? `${unmatched.length} platillo(s) sin coincidencia${names.length ? `: ${names.join(", ")}${unmatched.length > names.length ? "…" : ""}` : ""}`
+        : ((res && res.error) || "No se encontraron precios para actualizar");
+      toast(msg, true);
+      updateQuickApplyState();
+      return;
     }
     closeModal("importModal");
-    toast(quickToast);
+    if (unmatched.length) {
+      const names = unmatched.slice(0, 5)
+        .map((match) => match.display_name || match.name || `#${match.product_price_id}`)
+        .filter(Boolean);
+      toast(`${quickToast} · ${matches.length} actualizado(s); ${unmatched.length} sin coincidencia${names.length ? `: ${names.join(", ")}${unmatched.length > names.length ? "…" : ""}` : ""}`, true);
+    } else {
+      toast(quickToast);
+    }
     await refreshActiveContext();
   }
 
@@ -11435,6 +12096,39 @@
         if (typeof onConfirm === "function") onConfirm();
       });
     }
+    if (typeof box.scrollIntoView === "function") {
+      box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+    return true;
+  }
+
+  function showXlsxPriceSummaryCard(box, summary, onConfirm) {
+    if (!box || !summary) return false;
+    box.hidden = false;
+    box.classList.remove("is-health");
+    box.innerHTML = `<div class="import-health-card">
+        <div class="import-health-head">
+          <span class="import-health-icon" aria-hidden="true">!</span>
+          <div class="import-health-head-text">
+            <strong class="import-health-heading">Precios del Excel</strong>
+            <span class="import-health-summary">Revisa qué hojas se aplicaron y cuáles se ignoraron antes de abrir la carta.</span>
+          </div>
+        </div>
+        ${xlsxImportResultHtml(summary)}
+        <div class="import-health-actions"><button type="button" class="primary-btn" data-import-price-ok="1">Entendido, continuar</button></div>
+      </div>`;
+    const deadClose = box.querySelector("[data-xlsx-close]");
+    if (deadClose && deadClose.parentElement) deadClose.parentElement.remove();
+    const btn = box.querySelector("[data-import-price-ok]");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        box.hidden = true;
+        box.classList.remove("is-health");
+        box.innerHTML = "";
+        if (typeof onConfirm === "function") onConfirm();
+      });
+    }
+    if ($("btnRunImportDesign")) $("btnRunImportDesign").hidden = true;
     if (typeof box.scrollIntoView === "function") {
       box.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
@@ -11955,11 +12649,25 @@
       };
 
       const health = res.health && Array.isArray(res.health.items) ? res.health : null;
-      if (health && health.items.length > 0 && typeof showImportHealthCard === "function") {
-        // Con avisos NO se cierra solo: el usuario debe leerlos antes de seguir.
-        if (!showImportHealthCard(health, openImportedCarta)) await openImportedCarta();
-      } else {
-        await openImportedCarta();
+      const priceProblem = Boolean(priceRes && (
+        (Array.isArray(priceRes.errors) && priceRes.errors.length)
+        || (Array.isArray(priceRes.ignored) && priceRes.ignored.length)
+        || Number(priceRes.matched) === 0
+      ));
+      const canShowHealth = Boolean(health && health.items.length > 0
+        && typeof showImportHealthCard === "function");
+      const continueImport = async () => {
+        if (canShowHealth) {
+          // Con avisos NO se cierra solo: el usuario debe leerlos antes de seguir.
+          if (!showImportHealthCard(health, openImportedCarta)) await openImportedCarta();
+        } else {
+          await openImportedCarta();
+        }
+      };
+      if (priceProblem && !showXlsxPriceSummaryCard($("designImportResult"), priceRes, continueImport)) {
+        await continueImport();
+      } else if (!priceProblem) {
+        await continueImport();
       }
     } finally {
       if (progressTimer) clearInterval(progressTimer);
@@ -12027,9 +12735,6 @@
     $("btnSheetProofExpand").addEventListener("click", () => {
       const context = sheetProofContextForSelection();
       if (context && context.meta) jumpFromSheetToDish(context.selection.row, context.meta);
-    });
-    window.addEventListener("resize", () => {
-      if (state.sheetProofOpen && window.innerWidth < 1200) setSheetProofOpen(false);
     });
 
     // Brand selector
@@ -12556,6 +13261,12 @@
     });
     if ($("btnPickXlsx")) $("btnPickXlsx").addEventListener("click", chooseXlsxFile);
     if ($("btnClearXlsx")) $("btnClearXlsx").addEventListener("click", clearXlsxSelection);
+    if ($("xlsxSheets")) $("xlsxSheets").addEventListener("change", onXlsxSheetsChange);
+    if ($("xlsxImportResult")) {
+      $("xlsxImportResult").addEventListener("click", (e) => {
+        if (e.target.closest("[data-xlsx-close]")) closeModal("importModal");
+      });
+    }
     if ($("btnClearMiniGrid")) $("btnClearMiniGrid").addEventListener("click", resetMiniGrid);
     if ($("btnApplyPrices")) $("btnApplyPrices").addEventListener("click", applyQuickPrices);
 
@@ -12627,14 +13338,14 @@
           updateSheetSelectionVisuals();
           scheduleSheetProof(180, true);
           loadOverflowFlags();
-          toast(`Redondeo MVC aplicado a ${changed} celda(s)`, false, "rounding");
+          toast(`Redondeo aplicado a ${changed} celda(s)`, false, "rounding");
           return;
         }
       }
       toast(
         nextOn
-          ? "Redondeo MVC activado (aplica en nuevas fórmulas o celdas seleccionadas)"
-          : "Redondeo MVC desactivado (precios exactos)",
+          ? "Redondeo activado (aplica en nuevas fórmulas o celdas seleccionadas)"
+          : "Redondeo desactivado (precios exactos)",
         false,
         "rounding"
       );

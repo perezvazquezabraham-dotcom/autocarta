@@ -480,25 +480,28 @@ function applyReplacements(text, reps) {
 }
 
 function adjustFromTo(f, t, reps) {
+    // Reparte el texto nuevo de un reemplazo [s,e)->new entre los rangos que
+    // toca (un precio puede venir partido en 2 StyleRuns cosmeticos). El rango
+    // que contiene `s` absorbe lo insertado, los intermedios colapsan (los
+    // descarta rebuildRangeList) y el ultimo conserva su cola. NUNCA lanza.
     var ordered = reps.slice(0).sort(function (a, b) { return b.start - a.start; });
     for (var i = 0; i < ordered.length; i++) {
         var s = ordered[i].start, e = ordered[i].end;
-        var delta = ordered[i]["new"].length - (e - s);
-        if (t <= s) { continue; }
-        if (f >= e) { f += delta; t += delta; }
-        else {
-            if (String(ordered[i]["new"]) === "") {
-                // borrado puro: recorta sin cruzar el limite Bold/Regular
-                if (f >= s && t <= e) { f = s; t = s; }
-                else if (f < s && t > s && t <= e) { t = s; }
-                else if (f >= s && f < e && t > e) { f = s; t = t - (e - s); }
-                else if (f <= s && t >= e) { t += delta; }
-                else { throw new Error("reemplazo cruza el limite de un rango"); }
-            } else {
-                if (!(f <= s && t >= e)) { throw new Error("reemplazo cruza el limite de un rango"); }
-                t += delta;
-            }
+        var L = String(ordered[i]["new"]).length;
+        var delta = L - (e - s);
+        if (e === s) {
+            // insercion pura: el run que arranca en `s` absorbe el texto nuevo
+            if (t <= s) { continue; }
+            if (f > s) { f += L; t += L; }
+            else { t += L; }
+            continue;
         }
+        if (t <= s) { continue; }
+        if (f >= e) { f += delta; t += delta; continue; }
+        if (f <= s && t >= e) { t += delta; continue; }
+        if (f <= s) { t = s + L; continue; }
+        if (t <= e) { f = s + L; t = s + L; continue; }
+        f = s + L; t += delta;
     }
     return [f, t];
 }
@@ -599,22 +602,68 @@ function parseFontStyle(styleStr) {
     return { weight: weight, italic: italic, width: width };
 }
 
+function stripSubsetPrefix(name) {
+    var s = String(name || "");
+    if (s.length > 7 && s.charAt(6) === "+" && /^[A-Za-z]{6}$/.test(s.substr(0, 6))) {
+        return s.substr(7);
+    }
+    return s;
+}
+
+// Entrada de JOB.font_map para una fuente, tolerando el prefijo subset
+// (ABCDEF+) y diferencias de capitalizacion/guiones. `user_override` marca un
+// reemplazo explicito del usuario y manda sobre la fuente original.
+function lookupJobFontEntry(psName) {
+    if (typeof JOB === "undefined" || !JOB.font_map || !psName) { return null; }
+    var map = JOB.font_map, clean = stripSubsetPrefix(psName);
+    var cands = [psName, clean], i, key, entry, mapped;
+    for (i = 0; i < cands.length; i++) {
+        key = cands[i];
+        if (!key || !map.hasOwnProperty(key)) { continue; }
+        entry = map[key];
+        mapped = (typeof entry === "string") ? entry : (entry && entry.postscript ? entry.postscript : null);
+        if (!mapped) { continue; }
+        return { postscript: String(mapped),
+                 user_override: !!(entry && typeof entry === "object" && entry.user_override) };
+    }
+    var wanted = normFontStr(clean);
+    if (!wanted) { return null; }
+    for (key in map) {
+        if (!map.hasOwnProperty(key) || normFontStr(stripSubsetPrefix(key)) !== wanted) { continue; }
+        entry = map[key];
+        mapped = (typeof entry === "string") ? entry : (entry && entry.postscript ? entry.postscript : null);
+        if (!mapped) { continue; }
+        return { postscript: String(mapped),
+                 user_override: !!(entry && typeof entry === "object" && entry.user_override) };
+    }
+    return null;
+}
+
 function resolveAppFont(psName) {
     if (!psName || psName === "AdobeInvisFont") { return null; }
+    var jobEntry = lookupJobFontEntry(psName);
+
+    // Si el usuario reemplazo la fuente, se aplica SU eleccion aunque la fuente
+    // original exista en esta PC (si no, Photoshop seguiria usando la original).
+    if (jobEntry && jobEntry.user_override) {
+        var overFont = lookupAppFont(jobEntry.postscript);
+        if (overFont) {
+            return { font: overFont,
+                     changed: (String(overFont.postScriptName) !== psName),
+                     via: "user_override" };
+        }
+    }
 
     var direct = lookupAppFont(psName);
     if (direct) {
         return { font: direct, changed: false, via: "exact" };
     }
 
-    if (typeof JOB !== "undefined" && JOB.font_map && JOB.font_map.hasOwnProperty(psName)) {
-        var entry = JOB.font_map[psName];
-        var mapped = (typeof entry === "string") ? entry : (entry && entry.postscript ? entry.postscript : null);
-        if (mapped) {
-            var mappedFont = lookupAppFont(mapped);
-            if (mappedFont) {
-                return { font: mappedFont, changed: (mapped !== psName), via: "job_font_map" };
-            }
+    if (jobEntry && jobEntry.postscript) {
+        var mappedFont = lookupAppFont(jobEntry.postscript);
+        if (mappedFont) {
+            return { font: mappedFont, changed: (jobEntry.postscript !== psName),
+                     via: "job_font_map" };
         }
     }
 

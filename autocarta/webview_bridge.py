@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -2815,9 +2816,11 @@ class AutoCartaBridge:
                 "matches": matches, "errors": errors}
 
     @_guard
-    def apply_paste(self, matches) -> dict:
+    def apply_paste(self, matches, rounding_rule="none") -> dict:
         if not isinstance(matches, list):
             raise ValueError("matches debe ser una lista")
+        rule = rounding_rule if (rounding_rule in RULES
+                                 and rounding_rule != "none") else None
         backup = self._backup_db("pre_paste")
         repo = self._repo()
         applied = []
@@ -2826,6 +2829,7 @@ class AutoCartaBridge:
             batch_id = repo.create_batch(
                 "paste", "Pegado desde hoja de precios",
                 {"source": "webview_paste", "count": len(matches),
+                 "rounding_rule": rounding_rule or "none",
                  "backup": os.path.basename(backup)})
             for match in matches:
                 if not isinstance(match, dict) or not match.get("valid", True):
@@ -2836,6 +2840,8 @@ class AutoCartaBridge:
                 new_price = _decimal(match.get("new_price"))
                 if new_price is None:
                     continue
+                if rule is not None:
+                    new_price = round_price(new_price, rule)
                 before = repo.conn.execute(
                     "SELECT * FROM product_prices WHERE id=?", (int(price_id),)).fetchone()
                 if before is None:
@@ -2863,6 +2869,7 @@ class AutoCartaBridge:
         if applied:
             self._session_dirty = True
         return {"ok": True, "batch_id": batch_id, "applied": len(applied),
+                "rounding_rule": rounding_rule or "none",
                 "backup_path": backup, "changes": applied}
 
     @_guard
@@ -3922,15 +3929,31 @@ class AutoCartaBridge:
                 for pl in page.get("price_layers") or []:
                     names = {str(r["font_name"])
                              for r in (pl.get("style_runs") or []) if r.get("font_name")}
+                    if not names:
+                        # Capas sin style_runs: la fuente vive solo en price_layer.font_name
+                        # (si se ignora, el modal la oculta y bloquea la exportacion).
+                        fn = pl.get("font_name")
+                        if fn:
+                            names = {str(fn)}
                     for name in names:
                         rec = counts.setdefault(name, {"layer_count": 0, "template_ids": set()})
                         rec["layer_count"] += 1
                         rec["template_ids"].add(tid)
         details = fonts_check.check_fonts(list(counts), installed)["details"]
+        override_targets = {}
+        for name in counts:
+            target = fonts_check.resolve_font_override(name, overrides)
+            if target:
+                override_targets[name] = target
+        target_details = (fonts_check.check_fonts(
+            sorted(set(override_targets.values())), installed)["details"]
+            if override_targets else {})
         used_fonts = []
         for name in sorted(counts):
             info = fonts_check.classify_font_style(name)
             det = details.get(name) or {}
+            target = override_targets.get(name)
+            target_installed = bool((target_details.get(target) or {}).get("installed"))
             used_fonts.append({
                 "source_font": name,
                 "family_base": info["family_base"],
@@ -3938,9 +3961,9 @@ class AutoCartaBridge:
                 "italic": bool(info["italic"]),
                 "style_key": info["style_key"],
                 "installed": bool(det.get("installed")),
+                "effective_installed": bool(det.get("installed")) or target_installed,
                 "matched_name": det.get("matched_name"),
-                "override": (overrides.get(name)
-                             or overrides.get(fonts_check._strip_subset(name))),
+                "override": fonts_check.find_font_override(name, overrides),
                 "template_ids": sorted(counts[name]["template_ids"]),
                 "layer_count": int(counts[name]["layer_count"]),
             })
@@ -3969,16 +3992,20 @@ class AutoCartaBridge:
         overrides = overrides or {}
         installed = fonts_check.scan_installed_fonts()
         validated = {}
+        applied_count = 0
         for key, value in overrides.items():
             target = value.get("target_postscript") if isinstance(value, dict) else value
             if value is None or not str(target or "").strip():
+                # None / cadena vacía = quitar ese reemplazo puntual.
                 validated[str(key)] = None
+                applied_count += 1
                 continue
             det = fonts_check.check_fonts([str(target)], installed)["details"].get(
                 str(target)) or {}
             if not det.get("installed"):
                 return {"ok": False, "error": "fuente destino no instalada: %s" % target}
             validated[str(key)] = value
+            applied_count += 1
         conn = sqlite3.connect(self.db_path)
         try:
             saved = fonts_check.save_font_overrides(conn, validated)
@@ -3987,7 +4014,8 @@ class AutoCartaBridge:
         preview_engine.invalidate_font_overrides_cache()
         SE.invalidate_font_overrides_cache()
         self._session_dirty = True
-        return {"ok": True, "overrides": saved, "count": len(saved)}
+        return {"ok": True, "overrides": saved, "count": len(saved),
+                "applied_count": applied_count}
 
     @_guard
     def reset_font_overrides(self, source_font=None, template_id=None) -> dict:
@@ -4175,12 +4203,17 @@ class AutoCartaBridge:
                         bundled_fonts.add(_nslug(stem))
         try:
             font_overrides = fonts_check.load_font_overrides(self.db_path)
-            effective_fonts = [
-                fonts_check.resolve_font_override(fn, font_overrides) or fn
-                for fn in used_price_fonts
-            ]
+            # Se verifica el destino del override (subset/capitalizacion incluidos)
+            # y se reporta el nombre ORIGINAL del PSD si de verdad falta.
+            effective_fonts = []
+            source_of = {}
+            for fn in used_price_fonts:
+                target = fonts_check.resolve_font_override(fn, font_overrides) or fn
+                source_of.setdefault(target, fn)
+                if target not in effective_fonts:
+                    effective_fonts.append(target)
             fchk = fonts_check.check_fonts(effective_fonts)
-            missing = list(fchk.get("missing") or [])
+            missing = [source_of.get(m, m) for m in (fchk.get("missing") or [])]
             if bundled_fonts:
                 missing = [m for m in missing if _nslug(m) not in bundled_fonts]
             return missing
@@ -6717,13 +6750,145 @@ class AutoCartaBridge:
         from autocarta import onboarding
         return onboarding.preview_excel_columns(xlsx_path, sheet_name=sheet_name)
 
+    @staticmethod
+    def _excel_price_options(columns) -> list:
+        options = []
+        for col in columns or []:
+            if not isinstance(col, dict):
+                continue
+            name = str(col.get("name") or "")
+            if re.search(r"precio|price", name, re.I):
+                options.append({"name": name, "letter": str(col.get("letter") or "")})
+        return options
+
+    @staticmethod
+    def _normalize_excel_price_options(options) -> list:
+        """Acepta strings u objetos {name|label|column, letter, index}."""
+        out = []
+        for opt in options or []:
+            if isinstance(opt, str):
+                if opt.strip():
+                    out.append({"name": opt.strip(), "letter": "", "index": None})
+                continue
+            if not isinstance(opt, dict):
+                continue
+            name = str(opt.get("name") or opt.get("label") or opt.get("column")
+                       or opt.get("letter") or "").strip()
+            if not name:
+                continue
+            out.append({"name": name, "letter": str(opt.get("letter") or ""),
+                        "index": opt.get("index")})
+        return out
+
+    @staticmethod
+    def _pick_excel_price_col(options) -> str:
+        """Recomienda 'Precio final' si existe; si no, la ultima columna de precio."""
+        named = [o for o in (options or [])
+                 if isinstance(o, dict) and (o.get("name") or o.get("label"))]
+
+        def _name(opt):
+            return str(opt.get("name") or opt.get("label"))
+
+        for opt in named:
+            if re.search(r"\bfinal\b", _name(opt), re.I):
+                return _name(opt)
+        if named:
+            return _name(named[-1])
+        for opt in options or []:
+            if isinstance(opt, dict) and opt.get("index") is not None:
+                return str(opt.get("index"))
+        return ""
+
+    def _variant_name_map(self, brand_code) -> dict:
+        """code de variante -> nombre visible, para etiquetar hojas del Excel."""
+        out = {}
+        if not brand_code:
+            return out
+        try:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                rows = conn.execute(
+                    "SELECT v.code, v.name FROM variants v"
+                    " JOIN brands b ON b.id=v.brand_id"
+                    " WHERE lower(b.code)=lower(?)", (str(brand_code),)).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return out
+        for code, name in rows:
+            if code:
+                out[str(code).lower()] = str(name or code)
+        return out
+
+    def _enrich_excel_import_sheets(self, res: dict, xlsx_path: str,
+                                    brand_code=None) -> dict:
+        """Completa opciones/recomendación de columna y nombre visible de sucursal."""
+        from autocarta import onboarding
+
+        if not isinstance(res, dict) or not res.get("ok"):
+            return res
+        sheets = res.get("sheets")
+        if not isinstance(sheets, list):
+            return res
+        variant_names = self._variant_name_map(brand_code)
+        for sheet in sheets:
+            if not isinstance(sheet, dict):
+                continue
+            options = self._normalize_excel_price_options(sheet.get("price_col_options"))
+            if not options:
+                try:
+                    pv = onboarding.preview_excel_columns(
+                        xlsx_path, sheet.get("sheet_name") or sheet.get("sheet"))
+                except Exception:  # noqa: BLE001 - la inspección nunca debe tumbar la UI
+                    pv = {}
+                options = self._excel_price_options(pv.get("columns"))
+            sheet["price_col_options"] = options
+            names = [str(o.get("name")) for o in options]
+            rec = sheet.get("recommended_price_col")
+            if isinstance(rec, dict):
+                rec = rec.get("name") or rec.get("label") or rec.get("letter") or ""
+            rec = str(rec or "").strip()
+            if not rec or rec not in names:
+                label = str(sheet.get("price_col_label") or "").strip()
+                rec = label if label in names else self._pick_excel_price_col(options)
+            sheet["recommended_price_col"] = rec
+            code = str(sheet.get("matched_variant") or "").strip()
+            display = variant_names.get(code.lower()) if code else ""
+            if display:
+                sheet["matched_variant_name"] = display
+        return res
+
+    @_guard
+    def inspect_excel_for_import(self, xlsx_path: str, brand_code=None,
+                                 variant_name=None) -> dict:
+        """Hojas del Excel de precios con sucursal detectada y columnas candidatas."""
+        from autocarta import onboarding
+
+        fn = getattr(onboarding, "inspect_excel_for_import", None)
+        if callable(fn):
+            try:
+                res = fn(str(xlsx_path), self.db_path,
+                         brand_code or "", variant_name or "")
+            except TypeError:
+                res = fn(str(xlsx_path), self.db_path)
+        else:
+            # Fallback mientras onboarding no expone la función: reusa el
+            # inspector de excel_sync (row_count + sucursal + selección).
+            from autocarta import excel_sync
+
+            res = excel_sync.inspect_excel_sheets(
+                str(xlsx_path), brand_code=brand_code or "",
+                active_variant=variant_name or "")
+        return self._enrich_excel_import_sheets(res, str(xlsx_path), brand_code)
+
     @_guard
     def import_universal_excel(self, xlsx_path: str, brand_code: str, category_code: str,
                                name_col: str, price_col: str,
                                sheet_name: str | None = None,
                                menu: str | None = None, dry_run: bool = True,
                                all_sheets: bool = True,
-                               package_price_col=None, family_col=None) -> dict:
+                               package_price_col=None, family_col=None,
+                               selected_sheets=None, rounding_rule=None) -> dict:
         import inspect
 
         from autocarta import onboarding
@@ -6736,6 +6901,10 @@ class AutoCartaBridge:
             kwargs["package_price_col"] = package_price_col
         if "family_col" in supported:
             kwargs["family_col"] = family_col
+        if "selected_sheets" in supported and selected_sheets:
+            kwargs["selected_sheets"] = [str(s) for s in selected_sheets if str(s or "").strip()]
+        if "rounding_rule" in supported and rounding_rule is not None:
+            kwargs["rounding_rule"] = rounding_rule
         res = onboarding.import_universal_excel(
             xlsx_path, self.db_path, brand_code, category_code,
             name_col, price_col, **kwargs)

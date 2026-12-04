@@ -32,6 +32,7 @@ from autocarta.blueprint.visibility import is_layer_active_in_page
 from autocarta.db.repository import CatalogRepository
 from autocarta.engines import photoshop_bridge as PB
 from autocarta.engines.text_edit import adjust_ranges
+from autocarta.inspector import fonts_check
 from autocarta.inspector.tiff_psd_inspector import inspect_file
 
 from . import template_compiler as TC
@@ -257,6 +258,29 @@ def build_link_layout_moves(inspect_result: dict, blueprint: dict,
     return {"layout_moves": list(moves_by_layer.values()), "warnings": warnings}
 
 
+def _apply_user_font_overrides(font_map: dict, font_names: list,
+                               db_path: str | None) -> dict:
+    """Inyecta los reemplazos de fuente guardados; mandan sobre el mapa automatico."""
+    if not db_path or not os.path.isfile(db_path):
+        return font_map
+    try:
+        overrides = fonts_check.load_font_overrides(db_path)
+    except Exception:
+        return font_map
+    if not overrides:
+        return font_map
+    names = list(font_names or [])
+    for source in overrides:
+        if source not in names:
+            names.append(source)
+    for name in names:
+        target = fonts_check.resolve_font_override(name, overrides)
+        if target:
+            font_map[name] = {"postscript": target, "via": "user_override",
+                              "user_override": True}
+    return font_map
+
+
 def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
                    out_dir: str, compiled_dir: str, actions: dict | None = None,
                    installed_fonts: dict | None = None,
@@ -305,6 +329,9 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
                       "output_slug": TC.delivery_page_slug(name),
                       "price_layer_specs": specs})
     font_names = TC._collect_font_names(inspect_result, edit_paths | price_paths)
+    font_map = _apply_user_font_overrides(
+        PB.build_font_map(font_names, installed_fonts=installed_fonts),
+        font_names, db_path)
     link_layout = build_link_layout_moves(
         inspect_result, blueprint, db_path, compiled_dir=compiled_dir
     )
@@ -313,7 +340,7 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         "out_dir": PB.fwd(out_dir),
         "compiled_dir": PB.fwd(compiled_dir),
         "pages": pages,
-        "font_map": PB.build_font_map(font_names, installed_fonts=installed_fonts),
+        "font_map": font_map,
         "layers": layers,
         "actions": acts,
         "layout_moves": link_layout["layout_moves"],

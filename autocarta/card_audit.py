@@ -26,7 +26,8 @@ import re
 import sqlite3
 from difflib import SequenceMatcher
 
-from .blueprint.matcher import core_tokens, name_similarity, normalize_name
+from .blueprint.matcher import (core_tokens, name_similarity, normalize_name,
+                                strip_accents)
 from .blueprint.visibility import is_layer_active_in_page
 
 # --------------------------------------------------------------------------- #
@@ -521,13 +522,50 @@ class _CardUnits:
         return best_unit, round(best, 4)
 
 
+def _page_key(value) -> str:
+    """Clave de página tolerante a acentos/puntuación ("Pag 1" == "pag1")."""
+    return normalize_name(str(value or "")).replace(" ", "")
+
+
+def _line_span_at(raw: str, pos: int) -> tuple[int, str]:
+    """(inicio, texto) de la línea que contiene ``pos`` dentro de ``raw``."""
+    if not raw:
+        return 0, ""
+    offset = 0
+    for line in raw.split("\r"):
+        end = offset + len(line)
+        if offset <= pos <= end:
+            return offset, line
+        offset = end + 1
+    return offset, ""
+
+
 def _gather_texts(inspect_by_template, compiled_root, templates, slots,
                   template_ids):
-    """Devuelve (unidades de carta, hallazgos de texto)."""
+    """Devuelve (unidades de carta, hallazgos de texto, contexto de asociación)."""
     units = _CardUnits()
     issues = []
     names = {t["id"]: t.get("name") or "" for t in templates}
     wanted = set(template_ids or [])
+    layer_raws = {}
+    page_sizes = {}
+
+    def _remember_layer(tid, layer):
+        idx = layer.get("index")
+        if idx is None:
+            return
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            return
+        raw = _raw_text(layer)
+        if raw:
+            layer_raws[(tid, idx)] = raw
+        width = _positive_float(layer.get("_page_width"))
+        height = _positive_float(layer.get("_page_height"))
+        if width and height:
+            page_sizes.setdefault(
+                (tid, _page_key(_page_name(layer))), (width, height))
 
     source = {}
     if inspect_by_template:
@@ -557,9 +595,20 @@ def _gather_texts(inspect_by_template, compiled_root, templates, slots,
         if "layers" in data:
             layers = data.get("layers") or []
             issues.extend(audit_template_texts(data, tid, name))
+            width = _positive_float(data.get("width"))
+            height = _positive_float(data.get("height"))
+            if width and height:
+                for layer in layers:
+                    page_sizes.setdefault(
+                        (tid, _page_key(_page_name(layer))), (width, height))
         else:
             layers = []
             for page in data.get("pages") or []:
+                width = _positive_float(page.get("width"))
+                height = _positive_float(page.get("height"))
+                if width and height:
+                    page_sizes[(tid, _page_key(page.get("name")))] = (width, height)
+                    page_sizes[(tid, _page_key(page.get("slug")))] = (width, height)
                 key = "layers" if page.get("layers") is not None else "price_layers"
                 for layer in page.get(key) or []:
                     adapted = dict(layer)
@@ -571,6 +620,7 @@ def _gather_texts(inspect_by_template, compiled_root, templates, slots,
             issues.extend(audit_template_texts(
                 {"layers": layers, "groups": []}, tid, name))
         for layer in layers:
+            _remember_layer(tid, layer)
             if not is_layer_active_in_page(layer, data.get("groups")):
                 continue
             raw = _raw_from_layer(layer)
@@ -586,7 +636,197 @@ def _gather_texts(inspect_by_template, compiled_root, templates, slots,
                or slot.get("expected_line_context") or "")
         units.add(tid, names.get(tid, ""), slot.get("page_name") or "",
                   slot.get("layer_path") or "", raw)
-    return units, issues
+    return units, issues, {"layer_raws": layer_raws, "page_sizes": page_sizes}
+
+
+def _slot_product(slot: dict, product_names: dict) -> tuple[int | None, str]:
+    """(product_id, nombre del platillo) de un slot, con respaldo al texto de carta."""
+    pid = slot.get("product_id")
+    try:
+        pid = int(pid) if pid is not None else None
+    except (TypeError, ValueError):
+        pid = None
+    dish = product_names.get(pid, "") if pid is not None else ""
+    if not dish:
+        dish = str(slot.get("matched_dish_text") or "").strip()
+    return pid, dish
+
+
+def _slot_rank_key(slot: dict) -> tuple:
+    try:
+        layer_index = int(slot.get("layer_index") or 0)
+    except (TypeError, ValueError):
+        layer_index = 0
+    try:
+        slot_id = int(slot.get("id") or 0)
+    except (TypeError, ValueError):
+        slot_id = 0
+    return (layer_index, slot_id, str(slot.get("layer_path") or ""))
+
+
+def _dish_anchor_pos(line_raw: str, dish: str) -> float | None:
+    """Posición aproximada del platillo dentro de la línea (tolera typos)."""
+    line = strip_accents(str(line_raw or "")).lower()
+    for token in core_tokens(normalize_name(dish)):
+        if len(token) < 3:
+            continue
+        pos = line.find(token)
+        if pos >= 0:
+            return pos + len(token) / 2.0
+    return None
+
+
+def _line_score(slot: dict, find_line: str, same_layer: bool,
+                start: int, line_start: int, line_end: int,
+                line_raw: str = "", rel_pos: int = 0) -> float:
+    """Puntúa qué tan bien la línea del hallazgo casa con la del slot."""
+    line = _equiv(normalize_name(slot.get("expected_line_context") or ""))
+    dish = _equiv(normalize_name(slot.get("matched_dish_text") or ""))
+    score = 0.0
+    if find_line:
+        if line and line == find_line:
+            score += 100.0
+        elif line and find_line in line:
+            score += 100.0
+        elif line and line in find_line:
+            # Línea compartida por varios platillos: evidencia débil; decide
+            # la cercanía de la subcadena del platillo (abajo).
+            score += 60.0
+        elif line:
+            score += 60.0 * _similarity_equiv(find_line, line)
+        if dish and (dish in find_line or find_line in dish):
+            score += 20.0
+        anchor = _dish_anchor_pos(line_raw, slot.get("matched_dish_text") or "")
+        if anchor is not None and line_raw:
+            span = max(1.0, float(len(line_raw)))
+            score += 200.0 * max(0.0, 1.0 - abs(anchor - rel_pos) / span)
+    if same_layer:
+        try:
+            token_start = int(slot.get("token_start"))
+        except (TypeError, ValueError):
+            token_start = None
+        if token_start is not None:
+            if find_line and line_start <= token_start <= line_end:
+                score += 200.0
+            else:
+                score -= min(80.0, abs(token_start - int(start or 0)) / 20.0)
+    return score
+
+
+def _pick_direct_slot(candidates: list, issue: dict, raw: str) -> dict | None:
+    """Elige el platillo exacto cuando la capa tiene varios slots (multilínea)."""
+    start = int(issue.get("start") or 0)
+    line_start, line_text = _line_span_at(raw, start)
+    find_line = _equiv(normalize_name(line_text)) if line_text else ""
+    issue_path = str(issue.get("layer_path") or "")
+    best, best_rank = None, None
+    for slot in candidates:
+        same_layer = bool(issue_path) and str(slot.get("layer_path") or "") == issue_path
+        score = _line_score(slot, find_line, same_layer, start,
+                            line_start, line_start + len(line_text),
+                            line_text, start - line_start)
+        rank = (-score, _slot_rank_key(slot))
+        if best_rank is None or rank < best_rank:
+            best, best_rank = slot, rank
+    return best
+
+
+def _pick_vertical_slot(candidates: list, issue: dict,
+                        page_size: tuple[float, float] | None) -> dict | None:
+    """Respaldo geométrico: slot más cercano en la misma columna."""
+    box = issue.get("box") or {}
+    try:
+        x0, y0 = float(box["x"]), float(box["y"])
+        x1, y1 = x0 + float(box["w"]), y0 + float(box["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not page_size:
+        return None
+    page_w, page_h = page_size
+    if page_w <= 0 or page_h <= 0:
+        return None
+    best, best_rank = None, None
+    for slot in candidates:
+        bbox = slot.get("bbox_json") or {}
+        if isinstance(bbox, str):
+            try:
+                bbox = json.loads(bbox)
+            except ValueError:
+                bbox = {}
+        if not isinstance(bbox, dict):
+            continue
+        layer_bbox = bbox.get("layer_bbox")
+        if not isinstance(layer_bbox, dict):
+            layer_bbox = bbox
+        try:
+            left, top = float(layer_bbox["left"]), float(layer_bbox["top"])
+            right, bottom = float(layer_bbox["right"]), float(layer_bbox["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        sx0, sy0 = left / page_w, top / page_h
+        sx1, sy1 = right / page_w, bottom / page_h
+        sw, sh = sx1 - sx0, sy1 - sy0
+        if sw <= 0 or sh <= 0:
+            continue
+        overlap = min(x1, sx1) - max(x0, sx0)
+        if overlap <= 0 or overlap < 0.25 * min(x1 - x0, sw):
+            continue
+        gap = max(0.0, sy0 - y1, y0 - sy1)
+        if gap > 0.05:
+            continue
+        rank = (round(gap, 6), round(abs((x0 + x1) - (sx0 + sx1)) / 2.0, 6),
+                _slot_rank_key(slot))
+        if best_rank is None or rank < best_rank:
+            best, best_rank = slot, rank
+    return best
+
+
+def _attach_dish_context(issues: list, slots: list, product_names: dict,
+                         context: dict | None) -> None:
+    """Añade product_id/dish_name a cada hallazgo de texto (in place)."""
+    context = context or {}
+    layer_raws = context.get("layer_raws") or {}
+    page_sizes = context.get("page_sizes") or {}
+    by_template = {}
+    for slot in slots or []:
+        by_template.setdefault(slot.get("template_id"), []).append(slot)
+
+    for issue in issues or []:
+        issue["product_id"] = None
+        issue["dish_name"] = ""
+        candidates = by_template.get(issue.get("template_id"))
+        if not candidates:
+            continue
+        path = str(issue.get("layer_path") or "")
+        try:
+            layer_index = int(issue.get("layer_index"))
+        except (TypeError, ValueError):
+            layer_index = None
+        direct = []
+        if path:
+            direct = [s for s in candidates
+                      if str(s.get("dish_layer_path") or "") == path]
+            if not direct:
+                direct = [s for s in candidates
+                          if str(s.get("layer_path") or "") == path]
+        if not direct and layer_index is not None:
+            direct = [s for s in candidates
+                      if s.get("layer_index") == layer_index]
+        slot = None
+        if direct:
+            raw = layer_raws.get((issue.get("template_id"), layer_index), "")
+            slot = _pick_direct_slot(direct, issue, raw)
+        else:
+            page = _page_key(issue.get("page"))
+            same_page = [s for s in candidates
+                         if _page_key(s.get("page_name")) == page]
+            if same_page:
+                slot = _pick_vertical_slot(
+                    same_page, issue,
+                    page_sizes.get((issue.get("template_id"), page)))
+        if slot is None:
+            continue
+        issue["product_id"], issue["dish_name"] = _slot_product(slot, product_names)
 
 
 def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
@@ -599,13 +839,14 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
     catalog_price = _catalog_prices(prices)
     catalog_price_by_label = _catalog_prices_by_label(prices)
     template_names = {t["id"]: t.get("name") or "" for t in templates}
-    units, text_issues = _gather_texts(
+    units, text_issues, audit_context = _gather_texts(
         inspect_by_template, compiled_root, templates, slots, template_ids)
 
     active = [p for p in products if p.get("is_active", 1)]
     product_names = {
         p["id"]: p.get("display_name") or p.get("canonical_name") or ""
         for p in active}
+    _attach_dish_context(text_issues, slots, product_names, audit_context)
     product_norms = {
         p["id"]: normalize_name(product_names[p["id"]]) for p in active}
     product_equiv = {pid: _equiv(norm) for pid, norm in product_norms.items()}
@@ -628,6 +869,8 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
             "suggested_template": unit["template_name"] if unit else None,
             "suggested_page": unit["page"] if unit else None,
             "suggested_text": unit["text"] if unit else None,
+            "template_name": unit["template_name"] if unit else "",
+            "page": unit["page"] if unit else "",
             "score": score if unit else 0.0,
         }
         missing.append(entry)
