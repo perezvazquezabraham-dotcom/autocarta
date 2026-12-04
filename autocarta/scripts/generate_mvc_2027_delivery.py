@@ -21,8 +21,7 @@ Reglas del usuario (100%):
   * 9/9 originales intactos contra _baseline_snapshot.json al final.
 
 Uso (interprete del proyecto, NUNCA python -c):
-  C:\\Users\\perez\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe ^
-      autocarta\\scripts\\generate_mvc_2027_delivery.py [--only slug] ^
+  python autocarta/scripts/generate_mvc_2027_delivery.py [--only slug] ^
       [--variant puebla|teziutlan|both] [--dry-run] [--report-only] [--finalize]
 
 Reanudable: el estado vive en out/phase5/delivery_state.json (por pasada).

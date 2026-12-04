@@ -1,4 +1,6 @@
-"""AutoCarta Portable: ventana principal tkinter/ttk (100% nativa, 0 puertos).
+"""[LEGADO — no agregar funciones nuevas aquí; la app activa usa desktop_main.py + webview_bridge.py]
+
+AutoCarta Portable: ventana principal tkinter/ttk (100% nativa, 0 puertos).
 
 Separacion de responsabilidades:
   * ``DesktopController``: toda la logica (BD, importacion, exportacion,

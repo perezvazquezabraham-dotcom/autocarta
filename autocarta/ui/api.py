@@ -1,4 +1,6 @@
-"""Capa de servicio JSON y servidor HTTP local (127.0.0.1) para AutoCarta.
+"""[LEGADO — no agregar funciones nuevas aquí; la app activa usa webview_bridge.py]
+
+Capa de servicio JSON y servidor HTTP local (127.0.0.1) para AutoCarta.
 
 Usa exclusivamente la biblioteca estándar de Python (``http.server.ThreadingHTTPServer``,
 ``sqlite3``, ``urllib.parse``, ``json``) sin dependencias externas ni llamadas de red.

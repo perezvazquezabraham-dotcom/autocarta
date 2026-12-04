@@ -1001,8 +1001,14 @@ def check_codebase_hygiene(run_pytest=True, **_):
                 "REPO: directorio huerfano '%s'. Arreglo: elimina la carpeta de prueba temporal." % name)
     details = []
     if run_pytest:
-        proc = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=ROOT,
-                              capture_output=True, text=True, timeout=3600)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=3600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         tail = (proc.stdout or "") + (proc.stderr or "")
         details.append("pytest rc=%d: %s" % (proc.returncode, tail.strip().splitlines()[-1]
                                               if tail.strip() else ""))
@@ -1034,7 +1040,11 @@ def check_visual_regression_gates(run_pytest=True, **_):
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", *gate_files,
          "-p", "no:cacheprovider"],
-        cwd=ROOT, capture_output=True, text=True, timeout=1800,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     tail = ((proc.stdout or "") + (proc.stderr or "")).strip()
     details = ["pytest rc=%d: %s" % (proc.returncode,

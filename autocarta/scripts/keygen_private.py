@@ -2,7 +2,7 @@
 
 Uso rápido:
     # Generar banco completo listo para subir a Google Drive (.txt):
-    python autocarta/scripts/keygen_private.py --bank "F:\\Descargas\\Documentos\\03-Auto-Carta\\CLAVES_AUTOCARTA_PRIVADO.txt"
+    python autocarta/scripts/keygen_private.py --bank "ruta/privada/claves_privadas.txt"
 
     # Generar claves puntuales:
     python autocarta/scripts/keygen_private.py --tier EVAL --days 15 --count 5
@@ -42,7 +42,7 @@ def write_default_bank(out_path: str) -> str:
         "",
         "Cómo entregar una clave desde tu celular / Drive:",
         "  1. Copia una clave sin marcar [ ] de la vigencia que quieras.",
-        "  2. Mándasela por WhatsApp junto con AutoCarta_Limpio_Desde0.zip.",
+        "  2. Mándasela por WhatsApp junto con el .zip versionado (AutoCarta_v<VERSION>_<fecha>.zip).",
         "  3. Marca [x] con el nombre de la persona y fecha para llevar control.",
         "",
     ]

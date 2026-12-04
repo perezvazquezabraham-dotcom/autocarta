@@ -1,99 +1,31 @@
-# AGENTS.md — Reglas de ingeniería de AutoCarta
+# AGENTS.md — Reglas de AutoCarta
 
-Reglas obligatorias para cualquier cambio en este repositorio. Cada regla tiene
-un enforcer automático en `autocarta/scripts/check_determinism.py` y/o en
-`tests/`. Un cambio no está terminado si `check_determinism.py --scope all`
-falla.
-
-## 1. Dominio de capas (invariante de visibilidad)
-
-Ignora por completo las capas ocultas y los subgrupos ocultos, EXCEPTO los
-grupos raíz de página que casan `^pag\s*\d+` (case-insensitive, p. ej. `Pag 13`).
-
-Una capa está **activa** si y solo si:
-
-```
-layer.visible == True
-AND todo subgrupo ancestro DENTRO del grupo de página tiene visible == True
-```
-
-El grupo raíz `Pag X` puede estar oculto (es un artboard): no cuenta como
-ancestro para esta regla.
-
-## 2. Nunca confíes en `layer.visible` del DOM ExtendScript
-
-Con el grupo padre `Pag X` oculto, `layer.visible` del DOM devuelve la
-visibilidad **efectiva** (`false`), no el bit real. Eso corrompe la paridad.
-Pasa el `visible` real del PSD, extraído por
-`autocarta.inspector.tiff_psd_inspector`, al job de exportación y **impón** ese
-bit en el TIFF resultante.
-
-## 3. Nunca edites una capa oculta ni actives capas ocultas
-
-`doc.activeLayer = ...` puede volver visible una capa oculta. Prohibido activar
-capas ocultas para editarlas. Si un precio vive en una capa oculta, se
-actualiza su texto sin activarla y **se restaura `visible = false` al terminar**.
-Un salto `False -> True` produce capas fantasma y solapamientos.
-
-## 4. Nunca guardes rutas absolutas de la máquina
-
-Prohibido `F:\...`, `C:\Users\...` o cualquier `[A-Za-z]:\` / `[A-Za-z]:/`
-dentro de artefactos distribuibles:
-
-- `data/autocarta.sqlite` (todas las columnas de texto),
-- `compiled/*/manifest.json` (`background_path`, `source`, `compiled_dir`,
-  `template.file_path`),
-- `config.json`.
-
-Usa rutas relativas al workspace portable y resuélvelas en tiempo de ejecución.
-
-## 5. Exportaciones y builds idempotentes
-
-Toda operación de exportación o build escribe a una ruta temporal y hace un
-reemplazo atómico. Nunca se omite sobrescribir una salida obsoleta: el resultado
-debe ser idéntico byte a byte para la misma entrada.
-
-## 6. Empaquetado portable
-
-Prohibido PyInstaller (`AutoCarta.exe` + `_internal/`). La distribución portable
-usa el **Python Embeddable oficial firmado por PSF** + **Edge WebView2**. El
-runtime de escritorio no abre puertos TCP ni escucha en localhost.
-
-## 7. Invariante de paridad visual
-
-Además de comparar bits de capas, se compara el render: ningún slot visible
-puede perder toda su tinta (precio desaparecido) y ningún pixel puede cambiar
-fuera de la unión de capas editadas visibles + `shadow_margin` (capa oculta que
-se volvió visible / solapamiento fantasma).
-
-## Tabla Regla -> Enforcer
-
-| Regla | Enforcer exacto |
-|---|---|
-| 1. Dominio de visibilidad (grupos `Pag X`, subgrupos) | `check_determinism.py::check_visibility_parity` (comparación de subgrupos dentro de páginas) + `tests/test_determinism_checks.py::TestLayerVisibility` |
-| 2. `visible` real del PSD, no del DOM | `check_determinism.py::check_visibility_parity` (`visibility_parity`, compara bit crudo maestro vs editable) |
-| 3. No editar/activar capas ocultas | `check_visibility_parity`: falla en `True->False` (desapareció) y `False->True` (fantasma) + `check_visual_parity_delivery` (confirmación en píxeles) |
-| 3b. Paridad visual (tinta perdida / píxeles inesperados) | `check_determinism.py::check_page_visual_parity` + `tests/test_determinism_checks.py::TestPageVisualParity` |
-| 4. Sin rutas absolutas en artefactos distribuibles | `check_determinism.py::check_portable_no_local_paths` + `TestPortablePaths` |
-| 5. Idempotencia (temp + reemplazo atómico, sin saltar salidas) | `check_determinism.py::check_visual_parity_delivery` (detecta salidas obsoletas) y `codebase_hygiene` (pytest de fase 3/4) |
-| 6. Portable sin PyInstaller / sin puertos | `check_determinism.py::check_portable_no_pyinstaller_no_ports` |
-| 6b. Runtime PSF firmado | `check_portable_no_pyinstaller_no_ports` (`Get-AuthenticodeSignature` sobre `runtime/pythonw.exe`) |
-| 7. Maestros intactos (9 originales) | `check_determinism.py::check_originals_intact` (`post_validator._check_originals` vs `_baseline_snapshot.json`) |
-| 7b. Higiene del repo (AGENTS.md, sin huérfanos, pytest) | `check_determinism.py::check_codebase_hygiene` |
-
-## Flujo mínimum antes de entregar
+Un cambio **no está terminado** si falla cualquiera de los gates automáticos:
 
 ```powershell
 C:\Users\perez\AppData\Local\Python\pythoncore-3.14-64\python.exe -m pytest -q
 C:\Users\perez\AppData\Local\Python\pythoncore-3.14-64\python.exe autocarta\scripts\check_determinism.py --scope all
 ```
 
+*(Para cambios grandes de UI/exportación, corre además la Fábrica QA Visual solo-dev: `python tools\qa_harness\run_qa_factory.py`.)*
+
+## Invariantes de ingeniería (Reglas 1–7, blindadas por código y tests)
+
+Los detalles de implementación viven en el código y se validan automáticamente con `pytest` (`tests/test_determinism_checks.py`, `tests/test_repo_invariants.py`, `tests/test_visual_regression_gates.py`, benchmarks) y `autocarta/scripts/check_determinism.py`:
+
+1. **Visibilidad (`autocarta/blueprint/visibility.py`):** ignora capas/subgrupos ocultos; solo el grupo raíz de página (`Pag N`) puede estar oculto como artboard.
+2. **Bit real del PSD, nunca DOM ExtendScript:** pasa el `visible` extraído por `tiff_psd_inspector.py` e impón ese bit al exportar.
+3. **Nunca activar/editar capas ocultas:** si se toca un precio en capa oculta, restaurar `visible = false` al terminar (cero flips `True->False` ni `False->True`).
+4. **Cero rutas absolutas de máquina** en `data/autocarta.sqlite`, `compiled/*/manifest.json`, `config.json` ni en el paquete distribuible.
+5. **Escrituras idempotentes y atómicas:** escribe a temporal y reemplaza con `os.replace`, sin saltar salidas obsoletas.
+6. **Empaquetado portable PSF + Edge WebView2:** prohibido PyInstaller y prohibido abrir puertos TCP / `localhost` en el runtime de escritorio.
+7. **Paridad visual y maestros intactos:** 0 píxeles alterados fuera de la zona editada + `shadow_margin`, 0 precios desaparecidos y los 9 originales de `_baseline_snapshot.json` intactos.
+
 ---
 
 # Reglas de operación
 
-Las reglas 1–7 protegen el producto. Las 8–11 protegen el **tiempo, el dinero y la confianza**
-del dueño del proyecto. No se validan con tests: se validan leyendo este archivo antes de actuar.
+Las reglas 1–7 protegen el producto (validadas por tests). Las 8–12 protegen el **tiempo, el dinero y la confianza** del dueño del proyecto.
 
 ## 8. Política de modelos
 
@@ -101,9 +33,8 @@ El dueño paga cada llamada. Elige el modelo más barato que resuelva la tarea.
 
 | Tarea | Modelo | Motivo |
 |---|---|---|
-| **Por defecto: casi todo** | **`opencode-go/hungerg-free`** | Es gratis y mejor que deepseek. Código, depuración, pruebas, investigación, refactors |
-| Alternativa gratis rápida | `opencode-go/hy4-flash-free` | Es gratis. Ediciones mecánicas, renombres, formato, docs |
-| Respaldo adicional | `opencode-go/deepseek-v4.1-flash` | Respaldo si `hungerg-free` no está disponible |
+| **Por defecto: casi todo** | **`opencode-go/deepseek-v4.1-flash` (`max`)** | Modelo principal elegido por el dueño. Código, depuración, pruebas, investigación, refactors |
+| Alternativa gratis rápida | `opencode-go/hy4-flash-free` / `opencode-go/beam-free` | Ediciones mecánicas, renombres, formato, docs |
 | Arquitectura o algo atascado | Preguntar antes | `deepseek-v4-pro`, `kimi-k3.1-pro` — solo con autorización explícita |
 | Orquestar y decidir | Lo elige el dueño | No lo cambies por iniciativa propia |
 
@@ -118,9 +49,7 @@ cayó al proveedor equivocado, no que falte dinero.
 - **Subagentes con Hydrogen o Neon**: consumen la cuota que el dueño necesita para orquestar.
 - **`hermes-local/qwen4-max`**: devuelve 429 y tarda minutos; no está disponible hoy.
 
-**Subagentes:** usar **`opencode-go/hungerg-free`** por defecto (o `hy4-flash-free` / `deepseek-v4.1-flash` de respaldo). Úsalos tanto como haga falta —
-no hay límite mientras sean gratis— pero con dos condiciones: cada uno con un encargo pequeño y
-cerrado, y **nunca dos subagentes tocando el mismo archivo**.
+**Subagentes:** usar **`opencode-go/deepseek-v4.1-flash`** (`variant: "max"`) por defecto. Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 
 ## 9. Entrega, versiones y respaldos
 
@@ -130,11 +59,11 @@ Hoy hay tres `.zip` distintos y dos se llaman casi igual. No vuelvas a hacer eso
 
 - **Nunca** corras `build_portable_psf.py` ni generes un `.zip` de entrega por defecto al terminar un arreglo o mejora.
 - El dueño **avisa explícitamente** cuándo quiere empaquetar una versión en `.zip`.
-- En cambios cotidianos basta con subir `VERSION` + `autocarta/__init__.py` + `CHANGELOG.md`, commitear y actualizar la app local (`01_AUTOCARTA_APP` con `update_local_app.py`).
+- En cambios cotidianos basta con subir `VERSION` + `autocarta/__init__.py` + `pyproject.toml` + `CHANGELOG.md`, commitear y actualizar la app local (`01_AUTOCARTA_APP` con `update_local_app.py`).
 
 **Versionado obligatorio. Todo build y entrega lleva versión.**
 
-- `VERSION` en la raíz del repo, con SemVer: `1.3.0`.
+- `VERSION` en la raíz del repo, con SemVer: `1.3.0` (sincronizado con `__init__.py`, `pyproject.toml` y `CHANGELOG.md`; validado por `tests/test_repo_invariants.py`).
 - Sube **minor** por función nueva, **patch** por corrección. **Nunca reutilices un número.**
 - Cada versión agrega una línea en `CHANGELOG.md`:
   `## 1.3.0 — 2026-11-22 · <qué cambió, en una frase>`
@@ -163,7 +92,7 @@ Un commit no es un respaldo: vive en el mismo disco.
   `866 passed, 0 failed` o `855 passed, 11 failed`. Un reporte sin salida reproducible no es
   evidencia, es una opinión.
 - **Distingue lo que probaste de lo que supones.** "Lo verifiqué así: …" / "No lo probé".
-- **Di cuántos tests corriste.** Decir "40/40" cuando la suite tiene 866 es peor que no reportar.
+- **Di cuántos tests corriste.** Decir "40/40" cuando la suite tiene >2,000 es peor que no reportar.
 - **Reporta los archivos que tocaste**, uno por uno.
 - **Habla en español y sin tecnicismos.** El dueño del proyecto es diseñador, no programador:
   efecto antes que implementación.
@@ -172,13 +101,30 @@ Un commit no es un respaldo: vive en el mismo disco.
 
 ## 11. Límites duros
 
-- **Nunca** modifiques los maestros originales ni los datos de un cliente.
-- **Nunca** escribas llaves de API, contraseñas o rutas de cliente dentro del repo.
-- **Nunca** escribas en el registro de Windows fuera de la excepción documentada
-  (`HKCU\Software\Classes\.autocarta`).
-- **Nunca** agregues una dependencia nueva sin autorización: cambia el empaquetado y el tamaño.
+- **Nunca** modifiques los maestros originales ni los datos de un cliente *(vigilado por `check_originals_intact`)*.
+- **Nunca** escribas llaves de API, contraseñas o rutas de cliente dentro del repo *(vigilado por `test_repo_invariants.py`)*.
+- **Nunca** escribas en el registro de Windows fuera de la excepción documentada (`HKCU\Software\Classes\.autocarta`) *(vigilado por `test_repo_invariants.py`)*.
+- **Nunca** agregues una dependencia nueva sin autorización: cambia el empaquetado y el tamaño *(vigilado por `test_repo_invariants.py`)*.
 - **Nunca** cambies la arquitectura (capas, framework de UI, formato de datos) dentro de una
   tarea que no lo pide. Si crees que hace falta, propón y espera respuesta.
+
+## 12. Eficiencia de trabajo (menos vueltas, misma calidad)
+
+Cada llamada extra relee toda la conversación y cuesta tiempo y cuota. Recorta vueltas y ruido,
+**nunca** la calidad ni las redes de seguridad:
+
+- **Menos vueltas:** agrupa en un mismo turno las búsquedas, lecturas y ediciones independientes.
+  Localiza primero (grep) y lee solo el rango necesario (archivos >300 líneas: nunca completos);
+  no releas un rango ya en contexto. Haz los cambios de un archivo en una sola edición cuando sea posible.
+- **Terminal corta:** usa banderas silenciosas (`-q`, `tail`, filtrar fallos) sin cortar la línea
+  del error. No vuelques archivos, árboles ni logs completos.
+- **Verifica una vez y detente:** tras editar, corre las pruebas del área afectada y al final la
+  verificación completa una sola vez; no re-corras pruebas que ya pasaron ni retoques código que
+  ya funciona. Antes de responder, revisa cada requisito contra el `diff`.
+- **Respuestas breves, pero claras:** ve al grano (qué cambió, cómo se verificó y riesgos), sin
+  paja ni recaps largos, pero siempre en español coloquial y claro (no telegráfico ni robótico).
+- **Qué nunca se recorta:** pruebas (`pytest` / `check_determinism.py`), validaciones, paridad de
+  capas/píxeles, protección de datos ni comentarios breves en lógica delicada (TIFF/PSD/JSX).
 
 ---
 
@@ -187,6 +133,8 @@ Un commit no es un respaldo: vive en el mismo disco.
 - **Quién es y meta:** auxiliar de diseño en esta empresa. Está construyendo AutoCarta para
   hacer su trabajo más fácil automatizando cambios repetitivos y, al mismo tiempo, tener una
   forma extra de generar ingresos.
+- **Objetivo final del producto:** una app sin bugs, rápida, intuitiva y profesional, fácil de
+  entender y de trabajar con ella, que sobre todo reduzca tiempo de trabajo y errores.
 - **Nivel técnico:** no programa ni conoce lenguajes, pero le gusta la tecnología, sabe de
   hardware/software y entiende cómo funcionan las PCs "por superficie".
 - **Comunicación (obligatoria):**
@@ -209,72 +157,9 @@ Un commit no es un respaldo: vive en el mismo disco.
 - **Guía de aprendizaje en IA:** sigue lanzamientos, workflows y skills de IA, pero le cuesta
   filtrar qué vale la pena aprender. Cuando en el proyecto aparezca algo que sí valga la pena
   que aprenda por su cuenta, señálaselo directo (sin humo).
-- **Pendiente de producto (para cuando volvamos a la app):** reporte previo a exportar que
-  muestre qué platillos del Excel faltan en la carta, cuáles sobran y posibles errores de dedo
-  (espacios, puntos de más, ortografía).
+- **Pendiente de producto:** seguir afinando el Revisor de carta previo a exportar (platillos faltantes/sobrantes y errores de dedo del Excel). *(La reconexión de maestros en 1 clic quedó resuelta en `v1.17.0`.)*
 
 ---
-
-# Anexo A · Mapa del código
-
-No explores para descubrir dónde vive algo: búscalo aquí primero.
-
-| Si la tarea trata de… | Ve a… |
-|---|---|
-| Arranque de la app portable (workspace, BD) | `autocarta/desktop_main.py` |
-| Lo que la UI puede pedir (endpoints) | `autocarta/webview_bridge.py` |
-| La interfaz: hoja, vista previa, exportar | `autocarta/webview_app/app.js`, `index.html`, `styles.css` |
-| Importar una carta (páginas, fondos, modos) | `autocarta/onboarding.py` |
-| Emparejar precios de la hoja con capas del arte | `autocarta/blueprint/matcher.py` |
-| Reconocer un precio dentro de un texto (`$123`, `14€`) | `autocarta/blueprint/tokens.py` |
-| Decidir qué se actualiza y cuál no | `autocarta/blueprint/validator.py` |
-| Redetectar tras cambiar el arte | `autocarta/blueprint/rescan.py` |
-| Regla de capas visibles (regla 1) | `autocarta/blueprint/visibility.py` |
-| Leer TIFF/PSD: capas, texto, fuentes | `autocarta/inspector/tiff_psd_inspector.py` |
-| Exportar **sin** Photoshop (0-PSD) | `autocarta/exporter/standalone_exporter.py` |
-| Exportar **con** Photoshop | `autocarta/exporter/photoshop_exporter.py` |
-| Perfiles de color CMYK | `autocarta/exporter/icc_profiles.py` |
-| Verificación después de exportar | `autocarta/exporter/post_validator.py` |
-| Scripts ExtendScript (`.jsx`) | `autocarta/engines/jsx/`, `engines/photoshop_bridge.py` |
-| Base de datos: precios, historial, migraciones | `autocarta/db/repository.py`, `status.py`, `migrations.py` |
-| Leer la hoja de precios (.xlsx) | `autocarta/excel/importer.py` |
-| Redondeo y precios psicológicos | `autocarta/pricing/rounding.py` |
-| Fórmulas y columna Variación | `autocarta/spreadsheet.py` |
-| Render de la vista previa | `autocarta/preview_engine.py` |
-| Licencias y activación | `autocarta/licensing.py` |
-| Proyecto portable `.autocarta` | `autocarta/workspace.py`, `project_archive.py` |
-| Diagnóstico del workspace | `autocarta/doctor.py` |
-| La compuerta de calidad | `autocarta/scripts/check_determinism.py` |
-| Empaquetado portable | `autocarta/scripts/build_portable_psf.py` |
-
-**Legado, no agregar funciones ahí:** `autocarta/ui/api.py` (servidor HTTP antiguo) y
-`autocarta/desktop/app.py` (app de escritorio anterior). Tocar solo si la tarea lo pide.
-
-# Anexo B · Glosario
-
-El mismo concepto tiene que llamarse igual en el código, en los mensajes y en la UI.
-
-| Término | Qué es |
-|---|---|
-| **Carta / menú** | El documento completo de un canal |
-| **Canal** | Comidas · Desayunos · Bebidas |
-| **Variante** | Sucursal o ciudad (Puebla, Zacatlán, Teziutlán) y también la variante de un precio |
-| **Página** | Hoja física de la carta. En el arte vive en un grupo `Pag N` |
-| **Lista de platillos** | La tabla de la app donde aparecen el `#`, el nombre del platillo y su cajita de precio |
-| **Vista previa** | La hoja visual de la carta que se muestra a la derecha junto a la Lista de platillos |
-| **Plantilla / maestro** | El TIFF, PSD o AI original. **Nunca se modifica** |
-| **Slot** | El hueco de texto donde vive un precio |
-| **Blueprint** | El mapa de slots detectados y a qué producto corresponde cada uno |
-| **Emparejar (match)** | Asignar un producto de la hoja a un slot del arte |
-| **Liga / enlazado** | Grupo de precios que se mueven juntos para no descuadrar la columna |
-| **Preflight** | Verificación antes de exportar (fuentes, cambios, páginas) |
-| **Compilado** | Fondos por página generados sin Photoshop |
-| **Paridad** | Que el resultado conserve bits de capa y píxeles fuera de la zona editada |
-| **Rescan** | Volver a detectar slots cuando el arte cambió |
-| **0-PSD / 0-Photoshop** | Exportar sin abrir Photoshop |
-| **`.autocarta`** | Archivo de proyecto portable (lleva workspace, BD y configuración) |
-| **Tier** | Nivel de licencia: `EVAL`, `FULL`, `PERM` |
-| **`IND`** | Sufijo que puede acompañar a un precio en el texto; no es parte del número |
 
 # Anexo C · Trampas conocidas
 
@@ -305,24 +190,3 @@ Cada una costó tiempo real. Están resueltas: no las vuelvas a descubrir.
 13. **PowerShell 5.1**: `Get-Content -Raw` lee en ANSI y corrompe UTF-8 al reescribir; `$pid` es
     de solo lectura; no existe `??`. Para editar archivos usa las herramientas de edición, no
     reescrituras con `Get-Content`/`Set-Content`.
-
-# Anexo D · Presupuestos de rendimiento
-
-Ya están escritos como tests. Si tu cambio rompe uno, **el cambio no está terminado**, aunque
-los tests funcionales pasen.
-
-| Operación | Presupuesto |
-|---|---|
-| JPG 1 página, frío | **< 2.0 s** |
-| JPG 1 página, tibio | **< 0.6 s** |
-| PDF 1 página, frío | **< 2.5 s** |
-| PDF 1 página, tibio | **< 0.8 s** |
-| 5 páginas JPG+PDF, tibio | **< 3.0 s** |
-| Editar un precio y refrescar (tibio) | **< 15 ms** |
-| Cambiar perfil ICC (tibio) | **< 20 ms** |
-| Precarga de página adyacente | **< 20 ms** |
-| Listar perfiles ICC (tibio) | **< 1 ms** |
-| Memoria del inspector (medida aislada) | **< 512 MB** |
-| Píxeles alterados fuera de la zona editada | **0** |
-
-
