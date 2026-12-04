@@ -273,3 +273,62 @@ def test_shifted_layer_indices_after_deleting_hidden_layers_verify_cleanly():
     specs_p7 = TC.price_layer_specs(src_inspect, blueprint, "Pag 7")
     assert [s["layer_index"] for s in specs_p7] == [57, 58]
 
+
+def test_style_runs_verification_ignores_collapsed_whitespace_run_on_text_fix():
+    """Al limpiar doble espacio en 'Pag 17 / Pastel de queso fresa', un espacio
+    suelto de 41 pt que desaparece NO debe fallar style_runs; un cambio real de
+    tamano en texto visible SI falla."""
+    old_text = "Pastel de queso  fresa (1 pza.)  \rSinfonia de chocolate\r"
+    new_text = "Pastel de queso fresa (1 pza.) \rSinfonia de chocolate\r"
+    raw_old = [
+        {"start": 0, "end": 23, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.5},
+        {"start": 23, "end": 31, "font_name": "Futura", "font_size": 41.0, "leading": 74.5},
+        {"start": 31, "end": 32, "font_name": "Futura-Bold", "font_size": 41.0, "leading": 74.5},
+        {"start": 32, "end": 56, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.5},
+    ]
+    # Photoshop colapso el espacio suelto de 41 pt (31..32) al reemplazar '  ' -> ' '
+    raw_new_ok = [
+        {"start": 0, "end": 22, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.5},
+        {"start": 22, "end": 30, "font_name": "Futura", "font_size": 41.0, "leading": 74.5},
+        {"start": 30, "end": 54, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.5},
+    ]
+    # Corrupcion real: el titulo visible perdio su tamano 50 -> 12 pt
+    raw_new_bad = [
+        {"start": 0, "end": 22, "font_name": "Futura-Bold", "font_size": 12.0, "leading": 74.5},
+        {"start": 22, "end": 30, "font_name": "Futura", "font_size": 41.0, "leading": 74.5},
+        {"start": 30, "end": 54, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.5},
+    ]
+    base_inspect = {
+        "color_mode": "CMYK", "dpi": 300.0, "icc_profile_name": "Coated FOGRA39",
+        "icc_profile_bytes": 1234, "width": 2500, "height": 3500, "errors": [],
+        "groups": [{"path": "Pag 17", "visible": True}],
+    }
+    lp = "Pag 17 / Pastel de queso fresa (1 pza.) Sinfonia de"
+    src = dict(base_inspect, layers=[{
+        "index": 10, "path": lp, "name": "Pastel", "visible": True,
+        "text": {"text": old_text, "engine": {"style_runs": raw_old}},
+    }])
+    plan = {"ready_updates": [{
+        "layer_index": 10, "layer_path": lp, "layer_name": "Pastel",
+        "match_text": old_text, "new_text": new_text, "is_text_fix": True,
+        "replacements": [
+            {"start": 15, "end": 17, "old": "  ", "new": " "},
+            {"start": 31, "end": 33, "old": "  ", "new": " "},
+        ],
+    }]}
+    new_ok = dict(base_inspect, layers=[{
+        "index": 10, "path": lp, "name": "Pastel", "visible": True,
+        "text": {"text": new_text, "engine": {"style_runs": raw_new_ok}},
+    }])
+    ver_ok = PE.verify_editable("dummy.tif", src, {"slots": []}, plan, {}, new_inspect=new_ok)
+    assert ver_ok["ok"] is True, ver_ok["problems"]
+
+    new_bad = dict(base_inspect, layers=[{
+        "index": 10, "path": lp, "name": "Pastel", "visible": True,
+        "text": {"text": new_text, "engine": {"style_runs": raw_new_bad}},
+    }])
+    ver_bad = PE.verify_editable("dummy.tif", src, {"slots": []}, plan, {}, new_inspect=new_bad)
+    assert ver_bad["ok"] is False
+    assert any("style_runs (formato) distinto" in p for p in ver_bad["problems"])
+
+

@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.4 — 2026-12-04 · Verificación de `style_runs` tolerante a espacios colapsados en correcciones del Revisor
+
+- **Paridad de formato en capas editadas (`exporter/photoshop_exporter.py`):** `verify_editable` ahora proyecta los rangos originales tras `replacements` (`_project_old_runs`) y omite runs que solo contienen espacios/saltos al comparar formato (`_merge_style_runs(..., skip_whitespace=True)`). Así, limpiar dobles espacios o corregir texto en capas con espacios sueltos de otro tamaño (como `Pag 17 / Pastel de queso fresa`) ya no dispara falsos errores *"style_runs (formato) distinto"*, mientras cualquier alteración real de formato en texto visible sigue bloqueando.
+
+---
+
 ## 1.16.3 — 2026-12-04 · Pegar columnas acumulativo (Comidas + Desayunos + Bebidas en varios Ctrl+V)
 
 - **Pegado acumulativo en "Pegar columnas" (`webview_app/app.js`, `index.html`):** pegar un segundo o tercer bloque desde Excel (`Ctrl+V`) ahora **agrega** las filas nuevas debajo de las que ya estaban en lugar de borrar las anteriores (ideal para pegar Comidas, luego Desayunos y luego Bebidas antes de aplicar), mantiene siempre una fila libre al final, desplaza la lista hacia abajo y muestra el conteo vivo de filas acumuladas (conservando **Borrar todo** para empezar de cero y el pegado normal de una sola celda).

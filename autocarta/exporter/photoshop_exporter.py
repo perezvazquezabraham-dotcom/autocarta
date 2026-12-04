@@ -381,18 +381,71 @@ def _norm_run_sig(run: dict, *, include_font: bool = True) -> dict:
     return sig
 
 
-def _merge_style_runs(runs: list) -> list:
+def _merge_style_runs(runs: list, text: str | None = None, *,
+                      skip_whitespace: bool = False) -> list:
     """Fusiona runs adyacentes con estilo identico. PS re-segmenta los espacios
     al editar texto (p. ej. 17->19 runs) sin cambiar el formato real; conservar
-    font_name permite seguir validando fuentes sobre los runs fusionados."""
+    font_name permite seguir validando fuentes sobre los runs fusionados.
+
+    Con ``skip_whitespace=True`` y ``text`` se omiten runs que solo contienen
+    espacios/saltos (p. ej. un espacio suelto de 41 pt entre '(160 g)' y un
+    bloque de 50 pt que desaparece al limpiar dobles espacios del Revisor).
+    """
     merged = []
     for r in runs:
+        if skip_whitespace and text is not None:
+            rs, re_ = r.get("start"), r.get("end")
+            if isinstance(rs, int) and isinstance(re_, int):
+                if re_ <= rs or not text[max(0, rs):max(0, re_)].strip():
+                    continue
         sig = _norm_run_sig(r, include_font=True)
         if merged and merged[-1][0] == sig:
             merged[-1][1]["end"] = r.get("end")
             continue
         merged.append((sig, dict(r)))
     return [m[1] for m in merged]
+
+
+def _project_old_runs(raw_old: list, replacements: list) -> list:
+    """Proyecta los rangos originales tras aplicar ``replacements`` (igual que
+    ``adjustFromTo`` en ``batch_update.jsx``), descartando runs que colapsaron
+    a longitud 0 al borrar texto o absorber un cruce de frontera cosmetico."""
+    if not raw_old or not replacements:
+        return list(raw_old or [])
+    ordered = sorted(replacements, key=lambda r: int(r["start"]), reverse=True)
+    out = []
+    for run in raw_old:
+        f = run.get("start")
+        t = run.get("end")
+        if not isinstance(f, int) or not isinstance(t, int):
+            out.append(dict(run))
+            continue
+        for rep in ordered:
+            s = int(rep["start"])
+            e = int(rep["end"])
+            new_len = len(str(rep.get("new", "")))
+            delta = new_len - (e - s)
+            if t <= s:
+                continue
+            if f >= e:
+                f += delta
+                t += delta
+            elif f <= s and t >= e:
+                t += delta
+            elif f <= s and t > s and t < e:
+                t = s + new_len
+            elif f > s and t <= e:
+                f = s + new_len
+                t = s + new_len
+            elif f > s and f < e and t > e:
+                f = s + new_len
+                t += delta
+        if t > f:
+            nr = dict(run)
+            nr["start"] = f
+            nr["end"] = t
+            out.append(nr)
+    return out
 
 
 def _fmt_sig(run: dict) -> dict:
@@ -675,8 +728,9 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
             problems.append("texto no coincide en %s" % upd["layer_path"])
         raw_old = (((old_layer or {}).get("text") or {}).get("engine") or {}).get("style_runs") or []
         raw_new = ((new_layer.get("text") or {}).get("engine") or {}).get("style_runs") or []
-        old_runs = _merge_style_runs(raw_old)
-        new_runs = _merge_style_runs(raw_new)
+        proj_old = _project_old_runs(raw_old, upd.get("replacements") or [])
+        old_runs = _merge_style_runs(proj_old, text=new_text, skip_whitespace=True)
+        new_runs = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True)
         if [_fmt_sig(r) for r in old_runs] != [_fmt_sig(r) for r in new_runs]:
             problems.append("style_runs (formato) distinto en %s" % upd["layer_path"])
         for i in range(max(len(old_runs), len(new_runs))):
