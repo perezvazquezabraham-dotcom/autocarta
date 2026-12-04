@@ -2501,6 +2501,7 @@
 
   async function renderLiveProof(opts = {}) {
     const seq = ++proofSeq;
+    if (typeof syncQuickAlignBaselineBtn === "function") syncQuickAlignBaselineBtn();
     const guideSeq = state.guidesEnabled ? ++guidesSeq : 0;
     const img = $("previewImage");
     const loader = $("previewLoader");
@@ -2828,7 +2829,8 @@
       || baselinesChanged
       || (group.pairs || []).some((pair) => hasLinkOffset(pair.dx_offset)
         || hasLinkOffset(pair.dy_offset)
-        || hasLinkOffset(pair.price_dx_offset));
+        || hasLinkOffset(pair.price_dx_offset)
+        || Math.abs(Number(pair.price_dy_offset || 0)) > 0.05);
   }
 
   function isValidLinkBox(box) {
@@ -3054,7 +3056,8 @@
     if ($("btnLinksResetPair")) {
       const modified = !!pair && (hasLinkOffset(pair.dx_offset)
         || hasLinkOffset(pair.dy_offset)
-        || hasLinkOffset(pair.price_dx_offset));
+        || hasLinkOffset(pair.price_dx_offset)
+        || Math.abs(Number(pair.price_dy_offset || 0)) > 0.05);
       $("btnLinksResetPair").disabled = !modified;
     }
     const setVal = (id, value) => {
@@ -3547,6 +3550,46 @@
     }
   }
 
+  async function alignPricesToDishesOnPage() {
+    if (!state.activeTemplate || !state.activePage) {
+      toast("Selecciona primero una página", true, "links_align_page");
+      return;
+    }
+    const context = currentLinkContext();
+    const btn = $("btnLinkAlignBaseline");
+    const quickBtn = $("btnQuickAlignBaseline");
+    if (btn) btn.disabled = true;
+    if (quickBtn) quickBtn.disabled = true;
+    try {
+      const res = await api("align_prices_to_dishes", context.templateId, context.pageSlug);
+      if (!isCurrentLinkContext(context)) return;
+      if (!res || !res.ok) {
+        toast((res && res.error) || "No se pudieron alinear los precios", true, "links_align_page");
+        return;
+      }
+      if (res.already_aligned) {
+        toast("Los precios de esta página ya están al ras del platillo", false, "links_align_page");
+        return;
+      }
+      const aligned = Number(res.aligned_layers) || 0;
+      if (aligned > 0) {
+        applyLinkPayload(res);
+        await renderLiveProof();
+        if (typeof scheduleSheetProof === "function") scheduleSheetProof(0, true);
+        await loadAndRenderGuides();
+        toast(`Precios alineados al platillo (${aligned} ${aligned === 1 ? "bloque" : "bloques"} · Ctrl+Z para deshacer)`, false, "links_align_page");
+      } else {
+        toast("No hay precios que alinear en esta página", false, "links_align_page");
+      }
+    } catch (error) {
+      if (isCurrentLinkContext(context)) toast(error.message || "No se pudieron alinear los precios", true, "links_align_page");
+    } finally {
+      if (btn) btn.disabled = false;
+      if (quickBtn) quickBtn.disabled = false;
+      if (isCurrentLinkContext(context)) syncLinkHudState();
+    }
+  }
+
   async function resetSelectedLinkPair() {
     const sel = selectedLinkPair();
     if (!sel || !state.activeTemplate || !state.activePage) return;
@@ -3714,17 +3757,33 @@
     const seenH = new Set();
     for (const h of horizontals) {
       const pct = typeof h === "number" ? h * 100 : (h.y_norm ?? h.baseline_norm ?? h.norm ?? 0) * 100;
+      // Guía acotada a su columna; sin x_start/x_end se dibuja de ancho completo.
+      const xStart = Math.min(1, Math.max(0, typeof h === "number" ? NaN : Number(h.x_start_norm)));
+      const xEnd = Math.min(1, Math.max(0, typeof h === "number" ? NaN : Number(h.x_end_norm)));
+      const bounded = Number.isFinite(xStart) && Number.isFinite(xEnd) && xEnd > xStart;
       if (pct > 0 && pct < 100) {
-        const key = Math.round(pct * 10);
+        const key = bounded
+          ? `${Math.round(pct * 10)}:${Math.round(xStart * 20)}:${Math.round(xEnd * 20)}`
+          : Math.round(pct * 10);
         if (seenH.has(key)) continue;
         seenH.add(key);
         const line = document.createElement("div");
         line.className = "guide-h";
         line.style.top = `${pct}%`;
+        if (bounded) {
+          line.style.left = `${xStart * 100}%`;
+          line.style.width = `${(xEnd - xStart) * 100}%`;
+          line.style.right = "auto";
+        }
         overlay.appendChild(line);
       }
     }
     overlay.hidden = false;
+  }
+
+  function syncQuickAlignBaselineBtn() {
+    const btn = $("btnQuickAlignBaseline");
+    if (btn) btn.hidden = !state.guidesEnabled;
   }
 
   async function loadAndRenderGuides() {
@@ -4741,13 +4800,24 @@
       const seenH = new Set();
       for (const guide of horizontals) {
         const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.baseline_norm ?? guide.norm ?? 0) * 100;
+        // Guía acotada a su columna; sin x_start/x_end se dibuja de ancho completo.
+        const xStart = Math.min(1, Math.max(0, typeof guide === "number" ? NaN : Number(guide.x_start_norm)));
+        const xEnd = Math.min(1, Math.max(0, typeof guide === "number" ? NaN : Number(guide.x_end_norm)));
+        const bounded = Number.isFinite(xStart) && Number.isFinite(xEnd) && xEnd > xStart;
         if (pct > 0 && pct < 100) {
-          const key = Math.round(pct * 10);
+          const key = bounded
+            ? `${Math.round(pct * 10)}:${Math.round(xStart * 20)}:${Math.round(xEnd * 20)}`
+            : Math.round(pct * 10);
           if (seenH.has(key)) continue;
           seenH.add(key);
           const line = document.createElement("div");
           line.className = "guide-h";
           line.style.top = `${pct}%`;
+          if (bounded) {
+            line.style.left = `${xStart * 100}%`;
+            line.style.width = `${(xEnd - xStart) * 100}%`;
+            line.style.right = "auto";
+          }
           overlay.appendChild(line);
         }
       }
@@ -4782,13 +4852,24 @@
     const seenH = new Set();
     for (const guide of horizontals) {
       const pct = typeof guide === "number" ? guide * 100 : (guide.y_norm ?? guide.baseline_norm ?? guide.norm ?? 0) * 100;
+      // Guía acotada a su columna; sin x_start/x_end se dibuja de ancho completo.
+      const xStart = Math.min(1, Math.max(0, typeof guide === "number" ? NaN : Number(guide.x_start_norm)));
+      const xEnd = Math.min(1, Math.max(0, typeof guide === "number" ? NaN : Number(guide.x_end_norm)));
+      const bounded = Number.isFinite(xStart) && Number.isFinite(xEnd) && xEnd > xStart;
       if (pct > 0 && pct < 100) {
-        const key = Math.round(pct * 10);
+        const key = bounded
+          ? `${Math.round(pct * 10)}:${Math.round(xStart * 20)}:${Math.round(xEnd * 20)}`
+          : Math.round(pct * 10);
         if (seenH.has(key)) continue;
         seenH.add(key);
         const line = document.createElement("div");
         line.className = "guide-h";
         line.style.top = `${pct}%`;
+        if (bounded) {
+          line.style.left = `${xStart * 100}%`;
+          line.style.width = `${(xEnd - xStart) * 100}%`;
+          line.style.right = "auto";
+        }
         overlay.appendChild(line);
       }
     }
@@ -12070,6 +12151,8 @@
 
     if ($("btnLinkAlignPrices")) $("btnLinkAlignPrices").addEventListener("click", () => alignLinkGroupTo("prices_x"));
     if ($("btnLinkAlignDishes")) $("btnLinkAlignDishes").addEventListener("click", () => alignLinkGroupTo("dishes_x"));
+    if ($("btnLinkAlignBaseline")) $("btnLinkAlignBaseline").addEventListener("click", alignPricesToDishesOnPage);
+    if ($("btnQuickAlignBaseline")) $("btnQuickAlignBaseline").addEventListener("click", alignPricesToDishesOnPage);
     if ($("btnLinksResetPair")) $("btnLinksResetPair").addEventListener("click", resetSelectedLinkPair);
 
     // Micro-ajuste con flechas (Shift = 10 px, Alt + Izq/Der = solo precio en X)
@@ -12085,6 +12168,7 @@
       state.guidesEnabled = !state.guidesEnabled;
       $("btnGuides").classList.toggle("is-active", state.guidesEnabled);
       $("btnGuides").setAttribute("aria-pressed", state.guidesEnabled ? "true" : "false");
+      if (typeof syncQuickAlignBaselineBtn === "function") syncQuickAlignBaselineBtn();
       await loadAndRenderGuides();
     });
 

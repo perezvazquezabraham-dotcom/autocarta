@@ -2843,6 +2843,7 @@ def _load_saved_link_overrides(manifest: dict, page: dict, db_path: str) -> dict
             int(p.line_index): {
                 "dx_dish": float(p.dx_offset),
                 "dy": float(p.dy_offset),
+                "dy_price": float(p.dy_offset) + float(p.price_dy_offset),
                 "dx_price": float(p.dx_offset) + float(p.price_dx_offset),
             }
             for p in group.pairs
@@ -3054,6 +3055,9 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                         "dx_price": float(off.get("dx_price", 0.0)) * link_scale,
                         "dx_dish": float(off.get("dx_dish", 0.0)) * link_scale,
                         "dy": float(off.get("dy", 0.0)) * link_scale,
+                        "dy_price": float(
+                            off.get("dy_price", off.get("dy", 0.0))
+                        ) * link_scale,
                     }
                     for k, off in raw_pair_offsets.items()
                 }
@@ -3082,6 +3086,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                 individual = any(
                     abs(float(off.get("dx_price", 0.0)) - raw_dx) >= 0.25
                     or abs(float(off.get("dy", 0.0)) - raw_dy) >= 0.25
+                    or abs(float(off.get("dy_price", off.get("dy", 0.0))) - raw_dy) >= 0.25
                     or abs(float(off.get("dx_dish", 0.0)) - raw_dx) >= 0.25
                     for off in pair_offsets.values()
                 )
@@ -3133,7 +3138,9 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                         for key, off in pair_offsets.items():
                             k = int(key)
                             line_dx[k] = float(off.get("dx_price", dx)) - dx
-                            line_dy[k] = float(off.get("dy", dy)) - (dy + k * spacing)
+                            line_dy[k] = float(
+                                off.get("dy_price", off.get("dy", dy))
+                            ) - (dy + k * spacing)
                         if any(line_dx.values()):
                             cal_work["line_dx_offsets"] = line_dx
                         if any(line_dy.values()):
@@ -3149,6 +3156,13 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                         shifts = [
                             float(geom1["baselines"].get(k, y1)) - float(geom0["baselines"][k])
                             for k in keys
+                        ]
+                        # El precio puede alinearse en Y sin mover el plato
+                        # (price_dy_offset): las tiras de plato solo siguen "dy".
+                        dish_shifts = [
+                            s - (float((pair_offsets.get(k) or {}).get("dy_price", 0.0))
+                                 - float((pair_offsets.get(k) or {}).get("dy", 0.0)))
+                            for s, k in zip(shifts, keys)
                         ]
                         baselines = [float(geom0["baselines"][k]) for k in keys]
                         dx_views = [
@@ -3172,14 +3186,15 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                         )
                         if (not _lm.is_integrated_price_layer(L)
                                 and (user_moved_dish
-                                     or any(abs(s) > dish_move_rounding_tol for s in shifts))
-                                and (any(abs(s) >= 0.5 for s in shifts)
+                                     or any(abs(s) > dish_move_rounding_tol
+                                            for s in dish_shifts))
+                                and (any(abs(s) >= 0.5 for s in dish_shifts)
                                      or any(abs(v) >= 0.5 for v in dx_views))):
                             d["dish_move"] = {
                                 "baselines": baselines,
                                 "font_px": float(geom0["font_px"]),
                                 "price_left_px": left,
-                                "shifts": shifts,
+                                "shifts": dish_shifts,
                                 "dx": dx,
                                 "dx_views": dx_views,
                             }

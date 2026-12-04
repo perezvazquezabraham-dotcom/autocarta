@@ -39,6 +39,7 @@ class LinkPair:
     dy_offset: float = 0.0
     locked: bool = True
     price_dx_offset: float = 0.0
+    price_dy_offset: float = 0.0
 
 
 @dataclass
@@ -351,6 +352,7 @@ def _group_from_dict(data: dict) -> LinkGroup:
     for raw in data["pairs"]:
         pair = dict(raw)
         pair["price_dx_offset"] = float(pair.get("price_dx_offset") or 0.0)
+        pair["price_dy_offset"] = float(pair.get("price_dy_offset") or 0.0)
         pairs.append(LinkPair(**pair))
     return LinkGroup(
         group_id=data["group_id"],
@@ -520,17 +522,44 @@ def align_group(group: LinkGroup, target: str = "prices_x",
     return out
 
 
+def set_group_price_dy(group: LinkGroup, target_price_dy_px: float) -> LinkGroup:
+    """Alinea la Y de TODOS los precios sin mover platillos ni tocar la X.
+
+    El ``price_dy_offset`` es exclusivo de la columna de precios (p. ej. para
+    subirla al ras de las letras del platillo); ``dy_offset`` sigue mandando en
+    las tiras de platillo.
+    """
+    target = float(target_price_dy_px)
+    pairs = []
+    for pair in group.pairs:
+        delta = target - float(pair.price_dy_offset)
+        pairs.append(replace(
+            pair,
+            price_bbox=_shift_bbox(pair.price_bbox, dy=delta),
+            price_dy_offset=target,
+        ))
+    return replace(group, pairs=pairs)
+
+
 def reset_pair(group: LinkGroup, slot_id: int) -> LinkGroup:
-    """Restaura un par a (0, 0, 0) recuperando sus bboxes originales."""
+    """Restaura un par a (0, 0, 0, 0) recuperando sus bboxes originales."""
     pair = _pair_by_slot(group, slot_id)
     if pair is None:
         return replace(group, pairs=[replace(p) for p in group.pairs])
     dx, dy = float(pair.dx_offset), float(pair.dy_offset)
     price_total_dx = dx + float(pair.price_dx_offset)
+    price_dy = (-dy if pair.locked else 0.0) - float(pair.price_dy_offset)
     return _replace_pair(
         group, slot_id,
         dish_bbox=_shift_bbox(pair.dish_bbox, dy=-dy, dx=-dx),
-        price_bbox=_shift_bbox(pair.price_bbox,
-                               dy=-dy if pair.locked else 0.0, dx=-price_total_dx),
-        dx_offset=0.0, dy_offset=0.0, price_dx_offset=0.0,
+        price_bbox=_shift_bbox(pair.price_bbox, dy=price_dy, dx=-price_total_dx),
+        dx_offset=0.0, dy_offset=0.0, price_dx_offset=0.0, price_dy_offset=0.0,
     )
+
+
+def reset_group(group: LinkGroup) -> LinkGroup:
+    """Restaura todos los pares del grupo a su posición original."""
+    out = group
+    for pair in group.pairs:
+        out = reset_pair(out, pair.slot_id)
+    return out

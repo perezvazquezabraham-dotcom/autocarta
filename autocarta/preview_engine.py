@@ -1055,12 +1055,16 @@ def _link_overrides_from_groups(groups) -> dict:
         out[int(pair.price_layer_index)] = {
             "dx": float(pair.dx_offset or 0.0),
             "dy": links_model.compute_group_dy_base(group),
+            # La columna de precios puede subir/bajar sola (platillos quietos).
+            "price_dy": float(getattr(pair, "price_dy_offset", 0.0) or 0.0),
             "spacing": float(group.spacing_delta_px or 0.0),
             "baseline_deltas": [float(d) for d in (group.price_baseline_deltas or [])],
             "pair_offsets": {
                 int(p.line_index): {
                     "dx_dish": float(p.dx_offset),
                     "dy": float(p.dy_offset),
+                    "dy_price": float(p.dy_offset)
+                    + float(getattr(p, "price_dy_offset", 0.0) or 0.0),
                     "dx_price": float(p.dx_offset) + float(p.price_dx_offset),
                 }
                 for p in group.pairs
@@ -1175,7 +1179,9 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
             for key, off in pair_offsets.items():
                 k = int(key)
                 line_dx[k] = float(off.get("dx_price", dx)) - dx
-                line_dy[k] = float(off.get("dy", dy)) - (dy + k * spacing)
+                # ``dy`` mueve platillo y precio; ``dy_price`` solo el precio.
+                line_dy[k] = (float(off.get("dy_price", off.get("dy", dy)))
+                              - (dy + k * spacing))
             if any(line_dx.values()):
                 cal["line_dx_offsets"] = line_dx
             if any(line_dy.values()):
@@ -1448,6 +1454,126 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
 
     return _CACHE.dish_columns(cache_key, compute)
 
+
+
+def _dish_baseline_delta_at(ink: np.ndarray, x0: int, x1: int, y_price: float,
+                            font_px: float, f: float) -> float | None:
+    """Desfase (px pagina) de la base de las letras del platillo vs el precio.
+
+    ``y_price`` es la baseline del precio en px de pagina; se mide en la banda
+    del renglon principal y se ignora la patita de ``p``/``g`` porque la fila
+    de la cola tiene mucha menos tinta que el cuerpo de las letras.
+    """
+    height = ink.shape[0]
+    if font_px <= 0 or f <= 0 or x1 - x0 < 3:
+        return None
+    font_view = font_px * f
+    y0 = int(max(0, round((y_price - 1.5 * font_px) * f)))
+    y1 = int(min(height, round((y_price + 0.55 * font_px) * f)))
+    if y1 - y0 < 3:
+        return None
+    band = ink[y0:y1, x0:x1]
+    paper = float(np.median(band))
+    if paper > 90.0:
+        mask = band < max(60.0, paper - 45.0)
+    else:
+        mask = band > max(70.0, paper + 55.0)
+    row_ink = mask.sum(axis=1).astype(np.float32)
+    peak = float(row_ink.max()) if row_ink.size else 0.0
+    if peak < 3:
+        return None
+    bands = []
+    start = None
+    for i, value in enumerate(row_ink):
+        if value > 1:
+            if start is None:
+                start = i
+        elif start is not None:
+            bands.append((start, i - 1))
+            start = None
+    if start is not None:
+        bands.append((start, len(row_ink) - 1))
+    # Renglon principal = la banda mas cercana a la linea del precio; una fila
+    # vecina (descripcion o renglon siguiente) no debe dictar la base.
+    tall = [b for b in bands if b[1] - b[0] + 1 >= 0.30 * font_view]
+    if tall:
+        bands = tall
+    if not bands:
+        return None
+    target = float(y_price) * f - 0.15 * font_view
+    a, b = min(bands, key=lambda ab: min(
+        abs(y0 + ab[0] - target), abs(y0 + ab[1] - target),
+        0.0 if y0 + ab[0] <= target <= y0 + ab[1] else 1e9))
+    threshold = 0.35 * float(row_ink[a:b + 1].max())
+    bottom = a
+    for i in range(a, b + 1):
+        if row_ink[i] >= threshold:
+            bottom = i
+    # +0.5: centro del pixel de la ultima fila de letras (no su borde).
+    return (y0 + bottom + 0.5) / f - float(y_price)
+
+
+def measure_dish_price_baseline_deltas(manifest_path: str, manifest: dict, page: dict,
+                                       db_path: str) -> dict[int, float]:
+    """Desfase vertical constante platillo -> precio por capa de precio.
+
+    Mide sobre el fondo compilado SIN el ``price_dy_offset`` guardado. El valor
+    devuelto es lo que hay que sumar a la Y del precio para dejarlo al ras de la
+    base de las letras (negativo = subir el precio).
+    """
+    out: dict[int, float] = {}
+    try:
+        bg_path = _bg_path(manifest_path, manifest, page)
+        if not os.path.isfile(bg_path):
+            return out
+        bg = _CACHE.background(bg_path)
+        f = float(bg["scale"])
+        if f <= 0:
+            return out
+        ink = bg.get("_ink_mean")
+        if ink is None:
+            ink = bg["cmyk"].astype(np.float32).mean(axis=2)
+            with _CACHE._lock:
+                bg["_ink_mean"] = ink
+        height, width = ink.shape[:2]
+        columns = page_dish_columns(manifest_path, manifest, page, db_path)
+        base_ratio = _page_base_ratio(manifest, page)
+        for pl in page.get("price_layers") or []:
+            layer_index = pl.get("layer_index")
+            if layer_index is None or pl.get("visible") is False:
+                continue
+            if links_model.is_integrated_price_layer(pl):
+                continue
+            column = columns.get(int(layer_index))
+            if not column:
+                continue
+            geom = price_layer_geometry(pl, base_ratio)
+            if not geom:
+                continue
+            font_px = float(geom.get("font_px") or 0.0)
+            if font_px <= 0:
+                continue
+            x0 = int(max(0, round(float(column[0]) * f)))
+            x1 = int(min(width, round(float(column[1]) * f)))
+            deltas = []
+            for slot in pl.get("slots") or []:
+                try:
+                    line_index = int(slot.get("line_index"))
+                except (TypeError, ValueError):
+                    continue
+                y_price = (geom.get("baselines") or {}).get(line_index)
+                if y_price is None:
+                    continue
+                delta = _dish_baseline_delta_at(ink, x0, x1, float(y_price),
+                                                font_px, f)
+                if delta is None or abs(delta) < 0.8 or abs(delta) > 0.70 * font_px:
+                    continue
+                deltas.append(delta)
+            if deltas:
+                out[int(layer_index)] = round(_median(deltas), 3)
+    except Exception:
+        return out
+    return out
 
 
 def _row_text_end(mask: np.ndarray, gap: float) -> int:
@@ -2097,16 +2223,21 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                             keys = [k for k in sorted(set(geom0["baselines"])
                                                       | set(geom1["baselines"]))
                                     if k in geom0["baselines"]]
-                            y0 = geom0["y0"]
-                            y1 = geom1["y0"]
-                            shifts = [(float(geom1["baselines"].get(k, y1))
-                                       - float(geom0["baselines"][k])) * f
-                                      for k in keys]
                             baselines = [float(geom0["baselines"][k]) for k in keys]
                             bb0 = orig_pl.get("bbox") or {}
                             left0 = float(bb0.get("left") or 0.0)
                             right0 = float(bb0.get("right") or page_w)
                             pair_offsets = delta.get("pair_offsets") or {}
+                            spacing = float(delta.get("spacing") or 0.0)
+                            # Las tiras de platillo solo siguen el ``dy`` de la
+                            # liga: ``price_dy`` sube/baja el precio y no debe
+                            # mover ni borronear los nombres.
+                            shifts = [
+                                float((pair_offsets.get(k) or {}).get(
+                                    "dy",
+                                    float(delta.get("dy") or 0.0) + k * spacing)) * f
+                                for k in keys
+                            ]
                             dx_views = ([
                                 max(-left0, min(page_w - right0,
                                                 (pair_offsets.get(k) or {}).get("dx_dish", 0.0))) * f
@@ -2314,6 +2445,15 @@ def get_page_guides(manifest_path: str, page_slug: str,
 
         edges = []
         horizontals = []
+        # Bandas X del platillo (medidas sobre el arte original) para que cada
+        # guia horizontal cubra su columna y no la del vecino.
+        dish_columns = {}
+        if db_path:
+            try:
+                dish_columns = page_dish_columns(
+                    manifest_path, manifest, orig_page, db_path)
+            except Exception:
+                dish_columns = {}
         for pl in page.get("price_layers") or []:
             if pl.get("visible") is False:
                 continue
@@ -2388,6 +2528,19 @@ def get_page_guides(manifest_path: str, page_slug: str,
                     half = (font_size or 62.5) * 0.55
                     top, bottom = baseline - half, baseline + half
                 midline = (top + bottom) / 2.0
+                pad = max(4.0, 0.25 * float((geom or {}).get("font_px") or 0.0))
+                try:
+                    layer_key = int(pl.get("layer_index"))
+                except (TypeError, ValueError):
+                    layer_key = None
+                column = dish_columns.get(layer_key) if layer_key is not None else None
+                if column:
+                    x_start = min(float(column[0]), left) - pad
+                    x_end = max(float(column[1]), right) + pad
+                else:
+                    x_start, x_end = left - pad, right + pad
+                x_start = max(0.0, min(float(width), x_start))
+                x_end = max(0.0, min(float(width), x_end))
                 horizontals.append({
                     "slot_id": slot.get("id"),
                     "slot_key": slot.get("slot_key"),
@@ -2405,6 +2558,8 @@ def get_page_guides(manifest_path: str, page_slug: str,
                     "top_px": round(top, 2), "bottom_px": round(bottom, 2),
                     "top_norm": round(top / height, 6),
                     "bottom_norm": round(bottom / height, 6),
+                    "x_start_norm": round(x_start / width, 6),
+                    "x_end_norm": round(x_end / width, 6),
                 })
 
         verticals = []

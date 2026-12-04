@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.14.3 — 2026-12-03 · Guías horizontales por columna y alineación 1-clic de precios al ras del platillo (Preview, JPG/PDF y Photoshop)
+
+- **Guías horizontales acotadas por columna (`preview_engine.py`, `webview_app/app.js`):** `get_page_guides` devuelve `x_start_norm` y `x_end_norm` por columna para que las guías azules en Vista Previa y Hoja de Cálculo nunca crucen de una columna a otra ni generen líneas dobles.
+- **Alineación automática de precios al ras del platillo (`links_model.py`, `preview_engine.py`, `webview_bridge.py`, `exporter/standalone_exporter.py`, `exporter/photoshop_exporter.py`, `webview_app/`):**
+  - Nuevo `LinkPair.price_dy_offset` (desplazamiento vertical exclusivo de precios, sin mover nombres de platillos y 100% reversible con `Ctrl+Z` / `Restaurar`).
+  - Nuevo medidor `measure_dish_price_baseline_deltas` que encuentra la base real de las letras sobre fondos oscuros o claros ignorando descendentes (`p`, `g`, `y`), y comando `align_prices_to_dishes` con botón de 1 clic **Al ras** (junto a `# Guías`) y **Alinear al platillo** (en Modo mover).
+  - Aplicado de extremo a extremo en Vista Previa, exportación 0-PSD (JPG/PDF 300 DPI) y `TIF editable` en Photoshop (`build_link_layout_moves` ahora escala automáticamente de píxeles de página compilada a píxeles 300 DPI del maestro, trasladando solo las capas de precio con `0` flips de visibilidad).
+
+---
+
 ## 1.14.2 — 2026-12-03 · Rectángulos consistentes (Vista Previa y Hoja), g/ml en Hoja, auto-recompilación de páginas viejas, Guías de corte y Photoshop más rápido
 
 - **Rectángulo consistente producto + precio (`links_model.py`, `preview_engine.py`, `webview_bridge.py`):** `is_integrated_price_layer` ignora texto desbordado oculto fuera de los slots activos (columnas separadas como `Americano refill` ahora marcan producto + precio igual que `Expresso cortado`), y `_dish_ink_layout` usa la mediana local de cada banda para no desbordar al borde izquierdo `x=0` en páginas con fondo superior oscuro y foto inferior clara.

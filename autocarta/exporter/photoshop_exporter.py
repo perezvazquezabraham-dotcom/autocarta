@@ -96,8 +96,52 @@ def _norm_cr(text: str) -> str:
     return text[:-1] if text.endswith("\r") else text
 
 
+def _page_to_master_scale(inspect_result: dict, compiled_dir: str | None,
+                          page_slug: str) -> tuple[float, float]:
+    """Escala (sx, sy) de píxeles de página compilada (Ligas) a píxeles del maestro.
+
+    ``price_link_groups`` guarda ``dx_offset/dy_offset/price_dy_offset`` en el
+    espacio de ``preview_engine.page_dimensions`` (p. ej. 962x1400 en fondos
+    compilados a 1400 px), mientras que Photoshop ``layer.translate`` opera en
+    píxeles reales del documento maestro (p. ej. 2598x3780 a 300 DPI).
+    """
+    if not compiled_dir:
+        return 1.0, 1.0
+    manifest_path = os.path.join(str(compiled_dir), "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return 1.0, 1.0
+    doc_w = float(inspect_result.get("width") or 0.0)
+    doc_h = float(inspect_result.get("height") or 0.0)
+    if doc_w <= 0.0 or doc_h <= 0.0:
+        return 1.0, 1.0
+    try:
+        from autocarta import preview_engine
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        pages = manifest.get("pages") or []
+        norm_target = TC.page_slug(str(page_slug or ""))
+        page = None
+        for cand in pages:
+            if str(cand.get("slug") or "") == str(page_slug) or (
+                norm_target and TC.page_slug(str(cand.get("slug") or cand.get("name") or "")) == norm_target
+            ):
+                page = cand
+                break
+        if page is None and pages:
+            page = pages[0]
+        if page is None:
+            return 1.0, 1.0
+        page_w, page_h = preview_engine.page_dimensions(manifest, page, manifest_path)
+        if page_w > 0 and page_h > 0:
+            return doc_w / float(page_w), doc_h / float(page_h)
+    except Exception:
+        return 1.0, 1.0
+    return 1.0, 1.0
+
+
 def build_link_layout_moves(inspect_result: dict, blueprint: dict,
-                            db_path: str | None) -> dict:
+                            db_path: str | None,
+                            compiled_dir: str | None = None) -> dict:
     template_id = (blueprint.get("template") or {}).get("id")
     if template_id is None or not db_path or not os.path.isfile(db_path):
         return {"layout_moves": [], "warnings": []}
@@ -138,12 +182,22 @@ def build_link_layout_moves(inspect_result: dict, blueprint: dict,
         if message not in warnings:
             warnings.append(message)
 
+    scale_cache: dict[str, tuple[float, float]] = {}
+
+    def page_scale(slug: str) -> tuple[float, float]:
+        key = str(slug or "")
+        if key not in scale_cache:
+            scale_cache[key] = _page_to_master_scale(inspect_result, compiled_dir, key)
+        return scale_cache[key]
+
     def add_move(layer_index, dx, dy, fallback_page=""):
         layer_index = int(layer_index)
         layer = source_by_index.get(layer_index)
         if layer is None or not is_layer_active_in_page(layer, source_groups):
             return
-        dx, dy = float(dx), float(dy)
+        sx, sy = page_scale(fallback_page)
+        dx = round(float(dx) * sx, 2)
+        dy = round(float(dy) * sy, 2)
         if dx == 0.0 and dy == 0.0:
             return
         path = str(layer.get("path") or "")
@@ -181,7 +235,8 @@ def build_link_layout_moves(inspect_result: dict, blueprint: dict,
                 dish_pairs.setdefault(dish_index, []).append(pair)
         for layer_index, pairs in price_pairs.items():
             dxs = {round(float(p.dx_offset) + float(p.price_dx_offset), 4) for p in pairs}
-            dys = {round(float(p.dy_offset), 4) for p in pairs}
+            dys = {round(float(p.dy_offset) + float(p.price_dy_offset), 4)
+                   for p in pairs}
             if len(dxs) > 1 or len(dys) > 1:
                 layer = source_by_index.get(layer_index) or {}
                 path = str(layer.get("path") or "índice %d" % layer_index)
@@ -250,7 +305,9 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
                       "output_slug": TC.delivery_page_slug(name),
                       "price_layer_specs": specs})
     font_names = TC._collect_font_names(inspect_result, edit_paths | price_paths)
-    link_layout = build_link_layout_moves(inspect_result, blueprint, db_path)
+    link_layout = build_link_layout_moves(
+        inspect_result, blueprint, db_path, compiled_dir=compiled_dir
+    )
     return {
         "source": PB.fwd(inspect_result["file"]),
         "out_dir": PB.fwd(out_dir),

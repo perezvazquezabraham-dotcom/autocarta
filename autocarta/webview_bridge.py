@@ -487,6 +487,19 @@ def _bbox_deltas(pairs, attr):
     return [round(tops[i] - tops[i - 1], 4) for i in range(1, len(tops))]
 
 
+def _set_group_price_dy(group, target_px: float):
+    """Sube/baja solo los precios de una liga (los platillos no se mueven)."""
+    setter = getattr(links_model, "set_group_price_dy", None)
+    if setter is not None:
+        return setter(group, float(target_px))
+    if not group.pairs or not hasattr(group.pairs[0], "price_dy_offset"):
+        return group
+    from dataclasses import replace
+
+    pairs = [replace(pair, price_dy_offset=float(target_px)) for pair in group.pairs]
+    return replace(group, pairs=pairs)
+
+
 def _is_relative_formula(expr) -> bool:
     text = str(expr or "").strip()
     return text.endswith("%") or text.startswith(("+", "-"))
@@ -3481,7 +3494,10 @@ class AutoCartaBridge:
                                 left = max(0.0, right - 0.45 * max(p_left, 1.0))
                             dish_x["left"], dish_x["right"] = left, right
                 price_box = dict(price_x, top=box_top, bottom=box_bottom)
-                dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
+                # El platillo conserva su Y: price_dy solo mueve la columna de precios.
+                price_dy = float(getattr(pair, "price_dy_offset", 0.0) or 0.0)
+                dish_box = dict(dish_x, top=box_top - price_dy,
+                                bottom=box_bottom - price_dy)
                 pairs.append({
                     "pair_key": f"{group.group_id}::{pair.slot_id}",
                     "slot_id": pair.slot_id,
@@ -3496,6 +3512,8 @@ class AutoCartaBridge:
                     "dx_offset": round(float(pair.dx_offset), 4),
                     "dy_offset": round(float(pair.dy_offset), 4),
                     "price_dx_offset": round(float(pair.price_dx_offset), 4),
+                    "price_dy_offset": round(
+                        float(getattr(pair, "price_dy_offset", 0.0) or 0.0), 4),
                     "dish_layer_index": pair.dish_layer_index,
                     "price_layer_index": pair.price_layer_index,
                 })
@@ -3585,6 +3603,65 @@ class AutoCartaBridge:
                 self._page_link_cache.clear()
             self._page_link_cache[cache_key] = payload
         return deepcopy(payload)
+
+    @_guard
+    @_links_locked
+    def align_prices_to_dishes(self, template_id, page_slug: str) -> dict:
+        """Sube/baja los precios justo al ras de la base de las letras del platillo."""
+        tid = int(template_id)
+        manifest, page, groups, _slot_info = self._effective_link_groups(
+            tid, page_slug)
+        path = None
+        cached = getattr(self, "_manifest_cache", {}).get(
+            (tid, os.path.realpath(self.db_path)))
+        if cached is not None:
+            path = cached[2]
+        if not path:
+            path, _manifest = self._find_manifest(tid)
+        # Manifest y pagina SIN calibracion: se mide contra el arte real.
+        deltas = preview_engine.measure_dish_price_baseline_deltas(
+            path, manifest, page, self.db_path)
+        changed = []
+        for group in groups:
+            if not group.pairs:
+                continue
+            head = min(group.pairs, key=lambda p: (p.line_index, p.slot_id))
+            delta = deltas.get(int(head.price_layer_index))
+            if delta is None or abs(float(delta)) < 0.8:
+                continue
+            current = float(getattr(head, "price_dy_offset", 0.0) or 0.0)
+            if abs(float(delta) - current) <= 0.35:
+                continue
+            moved = _set_group_price_dy(group, delta)
+            if moved is group:
+                continue
+            changed.append(moved)
+        delta_map = {str(k): round(float(v), 3) for k, v in deltas.items()}
+        if not changed:
+            payload = self.get_page_link_groups(tid, page_slug)
+            payload["aligned_layers"] = 0
+            payload["already_aligned"] = True
+            payload["deltas"] = delta_map
+            return payload
+        self._record_link_move(changed[0])
+        repo = self._repo()
+        try:
+            for group in changed:
+                links_model.save_link_group(repo.conn, group)
+        finally:
+            repo.close()
+        # El preview y las guias de esta pagina se leen del fondo + calibracion.
+        cache = preview_engine._CACHE
+        with cache._lock:
+            cache._link_overrides = {}
+            cache._applied_pages = {}
+            cache._guides = {}
+        self._session_dirty = True
+        payload = self.get_page_link_groups(tid, page_slug)
+        payload["aligned_layers"] = len(changed)
+        payload["already_aligned"] = False
+        payload["deltas"] = delta_map
+        return payload
 
     @_guard
     @_links_locked
@@ -5486,6 +5563,7 @@ class AutoCartaBridge:
                         or any(
                             abs(float(p.get("dx_offset") or 0.0)) > 0.01
                             or abs(float(p.get("dy_offset") or 0.0)) > 0.01
+                            or abs(float(p.get("price_dy_offset") or 0.0)) > 0.01
                             for p in pairs
                         )
                     ):
