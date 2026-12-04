@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.16.5 — 2026-12-04 · Paridad de `style_runs` al unificar fuentes reemplazadas (`Futura-75Bold → Futura-Bold`) y tolerancia de decimales
+
+- **Paridad de formato tras reemplazo de fuente (`exporter/photoshop_exporter.py`):** `verify_editable` ahora fusiona runs adyacentes de formato idéntico sin depender de `font_name` (`include_font=False`) al validar formato, proyecta `font_map` sobre los runs originales antes de verificar fuentes y redondea floats a 2 decimales en `_norm_run_sig` (p. ej. `41.02551` vs `41.02552`), eliminando falsos bloqueos *"style_runs (formato) distinto"* cuando Photoshop unifica runs contiguos de `Futura-75Bold` + `Futura-Bold`.
+
+---
+
 ## 1.16.4 — 2026-12-04 · Verificación de `style_runs` tolerante a espacios colapsados en correcciones del Revisor
 
 - **Paridad de formato en capas editadas (`exporter/photoshop_exporter.py`):** `verify_editable` ahora proyecta los rangos originales tras `replacements` (`_project_old_runs`) y omite runs que solo contienen espacios/saltos al comparar formato (`_merge_style_runs(..., skip_whitespace=True)`). Así, limpiar dobles espacios o corregir texto en capas con espacios sueltos de otro tamaño (como `Pag 17 / Pastel de queso fresa`) ya no dispara falsos errores *"style_runs (formato) distinto"*, mientras cualquier alteración real de formato en texto visible sigue bloqueando.

@@ -332,3 +332,37 @@ def test_style_runs_verification_ignores_collapsed_whitespace_run_on_text_fix():
     assert any("style_runs (formato) distinto" in p for p in ver_bad["problems"])
 
 
+def test_style_runs_verification_accepts_unified_font_override_and_float_jitter():
+    """Al reemplazar Futura-75Bold -> Futura-Bold, runs adyacentes del mismo tamano
+    se fusionan en Photoshop y floats como 41.02551->41.02552 no deben disparar fallo."""
+    txt = "Pastel de queso fresa (1 pza.)\r"
+    raw_old = [
+        {"start": 0, "end": 10, "font_name": "Futura-75Bold", "font_size": 50.0, "leading": 74.59184},
+        {"start": 10, "end": 22, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.59184},
+        {"start": 22, "end": 31, "font_name": "Futura", "font_size": 41.02551, "leading": 74.59184},
+    ]
+    raw_new = [
+        {"start": 0, "end": 22, "font_name": "Futura-Bold", "font_size": 50.0, "leading": 74.59183},
+        {"start": 22, "end": 31, "font_name": "Futura", "font_size": 41.02552, "leading": 74.59183},
+    ]
+    base = {
+        "color_mode": "CMYK", "dpi": 300.0, "icc_profile_name": "Coated FOGRA39",
+        "icc_profile_bytes": 1234, "width": 2500, "height": 3500, "errors": [],
+        "groups": [{"path": "Pag 17", "visible": True}],
+    }
+    lp = "Pag 17 / Pastel de queso fresa (1 pza.) Sinfonía de"
+    src = dict(base, layers=[{"index": 10, "path": lp, "name": "Pastel", "visible": True,
+                              "text": {"text": txt, "engine": {"style_runs": raw_old}}}])
+    new = dict(base, layers=[{"index": 10, "path": lp, "name": "Pastel", "visible": True,
+                              "text": {"text": txt, "engine": {"style_runs": raw_new}}}])
+    plan = {"ready_updates": [{"layer_index": 10, "layer_path": lp, "layer_name": "Pastel",
+                               "match_text": txt, "new_text": txt, "replacements": []}]}
+    ver = PE.verify_editable(
+        "dummy.tif", src, {"slots": []}, plan, {},
+        font_map={"Futura-75Bold": {"postscript": "Futura-Bold", "user_override": True}},
+        new_inspect=new,
+    )
+    assert ver["ok"] is True, ver["problems"]
+
+
+

@@ -371,9 +371,19 @@ def _occurrence_rank(layers: list, path: str, layer_index):
 _RUN_POS = {"index", "start", "end", "substring"}
 
 
+def _round_sig_value(val):
+    if isinstance(val, float):
+        return round(val, 2)
+    if isinstance(val, list):
+        return [_round_sig_value(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _round_sig_value(v) for k, v in val.items()}
+    return val
+
+
 def _norm_run_sig(run: dict, *, include_font: bool = True) -> dict:
     skip = _RUN_POS if include_font else (_RUN_POS | {"font_name", "font_index"})
-    sig = {k: v for k, v in run.items() if k not in skip}
+    sig = {k: _round_sig_value(v) for k, v in run.items() if k not in skip}
     # Con auto_leading=True Photoshop ignora el campo numerico `leading` y al
     # guardar puede arrastrar el leading del run previo sin cambiar el layout.
     if sig.get("auto_leading"):
@@ -382,7 +392,8 @@ def _norm_run_sig(run: dict, *, include_font: bool = True) -> dict:
 
 
 def _merge_style_runs(runs: list, text: str | None = None, *,
-                      skip_whitespace: bool = False) -> list:
+                      skip_whitespace: bool = False,
+                      include_font: bool = True) -> list:
     """Fusiona runs adyacentes con estilo identico. PS re-segmenta los espacios
     al editar texto (p. ej. 17->19 runs) sin cambiar el formato real; conservar
     font_name permite seguir validando fuentes sobre los runs fusionados.
@@ -390,6 +401,8 @@ def _merge_style_runs(runs: list, text: str | None = None, *,
     Con ``skip_whitespace=True`` y ``text`` se omiten runs que solo contienen
     espacios/saltos (p. ej. un espacio suelto de 41 pt entre '(160 g)' y un
     bloque de 50 pt que desaparece al limpiar dobles espacios del Revisor).
+    Con ``include_font=False`` se fusionan runs adyacentes de igual formato
+    aunque su fuente haya cambiado (p. ej. Futura-75Bold -> Futura-Bold).
     """
     merged = []
     for r in runs:
@@ -398,12 +411,30 @@ def _merge_style_runs(runs: list, text: str | None = None, *,
             if isinstance(rs, int) and isinstance(re_, int):
                 if re_ <= rs or not text[max(0, rs):max(0, re_)].strip():
                     continue
-        sig = _norm_run_sig(r, include_font=True)
+        sig = _norm_run_sig(r, include_font=include_font)
         if merged and merged[-1][0] == sig:
             merged[-1][1]["end"] = r.get("end")
             continue
         merged.append((sig, dict(r)))
     return [m[1] for m in merged]
+
+
+def _apply_font_map_to_runs(runs: list, font_map: dict) -> list:
+    """Proyecta los reemplazos esperados de ``font_map`` sobre los runs fuente
+    para que runs adyacentes unificados a la misma fuente se fusionen igual que
+    en el TIFF guardado por Photoshop."""
+    if not font_map:
+        return [dict(r) for r in runs]
+    out = []
+    for r in runs:
+        nr = dict(r)
+        of = nr.get("font_name")
+        mapped = (font_map.get(of) or {}).get("postscript") if of else None
+        if mapped:
+            nr["_orig_font_name"] = of
+            nr["font_name"] = mapped
+        out.append(nr)
+    return out
 
 
 def _project_old_runs(raw_old: list, replacements: list) -> list:
@@ -729,12 +760,18 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
         raw_old = (((old_layer or {}).get("text") or {}).get("engine") or {}).get("style_runs") or []
         raw_new = ((new_layer.get("text") or {}).get("engine") or {}).get("style_runs") or []
         proj_old = _project_old_runs(raw_old, upd.get("replacements") or [])
-        old_runs = _merge_style_runs(proj_old, text=new_text, skip_whitespace=True)
-        new_runs = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True)
-        if [_fmt_sig(r) for r in old_runs] != [_fmt_sig(r) for r in new_runs]:
+        old_fmt = _merge_style_runs(proj_old, text=new_text, skip_whitespace=True, include_font=False)
+        new_fmt = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True, include_font=False)
+        if [_fmt_sig(r) for r in old_fmt] != [_fmt_sig(r) for r in new_fmt]:
             problems.append("style_runs (formato) distinto en %s" % upd["layer_path"])
+        mapped_old = _apply_font_map_to_runs(proj_old, font_map)
+        old_runs = _merge_style_runs(mapped_old, text=new_text, skip_whitespace=True, include_font=True)
+        new_runs = _merge_style_runs(raw_new, text=new_text, skip_whitespace=True, include_font=True)
         for i in range(max(len(old_runs), len(new_runs))):
-            of = old_runs[i].get("font_name") if i < len(old_runs) else None
+            orun = old_runs[i] if i < len(old_runs) else {}
+            of = orun.get("_orig_font_name") or orun.get("font_name")
+            expected = orun.get("font_name") if orun.get("_orig_font_name") else (
+                font_map.get(of, {}).get("postscript") if of else None)
             nf = new_runs[i].get("font_name") if i < len(new_runs) else None
             if nf == "Futura-75Bold":
                 futura75_runs += 1
@@ -746,7 +783,6 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
                     continue
                 myriad_fallbacks.append({"layer_index": li, "run": i, "old": of, "new": nf})
                 continue
-            expected = font_map.get(of, {}).get("postscript") if of else None
             if expected and nf != expected:
                 font_violations.append({"layer_index": li, "run": i,
                                         "old": of, "expected": expected, "new": nf})
