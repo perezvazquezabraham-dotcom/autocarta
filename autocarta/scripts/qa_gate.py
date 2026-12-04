@@ -3,7 +3,7 @@
 Uso:
     python autocarta/scripts/qa_gate.py --fast
     python autocarta/scripts/qa_gate.py --scope all --json
-    python autocarta/scripts/qa_gate.py --with-ui --with-photoshop --master "C:\\...\\Carta.tif"
+    python autocarta/scripts/qa_gate.py --with-ui --with-photoshop --master "<ruta-a-la-carta.tif>"
 
 Gates:
   1. js_syntax    node --check del app.js real.
