@@ -298,13 +298,16 @@ function collectPageSets(doc, names) {
 }
 
 // Muestra SOLO la pagina indicada; oculta grupos legacy; conserva el resto de
-// capas raiz (p. ej. "Fondo") tal cual estaban.
+// capas raiz (p. ej. "Fondo") tal cual estaban. Solo escribe visible cuando el
+// valor cambia: cada asignacion crea historial/redibujo y en TIFF de 1 GB pesa.
 function showOnlyPage(doc, pageName) {
     var names = pageNames(), pageSets = collectPageSets(doc, names), parents = [];
     var i, j, it, parent;
     for (i = 0; i < doc.layers.length; i++) {
         it = doc.layers[i];
-        if (it.typename === "LayerSet" && isLegacyName(it.name)) { it.visible = false; }
+        if (it.typename === "LayerSet" && isLegacyName(it.name) && it.visible !== false) {
+            it.visible = false;
+        }
     }
     // Un contenedor (nivel 0) de paginas anidadas solo queda visible si
     // contiene la pagina pedida.
@@ -312,15 +315,17 @@ function showOnlyPage(doc, pageName) {
         parent = pageSets[i].parent;
         if (!parent || layerInArray(parents, parent)) { continue; }
         parents.push(parent);
-        parent.visible = false;
+        var parentVis = false;
         for (j = 0; j < pageSets.length; j++) {
             if (pageSets[j].parent === parent && pageSets[j].name === pageName) {
-                parent.visible = true;
+                parentVis = true;
             }
         }
+        if (parent.visible !== parentVis) { parent.visible = parentVis; }
     }
     for (i = 0; i < pageSets.length; i++) {
-        pageSets[i].set.visible = (pageSets[i].name === pageName);
+        var want = (pageSets[i].name === pageName);
+        if (pageSets[i].set.visible !== want) { pageSets[i].set.visible = want; }
     }
 }
 
@@ -344,19 +349,29 @@ function snapshotTopVisibility(doc) {
 }
 
 // Restaura primero hijos (nivel 1) y luego padres para no dejar bits alterados.
+// Toca TODOS los grupos raiz (paginas y contenedores) y solo escribe diferencias.
 function restoreTopVisibility(doc, snap) {
+    if (!snap) { return; }
     var i, j, top;
     for (i = 0; i < snap.length; i++) {
         try {
             top = doc.layers[snap[i].idx];
             if (!top || top.typename !== "LayerSet") { continue; }
             for (j = 0; j < snap[i].subs.length; j++) {
-                try { top.layers[snap[i].subs[j].subIdx].visible = snap[i].subs[j].vis; } catch (e1) {}
+                try {
+                    var sub = top.layers[snap[i].subs[j].subIdx];
+                    if (sub && sub.visible !== snap[i].subs[j].vis) {
+                        sub.visible = snap[i].subs[j].vis;
+                    }
+                } catch (e1) {}
             }
         } catch (e) {}
     }
     for (i = 0; i < snap.length; i++) {
-        try { doc.layers[snap[i].idx].visible = snap[i].vis; } catch (e2) {}
+        try {
+            top = doc.layers[snap[i].idx];
+            if (top && top.visible !== snap[i].vis) { top.visible = snap[i].vis; }
+        } catch (e2) {}
     }
 }
 
@@ -364,8 +379,10 @@ function setPageVisible(doc, pageName, vis) {
     var names = pageNames(), pageSets = collectPageSets(doc, names), i;
     for (i = 0; i < pageSets.length; i++) {
         if (pageSets[i].name === pageName) {
-            pageSets[i].set.visible = vis;
-            if (vis && pageSets[i].parent) { pageSets[i].parent.visible = true; }
+            if (pageSets[i].set.visible !== vis) { pageSets[i].set.visible = vis; }
+            if (vis && pageSets[i].parent && pageSets[i].parent.visible !== true) {
+                pageSets[i].parent.visible = true;
+            }
             return;
         }
     }
@@ -516,6 +533,24 @@ function buildFontIndex() {
     FONT_INDEX_BUILT = true;
 }
 
+// Lazy: app.fonts tiene 1000+ fuentes y recorrerlas por COM cuesta 5-15 s por
+// documento. getByName es O(1); el indice completo solo se arma cuando el
+// nombre pedido no existe (busqueda por familia/peso). Solo se acepta si el
+// PostScript devuelto coincide: getByName tambien puede resolver por familia.
+function lookupAppFont(psName) {
+    if (!psName) { return null; }
+    if (PS_FONTS_BY_PS.hasOwnProperty(psName)) { return PS_FONTS_BY_PS[psName]; }
+    var ft = null;
+    try { ft = app.fonts.getByName(psName); } catch (eGet) { ft = null; }
+    if (!ft) { return null; }
+    var realPs = "";
+    try { realPs = String(ft.postScriptName || ""); } catch (ePs) { realPs = ""; }
+    if (!realPs || realPs.toLowerCase() !== String(psName).toLowerCase()) { return null; }
+    PS_FONTS_BY_PS[psName] = ft;
+    if (!PS_FONTS_BY_PS.hasOwnProperty(realPs)) { PS_FONTS_BY_PS[realPs] = ft; }
+    return ft;
+}
+
 function normFontStr(s) {
     return String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -566,18 +601,27 @@ function parseFontStyle(styleStr) {
 
 function resolveAppFont(psName) {
     if (!psName || psName === "AdobeInvisFont") { return null; }
-    buildFontIndex();
 
-    if (PS_FONTS_BY_PS.hasOwnProperty(psName)) {
-        return { font: PS_FONTS_BY_PS[psName], changed: false, via: "exact" };
+    var direct = lookupAppFont(psName);
+    if (direct) {
+        return { font: direct, changed: false, via: "exact" };
     }
 
     if (typeof JOB !== "undefined" && JOB.font_map && JOB.font_map.hasOwnProperty(psName)) {
         var entry = JOB.font_map[psName];
         var mapped = (typeof entry === "string") ? entry : (entry && entry.postscript ? entry.postscript : null);
-        if (mapped && PS_FONTS_BY_PS.hasOwnProperty(mapped)) {
-            return { font: PS_FONTS_BY_PS[mapped], changed: (mapped !== psName), via: "job_font_map" };
+        if (mapped) {
+            var mappedFont = lookupAppFont(mapped);
+            if (mappedFont) {
+                return { font: mappedFont, changed: (mapped !== psName), via: "job_font_map" };
+            }
         }
+    }
+
+    buildFontIndex();
+
+    if (PS_FONTS_BY_PS.hasOwnProperty(psName)) {
+        return { font: PS_FONTS_BY_PS[psName], changed: false, via: "exact" };
     }
 
     var i, ft, lowReq = String(psName).toLowerCase();
@@ -950,8 +994,7 @@ try {
     ensureFolder(OUT_DIR); ensureFolder(PS_DIR); ensureFolder(COMPILED_DIR);
     if (LOG_FILE.exists) { LOG_FILE.remove(); }
     log("start; PS " + app.version);
-    buildFontIndex();
-    log("app.fonts indexadas: " + PS_FONTS_LIST.length);
+    log("indice de fuentes diferido (getByName primero)");
 
     // ---------------- ABRIR (solo lectura: nunca se guarda sobre JOB.source) ---
     var tOpen = nowS();
@@ -966,20 +1009,23 @@ try {
     };
     log("abierto " + doc.name + " " + RESULT.doc.width + "x" + RESULT.doc.height + " " + RESULT.doc.mode + " " + RESULT.doc.profile);
 
-    var origVis = snapshotTopVisibility(doc);
+    var origVis = flag("save_editable_tiff", false) ? snapshotTopVisibility(doc) : null;
     var pages = JOB.pages || [];
     var i, j, pg;
 
     // pre-localizacion de capas a editar (jerarquia completa + texto)
+    // Solo si hay ediciones: cada busqueda recorre el DOM por COM.
     var LY = {};
     var usedEdit = [];
-    for (i = 0; i < JOB.layers.length; i++) {
-        var jl0 = JOB.layers[i];
-        var loc = findLayerByPathAndText(doc, jl0.layer_path, jl0.match_text, usedEdit);
-        if (!loc) { throw new Error("capa no encontrada o texto no coincide: " + jl0.id + " (" + jl0.layer_path + ")"); }
-        LY[jl0.id] = loc;
-        usedEdit.push(loc);
-        log("capa " + jl0.id + " -> '" + loc.name + "' visible=" + loc.visible);
+    if (flag("apply_edits", false)) {
+        for (i = 0; i < JOB.layers.length; i++) {
+            var jl0 = JOB.layers[i];
+            var loc = findLayerByPathAndText(doc, jl0.layer_path, jl0.match_text, usedEdit);
+            if (!loc) { throw new Error("capa no encontrada o texto no coincide: " + jl0.id + " (" + jl0.layer_path + ")"); }
+            LY[jl0.id] = loc;
+            usedEdit.push(loc);
+            log("capa " + jl0.id + " -> '" + loc.name + "' visible=" + loc.visible);
+        }
     }
 
     // pre-localizacion de capas de precio por pagina (para fondos congelados)
@@ -987,34 +1033,39 @@ try {
     // congelar (incluidas las que comparten ruta con otra). NUNCA se lee
     // pl.visible aqui: con el grupo "Pag X" oculto el DOM devuelve la
     // visibilidad EFECTIVA (false); el bit real llega en expected_visible.
+    // Solo se localizan si se van a compilar fondos.
     var PRICE = {};
     var usedPrice = [];
-    for (i = 0; i < pages.length; i++) {
-        pg = pages[i];
-        var arr = [];
-        var specs = pg.price_layer_specs || [];
-        for (j = 0; j < specs.length; j++) {
-            var pl = findLayerByPathAndText(doc, specs[j].layer_path, specs[j].match_text, usedPrice);
-            if (!pl) { throw new Error("capa de precio no encontrada: " + specs[j].layer_path); }
-            usedPrice.push(pl);
-            arr.push({ layer: pl, expected: (specs[j].expected_visible !== false) });
+    if (flag("compile_backgrounds", false)) {
+        for (i = 0; i < pages.length; i++) {
+            pg = pages[i];
+            var arr = [];
+            var specs = pg.price_layer_specs || [];
+            for (j = 0; j < specs.length; j++) {
+                var pl = findLayerByPathAndText(doc, specs[j].layer_path, specs[j].match_text, usedPrice);
+                if (!pl) { throw new Error("capa de precio no encontrada: " + specs[j].layer_path); }
+                usedPrice.push(pl);
+                arr.push({ layer: pl, expected: (specs[j].expected_visible !== false) });
+            }
+            PRICE[pg.name] = arr;
         }
-        PRICE[pg.name] = arr;
     }
 
     // pre-localizacion de capas a ocultar (borrado de platillos)
     var HIDE = [];
     var usedHide = [];
     var hideLayers = (JOB.hide_layers && (JOB.hide_layers instanceof Array)) ? JOB.hide_layers : [];
-    for (i = 0; i < hideLayers.length; i++) {
-        var hl = hideLayers[i];
-        var hLoc = null;
-        try {
-            hLoc = findLayerByPathAndText(doc, hl.layer_path, hl.match_text, usedHide);
-        } catch (eHideFind) { hLoc = null; }
-        if (!hLoc) { hLoc = findLayerByPath(doc, hl.layer_path); }
-        if (hLoc) { usedHide.push(hLoc); }
-        HIDE.push({ spec: hl, layer: hLoc });
+    if (flag("apply_edits", false)) {
+        for (i = 0; i < hideLayers.length; i++) {
+            var hl = hideLayers[i];
+            var hLoc = null;
+            try {
+                hLoc = findLayerByPathAndText(doc, hl.layer_path, hl.match_text, usedHide);
+            } catch (eHideFind) { hLoc = null; }
+            if (!hLoc) { hLoc = findLayerByPath(doc, hl.layer_path); }
+            if (hLoc) { usedHide.push(hLoc); }
+            HIDE.push({ spec: hl, layer: hLoc });
+        }
     }
 
     // ---------------- ORIGINALES (antes de editar, con precios) ---------------
@@ -1164,23 +1215,12 @@ try {
     // ---------------- TIFF EDITABLE CON CAPAS (limpio) ------------------------
     if (flag("save_editable_tiff", false)) {
         var tEditable = nowS();
+        // Regla 2: el bit visible real del maestro manda. NO se fuerza ninguna
+        // pagina visible (los grupos "Pag X" son artboards y suelen estar
+        // ocultos); forzarla producia fantasmas (p. ej. Pag 14 False->True).
         restoreTopVisibility(doc, origVis);
         if (flag("clean_legacy_groups", true)) {
             removeLegacyGroups(doc, "");
-        }
-        // garantiza al menos una pagina vigente visible (si ninguna, la primera)
-        var names = pageNames(), pageSets = collectPageSets(doc, names);
-        var anyVisible = false, firstEntry = null;
-        for (i = 0; i < pageSets.length; i++) {
-            if (!firstEntry) { firstEntry = pageSets[i]; }
-            if (pageSets[i].set.visible &&
-                    (!pageSets[i].parent || pageSets[i].parent.visible)) {
-                anyVisible = true;
-            }
-        }
-        if (!anyVisible && firstEntry) {
-            if (firstEntry.parent) { firstEntry.parent.visible = true; }
-            firstEntry.set.visible = true;
         }
         var edPath = JOB.editable_tiff_path || (OUT_DIR + "/editable.tif");
         ensureFolder(parentDir(edPath));

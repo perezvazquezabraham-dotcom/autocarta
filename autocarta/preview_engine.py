@@ -1272,19 +1272,12 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             return cached
 
     h, w = arr.shape[:2]
-    dark = bg_entry.get("_dark_mask") if bg_entry is not None else None
-    if dark is None:
-        ink = arr.astype(np.float64).mean(axis=2)
-        paper = float(np.median(ink))
-        # Soporta tanto texto oscuro sobre fondo claro (paper bajo en CMYK)
-        # como texto claro/blanco sobre fondo oscuro (paper alto en CMYK).
-        if paper > 90.0:
-            dark = ink < max(60.0, paper - 45.0)
-        else:
-            dark = ink > max(70.0, paper + 55.0)
+    ink = bg_entry.get("_ink_mean") if bg_entry is not None else None
+    if ink is None:
+        ink = arr.astype(np.float32).mean(axis=2)
         if bg_entry is not None:
             with _CACHE._lock:
-                bg_entry["_dark_mask"] = dark
+                bg_entry["_ink_mean"] = ink
 
     price_left_view = float(price_left_px) * float(f)
     x_right = int(min(w - 1, max(1, price_left_view - max(3.0, 10.0 * f))))
@@ -1294,6 +1287,17 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
     if x_right <= x_left_min + 2:
         x_left_min = 0
     font_view = font_px * f
+    # Mediana local de la banda donde viven estos platillos: una página con mitad
+    # superior oscura (texto claro) y mitad inferior clara (foto) engañaba a la
+    # mediana global y marcaba todo el fondo oscuro como tinta hasta x=0.
+    band_y0 = int(max(0, round(min(baselines) * f - 1.5 * font_view)))
+    band_y1 = int(min(h, round(max(baselines) * f + 2.5 * font_view)))
+    band_slice = ink[band_y0:max(band_y0 + 1, band_y1), x_left_min:x_right]
+    paper = float(np.median(band_slice)) if band_slice.size else float(np.median(ink))
+    if paper > 90.0:
+        dark = ink < max(60.0, paper - 45.0)
+    else:
+        dark = ink > max(70.0, paper + 55.0)
     margin_y = max(2, int(round(0.05 * font_view)))
     gap_limit = max(8, int(round(0.85 * font_view)))
     lead_limit = 0.95 * font_view
@@ -1310,13 +1314,15 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         if max_y <= wy0:
             max_y = int(min(h, round(yc + 0.9 * font_view)))
         if max_y <= wy0:
-            return None
+            continue
         # Zona X del texto: bloque de columnas con tinta a la izquierda del
         # precio dentro de su columna, para no mezclar columnas ni fotos.
         col_ink = dark[wy0:max_y, x_left_min:x_right].sum(axis=0)
         ink_cols = np.nonzero(col_ink > 1)[0] + x_left_min
         if ink_cols.size == 0:
-            return None
+            # Fila sin tinta en la ventana (el precio puede ir desfasado de la
+            # línea del platillo): se salta, nunca anula toda la columna.
+            continue
         xa, xb = int(ink_cols[0]), int(ink_cols[0])
         for c in ink_cols[1:]:
             if int(c) - xb > gap_limit:
@@ -1335,7 +1341,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         if in_band:
             bands.append((start, len(counts) - 1))
         if not bands:
-            return None
+            continue
         target = yc - 0.15 * font_view
         k0 = min(range(len(bands)),
                  key=lambda i: min(abs(wy0 + bands[i][0] - target),
@@ -1350,6 +1356,8 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             last = nxt
         rows.append((max(0, wy0 + bands[k0][0] - margin_y),
                      min(h, wy0 + last[1] + margin_y + 1)))
+    if not rows:
+        return None
     block0 = min(r[0] for r in rows)
     block1 = max(r[1] for r in rows)
     col_counts = dark[block0:block1, x_left_min:x_right].sum(axis=0)
@@ -1400,6 +1408,17 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
                 if not geom:
                     continue
                 baselines = [float(v) for _k, v in sorted(geom["baselines"].items())]
+                # Solo las líneas de los slots activos: las líneas de texto
+                # desbordado (ocultas o tapadas por el arte) no son platillos.
+                slot_lines = {
+                    int(slot.get("line_index")) for slot in (pl.get("slots") or [])
+                    if slot.get("line_index") is not None
+                }
+                if slot_lines:
+                    active = [float(v) for k, v in sorted(geom["baselines"].items())
+                              if int(k) in slot_lines]
+                    if active:
+                        baselines = active
                 # Si existe otra columna de precios estrictamente a la izquierda,
                 # acotar el escaneo del plato desde el borde derecho de esa columna.
                 x_left_px = 0.0
@@ -1412,8 +1431,17 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
                         x_left_px = max(x_left_px, o_right + 8.0)
                 layout = _dish_ink_layout(bg["cmyk"], baselines, geom["font_px"], f,
                                           left, bg_entry=bg, x_left_px=x_left_px)
-                if layout:
+                # Una franja de pocos px es una astilla del arte, no el nombre:
+                # se descarta para no encoger la caja del platillo.
+                min_width = 0.9 * float(geom["font_px"]) * f
+                if layout and layout["x1"] - layout["x0"] >= min_width:
                     out[int(pl.get("layer_index"))] = (layout["x0"] / f, layout["x1"] / f)
+                else:
+                    # Sin texto medible (arte tapado/desbordado): banda de su
+                    # columna, nunca la del precio ni la de la columna vecina.
+                    right_edge = left - max(3.0, 10.0 * f)
+                    if right_edge - x_left_px >= min_width:
+                        out[int(pl.get("layer_index"))] = (x_left_px, right_edge)
             return out
         except Exception:
             return {}

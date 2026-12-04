@@ -64,10 +64,39 @@ def compute_group_dy_base(group: LinkGroup) -> float:
         group.spacing_delta_px or 0.0)
 
 
+def _normalized_layer_path(value) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _words(text: str) -> list[str]:
+    return [
+        word.casefold() for word in re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
+        if word.casefold() not in _PRICE_TEXT_NOISE
+    ]
+
+
+def _slot_line_texts(layer: dict, slot: dict) -> list[str]:
+    """Líneas que el slot reclama; el desbordamiento oculto de Photoshop no cuenta."""
+    text = str(layer.get("original_text") or layer.get("text") or "")
+    lines = re.split(r"\r\n|\r|\n", text)
+    index = slot.get("line_index")
+    if index is not None:
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            index = None
+        if index is not None and 0 <= index < len(lines):
+            return [lines[index]]
+    context = str(slot.get("expected_line_context") or "").strip()
+    if context:
+        return [line for line in lines if context in line]
+    return []
+
+
 def is_integrated_price_layer(layer: dict, pair: LinkPair | None = None) -> bool:
     slots = list(layer.get("slots") or [])
-    separate_dish = bool(pair is not None and pair.dish_layer_index >= 0
-                         and pair.dish_layer_index != pair.price_layer_index)
+    layer_index = layer.get("layer_index")
+    layer_path = _normalized_layer_path(layer.get("layer_path"))
     if pair is not None:
         matching = [
             slot for slot in slots
@@ -80,24 +109,32 @@ def is_integrated_price_layer(layer: dict, pair: LinkPair | None = None) -> bool
             return True
     if any(bool(slot.get("is_inline")) for slot in slots):
         return True
-    if separate_dish:
+    if pair is not None and pair.dish_layer_index >= 0:
         return False
-    layer_index = layer.get("layer_index")
-    if layer_index is not None and any(
-            _as_int(slot.get("dish_layer_index"), -1) >= 0
-            and _as_int(slot.get("dish_layer_index"), -1) != int(layer_index)
-            for slot in slots):
-        return False
+    same_layer = False
+    for slot in slots:
+        dish_index = _as_int(slot.get("dish_layer_index"), -1)
+        price_index = _as_int(
+            layer_index if layer_index is not None else slot.get("layer_index"), -1)
+        if dish_index >= 0 and price_index >= 0:
+            if dish_index != price_index:
+                return False
+            same_layer = True
+        dish_path = _normalized_layer_path(slot.get("dish_layer_path"))
+        price_path = _normalized_layer_path(slot.get("layer_path")) or layer_path
+        if dish_path and price_path:
+            if dish_path != price_path:
+                return False
+            same_layer = True
     text = str(layer.get("original_text") or layer.get("text") or "")
-    words = [
-        word.casefold() for word in re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
-        if word.casefold() not in _PRICE_TEXT_NOISE
-    ]
-    if len(words) >= 2:
-        return True
-    layer_path = str(layer.get("layer_path") or "").strip()
-    return bool(layer_path and words and any(
-        str(slot.get("dish_layer_path") or "").strip() == layer_path for slot in slots))
+    if same_layer:
+        return bool(_words(text))
+    claimed = [line for slot in slots for line in _slot_line_texts(layer, slot)]
+    if claimed:
+        # Solo las líneas de los slots activos: las columnas de precio con texto
+        # desbordado (p. ej. "crema batida y caramelo.") siguen siendo precio.
+        return bool(_words("\r".join(claimed)))
+    return len(_words(text)) >= 2
 
 
 def _bbox_top(bbox: BBox):

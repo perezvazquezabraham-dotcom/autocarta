@@ -167,6 +167,8 @@
   let sheetProofTimer = null;
   let sheetProofGuidesSeq = 0;
   let lastSheetProofKey = "";
+  let sheetLinksSeq = 0;
+  const sheetLinkGroupsCache = new Map();
   let linksSeq = 0;
   let templatePagesSeq = 0;
   let contextSeq = 0;
@@ -2753,6 +2755,8 @@
     const groups = res && (res.groups || res.link_groups);
     if (!Array.isArray(groups)) return false;
     state.linkGroups = groups;
+    // Las cajas del rectángulo de la Hoja cambian con las ligas: revalidar.
+    sheetLinkGroupsCache.clear();
     const width = res.page_w ?? res.width;
     const height = res.page_h ?? res.height;
     if (width) state.linkPageW = Number(width);
@@ -3770,6 +3774,13 @@
     return `<button type="button" class="${cls}" data-portion-pid="${row.product_id}" title="Editar gramaje (principal y descripción)">${edited ? `<span class="portion-dot" aria-hidden="true"></span>` : ""}${escapeHtml(label)}</button>`;
   }
 
+  // Botón compacto de gramaje en la tabla de la Hoja (mismo flujo que Vista Previa).
+  function sheetPortionTriggerHtml(row) {
+    if (!row || !row.page_name) return "";
+    const portion = String(row.portion || "").trim();
+    return `<button type="button" class="portion-chip-btn sheet-portion-btn${portion ? "" : " is-subtle"}" data-portion-pid="${row.product_id}" title="Cambiar gramaje / porción (g/ml)">g/ml</button>`;
+  }
+
   function closePortionPopover() {
     if (!activePortionPop) return;
     activePortionPop.remove();
@@ -3931,8 +3942,10 @@
       applyPortionToState(row.product_id, last.portion, last.edited_count);
       closePortionPopover();
       toast(`Gramaje actualizado: ${last.portion || "sin gramaje"}`);
-      if (state.view === "sheet") renderSheetGrid();
-      else {
+      if (state.view === "sheet") {
+        renderSheetGrid();
+        scheduleSheetProof(0, true);
+      } else {
         renderPreviewTable();
         if (items.some((it) => it.live_preview_supported === true)) renderLiveProof();
       }
@@ -3950,7 +3963,7 @@
       applyPortionToState(row.product_id, saved.portion, saved.edited_count);
       closePortionPopover();
       toast("Gramaje restaurado");
-      if (state.view === "sheet") renderSheetGrid();
+      if (state.view === "sheet") { renderSheetGrid(); scheduleSheetProof(0, true); }
       else { renderPreviewTable(); renderLiveProof(); }
     });
   }
@@ -4572,6 +4585,130 @@
     else applySheetProofTransform();
   }
 
+  // Rectángulo del producto seleccionado sobre la vista previa de la Hoja.
+  // Cachea las ligas por página para que moverse entre filas no vuelva a pedirlas.
+  function clearSheetLinksOverlay() {
+    const overlay = $("sheetLinksOverlay");
+    if (!overlay) return;
+    overlay.innerHTML = "";
+    overlay.hidden = true;
+  }
+
+  function sheetSelectedTarget() {
+    const selected = state.selectedCells || [];
+    if (selected.length === 1 && selected[0].row) {
+      const cell = selected[0];
+      const meta = (cell.row.metaByCat || {})[cell.catCode];
+      return {
+        productId: cell.row.product_id,
+        slotId: meta && meta.slot_id != null ? meta.slot_id : cell.row.slot_id,
+      };
+    }
+    const sel = state.selStart;
+    const row = sel ? (state.sheetRows || [])[Number(sel.r)] : null;
+    if (row) {
+      const cat = Number.isInteger(Number(sel.c)) ? (state.categories || [])[Number(sel.c)] : state.activeCategory;
+      const meta = cat ? (row.metaByCat || {})[cat.code] : null;
+      return {
+        productId: row.product_id,
+        slotId: meta && meta.slot_id != null ? meta.slot_id : row.slot_id,
+      };
+    }
+    const fallback = typeof sheetProofMetaForSelection === "function" ? sheetProofMetaForSelection() : null;
+    if (fallback && fallback.row) {
+      return {
+        productId: fallback.row.product_id,
+        slotId: fallback.meta && fallback.meta.slot_id != null ? fallback.meta.slot_id : fallback.row.slot_id,
+      };
+    }
+    return { productId: null, slotId: null };
+  }
+
+  function sheetSelectedProductId() {
+    return sheetSelectedTarget().productId;
+  }
+
+  function sheetLinkPairForProduct(payload, productId, slotId = null) {
+    if (!payload || !payload.ok || (productId === null || productId === undefined) && (slotId === null || slotId === undefined)) {
+      return null;
+    }
+    const groups = payload.groups || payload.link_groups || [];
+    if (slotId !== null && slotId !== undefined) {
+      for (const group of groups) {
+        const bySlot = (group.pairs || []).find((entry) =>
+          (entry.slot_db_id !== null && entry.slot_db_id !== undefined && String(entry.slot_db_id) === String(slotId))
+          || (entry.slot_id !== null && entry.slot_id !== undefined && String(entry.slot_id) === String(slotId))
+        );
+        if (bySlot) return bySlot;
+      }
+    }
+    if (productId === null || productId === undefined) return null;
+    for (const group of groups) {
+      const pair = (group.pairs || []).find((entry) => String(entry.product_id) === String(productId));
+      if (pair) return pair;
+    }
+    return null;
+  }
+
+  function paintSheetLinksOverlay(payload) {
+    const overlay = $("sheetLinksOverlay");
+    if (!overlay) return;
+    overlay.innerHTML = "";
+    const target = sheetSelectedTarget();
+    const pair = sheetLinkPairForProduct(payload, target.productId, target.slotId);
+    const valid = (box) => !!box && Number(box.w) > 0 && Number(box.h) > 0;
+    if (!pair || !valid(pair.price_box)) {
+      overlay.hidden = true;
+      return;
+    }
+    const boxes = [valid(pair.dish_box) ? pair.dish_box : null, pair.price_box].filter(Boolean);
+    const left = Math.min(...boxes.map((b) => Number(b.x)));
+    const top = Math.min(...boxes.map((b) => Number(b.y)));
+    const right = Math.max(...boxes.map((b) => Number(b.x) + Number(b.w)));
+    const bottom = Math.max(...boxes.map((b) => Number(b.y) + Number(b.h)));
+    const box = document.createElement("div");
+    box.className = "sheet-link-box";
+    box.style.left = `${left * 100}%`;
+    box.style.top = `${top * 100}%`;
+    box.style.width = `${Math.max(0.5, (right - left) * 100)}%`;
+    box.style.height = `${Math.max(0.5, (bottom - top) * 100)}%`;
+    ["is-tl", "is-tr", "is-bl", "is-br"].forEach((corner) => {
+      const dot = document.createElement("span");
+      dot.className = `sheet-link-corner ${corner}`;
+      box.appendChild(dot);
+    });
+    overlay.appendChild(box);
+    if (Number.isFinite(Number(pair.baseline_y))) {
+      const base = document.createElement("div");
+      base.className = "sheet-link-baseline";
+      base.style.top = `${Number(pair.baseline_y) * 100}%`;
+      overlay.appendChild(base);
+    }
+    overlay.hidden = false;
+  }
+
+  function requestSheetLinksOverlay(meta) {
+    const overlay = $("sheetLinksOverlay");
+    if (!overlay || !meta || meta.template_id === null || meta.template_id === undefined || !meta.page_slug) {
+      clearSheetLinksOverlay();
+      return;
+    }
+    const key = `${meta.template_id}::${meta.page_slug}`;
+    const cached = sheetLinkGroupsCache.get(key);
+    if (cached) {
+      paintSheetLinksOverlay(cached);
+      return;
+    }
+    const seq = ++sheetLinksSeq;
+    api("get_page_link_groups", meta.template_id, meta.page_slug).then((res) => {
+      if (seq !== sheetLinksSeq) return;
+      if (res && res.ok) sheetLinkGroupsCache.set(key, res);
+      paintSheetLinksOverlay(res);
+    }).catch(() => {
+      if (seq === sheetLinksSeq) clearSheetLinksOverlay();
+    });
+  }
+
   async function loadSheetProofGuides(meta) {
     const overlay = $("sheetProofGuidesOverlay");
     const seq = ++sheetProofGuidesSeq;
@@ -4880,6 +5017,7 @@
 
   function setSheetProofOpen(open) {
     state.sheetProofOpen = !!open;
+    if (!open && typeof clearSheetLinksOverlay === "function") clearSheetLinksOverlay();
     syncSheetProofPanel();
     saveSheetLayout();
     if (open) scheduleSheetProof(0);
@@ -4912,6 +5050,7 @@
       clearTimeout(sheetProofTimer);
       sheetProofTimer = null;
       if (loader) loader.hidden = true;
+      if (typeof clearSheetLinksOverlay === "function") clearSheetLinksOverlay();
       return;
     }
 
@@ -4932,6 +5071,7 @@
       if (metaLabel) metaLabel.textContent = "Sin vínculo";
       if (expand) expand.disabled = true;
       loadSheetProofGuides(null);
+      if (typeof clearSheetLinksOverlay === "function") clearSheetLinksOverlay();
       return;
     }
 
@@ -4951,6 +5091,7 @@
       if (metaLabel) metaLabel.textContent = `${context.catCode} · Sin vínculo`;
       if (expand) expand.disabled = true;
       loadSheetProofGuides(null);
+      if (typeof clearSheetLinksOverlay === "function") clearSheetLinksOverlay();
       return;
     }
     const pageLabel = formatSheetPageBtn(meta.page_name)
@@ -4965,6 +5106,7 @@
     if (!force && key === lastSheetProofKey) {
       if (image) image.hidden = false;
       loadSheetProofGuides(meta);
+      if (typeof requestSheetLinksOverlay === "function") requestSheetLinksOverlay(meta);
       return;
     }
 
@@ -5006,6 +5148,7 @@
             lastSheetProofKey = key;
             if (state.sheetProofGuides && guideSeq === sheetProofGuidesSeq) renderSheetProofGuides(guidesRes);
             else loadSheetProofGuides(null);
+            if (typeof requestSheetLinksOverlay === "function") requestSheetLinksOverlay(meta);
             resolve();
           };
           if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
@@ -5017,6 +5160,7 @@
         empty.hidden = false;
         empty.textContent = (res && res.error) || "No se pudo mostrar esta página";
         loadSheetProofGuides(null);
+        if (typeof clearSheetLinksOverlay === "function") clearSheetLinksOverlay();
         toast(empty.textContent, true, "sheet_proof");
       }
     } catch (error) {
@@ -5026,6 +5170,7 @@
       empty.hidden = false;
       empty.textContent = (error && error.message) || "No se pudo mostrar esta página";
       loadSheetProofGuides(null);
+      if (typeof clearSheetLinksOverlay === "function") clearSheetLinksOverlay();
       toast(empty.textContent, true, "sheet_proof");
     } finally {
       clearTimeout(loaderTimer);
@@ -5209,6 +5354,7 @@
             ${pageJumpBtn}
             <span class="dish-name">${highlightTypoWords(row.display_name, spell, row.product_id)}</span>
             ${portionBadgeHtml(row.display_name, row.portion)}
+            ${typeof sheetPortionTriggerHtml === "function" ? sheetPortionTriggerHtml(row) : ""}
             ${priceLabelText(row.price_label) ? `<span class="price-tag">${escapeHtml(priceLabelText(row.price_label))}</span>` : ""}
             ${flaggedEntry ? overflowBadgeHtml(flaggedEntry.product_price_id) : ""}
             ${targetMeta ? "" : `<span class="pill-badge badge-unlinked" title="Este producto aún no está enlazado a una capa del diseño">Sin vínculo</span>`}
@@ -5242,6 +5388,12 @@
         jumpFromSheetToDish(row, targetMeta);
       });
 
+      const sheetPortionBtn = tr.querySelector(".sheet-portion-btn");
+      if (sheetPortionBtn) sheetPortionBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openPortionPopover(sheetPortionBtn, row);
+      });
+
       const spellMarks = tr.querySelectorAll("[data-spell-pid]");
       if (spellMarks.length && spell) {
         spellMarks.forEach((el) => {
@@ -5254,6 +5406,28 @@
         td.addEventListener("mousedown", (e) => onSheetCellMouseDown(e, td));
         td.addEventListener("mouseenter", (e) => onSheetCellMouseEnter(e, td));
         td.addEventListener("dblclick", () => startInlineSheetEdit(td));
+      });
+
+      // Hacer clic en el nombre del platillo o en Original también selecciona la fila
+      // para encuadrar el producto en la vista previa lateral sin tener que atinar al precio.
+      tr.querySelectorAll("td.col-dish-sheet, td.col-locked").forEach((td) => {
+        td.addEventListener("mousedown", (e) => {
+          if (e.button !== 0) return;
+          if (e.target.closest("button, input, textarea, [data-spell-pid]")) return;
+          const activeIdx = state.activeCategory
+            ? Math.max(0, state.categories.findIndex((c) => c.code === state.activeCategory.code))
+            : 0;
+          const colIdx = state.selStart && Number.isInteger(state.selStart.c) && state.selStart.c < state.categories.length
+            ? state.selStart.c
+            : activeIdx;
+          const targetCell = tr.querySelector(`td.cell-editable[data-c="${colIdx}"]`) || tr.querySelector("td.cell-editable");
+          if (targetCell) {
+            state.sheetProofPageOverride = null;
+            state.selStart = { r: Number(targetCell.dataset.r), c: Number(targetCell.dataset.c) };
+            state.selEnd = { ...state.selStart };
+            updateSheetSelectionVisuals();
+          }
+        });
       });
 
       const delBtn = tr.querySelector(".row-del-btn");
@@ -5806,10 +5980,12 @@
   }
 
   function updateSheetSelectionVisuals() {
-    scheduleSheetProof(140);
     document.querySelectorAll("#sheetTableBody td.cell-selected").forEach((el) => el.classList.remove("cell-selected"));
     state.selectedCells = [];
-    if (!state.selStart || !state.selEnd) return;
+    if (!state.selStart || !state.selEnd) {
+      scheduleSheetProof(140);
+      return;
+    }
 
     const rMin = Math.min(state.selStart.r, state.selEnd.r);
     const rMax = Math.max(state.selStart.r, state.selEnd.r);
@@ -5860,6 +6036,15 @@
       <span class="stat-chip">Variación media: <strong>${Number(varPct) >= 0 ? "+" : ""}${varPct}%</strong></span>
     `;
     refreshSheetVariationPills();
+    if (state.view === "sheet" && state.sheetProofOpen && typeof requestSheetLinksOverlay === "function") {
+      const ctx = typeof sheetProofContextForSelection === "function" ? sheetProofContextForSelection() : null;
+      if (ctx && ctx.meta) {
+        const cacheKey = `${ctx.meta.template_id}::${ctx.meta.page_slug}`;
+        const cached = sheetLinkGroupsCache.get(cacheKey);
+        if (cached) paintSheetLinksOverlay(cached);
+      }
+    }
+    scheduleSheetProof(140);
   }
 
   async function pasteGridIntoSheet(text) {
@@ -7672,6 +7857,102 @@
     add(comp === "jpeg" ? "PDF ligero (alta calidad)" : "PDF sin pérdida");
   }
 
+  // Guías del modal Exportar. Se dibujan solo si "Guías de corte" está marcado,
+  // y el marco de corte + margen de seguridad aparecen SIEMPRE (aunque el
+  // formato sea JPG/TIF sin sangría ni marcas) para que el toggle se note.
+  function drawExportPreviewGuides(ctx, geo, scale, X, Y) {
+    const [tx0, ty0, tx1, ty1] = geo.trim;
+    const ax = X(geo.place[0]);
+    const ay = Y(geo.place[1]);
+    const aw = geo.place[2] * scale;
+    const ah = geo.place[3] * scale;
+    const strokeBox = (box, color, width, dash) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash || []);
+      ctx.strokeRect(X(box[0]) + 0.5, Y(box[1]) + 0.5,
+                     Math.max(1, (box[2] - box[0]) * scale - 1),
+                     Math.max(1, (box[3] - box[1]) * scale - 1));
+      ctx.restore();
+    };
+    const line = (x1, y1, x2, y2, color, width, dash) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash || []);
+      ctx.beginPath();
+      ctx.moveTo(X(x1), Y(y1));
+      ctx.lineTo(X(x2), Y(y2));
+      ctx.stroke();
+      ctx.restore();
+    };
+    // Franja que se recorta cuando la sangría viene incluida en el arte.
+    if (geo.pdfOn && geo.bleedMode === "included" && geo.bleedMm > 0) {
+      ctx.fillStyle = "rgba(220, 38, 38, 0.14)";
+      ctx.fillRect(ax, ay, aw, Math.max(0, Y(ty0) - ay));
+      ctx.fillRect(ax, Y(ty1), aw, Math.max(0, ay + ah - Y(ty1)));
+      ctx.fillRect(ax, Y(ty0), Math.max(0, X(tx0) - ax), Math.max(0, Y(ty1) - Y(ty0)));
+      ctx.fillRect(X(tx1), Y(ty0), Math.max(0, ax + aw - X(tx1)), Math.max(0, Y(ty1) - Y(ty0)));
+    }
+    if (geo.bleedMm > 0) strokeBox(geo.bleedBox, "#0284c7", 1, [4, 3]);
+    // Corte: trazo claro ancho + verde punteado encima (contraste doble).
+    strokeBox(geo.trim, "rgba(255, 255, 255, 0.95)", 3);
+    strokeBox(geo.trim, "#0f766e", 1.4, [5, 3]);
+    // Esquinas de referencia y margen interior de seguridad de 5 mm.
+    const tick = Math.max(2, Math.min(6, (tx1 - tx0) / 5, (ty1 - ty0) / 5));
+    [[tx0, ty0, 1, 1], [tx1, ty0, -1, 1], [tx0, ty1, 1, -1], [tx1, ty1, -1, -1]]
+      .forEach(([cx, cy, hx, hy]) => {
+        line(cx, cy, cx + hx * tick, cy, "#0f766e", 1.4);
+        line(cx, cy, cx, cy + hy * tick, "#0f766e", 1.4);
+      });
+    const safe = Math.min(5, (tx1 - tx0) / 4, (ty1 - ty0) / 4);
+    if (safe > 0.5) {
+      strokeBox([tx0 + safe, ty0 + safe, tx1 - safe, ty1 - safe], "rgba(15, 118, 110, 0.6)", 1, [2, 4]);
+    }
+    // Marcas reales de preprensa, solo si el usuario las pidió.
+    if (geo.crop) {
+      const off = Math.max(geo.bleedMm + 2.0, 3.0);
+      const ln = 6.0;
+      [tx0, tx1].forEach((cx) => {
+        const hd = cx === tx0 ? -1 : 1;
+        [ty0, ty1].forEach((cy) => {
+          const vd = cy === ty0 ? -1 : 1;
+          line(cx + hd * off, cy, cx + hd * (off + ln), cy, "#111827", 1);
+          line(cx, cy + vd * off, cx, cy + vd * (off + ln), "#111827", 1);
+        });
+      });
+    }
+    // 4 dianas de registro (cruz + círculo) en los márgenes.
+    if (geo.reg) {
+      const [bx0, by0, bx1, by1] = geo.bleedBox;
+      const armMm = 5 * 25.4 / 72;
+      const rMm = 3 * 25.4 / 72;
+      const centers = [
+        [geo.mediaW / 2, (by1 + geo.mediaH) / 2],
+        [geo.mediaW / 2, by0 / 2],
+        [bx0 / 2, geo.mediaH / 2],
+        [(bx1 + geo.mediaW) / 2, geo.mediaH / 2],
+      ];
+      ctx.save();
+      ctx.strokeStyle = "#111827";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([]);
+      centers.forEach(([cx, cy]) => {
+        ctx.beginPath();
+        ctx.moveTo(X(cx - armMm), Y(cy));
+        ctx.lineTo(X(cx + armMm), Y(cy));
+        ctx.moveTo(X(cx), Y(cy - armMm));
+        ctx.lineTo(X(cx), Y(cy + armMm));
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(X(cx), Y(cy), Math.max(1.5, rMm * scale), 0, Math.PI * 2);
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+  }
+
   function drawExportPreviewCanvas() {
     const canvas = $("exportPreviewCanvas");
     if (!canvas) return;
@@ -7753,76 +8034,12 @@
       ctx.fillRect(ax, ay, aw, ah);
     }
 
-    // Veil de recorte: en modo "included" la franja que se corta está DENTRO del arte.
+    // Veil de recorte, sangría, marco de corte, seguridad y marcas: todo vive
+    // bajo el toggle "Guías de corte". Apagado deja la hoja limpia; encendido
+    // dibuja el marco SIEMPRE, aunque no haya sangría ni preprensa (JPG/TIF).
     const [tx0, ty0, tx1, ty1] = geo.trim;
-    if (showGuides && geo.pdfOn && geo.bleedMode === "included" && geo.bleedMm > 0) {
-      ctx.fillStyle = "rgba(220, 38, 38, 0.14)";
-      ctx.fillRect(ax, ay, aw, Math.max(0, Y(ty0) - ay));
-      ctx.fillRect(ax, Y(ty1), aw, Math.max(0, ay + ah - Y(ty1)));
-      ctx.fillRect(ax, Y(ty0), Math.max(0, X(tx0) - ax), Math.max(0, Y(ty1) - Y(ty0)));
-      ctx.fillRect(X(tx1), Y(ty0), Math.max(0, ax + aw - X(tx1)), Math.max(0, Y(ty1) - Y(ty0)));
-    }
-
-    // Guías: CutBox (magenta) y BleedBox (cian).
-    if (showGuides && (geo.bleedMm > 0 || geo.hasMarks)) {
-      const rect = (box, color) => {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 3]);
-        ctx.strokeRect(X(box[0]) + 0.5, Y(box[1]) + 0.5,
-                       Math.max(1, (box[2] - box[0]) * s - 1), Math.max(1, (box[3] - box[1]) * s - 1));
-      };
-      ctx.save();
-      if (geo.bleedMm > 0) rect(geo.bleedBox, "#0284c7");
-      rect(geo.trim, "#e11d48");
-      ctx.restore();
-    }
-
-    // Líneas de corte (0.25 pt, fuera del TrimBox).
-    ctx.setLineDash([]);
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = "#111827";
-    const seg = (x1, y1, x2, y2) => {
-      ctx.beginPath();
-      ctx.moveTo(X(x1), Y(y1));
-      ctx.lineTo(X(x2), Y(y2));
-      ctx.stroke();
-    };
-    if (geo.crop) {
-      const off = Math.max(geo.bleedMm + 2.0, 3.0);
-      const ln = 6.0;
-      [tx0, tx1].forEach((cx) => {
-        const hd = cx === tx0 ? -1 : 1;
-        [ty0, ty1].forEach((cy) => {
-          const vd = cy === ty0 ? -1 : 1;
-          seg(cx + hd * off, cy, cx + hd * (off + ln), cy);
-          seg(cx, cy + vd * off, cx, cy + vd * (off + ln));
-        });
-      });
-    }
-
-    // 4 dianas de registro (cruz + círculo) en los márgenes.
-    if (geo.reg) {
-      const [bx0, by0, bx1, by1] = geo.bleedBox;
-      const armMm = 5 * 25.4 / 72;
-      const rMm = 3 * 25.4 / 72;
-      const centers = [
-        [geo.mediaW / 2, (by1 + geo.mediaH) / 2],
-        [geo.mediaW / 2, by0 / 2],
-        [bx0 / 2, geo.mediaH / 2],
-        [(bx1 + geo.mediaW) / 2, geo.mediaH / 2],
-      ];
-      centers.forEach(([cx, cy]) => {
-        ctx.beginPath();
-        ctx.moveTo(X(cx - armMm), Y(cy));
-        ctx.lineTo(X(cx + armMm), Y(cy));
-        ctx.moveTo(X(cx), Y(cy - armMm));
-        ctx.lineTo(X(cx), Y(cy + armMm));
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(X(cx), Y(cy), Math.max(1.5, rMm * s), 0, Math.PI * 2);
-        ctx.stroke();
-      });
+    if (showGuides) {
+      drawExportPreviewGuides(ctx, geo, s, X, Y);
     }
 
     // Info de página en la slug inferior.

@@ -575,6 +575,7 @@ class AutoCartaBridge:
         self._import_progress = {"active": False, "current": 0, "total": 0, "file": "", "message": ""}
         self._thumb_cache = {}
         self._page_link_cache = {}
+        self._stale_bg_skipped = set()
         self._manifest_cache = {}
         # En pytest se cierra por llamada: Windows no puede borrar temporales
         # con SQLite abierto. La app sí mantiene las conexiones calientes.
@@ -1425,26 +1426,49 @@ class AutoCartaBridge:
                     return remember(entry["path"], rebound)
         return None, None
 
+    @staticmethod
+    def _manifest_page(manifest: dict, page_slug: str):
+        """Pagina del manifest por slug o nombre (incluye 'Pag N' por digitos)."""
+        wanted = _norm(page_slug)
+        digits = "".join(ch for ch in wanted if ch.isdigit())
+        pages = manifest.get("pages") or []
+        for page in pages:
+            if any(_norm(page.get(key)) == wanted for key in ("slug", "name")
+                   if page.get(key)):
+                return page
+        if digits:
+            for page in pages:
+                name_digits = "".join(ch for ch in str(page.get("name") or "")
+                                      if ch.isdigit())
+                if name_digits == digits:
+                    return page
+        return None
+
+    def _page_compositor_stale(self, manifest: dict, page_slug: str) -> bool:
+        """True si el fondo de la pagina lo genero un compositor anterior.
+
+        Solo aplica a paquetes multipagina: ahi el aislamiento entre paginas
+        invalida los fondos viejos. Un paquete de una sola pagina no cambia.
+        """
+        if len(manifest.get("pages") or []) <= 1:
+            return False
+        target = self._manifest_page(manifest, page_slug)
+        if target is None:
+            return False
+        from autocarta.onboarding import COMPOSITOR_VERSION
+        version = (target.get("compositor_version")
+                   or manifest.get("compositor_version") or 0)
+        try:
+            return int(version) < int(COMPOSITOR_VERSION)
+        except (TypeError, ValueError):
+            return True
+
     def _manifest_needs_page_compile(self, manifest: dict, page_slug: str) -> bool:
         """True si el paquete es multipagina y la pagina aun usa un fondo compartido."""
         pages = manifest.get("pages") or []
         if len(pages) <= 1:
             return False
-        wanted = _norm(page_slug)
-        digits = "".join(ch for ch in wanted if ch.isdigit())
-        target = None
-        for page in pages:
-            if any(_norm(page.get(key)) == wanted for key in ("slug", "name")
-                   if page.get(key)):
-                target = page
-                break
-        if target is None and digits:
-            for page in pages:
-                name_digits = "".join(ch for ch in str(page.get("name") or "")
-                                      if ch.isdigit())
-                if name_digits == digits:
-                    target = page
-                    break
+        target = self._manifest_page(manifest, page_slug)
         if target is None:
             return False
         if target.get("shared_background") is True:
@@ -1526,14 +1550,34 @@ class AutoCartaBridge:
         thread.start()
         return thread
 
+    @staticmethod
+    def _background_skip_key(manifest_path: str):
+        """Firma del manifest para no reintentar la recompilacion en cada refresco."""
+        try:
+            st = os.stat(manifest_path)
+        except OSError:
+            return None
+        return (os.path.realpath(manifest_path), st.st_mtime_ns, st.st_size)
+
     def _ensure_page_preview_background(self, tid: int, page_slug: str,
                                         manifest_path: str | None = None,
                                         manifest: dict | None = None) -> bool:
-        """Prepara el fondo real de una pagina antes de la vista previa (sin bloquear mucho)."""
+        """Prepara el fondo real de una pagina antes de la vista previa (sin bloquear mucho).
+
+        Recompila una sola vez las paginas con fondo compartido y las que
+        genero un compositor anterior (aislamiento de paginas + ICC actuales).
+        """
         try:
             if manifest_path is None or manifest is None:
                 manifest_path, manifest = self._find_manifest(tid)
-            if not manifest_path or not self._manifest_needs_page_compile(manifest, page_slug):
+            if not manifest_path or not manifest:
+                return False
+            shared = self._manifest_needs_page_compile(manifest, page_slug)
+            stale = not shared and self._page_compositor_stale(manifest, page_slug)
+            if not shared and not stale:
+                return False
+            skip_key = self._background_skip_key(manifest_path) if stale else None
+            if skip_key is not None and skip_key in self._stale_bg_skipped:
                 return False
             from autocarta.exporter import photoshop_exporter as PE
             repo = self._repo()
@@ -1543,23 +1587,34 @@ class AutoCartaBridge:
                     trow, self._settings().get("masters_root"))
             finally:
                 repo.close()
-            if not master.get("exists"):
-                return False
             master_path = str(master.get("path") or "")
-            if os.path.splitext(master_path)[1].lower() not in (".tif", ".tiff", ".psd", ".psb"):
+            supported = (bool(master.get("exists"))
+                         and os.path.splitext(master_path)[1].lower()
+                         in (".tif", ".tiff", ".psd", ".psb"))
+            if not supported:
+                if skip_key is not None:
+                    # Sin maestro en disco (paquete portable): conservar el fondo
+                    # actual sin reintentar en cada refresco.
+                    self._stale_bg_skipped.add(skip_key)
                 return False
             out_dir = os.path.dirname(os.path.abspath(manifest_path))
             with self._get_template_lock(tid):
                 _mpath, current = self._find_manifest(tid)
-                if not current or not self._manifest_needs_page_compile(current, page_slug):
+                if not current or not (
+                        self._manifest_needs_page_compile(current, page_slug)
+                        or self._page_compositor_stale(current, page_slug)):
                     return False
                 from autocarta.exporter import template_compiler as TC
                 blueprint = PE.load_blueprint_readonly(self.db_path, int(tid))
                 TC.compile_single_page_preview_native(
                     master_path, blueprint, out_dir, str(page_slug), max_dim=1400)
+                # Sella la version para que esta pagina no se vuelva a compilar.
+                from autocarta import onboarding as _onb
+                _onb.stamp_compositor_version(manifest_path, str(page_slug))
                 self._invalidate_preview_cache(manifest_path)
-            self._precompile_remaining_pages_async(
-                int(tid), master_path, out_dir, skip_slug=str(page_slug))
+            if shared:
+                self._precompile_remaining_pages_async(
+                    int(tid), master_path, out_dir, skip_slug=str(page_slug))
             return True
         except Exception:
             logger.warning("no se pudo preparar el fondo real de la pagina %s (plantilla %s)",
@@ -3405,6 +3460,26 @@ class AutoCartaBridge:
                         if m_right > m_left + 4.0:
                             dish_x["left"] = m_left
                             dish_x["right"] = m_right
+                    else:
+                        # Sin medida de tinta: acotar la caja del plato a su
+                        # columna para que no se pegue al precio ni invada la
+                        # columna vecina.
+                        try:
+                            p_left = float(price_x.get("left"))
+                        except (TypeError, ValueError):
+                            p_left = None
+                        if p_left is not None:
+                            try:
+                                right = min(float(dish_x.get("right")), p_left - 2.0)
+                            except (TypeError, ValueError):
+                                right = p_left - 2.0
+                            try:
+                                left = float(dish_x.get("left"))
+                            except (TypeError, ValueError):
+                                left = None
+                            if left is None or right - left <= 4.0:
+                                left = max(0.0, right - 0.45 * max(p_left, 1.0))
+                            dish_x["left"], dish_x["right"] = left, right
                 price_box = dict(price_x, top=box_top, bottom=box_bottom)
                 dish_box = dict(dish_x, top=box_top, bottom=box_bottom)
                 pairs.append({
@@ -4533,11 +4608,15 @@ class AutoCartaBridge:
                             editable_out = os.path.join(base_out, parity)
                     os.makedirs(editable_out, exist_ok=True)
                     if use_photoshop_editable:
+                        has_compiled = bool(
+                            compiled_dir and os.path.isfile(os.path.join(compiled_dir, "manifest.json"))
+                        )
+                        need_compile_bg = (not has_compiled) or bool(tpl_fixes) or bool(tpl_removals)
                         report = PE.export_updated_tiff(
                             master["path"], self.db_path, tid, editable_out,
                             compiled_dir=compiled_dir,
                             variant_id=tpl_variants[tid]["id"],
-                            actions={"compile_backgrounds": True,
+                            actions={"compile_backgrounds": need_compile_bg,
                                      "save_editable_tiff": True,
                                      "clean_legacy_groups": True,
                                      "export_review_jpg": want_jpg,

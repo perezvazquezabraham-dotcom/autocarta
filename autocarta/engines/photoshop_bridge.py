@@ -405,7 +405,9 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                 dismissed.extend(dismiss_safe_dialogs())
             except Exception:  # noqa: BLE001 - el watchdog nunca debe morir
                 pass
-            stop.wait(0.5)
+            # 1 s: cada vuelta lanza `tasklist` (ps_dialogs) y competir con
+            # Photoshop durante el guardado de 1 GB cuesta mas que esperar.
+            stop.wait(1.0)
 
     try:
         t0 = time.perf_counter()
@@ -434,7 +436,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
             if proc.poll() is not None and not os.path.exists(sentinel):
                 status = "exited_without_result"
                 break
-            time.sleep(0.25)
+            time.sleep(0.15)
         t_result = time.perf_counter() - t0
         if status == "timeout":
             # Diagnostico ANTES de matar Photoshop: dialogos y ultimo paso del log.
@@ -461,7 +463,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         # salida limpia (el JSX ejecuta quit); si no, forzar solo el PID propio
         exit_deadline = time.perf_counter() + exit_grace_s
         while proc.poll() is None and time.perf_counter() < exit_deadline:
-            time.sleep(0.25)
+            time.sleep(0.1)
         clean_exit = proc.poll() is not None
         if not clean_exit:
             _kill_tree(proc.pid)

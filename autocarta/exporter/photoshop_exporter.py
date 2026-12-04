@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 from decimal import Decimal
 
@@ -37,6 +38,8 @@ from . import template_compiler as TC
 
 BATCH_JSX = TC.BATCH_JSX
 MYRIAD = "MyriadPro-Regular"
+# Regla 1: grupos raiz de pagina = "Pag N" (los artboards pueden estar ocultos).
+_PAGE_ROOT_RE = re.compile(r"^pag\s*\d+", re.IGNORECASE)
 
 
 def load_blueprint_readonly(db_path: str, template_id: int) -> dict:
@@ -408,7 +411,14 @@ def _visibility_problems(source_inspect: dict, new: dict, resolved: dict,
     groups_checked = 0
     for old in source_inspect.get("groups") or []:
         path = old.get("path") or ""
-        if " / " not in path or _is_legacy_path(path, group=True):
+        if _is_legacy_path(path, group=True):
+            continue
+        # Subgrupos dentro de pagina + grupos raiz de pagina ("Pag N"): ambos
+        # son bits reales del PSD (regla 2). Los contenedores nivel 0 que no son
+        # pagina se dejan fuera: showOnlyPage los restaura igual, pero PS no
+        # siempre expone su bit de forma estable.
+        is_root_page = " / " not in path and _PAGE_ROOT_RE.match(path) is not None
+        if " / " not in path and not is_root_page:
             continue
         new_g = new_groups.get(path)
         if new_g is None:
@@ -475,10 +485,15 @@ def _resolve_layer(new_layers: list, path: str, layer_index=None, expected_text=
 
 def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
                     plan: dict, db_prices: dict, font_map: dict | None = None,
-                    expected_hidden_paths: set[str] | None = None) -> dict:
-    """Re-inspeccion del TIFF editable: precios, fuentes e integridad CMYK/DPI/ICC."""
+                    expected_hidden_paths: set[str] | None = None,
+                    new_inspect: dict | None = None) -> dict:
+    """Re-inspeccion del TIFF editable: precios, fuentes e integridad CMYK/DPI/ICC.
+
+    ``new_inspect`` permite reutilizar una inspeccion ya hecha (p. ej. la copia
+    byte a byte del maestro en el fast-path) y evita parsear 1 GB dos veces.
+    """
     font_map = font_map or {}
-    new = inspect_file(editable_path)
+    new = new_inspect if new_inspect is not None else inspect_file(editable_path)
     problems = []
     if new.get("errors"):
         problems.append("inspect: %s" % "; ".join(new["errors"]))
@@ -649,6 +664,29 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
     }
 
 
+def _has_legacy_content(inspect_result: dict) -> bool:
+    """True si el maestro trae grupos/capas legacy ("viejo"/"antiguos")."""
+    if any(_is_legacy_path(l.get("path") or "") for l in inspect_result.get("layers") or []):
+        return True
+    return any(_is_legacy_path(g.get("path") or "", group=True)
+               for g in inspect_result.get("groups") or [])
+
+
+def _copy_master_as_editable(source_tif: str, editable_path: str) -> None:
+    """Copia atómica maestro -> editable cuando no hay ningun cambio real (regla 5)."""
+    os.makedirs(os.path.dirname(editable_path) or ".", exist_ok=True)
+    tmp = editable_path + ".tmp"
+    try:
+        shutil.copy2(source_tif, tmp)
+        os.replace(tmp, editable_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir: str,
                         compiled_dir: str | None = None, variant_id: int | None = None,
                         actions: dict | None = None, editable_name: str | None = None,
@@ -702,8 +740,33 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(compiled_dir, exist_ok=True)
     sentinel = os.path.join(out_dir, "ps_batch_result.json")
-    res = PB.run_photoshop_job(job, out_dir, timeout_s=timeout_s,
-                               script_path=BATCH_JSX, sentinel_path=sentinel)
+
+    # Fast-path determinista: sin cambios reales y solo se pide el _editable.tif
+    # -> copia atomica del maestro (0.4 s en 1 GB) en vez de abrir Photoshop
+    # (43-56 s). Paridad byte a byte. Si hay grupos legacy que limpiar, el
+    # diseno del editable exige Photoshop: no se copia.
+    actions = job["actions"]
+    edits_enabled = bool(actions.get("apply_edits"))
+    only_editable = bool(actions.get("save_editable_tiff")) and not any(
+        actions.get(k) for k in ("compile_backgrounds", "export_originals",
+                                 "export_review_jpg", "export_print_pdf",
+                                 "export_flat_cmyk_tiff"))
+    no_real_changes = (
+        not (job["layers"] if edits_enabled else [])
+        and not (job.get("layout_moves") if edits_enabled else [])
+        and not (job.get("hide_layers") if edits_enabled else []))
+    fast_copy = (only_editable and no_real_changes
+                 and not (actions.get("clean_legacy_groups", True)
+                          and _has_legacy_content(inspect_result)))
+    if fast_copy:
+        _copy_master_as_editable(source_tif, editable_path)
+        res = {"ok": True,
+               "runner": {"status": "ok", "photoshop_opened": False},
+               "stages": {}, "compiled_pages": [], "edited_layers": [],
+               "font_resolutions": [], "removed_groups": []}
+    else:
+        res = PB.run_photoshop_job(job, out_dir, timeout_s=timeout_s,
+                                   script_path=BATCH_JSX, sentinel_path=sentinel)
     runner = res.get("runner") or {}
     report = {
         "ok": False,
@@ -713,6 +776,8 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         "compiled_dir": compiled_dir,
         "template_id": template_id,
         "variant_id": variant_id,
+        "photoshop_opened": not fast_copy,
+        "fast_path": "copia_atomica_sin_cambios" if fast_copy else None,
         "job_layers": len(job["layers"]),
         "ready_updates": len(plan["ready_updates"]),
         "text_fixes_applied": int(plan.get("text_fixes_applied", 0)),
@@ -754,7 +819,9 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
                                        expected_hidden_paths={
                                            h["layer_path"]
                                            for h in (job.get("hide_layers") or [])
-                                           if h.get("layer_path")})
+                                           if h.get("layer_path")},
+                                       # copia byte a byte: mismo contenido, 0 parse extra de 1 GB
+                                       new_inspect=inspect_result if fast_copy else None)
         report["verification"] = verification
         report["ok"] = bool(verification["ok"])
         if not verification["ok"]:

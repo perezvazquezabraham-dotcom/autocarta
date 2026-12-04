@@ -2620,6 +2620,41 @@ body[data-reduced-motion="true"] .preview-table tbody tr.is-row-selected .psel-f
 .sheet-proof-guides-overlay {
   z-index: 2;
 }
+/* Rectángulo del producto seleccionado sobre la página de la Hoja: doble
+   contraste para que se lea igual sobre arte oscuro o claro. */
+.sheet-links-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+.sheet-link-box {
+  position: absolute;
+  border: 1.5px dashed rgba(255, 255, 255, 0.96);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.62), inset 0 0 0 1px rgba(15, 23, 42, 0.28);
+}
+.sheet-link-corner {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  border: 1.5px solid #17211D;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+.sheet-link-corner.is-tl { top: -3.5px; left: -3.5px; }
+.sheet-link-corner.is-tr { top: -3.5px; right: -3.5px; }
+.sheet-link-corner.is-bl { bottom: -3.5px; left: -3.5px; }
+.sheet-link-corner.is-br { bottom: -3.5px; right: -3.5px; }
+.sheet-link-baseline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 1px 0 rgba(15, 23, 42, 0.55);
+}
 .sheet-proof-empty {
   position: absolute;
   inset: 0;
@@ -6475,6 +6510,20 @@ body[data-reduced-motion="true"] *::after {
   border-radius: 50%;
   background: currentColor;
   flex: 0 0 auto;
+}
+
+/* g/ml compacto dentro de la tabla de la Hoja: no ensancha ni rompe la fila. */
+.sheet-portion-btn {
+  flex: 0 0 auto;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.72;
+}
+.sheet-table tbody tr:hover .sheet-portion-btn,
+.sheet-table tbody tr.is-row-selected .sheet-portion-btn {
+  opacity: 1;
 }
 
 .portion-popover {

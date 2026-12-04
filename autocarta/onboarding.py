@@ -996,6 +996,38 @@ def _write_manifest_atomic(path: str, data: dict) -> None:
             os.remove(tmp)
 
 
+# Version del compositor nativo de fondos. Un manifest/pagina con version menor
+# se recompila al abrir la vista previa (aislamiento de paginas + ICC actuales).
+COMPOSITOR_VERSION = 2
+
+
+def stamp_compositor_version(manifest_path: str, page_slug: str | None = None) -> bool:
+    """Marca en disco que el fondo lo genero el compositor actual.
+
+    Relee el manifest porque ``compile_single_page_preview_native`` acaba de
+    reescribirlo; el guardado es atomico (regla 5).
+    """
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    manifest["compositor_version"] = COMPOSITOR_VERSION
+    wanted = _clean(page_slug).lower()
+    wanted_digits = "".join(ch for ch in wanted if ch.isdigit())
+    for page in manifest.get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        names = {_clean(page.get("slug")).lower(), _clean(page.get("name")).lower()}
+        page_digits = "".join(ch for ch in _clean(page.get("name")) if ch.isdigit())
+        if wanted and (wanted in names or (wanted_digits and page_digits == wanted_digits)):
+            page["compositor_version"] = COMPOSITOR_VERSION
+    _write_manifest_atomic(manifest_path, manifest)
+    return True
+
+
 def _source_signature(file_path: str) -> dict:
     """Firma del maestro para invalidar manifests viejos (tamano + mtime)."""
     try:
@@ -1643,6 +1675,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             manifest_pages.append({
                 "name": p_name,
                 "slug": "pag%d" % idx,
+                "compositor_version": COMPOSITOR_VERSION,
                 "background": os.path.basename(info["path"]),
                 "background_exists": True,
                 "background_info": {
@@ -1657,6 +1690,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         color_mode = first_info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
         manifest = {
             "manifest_version": 1,
+            "compositor_version": COMPOSITOR_VERSION,
             "generated_by": "autocarta.onboarding",
             **_source_signature(file_path),
             "template": {
@@ -1722,6 +1756,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             manifest_pages.append({
                 "name": ab_name,
                 "slug": "pag%d" % idx,
+                "compositor_version": COMPOSITOR_VERSION,
                 "rect": dict(rect),
                 "background": os.path.basename(info["path"]),
                 "background_exists": True,
@@ -1736,6 +1771,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         color_mode = first_info.get("color_mode") or (inspected or {}).get("color_mode") or "CMYK"
         manifest = {
             "manifest_version": 1,
+            "compositor_version": COMPOSITOR_VERSION,
             "generated_by": "autocarta.onboarding",
             **_source_signature(file_path),
             "template": {
@@ -1849,6 +1885,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                             "name": page_name,
                             "page_root": str(page_root or page_name),
                             "slug": slug,
+                            "compositor_version": COMPOSITOR_VERSION,
                             "background": bg_name,
                             "background_exists": True,
                             "background_info": {
@@ -1866,6 +1903,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     )
                     manifest = {
                         "manifest_version": 1,
+                        "compositor_version": COMPOSITOR_VERSION,
                         "generated_by": "autocarta.exporter.native_compositor",
                         **_source_signature(file_path),
                         "template": {
@@ -1927,6 +1965,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     "name": page_name,
                     "page_root": str(_page_root or page_name),
                     "slug": slug,
+                    "compositor_version": COMPOSITOR_VERSION,
                     "background": os.path.basename(info["path"]),
                     "background_exists": True,
                     "shared_background": True,
@@ -1940,6 +1979,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                 })
             manifest = {
                 "manifest_version": 1,
+                "compositor_version": COMPOSITOR_VERSION,
                 "generated_by": "autocarta.onboarding",
                 **_source_signature(file_path),
                 "template": {
@@ -1987,6 +2027,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
     single_name = grouped_pages[0][0] if grouped_pages else "Pag 1"
     manifest = {
         "manifest_version": 1,
+        "compositor_version": COMPOSITOR_VERSION,
         "generated_by": "autocarta.onboarding",
         **_source_signature(file_path),
         "template": {
@@ -2002,6 +2043,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
         **_preview_scale_meta(info),
         "pages": [{
             "name": single_name, "slug": _page_slug(single_name, 1),
+            "compositor_version": COMPOSITOR_VERSION,
             "background": os.path.basename(info["path"]),
             "background_exists": True,
             "background_info": {

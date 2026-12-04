@@ -9,6 +9,16 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.14.2 — 2026-12-03 · Rectángulos consistentes (Vista Previa y Hoja), g/ml en Hoja, auto-recompilación de páginas viejas, Guías de corte y Photoshop más rápido
+
+- **Rectángulo consistente producto + precio (`links_model.py`, `preview_engine.py`, `webview_bridge.py`):** `is_integrated_price_layer` ignora texto desbordado oculto fuera de los slots activos (columnas separadas como `Americano refill` ahora marcan producto + precio igual que `Expresso cortado`), y `_dish_ink_layout` usa la mediana local de cada banda para no desbordar al borde izquierdo `x=0` en páginas con fondo superior oscuro y foto inferior clara.
+- **Vista previa de Hoja de cálculo con rectángulo y gramaje `g/ml` (`webview_app/index.html`, `styles.css`, `app.js`):** nuevo `#sheetLinksOverlay` que encuadra el producto seleccionado en vivo al hacer clic en el nombre, precio o mover con flechas (con caché por página), y botón `g/ml` en cada fila de la Hoja reutilizando el mismo editor reversible de gramaje que Vista Previa.
+- **Auto-recompilación de páginas viejas (`onboarding.py`, `webview_bridge.py`):** nuevo `COMPOSITOR_VERSION = 2` en `manifest.json`; páginas compiladas por versiones viejas (como `Pag 2` con `DESAYUNOS DE LA GRANJA` sobre `BEBIDAS FRÍAS`) se recompilan automáticamente en frío la primera vez que se abren sin pedir reimportar.
+- **Toggle real de Guías de corte en Exportar (`webview_app/app.js`):** marcar o desmarcar `Guías de corte` ahora muestra u oculta siempre el marco de corte + margen de seguridad de 5 mm + marcas de registro, incluso al exportar solo `TIF editable` o con `0 mm` de sangría.
+- **Exportación en Photoshop más rápida (`engines/jsx/batch_update.jsx`, `engines/photoshop_bridge.py`, `exporter/photoshop_exporter.py`, `webview_bridge.py`):** búsqueda de fuentes O(1) bajo demanda (evita indexar +1,000 fuentes al arrancar), vía rápida atómica cuando una carta tiene 0 cambios reales (`2.69 s` vs `56.49 s`), sin recompilaciones redundantes de fondos al exportar `TIF editable` solo por cambios de precio (`49.81 s` en TIFF de 525 MB) y sin forzar visibilidad de `Pag 14`.
+
+---
+
 ## 1.14.1 — 2026-12-03 · Correcciones de pruebas integrales en las 36 páginas y Photoshop real (Nonamore, Pag 8 y Pag 10)
 
 - **Photoshop real en maestros sin ICC y páginas anidadas (`engines/jsx/batch_update.jsx`, `blueprint/visibility.py`):** protege `doc.colorProfileName` cuando el TIFF no tiene perfil embebido (Nonamore) y reconoce automáticamente páginas anidadas bajo un contenedor visible (`NONNA / PIZZA`) desde `is_layer_active_in_page` para que `validator` y `photoshop_exporter` apliquen los cambios manteniendo `NONNA FINE` y subgrupos ocultos intactos (`0` flips de visibilidad).
