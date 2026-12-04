@@ -474,6 +474,29 @@ def _norm_box(bbox, width, height):
     }
 
 
+def _editable_blocked_warning(template_name, planned) -> str | None:
+    """Aviso claro cuando plan_updates deja precios fuera del editable."""
+    blocked = list((planned or {}).get("blocked") or [])
+    unconfirmed = list((planned or {}).get("unconfirmed") or [])
+    total = len(blocked) + len(unconfirmed)
+    if not total:
+        return None
+    no_price_n = sum(1 for item in blocked
+                     if item.get("code") == "NO_CATALOG_PRICE")
+    layer_n = len(blocked) - no_price_n
+    reasons = []
+    if unconfirmed:
+        reasons.append("%d sin confirmar" % len(unconfirmed))
+    if no_price_n:
+        reasons.append("%d sin precio en la carta" % no_price_n)
+    if layer_n:
+        reasons.append("%d con la capa o el texto desalineado" % layer_n)
+    return ("%s: %d precio(s) no se aplicaron al editable (%s); esas capas "
+            "conservan los precios viejos. Revisa la Vista previa y corrige los "
+            "avisos antes de imprimir."
+            % (template_name, total, ", ".join(reasons) or "capa bloqueada"))
+
+
 def _bbox_deltas(pairs, attr):
     ordered = sorted(pairs, key=lambda p: (p.line_index, p.slot_id))
     tops = []
@@ -3136,9 +3159,13 @@ class AutoCartaBridge:
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:
-        path, _manifest = self._find_manifest(template_id)
+        path, manifest = self._find_manifest(template_id)
         if path is None:
             return {"ok": False, "error": "plantilla sin paquete compilado: %s" % template_id}
+        # Guías sobre el fondo real de ESTA pagina: sin esto Pag 2..N se medían
+        # contra el fondo compartido (el de Pag 1) y las guías caían corridas.
+        self._ensure_page_preview_background(
+            int(template_id), str(page_slug), path, manifest)
         return preview_engine.get_page_guides(
             path, page_slug, self.db_path, template_id_override=int(template_id))
 
@@ -3357,7 +3384,9 @@ class AutoCartaBridge:
                     page_width = 0.0
                 if page_width > 0.0 and left >= page_width * 0.5:
                     dish_left = max(dish_left, page_width * 0.5)
-                dish_right = left
+                # Margen mínimo a la izquierda del precio: pegado (gap 0) se leía
+                # como falsa colisión de 0 px en el overlay de ligas.
+                dish_right = max(dish_left + 1.0, left - 4.0)
             dish_bbox = {"top": price_bbox["top"], "bottom": price_bbox["bottom"],
                          "left": round(dish_left, 2), "right": round(dish_right, 2)}
             fresh_label = str(record.get("display_name") or pair.dish_label or "")
@@ -3609,9 +3638,13 @@ class AutoCartaBridge:
     def align_prices_to_dishes(self, template_id, page_slug: str) -> dict:
         """Sube/baja los precios justo al ras de la base de las letras del platillo."""
         tid = int(template_id)
+        path, _manifest = self._find_manifest(tid)
+        if path is None:
+            return {"ok": False, "error": "plantilla sin paquete compilado: %s" % tid}
+        # Medir contra el fondo real de esta pagina, no contra el compartido.
+        self._ensure_page_preview_background(tid, str(page_slug), path)
         manifest, page, groups, _slot_info = self._effective_link_groups(
             tid, page_slug)
-        path = None
         cached = getattr(self, "_manifest_cache", {}).get(
             (tid, os.path.realpath(self.db_path)))
         if cached is not None:
@@ -4780,6 +4813,12 @@ class AutoCartaBridge:
                         nres = _new.export_editable_native(
                             master["path"], dst_editable, planned.get("ready_updates") or [], verify=True
                         )
+                        # Nunca callar precios que no entraron al editable: el PSD/TIF
+                        # saldria con precios viejos y el usuario no se enteraria.
+                        blocked_warning = _editable_blocked_warning(
+                            trow["name"], planned)
+                        if blocked_warning:
+                            warnings.append(blocked_warning)
                         link_layout = PE.build_link_layout_moves(insp_m, bp, self.db_path)
                         native_warnings = list(link_layout.get("warnings") or [])
                         for move in link_layout.get("layout_moves") or []:
@@ -6841,6 +6880,169 @@ class AutoCartaBridge:
         """Devuelve el progreso en vivo del lote de importación en curso."""
         return {"ok": True, **dict(self._import_progress or {})}
 
+    def _import_health_from_results(self, results) -> dict:
+        """Resumen de salud del lote con los datos ya disponibles tras importar."""
+        repo = self._read_repo()
+        templates = []
+        try:
+            for res in results or []:
+                if not (res.get("ok") and res.get("template_id") is not None):
+                    continue
+                tid = int(res["template_id"])
+                try:
+                    trow = self._template_row(repo, tid)
+                except Exception:
+                    continue
+                templates.append((res, tid, trow))
+            unmatched = 0
+            if templates:
+                marks = ",".join("?" for _ in templates)
+                row = repo.conn.execute(
+                    "SELECT COUNT(*) AS n FROM blueprint_slots WHERE status='unmatched'"
+                    " AND template_id IN (%s)" % marks,
+                    [tid for _res, tid, _trow in templates]).fetchone()
+                unmatched = int((row["n"] if row is not None else 0) or 0)
+        finally:
+            repo.close()
+
+        missing_fonts: list[str] = []
+        # Fuentes sin instalar: solo las de precios (las que cortan digitos).
+        if templates:
+            try:
+                missing_fonts = self._collect_missing_fonts(
+                    [trow for _res, _tid, trow in templates])
+            except Exception:
+                logger.exception("No se pudieron revisar fuentes en la salud de importación")
+
+        pages_without_prices = 0
+        icc_assumed = 0
+        low_dpi = 0
+        shared_bg_pages = 0
+        for _res, tid, _trow in templates:
+            try:
+                _path, manifest = self._find_manifest(tid)
+            except Exception:
+                manifest = None
+            if not manifest:
+                continue
+            pages = manifest.get("pages") or []
+            pages_without_prices += sum(
+                1 for page in pages if not (page.get("price_layers") or []))
+            shared_bg_pages += sum(1 for page in pages if page.get("shared_background"))
+            if manifest.get("icc_assumed"):
+                icc_assumed += 1
+            dpis = []
+            for page in pages:
+                dpi = (page.get("background_info") or {}).get("source_dpi")
+                if dpi is not None:
+                    try:
+                        dpis.append(float(dpi))
+                    except (TypeError, ValueError):
+                        pass
+            if manifest.get("source_dpi") is not None:
+                try:
+                    dpis.append(float(manifest["source_dpi"]))
+                except (TypeError, ValueError):
+                    pass
+            if dpis and min(dpis) < 150.0:
+                low_dpi += 1
+
+        items: list[dict] = []
+
+        def add(severity, code, title, detail):
+            items.append({"severity": severity, "code": code,
+                          "title": title, "detail": detail})
+
+        if missing_fonts:
+            shown = ", ".join(missing_fonts[:6])
+            if len(missing_fonts) > 6:
+                shown += " y %d más" % (len(missing_fonts) - 6)
+            add("warn", "missing_fonts",
+                "Falta 1 fuente en esta PC"
+                if len(missing_fonts) == 1
+                else "Faltan %d fuentes en esta PC" % len(missing_fonts),
+                "Windows la cambia por Arial y un precio puede salir cortado. "
+                "Instálala antes de exportar: %s." % shown
+                if len(missing_fonts) == 1
+                else "Windows las cambia por Arial y un precio puede salir cortado. "
+                "Instálalas antes de exportar: %s." % shown)
+        if unmatched:
+            add("warn", "unmatched_prices",
+                "%d precio%s del arte no se pudo identificar"
+                % (unmatched, "" if unmatched == 1 else "s"),
+                "Esos precios no se actualizarán al exportar. Revisa la lista de "
+                "platillos contra la vista previa y vuelve a emparejar.")
+        if pages_without_prices:
+            add("info", "pages_without_prices",
+                "%d página%s sin precios"
+                % (pages_without_prices, "" if pages_without_prices == 1 else "s"),
+                "Se importaron como arte (portada o página decorativa). Si alguna "
+                "debería llevar precios, revisa el análisis del archivo.")
+        if icc_assumed:
+            add("info", "icc_assumed",
+                "Color asumido: el archivo no traía perfil ICC",
+                "Se usó Coated FOGRA39. Si tienes el maestro original con su "
+                "perfil, impórtalo otra vez para imprimir con el color exacto.")
+        if low_dpi:
+            add("warn", "low_dpi",
+                "%d archivo%s a baja resolución"
+                % (low_dpi, "" if low_dpi == 1 else "s"),
+                "Al imprimir puede verse borroso. Lo ideal son 300 ppp.")
+        if shared_bg_pages:
+            add("info", "shared_background_pages",
+                "%d página%s comparten el mismo fondo"
+                % (shared_bg_pages, "" if shared_bg_pages == 1 else "s"),
+                "La vista previa usa un fondo compartido; al exportar se genera "
+                "el fondo real de cada página.")
+        seen = set()
+        for res in results or []:
+            for message in res.get("warnings") or []:
+                text = str(message or "").strip()
+                if not text or text in seen:
+                    continue
+                if "sin perfil ICC" in text or "0 precios detectados" in text:
+                    continue
+                seen.add(text)
+                add("warn", "import_warning",
+                    "Aviso en %s" % (res.get("file_name") or "el archivo"), text)
+
+        warn_count = sum(1 for item in items if item["severity"] == "warn")
+        if warn_count:
+            summary = "Importada con %d aviso%s importante%s" % (
+                warn_count, "" if warn_count == 1 else "s",
+                "" if warn_count == 1 else "s")
+        else:
+            summary = "Todo listo para trabajar"
+        return {
+            "status": "warn" if warn_count else "ok",
+            "summary": summary,
+            "items": items,
+            "counts": {
+                "missing_fonts": len(missing_fonts),
+                "unmatched_prices": unmatched,
+                "pages_without_prices": pages_without_prices,
+                "icc_assumed": icc_assumed,
+                "low_dpi": low_dpi,
+                "shared_background_pages": shared_bg_pages,
+            },
+        }
+
+    def _build_import_health(self, results) -> dict:
+        """Usa el resumen de onboarding si existe; si no, lo arma aquí mismo."""
+        from autocarta import onboarding
+        builder = getattr(onboarding, "build_import_health_summary", None)
+        if callable(builder):
+            try:
+                health = builder(list(results or []))
+                if (isinstance(health, dict)
+                        and health.get("status") in ("ok", "warn")
+                        and isinstance(health.get("items"), list)
+                        and isinstance(health.get("counts"), dict)):
+                    return health
+            except Exception:
+                logger.exception("build_import_health_summary falló; se usa el resumen local")
+        return self._import_health_from_results(results)
+
     @_guard
     def commit_design_import_batch(self, job_id: str | None, config: dict) -> dict:
         """Importa un lote de 1..N diseños usando el análisis cacheado + respuestas del usuario."""
@@ -6949,6 +7151,7 @@ class AutoCartaBridge:
             "total_slots": total_slots,
             "results": results,
             "warnings": warnings,
+            "health": self._build_import_health(results),
         }
 
     @_guard

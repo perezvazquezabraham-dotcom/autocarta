@@ -25,6 +25,16 @@ BATCH_JSX = os.path.join(PB.JSX_DIR, "batch_update.jsx")
 _PAG_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
 _FACE_RE = re.compile(r"^(frente|reverso)(?:\s*(\d+))?(?:\b|$)", re.IGNORECASE)
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
+_DECOR_RE = re.compile(
+    r"^(?:background|fondo|fondos|logo|logotipo|title|t[ií]tulo|sub\s*title|"
+    r"subt[ií]tulo|header|footer|decoraci[oó]n|elementos?|elements?|"
+    r"images?|im[aá]genes|fotos?|iconos?|icons?|frame|marco|border)\s*\d*$",
+    re.IGNORECASE,
+)
+
+
+def is_decor_section_name(name: str) -> bool:
+    return bool(_DECOR_RE.fullmatch((name or "").strip()))
 
 
 def page_sort_key(name: str):
@@ -92,6 +102,8 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
                 st = nm.strip()
                 if _PAG_RE.match(st) or _FACE_RE.match(st):
                     return True
+                if is_decor_section_name(st):
+                    return False
                 if st.lower() in ("fondo", "background", "bg"):
                     return False
                 g = group_meta.get(nm) or {}
@@ -113,6 +125,10 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
             nested.append(nm)
         if nested:
             names = nested
+        else:
+            non_decor = [n for n in roots if not is_decor_section_name(n)]
+            if non_decor:
+                names = non_decor
     if explicit:
         return [n for n in page_folders if n in seen]
     return sorted(names, key=page_sort_key)

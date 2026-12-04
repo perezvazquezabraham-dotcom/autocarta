@@ -37,16 +37,19 @@ def normalize_dish_key(text: str | None) -> str:
     return normalize_name(text or "")
 
 
-def _decision_indexes(old_slots: list) -> tuple[dict, dict]:
-    """(exacto por slot_key, resiliente por (pagina, platillo) unico)."""
+def _decision_indexes(old_slots: list) -> tuple[dict, dict, dict]:
+    """(exacto por slot_key, resiliente por pagina+platillo, platillo global)."""
     exact: dict = {}
     dish_counts: dict = {}
+    global_counts: Counter = Counter()
     for s in old_slots:
         dish = normalize_dish_key(s.get("matched_dish_text"))
         if dish:
             k = (s.get("page_name"), dish)
             dish_counts[k] = dish_counts.get(k, 0) + 1
+            global_counts[dish] += 1
     resilient: dict = {}
+    global_unique: dict = {}
     for s in old_slots:
         if s.get("status") not in _DECISION_STATUSES:
             continue
@@ -56,7 +59,23 @@ def _decision_indexes(old_slots: list) -> tuple[dict, dict]:
             k = (s.get("page_name"), dish)
             if dish_counts.get(k) == 1:
                 resilient[k] = s
-    return exact, resilient
+            if global_counts.get(dish) == 1:
+                global_unique[dish] = s
+    return exact, resilient, global_unique
+
+
+def _link_indexes(old_slots: list) -> tuple[dict, dict]:
+    """Vinculos ``auto_matched`` por slot_key y por posicion+importe."""
+    exact: dict = {}
+    by_pos: dict = {}
+    for s in old_slots:
+        if s.get("status") != "auto_matched" or s.get("product_id") is None:
+            continue
+        exact[s["slot_key"]] = s
+        key = (s.get("layer_index"), s.get("line_index"),
+               str(s.get("original_amount") or "").strip())
+        by_pos.setdefault(key, s)
+    return exact, by_pos
 
 
 def _identity(slot: dict) -> tuple:
@@ -99,8 +118,10 @@ def rescan_template(
                                         ignore_legacy=ignore_legacy)
         fresh = fresh_bp["slots"]
 
-        exact, resilient = _decision_indexes(old_slots)
+        exact, resilient, global_unique = _decision_indexes(old_slots)
+        auto_exact, auto_pos = _link_indexes(old_slots)
         preserved = 0
+        preserved_links = 0
         for s in fresh:
             dish = normalize_dish_key(s.get("matched_dish_text"))
             prev = exact.get(s["slot_key"])
@@ -108,12 +129,32 @@ def rescan_template(
                     prev.get("matched_dish_text")) != dish:
                 prev = None
             if prev is None and dish:
-                prev = resilient.get((s.get("page_name"), dish))
+                prev = resilient.get((s.get("page_name"), dish)) \
+                    or global_unique.get(dish)
             if prev is not None:
                 s["status"] = prev["status"]
                 s["product_id"] = prev.get("product_id")
                 s["price_label"] = prev.get("price_label") or "default"
                 preserved += 1
+                continue
+            link = auto_exact.get(s["slot_key"]) or auto_pos.get(
+                (s.get("layer_index"), s.get("line_index"),
+                 str(s.get("original_amount") or "").strip()))
+            if link is None:
+                continue
+            plabel = link.get("price_label") or "default"
+            if s.get("product_id") is None:
+                # El matcher fresco no logro vinculo: no degradar el menu.
+                s["status"] = "auto_matched"
+                s["product_id"] = link.get("product_id")
+                s["price_label"] = plabel
+                preserved_links += 1
+            elif s.get("product_id") == link.get("product_id") and \
+                    (s.get("price_label") or "default") == "default" and \
+                    plabel != "default":
+                # Mismo producto pero el matcher no conoce la etiqueta (opcion_2).
+                s["price_label"] = plabel
+                preserved_links += 1
 
         # new/removed por identidad de platillo (multiset, robusto a reordenamiento
         # y a reemplazos en la misma posicion); slots sin platillo por slot_key.
@@ -160,6 +201,7 @@ def rescan_template(
         "unmatched": counts["unmatched"],
         "ignored": counts["ignored"],
         "preserved_confirmations": preserved,
+        "preserved_links": preserved_links,
         "new_slots": new_slots,
         "removed_slots": removed_slots,
         "icc_profile_name": inspect_result.get("icc_profile_name") or meta.get("icc_profile_name"),
@@ -190,6 +232,7 @@ def rescan_all_templates(db_path: str, ignore_legacy: bool = True) -> dict:
         "scanned": len(results),
         "skipped": skipped,
         "preserved_confirmations": sum(r["preserved_confirmations"] for r in results),
+        "preserved_links": sum(r.get("preserved_links", 0) for r in results),
         "total_slots": sum(r["total_slots"] for r in results),
         "results": results,
     }

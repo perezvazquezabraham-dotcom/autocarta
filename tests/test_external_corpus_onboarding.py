@@ -74,13 +74,16 @@ def test_split_decimal_layer_keeps_physical_offsets_and_logical_amount():
     split = associate_split_decimal_tokens(layers, records)
     assert split[(2, 0)]["amount"] == "8.50"
 
-    dets, _sections, _warnings = _detections(layers)
+    dets, _sections, warnings = _detections(layers)
+    # La cifra física del slot se mantiene intacta ($8) para evitar sobrescribir
+    # "$8.50" junto a la capa ".50" y disparar falso overflow al exportar.
     assert [(d["name"], d["price"]) for d in _priced(dets)] == [
-        ("GARLIC BREAD", Decimal("8.50"))]
+        ("GARLIC BREAD", Decimal("8"))]
     slot = dets[0]["slot"]
     assert slot["original_amount"] == "8"
-    assert slot["detected_amount"] == "8.50"
     assert slot["bbox_json"]["split_decimal"]["decimal_layer_index"] == 3
+    assert slot["bbox_json"]["split_decimal"]["amount"] == "8.50"
+    assert any("centavos en capa separada" in str(w).lower() for w in warnings)
 
 
 def test_split_decimal_never_guesses_a_multi_price_row():
@@ -256,12 +259,23 @@ def test_real_corpus_key_pairings_and_split_decimals():
     fungry = analyze("21.21.17")
     assert {name: det["slot"].get("detected_amount", det["slot"]["original_amount"])
             for name, det in fungry.items()} == {
+        "GARLIC BREAD": "8", "BRUSCHETTA": "8", "NACHOS": "9",
+        "CALAMARI": "10", "CAESAR SALAD": "8", "GREEK SALAD": "8",
+        "ASIAN SALAD": "8", "CARBONARA PASTA": "10",
+        "BEEF BURGER": "12", "BEEF STEAK": "30",
+        "SEAFOOD PLATE": "32", "FRENCH FRIES": "3", "MASH POTATOES": "3",
+        "RICE": "4", "CORNBREAD": "6", "CLOESLAW": "6", "GREEN BEANS": "6",
+    }
+    assert {
+        name: det["slot"]["bbox_json"]["split_decimal"]["amount"]
+        for name, det in fungry.items()
+        if "split_decimal" in (det["slot"].get("bbox_json") or {})
+    } == {
         "GARLIC BREAD": "8.00", "BRUSCHETTA": "8.50", "NACHOS": "9.50",
         "CALAMARI": "10.00", "CAESAR SALAD": "8.00", "GREEK SALAD": "8.00",
         "ASIAN SALAD": "8.00", "CARBONARA PASTA": "10.50",
         "BEEF BURGER": "12.50", "BEEF STEAK": "30.00",
-        "SEAFOOD PLATE": "32.00", "FRENCH FRIES": "3", "MASH POTATOES": "3",
-        "RICE": "4", "CORNBREAD": "6", "CLOESLAW": "6", "GREEN BEANS": "6",
+        "SEAFOOD PLATE": "32.00",
     }
     italian = analyze("21.47.02")
     assert set(italian) - {name for name in italian if name.startswith("PENNE ALL")} == {

@@ -231,6 +231,29 @@ def find_portion_tokens(text: str, base_offset: int = 0,
     return tokens
 
 
+@lru_cache(maxsize=64)
+def _normalized_text(text: str) -> tuple[str, tuple[int, ...]]:
+    """Texto con `\\r`, `\\n` y espacios colapsados, mas mapa al offset real.
+
+    El mapa mantiene los reemplazos deterministas: nunca se guarda un offset del
+    texto normalizado, siempre el del texto original de la capa.
+    """
+    chars: list[str] = []
+    origin: list[int] = []
+    pending_space = False
+    for pos, ch in enumerate(text):
+        if ch.isspace():
+            pending_space = bool(chars)
+            continue
+        if pending_space:
+            chars.append(" ")
+            origin.append(pos)
+            pending_space = False
+        chars.append(ch)
+        origin.append(pos)
+    return "".join(chars), tuple(origin)
+
+
 def _title_candidates(slot: dict) -> list[str]:
     matched = str(slot.get("matched_dish_text") or "").strip()
     if not matched:
@@ -239,6 +262,7 @@ def _title_candidates(slot: dict) -> list[str]:
                   matched.split("(")[0].strip(), matched.split("[")[0].strip()]
     out = []
     for cand in candidates:
+        cand = _normalized_text(cand)[0]
         if len(cand) >= 3 and cand not in out:
             out.append(cand)
     return out
@@ -246,17 +270,19 @@ def _title_candidates(slot: dict) -> list[str]:
 
 def _title_pos(text: str, slot: dict, limit: int | None = None,
                minimum: int | None = None) -> int:
+    normalized, origin = _normalized_text(text)
     for cand in _title_candidates(slot):
         try:
-            hits = re.finditer(re.escape(cand), text, re.IGNORECASE)
+            hits = re.finditer(re.escape(cand), normalized, re.IGNORECASE)
         except re.error:
             continue
         for hit in hits:
-            if limit is not None and hit.start() > limit:
+            pos = origin[hit.start()]
+            if limit is not None and pos > limit:
                 continue
-            if minimum is not None and hit.start() < minimum:
+            if minimum is not None and pos < minimum:
                 continue
-            return hit.start()
+            return pos
     return -1
 
 
@@ -272,6 +298,68 @@ def _price_at(text: str, slot: dict) -> bool:
         return False
     return (0 <= start < end <= len(text)
             and bool(_PRICE_TOKEN_RE.fullmatch(text[start:end])))
+
+
+def _title_slice(text: str, groups: dict[int, list[dict]],
+                 target: int) -> tuple[int, int]:
+    """Recorta por titulos cuando los offsets son de la capa de precios.
+
+    Se usa en capas de platillo separadas: los ``token_start`` de los slots
+    viven en otra capa, asi que el bloque se calcula con el titulo de este
+    platillo y el del siguiente hermano que abre linea en ``text``.
+    """
+    target_slots = sorted(groups[target], key=lambda s: int(s.get("token_start") or 0))
+    starts = _line_starts(text)
+    title_pos = _title_pos(text, target_slots[0])
+    if title_pos < 0:
+        return (0, 0)
+    start = _line_start_of(text, starts, title_pos)
+    line_idx = _line_index(starts, start)
+    next_line = starts[line_idx + 1] if line_idx + 1 < len(starts) else len(text)
+    ends: list[int] = []
+    for pid, other_slots in groups.items():
+        if pid == target:
+            continue
+        for slot in sorted(other_slots, key=lambda s: int(s.get("token_start") or 0)):
+            pos = _title_pos(text, slot, minimum=next_line)
+            if pos >= 0:
+                ends.append(_line_start_of(text, starts, pos))
+                break
+    # shortcut: sin slots hermanos en esta capa el bloque llega al final;
+    # se acota en cuanto el manifest trae el titulo del platillo siguiente.
+    end = min(ends) if ends else len(text)
+    if end <= start or not (start <= title_pos < end):
+        return (0, 0)
+    return (start, end)
+
+
+def _slot_line_range(text: str, slots: list[dict]) -> tuple[int, int]:
+    """Rango de la linea activa del precio; jamas el desbordamiento oculto."""
+    if not text:
+        return (0, 0)
+    starts = _line_starts(text)
+    for slot in slots:
+        try:
+            start = int(slot.get("token_start") or 0)
+            end = int(slot.get("token_end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= start < end <= len(text)) or not _price_at(text, slot):
+            continue
+        idx = None
+        try:
+            declared = int(slot.get("line_index"))
+        except (TypeError, ValueError):
+            declared = None
+        if declared is not None and 0 <= declared < len(starts):
+            line_start = starts[declared]
+            line_end = starts[declared + 1] if declared + 1 < len(starts) else len(text)
+            if line_start <= start < line_end:
+                idx = declared
+        if idx is None:
+            idx = _line_index(starts, start)
+        return (starts[idx], starts[idx + 1] if idx + 1 < len(starts) else len(text))
+    return (0, 0)
 
 
 def slice_dish_text(layer_text: str, slots_in_layer: list[dict],
@@ -298,13 +386,11 @@ def slice_dish_text(layer_text: str, slots_in_layer: list[dict],
 
     starts = _line_starts(text)
     target_slots = sorted(groups[target], key=lambda s: int(s.get("token_start") or 0))
+    if not _price_at(text, target_slots[0]):
+        return _title_slice(text, groups, target)
     anchor = int(target_slots[0].get("token_start") or 0)
     last_end = max(int(s.get("token_end") or 0) for s in target_slots)
-    price_valid = _price_at(text, target_slots[0])
-    title_pos = _title_pos(text, target_slots[0],
-                           limit=anchor if price_valid else None)
-    if title_pos < 0 and not price_valid:
-        return (0, 0)
+    title_pos = _title_pos(text, target_slots[0], limit=anchor)
     start = _line_start_of(text, starts, title_pos if title_pos >= 0 else anchor)
 
     ends: list[int] = []
@@ -331,7 +417,7 @@ def slice_dish_text(layer_text: str, slots_in_layer: list[dict],
     end = min(ends) if ends else len(text)
     if end <= start:
         return (0, 0)
-    if price_valid and not (start <= anchor and last_end <= end):
+    if not (start <= anchor and last_end <= end):
         return (0, 0)
     if title_pos >= 0 and not (start <= title_pos < end):
         return (0, 0)
@@ -644,8 +730,8 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
         edited_count = len(edit_rows)
 
         sql = ("SELECT bs.template_id, bs.page_name, bs.layer_index, bs.layer_path,"
-               " bs.dish_layer_path, bs.token_start, bs.token_end,"
-               " bs.matched_dish_text, bs.product_id,"
+               " bs.dish_layer_path, bs.token_start, bs.token_end, bs.line_index,"
+               " bs.is_inline, bs.matched_dish_text, bs.product_id,"
                " t.variant_id AS template_variant_id"
                " FROM blueprint_slots bs"
                " LEFT JOIN templates t ON t.id=bs.template_id")
@@ -683,7 +769,8 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
             if page_key not in slots_by_page:
                 slots_by_page[page_key] = [dict(r) for r in conn.execute(
                     "SELECT product_id, layer_index, layer_path, dish_layer_path,"
-                    " token_start, token_end, matched_dish_text FROM blueprint_slots bs"
+                    " token_start, token_end, line_index, is_inline, matched_dish_text"
+                    " FROM blueprint_slots bs"
                     " WHERE template_id=? AND page_name=? AND bs.layer_visible=1"
                     " ORDER BY token_start",
                     (tid, page_name))]
@@ -712,7 +799,25 @@ def list_dish_portions(db_path: str, manifest_lookup_fn, product_id: int,
                 pl_slots = [s for s in (price_layer.get("slots") or [])
                             if s.get("product_id") is not None]
                 slots = db_layer_slots or pl_slots or page_slots
-                start, end = slice_dish_text(layer_text, slots, pid)
+                target_slots = []
+                for candidate in slots:
+                    if candidate.get("product_id") is None:
+                        continue
+                    try:
+                        if int(candidate["product_id"]) != pid:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    target_slots.append(candidate)
+                separate_dish = bool(dish_path and _normalize(dish_path) != _normalize(layer_path)
+                                     and not any(bool(s.get("is_inline"))
+                                                 for s in target_slots))
+                if separate_dish:
+                    # La capa de precios no trae el nombre del platillo: solo su
+                    # linea activa es confiable; el resto es desbordamiento ajeno.
+                    start, end = _slot_line_range(layer_text, target_slots)
+                else:
+                    start, end = slice_dish_text(layer_text, slots, pid)
                 principal_offset = _principal_offset_for(
                     layer_text, slots, pid, start, end)
                 tokens = find_portion_tokens(

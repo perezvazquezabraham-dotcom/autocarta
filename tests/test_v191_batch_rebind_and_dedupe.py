@@ -432,14 +432,23 @@ def _copy_app_database(tmp_path):
     src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
     dst = sqlite3.connect(db_path)
     try:
-        src.backup(dst)
-        metadata = json.loads(src.execute(
+        row = src.execute(
             "SELECT metadata_json FROM templates WHERE id=28"
-        ).fetchone()[0])
+        ).fetchone()
+        if row is None:
+            pytest.skip(
+                "01_AUTOCARTA_APP ya no tiene el template 28 "
+                "(la BD de U.G se retiró de la copia local)"
+            )
+        src.backup(dst)
+        metadata = json.loads(row[0])
     finally:
         dst.close()
         src.close()
-    return workspace, db_path, metadata["compiled_manifest"]
+    relative = metadata.get("compiled_manifest")
+    if not relative or not (APP / "compiled" / Path(relative).parent / "manifest.json").is_file():
+        pytest.skip("el template 28 de 01_AUTOCARTA_APP no tiene compiled/ en disco")
+    return workspace, db_path, relative
 
 
 def test_real_ug_bulk_edit_changes_preview_immediately(app_copy_tmp):

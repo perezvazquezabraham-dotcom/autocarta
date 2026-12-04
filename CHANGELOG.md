@@ -9,6 +9,30 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.15.0 — 2026-12-04 · Blindaje universal de cartas (TIFF multipágina, PSD, PSB, AI y Excel), Escáner de salud al importar y compuerta QA automatizada
+
+- **Fondos propios por página al importar TIFF/PSD/PSB multipágina (`onboarding.py`, `exporter/native_compositor.py`, `exporter/template_compiler.py`, `webview_bridge.py`):**
+  - La compilación nativa por página se activa en importaciones multipágina (hasta 24 páginas), pasando de `5/36` fondos únicos a **`36/36`** en los 5 TIFF reales y de 5 copias a 125 DPI a **`5/5` páginas únicas a 300 DPI** en los PSB de imprenta.
+  - PSDs de 1 página plana y `.psb` multipágina ahora compilan a 300 DPI reales en exportación 0-PSD; PSDs de 2 caras (`In-Side`/`Out-Side`, `Front`/`Back`, `Page N`) se separan en páginas independientes.
+  - `get_guides` y `align_prices_to_dishes` aseguran el fondo real de cada página antes de medir, eliminando saltos por fondo compartido en Pag 2..N.
+- **Gramajes (`g/ml`) y edición por platillo (`portion_edit.py`):**
+  - Búsqueda de títulos normalizando saltos `\r`/`\n` y espacios repetidos con mapa exacto de offsets al texto original, recorte por títulos hermanos cuando el precio vive en otra capa y aislamiento de la línea activa para no mezclar gramajes de platillos vecinos (`15/15` en Hospitales Impares Pag 1 incluyendo `Americano refill`, `Matcha` y `Chai tradicional`; `4/4` en capas compartidas de PSB Comidas UP; `144/147` en todo el corpus TIFF).
+- **Emparejamiento, StyleRuns, Redetectar y Desborde (`blueprint/matcher.py`, `validator.py`, `rescan.py`, `store.py`, `overflow_check.py`, `onboarding.py`):**
+  - `validator.py` deja pasar StyleRuns cosméticos (misma fuente y diferencia ≤0.5 pt o tamaño heredado), desbloqueando `35/35` precios en `Menu 3 Tri-fold inside.psd` (antes `21/35` bloqueados).
+  - Precios con centavos en capa separada (`$8` + `.50`) conservan la cifra física en el slot con metadato y aviso claro en vez de bloquear la exportación por desborde.
+  - `Redetectar` preserva vínculos `auto_matched`, `price_label` y `slot_id` en lugar de borrar la tabla (`Free Italian` conserva `8/8` y `Tri-fold inside` `35/35`).
+  - `overflow_check` compara cada slot contra su propio `price_label`, y las cartas `.ai` con textos de plantilla conservan sus posiciones de precio (`11/11` en `9800989.ai`).
+- **Ligas, Al ras, Exportación, Revisor y Excel (`links_model.py`, `preview_engine.py`, `exporter/standalone_exporter.py`, `card_audit.py`, `excel/importer.py`):**
+  - Eliminadas las auto-colisiones en `links_model` (`323 → 0` en TIFF y `21 → 0` en `.ai`) y las cajas pegadas a `x=0` por marcos/fotos (`49 → 0`); `Al ras` acota el salto máximo a `min(12, 0.45 * font_px)` (`$98` pasa de `-18.1 px` a `+0.8 px`).
+  - El Revisor (`card_audit.py`) deja de marcar en rojo precios recién importados (`confidence=0.0`, `auto_matched`) y compara platillos multi-precio por su `price_label` (`323 → 0` falsos rojos).
+  - Los JPG de revisión guardan su DPI real en encabezado y avisan claramente cuando el maestro viene debajo de 150 DPI (72 DPI).
+  - La importación de Excel respeta la ciudad en el nombre del archivo (`puebla` no se duplica a `Zacatlán`: `705` vs `940`).
+- **Escáner de salud al importar y compuerta de calidad (`onboarding.py`, `webview_bridge.py`, `webview_app/`, `autocarta/scripts/qa_gate.py`, `tests/test_trap_menus_synthetic.py`):**
+  - El paso 1 muestra hasta 3 avisos con resumen desplegable y al terminar la importación aparece la tarjeta **"Salud de la carta importada"** (fuentes faltantes, precios sin identificar, 72 DPI, perfil ICC asumido, centavos separados) con botón **"Entendido, abrir carta"**.
+  - Nueva compuerta única `autocarta/scripts/qa_gate.py` (JS + suite `pytest` completa + determinismo + 8 cartas trampa sintéticas + Edge real + Photoshop 2024 real).
+
+---
+
 ## 1.14.3 — 2026-12-03 · Guías horizontales por columna y alineación 1-clic de precios al ras del platillo (Preview, JPG/PDF y Photoshop)
 
 - **Guías horizontales acotadas por columna (`preview_engine.py`, `webview_app/app.js`):** `get_page_guides` devuelve `x_start_norm` y `x_end_norm` por columna para que las guías azules en Vista Previa y Hoja de Cálculo nunca crucen de una columna a otra ni generen líneas dobles.

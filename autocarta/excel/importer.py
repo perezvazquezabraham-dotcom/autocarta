@@ -353,8 +353,20 @@ def _variant_explicit(title: str) -> bool:
         norm.startswith(("ug", "up"))
 
 
+def _filename_city_hint(excel_path) -> str | None:
+    """Ciudad declarada en el nombre del archivo (puebla / zacatlán)."""
+    base = os.path.basename(str(excel_path or "")).lower()
+    has_puebla = "puebla" in base
+    has_zacatlan = "zacatl" in base
+    if has_puebla and not has_zacatlan:
+        return "puebla"
+    if has_zacatlan and not has_puebla:
+        return "zacatlan"
+    return None
+
+
 def _parse_mvp_rows(rows, hdr_idx, sheet_key, variant, menu_type, brand_code,
-                    products, skipped, is_formula=None):
+                    products, skipped, is_formula=None, city_hint=None):
     """Parsea hojas MVP: seccion en FAMILIA, precios multiples por columna.
 
     Sin marcador de variante en el nombre de la hoja, la lista de precios es
@@ -366,7 +378,19 @@ def _parse_mvp_rows(rows, hdr_idx, sheet_key, variant, menu_type, brand_code,
     if not _variant_explicit(sheet_key) and \
             variant == defaults.get("default_variant") and \
             len(defaults.get("variants", [])) > 1:
-        variants = defaults["variants"]
+        variants = list(defaults["variants"])
+        # El nombre del archivo manda sobre el fan-out: un Excel de Puebla no
+        # puede pisar Zacatlán (ni al revés) solo porque la hoja no lo diga.
+        if city_hint == "puebla":
+            picked = [v for v in variants if "puebla" in _norm_sheet(v)]
+            if not picked:
+                picked = [v for v in variants
+                          if "zacat" not in _norm_sheet(v)
+                          and "teziu" not in _norm_sheet(v)]
+            variants = picked
+        elif city_hint == "zacatlan":
+            variants = [v for v in variants if "zacat" in _norm_sheet(v)]
+        variants = variants or [variant]
     else:
         variants = [variant]
     for row_idx in range(hdr_idx):
@@ -430,6 +454,7 @@ def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
     """Lee el Excel (solo lectura) y devuelve ``(products, skipped, sheet_counts)``."""
     wb = load_workbook(xlsx_path, data_only=True, read_only=True)
     products, skipped, sheet_counts = [], [], {}
+    city_hint = _filename_city_hint(xlsx_path)
     probe = {"wb": None, "rows": {}}
     nonempty_titles = None  # se calcula solo si alguna hoja no se puede mapear
 
@@ -478,7 +503,7 @@ def parse_workbook(xlsx_path, brand_code="MVC", sheet_map=None):
             if hdr_idx is not None:
                 sheet_counts[key] = _parse_mvp_rows(
                     rows, hdr_idx, key, variant, menu_type, brand_code,
-                    products, skipped,
+                    products, skipped, city_hint=city_hint,
                     is_formula=lambda r, c: is_formula(ws.title, r, c))
                 continue
             simple_hdr = _detect_simple_header(rows)

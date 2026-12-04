@@ -429,6 +429,9 @@ class TestValidator(unittest.TestCase):
         runs = fe["layers"][1]["text"]["engine"]["style_runs"]
         first = runs[0]
         extra = dict(first, start=2, end=first["end"], substring=first["substring"][2:])
+        # Split con estilo REAL distinto (superindice): el cruce cosmetico con
+        # misma fuente/tamano ya es seguro y no debe bloquear.
+        extra["font_size"] = 30.0
         first["end"] = 2
         first["substring"] = first["substring"][:2]
         runs.insert(1, extra)

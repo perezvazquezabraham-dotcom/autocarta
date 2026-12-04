@@ -2636,6 +2636,11 @@ def render_page_native(
     return bg_u8
 
 
+def _is_flat_single_page_label(page_name: str) -> bool:
+    nm = " ".join(str(page_name or "").replace("\xa0", " ").split()).lower()
+    return nm in ("página 1", "pagina 1", "pag 1", "pág 1", "page 1")
+
+
 def render_page_bg_and_orig_native(
     doc: LayeredDocument,
     page_name: str | None = None,
@@ -2669,7 +2674,12 @@ def render_page_bg_and_orig_native(
     if page_name is not None:
         nodes, matched = _find_page_nodes(doc.tree, page_name, set(all_page_names or {page_name}))
         if not matched:
-            raise ValueError("pagina no encontrada: %s" % page_name)
+            if _is_flat_single_page_label(page_name):
+                # PSD/TIFF de una sola lamina sin grupo "Pag N": el documento
+                # completo ES la pagina pedida.
+                nodes = doc.tree["children"]
+            else:
+                raise ValueError("pagina no encontrada: %s" % page_name)
     else:
         nodes = doc.tree["children"]
 

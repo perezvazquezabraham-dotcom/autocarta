@@ -29,10 +29,20 @@ from .tokens import extract_price_tokens, is_pure_price_column, split_lines
 LEGACY_SEGMENTS = {"viejo", "antiguos", "antiguo", "backup", "old", "copia vieja"}
 _NEW_MARKERS = {"nuevo", "nuevos", "nuevos1", "nuevo1", "nueva", "nuevas", "correcto"}
 _GENERIC_GROUP_RE = re.compile(r"^(grupo|group|capa|layer)\s*\d*$", re.IGNORECASE)
-_PAGE_RE = re.compile(r"^pag\s*(\d+)", re.IGNORECASE)
+_PAGE_RE = re.compile(r"^(?:pag|page|p[áa]gina)\s*(\d+)", re.IGNORECASE)
+_PAGE_ALIASES = {
+    "in side": "In-Side", "inside": "In-Side",
+    "out side": "Out-Side", "outside": "Out-Side",
+    "front side": "Front Side", "frontside": "Front Side",
+    "back side": "Back Side", "backside": "Back Side",
+    "front": "Front", "back": "Back",
+    "portada": "Portada", "contraportada": "Contraportada",
+}
 
 _CONNECTORS = {"de", "del", "la", "las", "los", "el", "a", "al", "en", "con",
                "y", "o", "u", "e", "para", "por", "su", "tu", "un", "una"}
+# Conectores que dejan un titulo a medias al final de la linea ("HIGO Y").
+_HANGING_CONNECTORS = ("a la", "del", "de", "con", "en", "al", "y", "o", "a")
 _MODIFIERS = {"regular", "light", "normal", "natural", "naturales", "poblano",
               "poblana", "poblanos", "poblanas"}
 _NUM_WORDS = {"uno": "1", "una": "1", "dos": "2", "tres": "3", "cuatro": "4",
@@ -68,7 +78,7 @@ _GENERIC_CORE = {
 }
 
 _NON_DISH_COMPACT_RE = re.compile(
-    r"^(?:menu|specialmenu|foodmenu|mainmenu|takeawaymenu|foodname\d*|"
+    r"^(?:menu|specialmenu|foodmenu|mainmenu|takeawaymenu|"
     r"businessfor20years|proudlyfamilyowned|deliciousalldayeveryday|"
     r"fungrydiner|theramenroadie|freedelivery|freehomedelivery|open24hours|"
     r"contactus|minimumchargeoncreditcards.*|findaboutus|ordernow|"
@@ -117,7 +127,15 @@ def is_non_dish_text(text: str) -> bool:
 
 
 def is_placeholder_text(text: str) -> bool:
-    return bool(re.fullmatch(r"foodname\d*", _compact_text(text), re.IGNORECASE))
+    return bool(re.fullmatch(r"(?:foodname|item\s*name)\d*", _compact_text(text),
+                             re.IGNORECASE))
+
+
+def _ends_with_hanging_connector(text: str) -> bool:
+    """Titulo que continua en la linea siguiente ("HIGO Y", "ENSALADA A LA")."""
+    tail = _clean_text(text).casefold().rstrip(".")
+    return (any(tail == c or tail.endswith(" " + c) for c in _HANGING_CONNECTORS)
+            or tail.endswith(("&", "/")))
 
 
 def is_section_heading_text(text: str, path: str = "", *,
@@ -424,7 +442,10 @@ def match_dish(dish_raw: str, headings: list, prev_title: str | None,
 def page_of(path: str) -> str:
     first = (path or "").split(" / ")[0].strip()
     m = _PAGE_RE.match(first)
-    return f"Pag {int(m.group(1))}" if m else ""
+    if m:
+        return f"Pag {int(m.group(1))}"
+    key = re.sub(r"[\s\-_\u2013\u2014]+", " ", first.casefold()).strip()
+    return _PAGE_ALIASES.get(key, "")
 
 
 def is_legacy(path: str) -> bool:
@@ -608,7 +629,8 @@ def _plain_titles(recs: list) -> list:
         if titles and r["i"] == titles[-1]["last_i"] + 1 \
                 and r["font"] == titles[-1]["font"] \
                 and abs(r["size"] - titles[-1]["size"]) < 1.0 \
-                and titles[-1]["text"].endswith(("|", "/", "&")):
+                and (titles[-1]["text"].endswith(("|", "/", "&"))
+                     or _ends_with_hanging_connector(titles[-1]["text"])):
             titles[-1]["text"] += " " + txt
             titles[-1]["last_i"] = r["i"]
             titles[-1]["e"] = r["e"]
@@ -636,12 +658,15 @@ def _titles_of(recs: list) -> list:
             continue
         if not re.search(r"[a-zA-Z]", txt):
             continue
-        if titles and (txt[0] in "(" or txt[0].islower()):
+        if titles and (txt[0] in "(" or txt[0].islower()
+                       or (r["i"] == titles[-1]["last_i"] + 1
+                           and _ends_with_hanging_connector(titles[-1]["text"]))):
             titles[-1]["text"] += " " + txt
             titles[-1]["e"] = r["e"]
+            titles[-1]["last_i"] = r["i"]
             continue
-        titles.append({"i": r["i"], "s": r["s"], "e": r["e"], "text": txt,
-                       "y": r["y"], "size": r["size"], "desc": []})
+        titles.append({"i": r["i"], "last_i": r["i"], "s": r["s"], "e": r["e"],
+                       "text": txt, "y": r["y"], "size": r["size"], "desc": []})
     if not titles:
         titles = _bullet_titles(recs)
     if not titles:
@@ -916,8 +941,12 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
         headings = [r["text"].strip() for r in vrecs if r["text"].strip()] if heading else []
         info[l["index"]] = {"layer": l, "recs": recs, "tokens": toks,
                             "titles": [] if toks or heading else _titles_of(vrecs),
+                            "placeholder": False,
                             "headings": headings,
                             "pure": is_pure_price_column(text) if toks else False}
+        titles = info[l["index"]]["titles"]
+        info[l["index"]]["placeholder"] = bool(titles) and all(
+            is_placeholder_text(t["text"]) for t in titles)
     heading_layers = [v for v in info.values() if v["headings"]]
     name_layers = [v for v in info.values() if v["titles"]]
     price_layers = [v for v in info.values() if v["tokens"]]
@@ -1149,8 +1178,17 @@ def _pair_name_layer(pv: dict, name_layers: list):
         sx_p = (pl["text"]["transform"] or [1])[0]
         sx_n = (nl["text"]["transform"] or [1])[0]
         bullet = bool(nv["titles"]) and all(t.get("bullet") for t in nv["titles"])
-        if abs(sx_p - sx_n) > (1.5 if bullet else 0.35):
-            continue
+        if bullet:
+            if abs(sx_p - sx_n) > 1.5:
+                continue
+        else:
+            # Colonias de precios/nombres pueden tener escalas X muy distintas
+            # (Free Italian: precio 1.86 vs platillo 1.45). Solo descarta
+            # desproporciones reales (> 2.2x); nunca por 0.35 fijo.
+            hi = max(abs(sx_p), abs(sx_n))
+            lo = max(min(abs(sx_p), abs(sx_n)), 0.1)
+            if hi / lo > 2.2:
+                continue
         if standalone:
             cy_p = (pb["top"] + pb["bottom"]) / 2
             cx_p = (pb["left"] + pb["right"]) / 2
@@ -1163,7 +1201,8 @@ def _pair_name_layer(pv: dict, name_layers: list):
             # nombre), luego la distancia: evita robar el nombre de la fila de
             # arriba cuando hay dos columnas.
             score = (0 if parent_group(nl["path"]) == parent_group(pl["path"]) else 1,
-                     0 if nl.get("visible") else 1, dy, dist)
+                     0 if nl.get("visible") else 1,
+                     1 if nv.get("placeholder") else 0, dy, dist)
         else:
             if ov < 0.15 * max(1, pb["bottom"] - pb["top"]):
                 continue
@@ -1172,7 +1211,8 @@ def _pair_name_layer(pv: dict, name_layers: list):
             # y el traslape vertical solo desempata (gap = hueco hasta el nombre).
             gap = max(0.0, float(pb["left"]) - float(nb["right"]))
             score = (0 if parent_group(nl["path"]) == parent_group(pl["path"]) else 1,
-                     0 if nl.get("visible") else 1, gap, -ov,
+                     0 if nl.get("visible") else 1,
+                     1 if nv.get("placeholder") else 0, gap, -ov,
                      abs(nb["right"] - pb["left"]))
         if best_score is None or score < best_score:
             best, best_score = nv, score
@@ -1202,7 +1242,7 @@ def _nearby_title(entry: dict, price_bbox: dict, name_layers: list,
         if dy > 165:
             continue
         gap = max(0.0, float(price_bbox["left"]) - float(nb["right"]))
-        score = (dy, gap)
+        score = (1 if nv.get("placeholder") else 0, dy, gap)
         if best_score is None or score < best_score:
             best, best_score = (nv, title), score
     return best

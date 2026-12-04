@@ -302,18 +302,25 @@ def apply_group_spacing(group: LinkGroup, spacing_delta_px: float) -> dict:
 
 
 def detect_collisions(group: LinkGroup, min_margin_px: float = 6.0) -> list[dict]:
-    """Detecta solapes (error) y huecos menores que ``min_margin_px`` (warning)."""
+    """Detecta solapes (error) y huecos menores que ``min_margin_px`` (warning).
+
+    Cada caja lleva el indice de su par y se ignoran las comparaciones dentro
+    del mismo par: un platillo nunca choca con su propio precio, ni cuando
+    ``dish_box == price_box`` (capas integradas) ni con ``slot_id`` repetido.
+    """
     margin = float(min_margin_px)
     boxes = []
-    for pair in group.pairs:
+    for pair_idx, pair in enumerate(group.pairs):
         for kind in ("dish", "price"):
             bbox = getattr(pair, kind + "_bbox")
             if _valid_bbox(bbox):
-                boxes.append((pair.slot_id, kind, bbox))
+                boxes.append((pair_idx, pair.slot_id, kind, bbox))
 
     collisions = []
-    for i, (slot_a, kind_a, a) in enumerate(boxes):
-        for slot_b, kind_b, b in boxes[i + 1:]:
+    for i, (pair_idx_a, slot_a, kind_a, a) in enumerate(boxes):
+        for pair_idx_b, slot_b, kind_b, b in boxes[i + 1:]:
+            if pair_idx_a == pair_idx_b:
+                continue
             overlap_x = min(float(a["right"]), float(b["right"])) - max(float(a["left"]), float(b["left"]))
             overlap_y = min(float(a["bottom"]), float(b["bottom"])) - max(float(a["top"]), float(b["top"]))
             gap_x = max(float(a["left"]) - float(b["right"]), float(b["left"]) - float(a["right"]))

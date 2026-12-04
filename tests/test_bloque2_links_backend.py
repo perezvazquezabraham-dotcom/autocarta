@@ -435,15 +435,27 @@ def test_real_miviejop_warm_render_after_link_move(tmp_path):
     dst = sqlite3.connect(db)
     try:
         src.backup(dst)
-        rows = src.execute(
-            "SELECT metadata_json FROM templates WHERE id IN (26,27)"
-        ).fetchall()
+        rows = dict(src.execute(
+            "SELECT id, metadata_json FROM templates WHERE id IN (26,27)"
+        ).fetchall())
     finally:
         dst.close()
         src.close()
-    for (metadata_json,) in rows:
-        relative = json.loads(metadata_json)["compiled_manifest"]
-        shutil.copytree(app / "compiled" / str(Path(relative).parent), ws / "compiled" / str(Path(relative).parent))
+    missing = []
+    for template_id in (26, 27):
+        metadata_json = rows.get(template_id)
+        relative = (json.loads(metadata_json).get("compiled_manifest")
+                    if metadata_json else None)
+        package = app / "compiled" / str(Path(relative).parent) if relative else None
+        if not relative or not (package / "manifest.json").is_file():
+            missing.append(str(template_id))
+            continue
+        shutil.copytree(package, ws / "compiled" / str(Path(relative).parent))
+    if missing:
+        pytest.skip(
+            "01_AUTOCARTA_APP ya no tiene los templates %s con compiled/ "
+            "(la BD vieja MIVIEJOP se retiró de la copia local)" % ", ".join(missing)
+        )
     bridge = _bridge(ws, db)
     measurements = []
     for template_id, slug in ((26, "pag1"), (27, "pag2")):

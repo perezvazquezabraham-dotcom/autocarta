@@ -405,9 +405,18 @@ def _copy_real_app(tmp_path):
     source_conn = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
     destination = sqlite3.connect(db_path)
     try:
+        brand = source_conn.execute(
+            "SELECT id FROM brands WHERE code='MIVIEJOP'"
+        ).fetchone()
+        if brand is None:
+            pytest.skip(
+                "la marca MIVIEJOP ya no existe en 01_AUTOCARTA_APP "
+                "(la copia local se migró a otra marca)"
+            )
         source_conn.backup(destination)
         manifests = [row[0] for row in source_conn.execute(
-            "SELECT metadata_json FROM templates WHERE brand_id=4 AND menu_type='comidas'")]
+            "SELECT metadata_json FROM templates WHERE brand_id=? AND menu_type='comidas'",
+            (brand[0],))]
     finally:
         destination.close()
         source_conn.close()
@@ -421,6 +430,10 @@ def _copy_real_app(tmp_path):
             destination_manifest = compiled / relative
             destination_manifest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source_manifest, destination_manifest)
+    if not any(compiled.glob("*/manifest.json")):
+        pytest.skip(
+            "01_AUTOCARTA_APP no tiene manifests compilados de MIVIEJOP/comidas"
+        )
     return workspace, db_path, compiled
 
 

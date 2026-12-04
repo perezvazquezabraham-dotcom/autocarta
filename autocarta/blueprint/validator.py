@@ -46,11 +46,37 @@ def _find_layer(slot: dict, inspect_result: dict):
     return None, "missing"
 
 
+def _style_compatible(a: dict, b: dict) -> bool:
+    """Mismo font_name y font_size (<= 0.5 pt): split cosmetico de StyleRun."""
+    if (a.get("font_name") or "").strip() != (b.get("font_name") or "").strip():
+        return False
+    sa, sb = a.get("font_size"), b.get("font_size")
+    if sa is None or sb is None:
+        # Tamano heredado / no parseado por el inspector: la fuente manda.
+        return True
+    try:
+        return abs(float(sa) - float(sb)) <= 0.5
+    except (TypeError, ValueError):
+        return False
+
+
 def _run_boundary_ok(layer: dict, start: int, end: int) -> bool:
+    """El reemplazo cabe en un StyleRun o cruza runs de estilo IDENTICO.
+
+    Photoshop parte ``$14`` en runs cosmeticos (``$``, ``1``, ``4\\r``) con la
+    misma fuente/tamano. Esos cruces son seguros; solo bloquea estilos mixtos
+    reales (p. ej. un superindice con otra fuente o > 0.5 pt de diferencia).
+    """
     runs = ((layer.get("text") or {}).get("engine") or {}).get("style_runs") or []
     if not runs:
         return True
-    return any(r.get("start", 0) <= start and end <= r.get("end", 0) for r in runs)
+    if any(r.get("start", 0) <= start and end <= r.get("end", 0) for r in runs):
+        return True
+    spans = [r for r in runs
+             if r.get("start", 0) < end and r.get("end", 0) > start]
+    if len(spans) < 2:
+        return False
+    return all(_style_compatible(spans[0], r) for r in spans[1:])
 
 
 def validate_slot(slot: dict, inspect_result: dict) -> dict:

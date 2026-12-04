@@ -11372,11 +11372,73 @@
       if (row.prices_count) parts.push(`${row.prices_count} precios`);
       else if (row.dishes_count) parts.push(`${row.dishes_count} platillos`);
       if (row.multi_price_dishes) parts.push(`${row.multi_price_dishes} con varios precios`);
-      if (row.warnings && row.warnings.length) parts.push(row.warnings[0]);
-      return { cls: "is-done", text: parts.join(" · ") || "Listo" };
+      const warnList = Array.isArray(row.warnings)
+        ? row.warnings.filter(Boolean).map((warn) => String(warn))
+        : [];
+      const shownWarns = warnList.slice(0, 3);
+      shownWarns.forEach((warn) => parts.push(warn));
+      return {
+        cls: "is-done",
+        text: parts.join(" · ") || "Listo",
+        title: warnList.length ? warnList.join("\n") : "",
+        extraWarns: Math.max(0, warnList.length - shownWarns.length),
+      };
     }
     if (status === "analyzing") return { cls: "is-running", text: "Analizando…" };
     return { cls: "is-running", text: "En cola…" };
+  }
+
+  // Tarjeta de salud tras importar: avisos legibles antes de abrir la carta.
+  function importHealthCardHtml(health) {
+    const items = health && Array.isArray(health.items) ? health.items : [];
+    const summary = (health && health.summary) || "Importada con avisos";
+    const rows = items.map((item) => {
+      const severity = item && item.severity === "info" ? "info" : "warn";
+      const title = (item && item.title) || "Aviso";
+      const detail = (item && item.detail) || "";
+      return `<li class="import-health-item is-${severity}">
+          <span class="import-health-item-title">${escapeHtml(title)}</span>
+          ${detail ? `<span class="import-health-item-detail">${escapeHtml(detail)}</span>` : ""}
+        </li>`;
+    }).join("");
+    return `<div class="import-health-card">
+        <div class="import-health-head">
+          <span class="import-health-icon" aria-hidden="true">!</span>
+          <div class="import-health-head-text">
+            <strong class="import-health-heading">Salud de la carta importada</strong>
+            <span class="import-health-summary">${escapeHtml(summary)}</span>
+          </div>
+        </div>
+        <ul class="import-health-list">${rows}</ul>
+        <div class="import-health-actions">
+          <button type="button" class="primary-btn" data-import-health-ok="1">Entendido, abrir carta</button>
+        </div>
+      </div>`;
+  }
+
+  function showImportHealthCard(health, onConfirm) {
+    const box = $("designImportResult");
+    if (!box) return false;
+    const html = typeof importHealthCardHtml === "function" ? importHealthCardHtml(health) : "";
+    if (!html) return false;
+    box.hidden = false;
+    box.classList.add("is-health");
+    box.innerHTML = html;
+    // Con la tarjeta en pantalla no debe poder re-importarse el mismo lote.
+    if ($("btnRunImportDesign")) $("btnRunImportDesign").hidden = true;
+    const btn = box.querySelector("[data-import-health-ok]");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        box.hidden = true;
+        box.classList.remove("is-health");
+        box.innerHTML = "";
+        if (typeof onConfirm === "function") onConfirm();
+      });
+    }
+    if (typeof box.scrollIntoView === "function") {
+      box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+    return true;
   }
 
   function defaultFoldersForRow(rootFolders) {
@@ -11468,10 +11530,15 @@
     if (list) {
       list.innerHTML = total ? state.pickedDesignFiles.map((row, idx) => {
         const badge = designStatus(row);
+        const extraWarns = Number(badge.extraWarns || 0);
+        const warnChip = extraWarns
+          ? `<span class="design-warn-chip" title="${escapeHtml(badge.title || "")}">+${extraWarns} avisos</span>`
+          : "";
         const rowHtml = `<div class="design-file-row">
           <span class="design-file-name" title="${escapeHtml(row.file_path)}">${escapeHtml(row.file_name)}</span>
           ${row.variant_name ? `<span class="design-variant-pill" title="Variante detectada">${escapeHtml(row.variant_name)}</span>` : ""}
-          <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.text)}">${escapeHtml(badge.text)}</span>
+          <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.title || badge.text)}">${escapeHtml(badge.text)}</span>
+          ${warnChip}
         </div>`;
         const needsQuestion = row.status === "done"
           && row.needs_layer_question
@@ -11870,19 +11937,29 @@
       const dishCount = Number(res.total_dishes) || 0;
       const successText = `Importación completada · ${dishCount} platillo${dishCount === 1 ? "" : "s"}`;
 
-      await closeImportModalAnimated();
-      showCenterSuccess(successText);
-      resetImportState();
+      const openImportedCarta = async () => {
+        await closeImportModalAnimated();
+        showCenterSuccess(successText);
+        resetImportState();
 
-      await loadBootstrap({ openEditor: true });
-      if (res.brand_code) {
-        await selectBrand(res.brand_code, true);
-        const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(res.primary_category || "").toLowerCase())
-          || state.categories[0];
-        if (cat) await selectCategory(cat.code);
-      }
-      if (priceRes && !priceRes.ok) {
-        toast(priceRes.error || "No se pudieron aplicar los precios", true);
+        await loadBootstrap({ openEditor: true });
+        if (res.brand_code) {
+          await selectBrand(res.brand_code, true);
+          const cat = state.categories.find((c) => String(c.code).toLowerCase() === String(res.primary_category || "").toLowerCase())
+            || state.categories[0];
+          if (cat) await selectCategory(cat.code);
+        }
+        if (priceRes && !priceRes.ok) {
+          toast(priceRes.error || "No se pudieron aplicar los precios", true);
+        }
+      };
+
+      const health = res.health && Array.isArray(res.health.items) ? res.health : null;
+      if (health && health.items.length > 0 && typeof showImportHealthCard === "function") {
+        // Con avisos NO se cierra solo: el usuario debe leerlos antes de seguir.
+        if (!showImportHealthCard(health, openImportedCarta)) await openImportedCarta();
+      } else {
+        await openImportedCarta();
       }
     } finally {
       if (progressTimer) clearInterval(progressTimer);

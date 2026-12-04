@@ -1376,6 +1376,27 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         if ink_cols[i] - ink_cols[i - 1] > gap_limit:
             x0 = int(ink_cols[i])
             break
+    # Marco/foto/regla pegada a x=0: cruza la banda del renglón y no deja hueco,
+    # así que x0 quedaba en 0 aunque el texto empiece dentro del margen. Un
+    # borde es una astilla (pocos px de ancho o de alto); el texto tiene columnas
+    # altas y un bloque ancho. Se recorta solo cuando el borde es la astilla.
+    edge_limit = max(2, int(0.015 * w))
+    if x_left_min == 0 and x0 <= edge_limit:
+        strong = col_counts >= max(2, int(round(0.30 * font_view)))
+        min_run = max(4, int(round(0.55 * font_view)))
+        i = 0
+        while i < strong.size:
+            if not strong[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < strong.size and strong[j + 1]:
+                j += 1
+            if j - i + 1 >= min_run:
+                if i > x0:
+                    x0 = i
+                break
+            i = j + 1
     margin_x = max(3, int(round(0.08 * font_view)))
     res = {"rows": rows, "block": (block0, block1), "gap": gap_limit,
            "x0": max(0, x0 - margin_x), "x1": min(x_right, x1 + margin_x)}
@@ -1454,6 +1475,11 @@ def page_dish_columns(manifest_path: str, manifest: dict, page: dict,
 
     return _CACHE.dish_columns(cache_key, compute)
 
+
+
+def _dish_shift_limit(font_px: float) -> float:
+    """Tope de desfase creíble al ras: media línea, nunca un renglón entero."""
+    return min(12.0, 0.45 * float(font_px))
 
 
 def _dish_baseline_delta_at(ink: np.ndarray, x0: int, x1: int, y_price: float,
@@ -1566,7 +1592,7 @@ def measure_dish_price_baseline_deltas(manifest_path: str, manifest: dict, page:
                     continue
                 delta = _dish_baseline_delta_at(ink, x0, x1, float(y_price),
                                                 font_px, f)
-                if delta is None or abs(delta) < 0.8 or abs(delta) > 0.70 * font_px:
+                if delta is None or abs(delta) < 0.8 or abs(delta) > _dish_shift_limit(font_px):
                     continue
                 deltas.append(delta)
             if deltas:

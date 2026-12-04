@@ -43,7 +43,7 @@ class BlueprintStore:
 
     # ------------------------------------------------------------------ #
     def save_blueprint(self, template: dict, slots: list) -> int:
-        """Upsert de plantilla (por file_path+variant) y reemplazo de slots."""
+        """Upsert de plantilla (por file_path+variant) y de slots por slot_key."""
         c = self.conn
         row = c.execute(
             "SELECT id FROM templates WHERE file_path=? AND variant_id IS ?",
@@ -54,7 +54,6 @@ class BlueprintStore:
             c.execute("UPDATE templates SET brand_id=?, menu_type=?, name=?, metadata_json=? "
                       "WHERE id=?", (template.get("brand_id"), template.get("menu_type"),
                                      template.get("name"), meta, tid))
-            c.execute("DELETE FROM blueprint_slots WHERE template_id=?", (tid,))
         else:
             cur = c.execute(
                 "INSERT INTO templates(brand_id,variant_id,menu_type,name,file_path,"
@@ -63,6 +62,12 @@ class BlueprintStore:
                  template.get("menu_type"), template.get("name"),
                  template.get("file_path"), meta, _now()))
             tid = cur.lastrowid
+        # Upsert por slot_key: conserva el id de los slots que siguen existiendo
+        # (price_link_groups.pairs[].slot_id y selecciones de la UI dependen de el).
+        rows = c.execute("SELECT id, slot_key FROM blueprint_slots WHERE template_id=?",
+                         (tid,)).fetchall()
+        existing = {r["slot_key"]: r["id"] for r in rows}
+        used = set()
         for s in slots:
             vals = []
             for f in _SLOT_FIELDS:
@@ -72,10 +77,23 @@ class BlueprintStore:
                 elif f in _BOOL_FIELDS:
                     v = int(bool(v))
                 vals.append(v)
-            c.execute(
-                "INSERT INTO blueprint_slots(template_id," + ",".join(_SLOT_FIELDS) +
-                ",updated_at) VALUES(?," + ",".join("?" * len(_SLOT_FIELDS)) + ",?)",
-                [tid] + vals + [_now()])
+            key = s.get("slot_key") or ""
+            sid = existing.get(key) if key else None
+            if sid is not None:
+                used.add(sid)
+                c.execute(
+                    "UPDATE blueprint_slots SET " +
+                    ",".join(f + "=?" for f in _SLOT_FIELDS) +
+                    ",updated_at=? WHERE id=?", vals + [_now(), sid])
+            else:
+                c.execute(
+                    "INSERT INTO blueprint_slots(template_id," + ",".join(_SLOT_FIELDS) +
+                    ",updated_at) VALUES(?," + ",".join("?" * len(_SLOT_FIELDS)) + ",?)",
+                    [tid] + vals + [_now()])
+        stale = [r["id"] for r in rows if r["id"] not in used]
+        if stale:
+            c.execute("DELETE FROM blueprint_slots WHERE id IN (%s)"
+                      % ",".join("?" * len(stale)), stale)
         c.commit()
         return tid
 

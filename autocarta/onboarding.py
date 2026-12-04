@@ -49,10 +49,19 @@ _PAGE_RE = re.compile(r"^p[aá]g(?:\.|ina)?\s*(\d+)(?:\b|$)", re.IGNORECASE)
 # Roots de pagina con nombre de cara/arte (Photoshop suele ocultarlos como artboards).
 _FACE_RE = re.compile(
     r"^(frente|reverso|vuelta|portada|contra\s*portada|interior|"
-    r"artboard|mesa\s+de\s+trabajo)(?:\s*(\d+))?(?:\b|$)",
+    r"in[\s-]*side|out[\s-]*side|inside|outside|front(?:\s*side)?|"
+    r"back(?:\s*side)?|artboard|mesa\s+de\s+trabajo)(?:\s*(\d+))?(?:\b|$)",
     re.IGNORECASE,
 )
 _LEGACY_RE = re.compile(r"viejo|antiguos", re.IGNORECASE)
+# Carpetas de seccion/decoracion que nunca son una pagina/hoja por si solas.
+_DECOR_ROOT_RE = re.compile(
+    r"^(?:background|fondo|fondos|logo|logotipo|title|t[ií]tulo|sub\s*title|"
+    r"subt[ií]tulo|header|footer|decoraci[oó]n|elementos?|elements?|"
+    r"images?|im[aá]genes|fotos?|iconos?|icons?|frame|marco|border)\s*\d*$",
+    re.IGNORECASE,
+)
+_MULTIPAGE_NATIVE_MAX_PAGES = 24
 _GENERIC_GROUP_RE = re.compile(
     r"^(grupo|group|capa|layer|precios|platos|texto|textos|text|"
     r"fondo|fondos|background|bg|informaci[oó]n|flores|marco|marcos|"
@@ -131,6 +140,8 @@ def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
     clean = _clean(text)
     if not clean:
         return True
+    if re.fullmatch(r"food\s*name\s*\d*", clean, re.IGNORECASE):
+        return True
     if _matcher.is_non_dish_text(clean):
         return True
     if re.search(r"lorem\s+ipsum|consectetur|adipiscing", clean, re.IGNORECASE):
@@ -147,6 +158,19 @@ def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
         return True
     meaningful = [w for w in words if w not in _JUNK_LABEL_WORDS and len(w) >= 2]
     return len(meaningful) == 0
+
+_SECTION_ONLY_RE = re.compile(
+    r"^(?:bebidas?|calientes?|fr[ií]as?|postres?|jugos?|antojos?|sopas?|"
+    r"take|away|para\s+llevar|"
+    r"\d{1,2}\s*(?:am|pm)\s*[-–—]\s*\d{1,2}\s*(?:am|pm))$",
+    re.IGNORECASE,
+)
+
+
+def _is_section_only_heading(text: str) -> bool:
+    clean = _matcher.strip_accents(_clean(text)).lower()
+    return bool(clean and _SECTION_ONLY_RE.fullmatch(clean))
+
 
 _HDR_FILL = PatternFill(fill_type="solid", start_color="43695B", end_color="43695B")
 _SEC_FILL = PatternFill(fill_type="solid", start_color="E8F0ED", end_color="E8F0ED")
@@ -247,15 +271,23 @@ def _infer_menu_type(file_path: str, inspect_result: dict | None = None,
         return hit
     if inspect_result:
         corpus = _matcher.strip_accents(" \n ".join(_collect_corpus_strings(inspect_result))).lower()
-        best_menu, best_hits = "general", 0
+        scores = {}
         for menu_code, keys in _MENU_KEYWORDS:
             hits = 0
             for key in keys:
-                hits += len(re.findall(r"\b" + re.escape(key) + r"s?\b", corpus))
-            if hits > best_hits:
-                best_menu, best_hits = menu_code, hits
-        if best_hits > 0:
-            return best_menu
+                # Tope por palabra: una hoja entera de cafes no debe pesar mas
+                # que un menu completo de desayunos/comidas.
+                hits += min(len(re.findall(r"\b" + re.escape(key) + r"s?\b", corpus)), 3)
+            scores[menu_code] = hits
+        best_menu = max(scores, key=lambda m: scores[m])
+        best_hits = scores.get(best_menu, 0)
+        if best_hits <= 0:
+            return "general"
+        food_hits = sum(scores.get(m, 0) for m in ("desayunos", "comidas", "cenas"))
+        if best_menu == "bebidas" and food_hits and food_hits * 2 >= scores.get("bebidas", 0):
+            best_menu = max(("desayunos", "comidas", "cenas", "postres"),
+                            key=lambda m: scores.get(m, 0))
+        return best_menu
     return "general"
 
 
@@ -475,6 +507,11 @@ def _is_named_page_root(name: str) -> bool:
     return bool(_PAGE_RE.match(nm) or _FACE_RE.match(nm))
 
 
+def _is_decor_section_root(name: str) -> bool:
+    nm = _clean(name)
+    return bool(nm and _DECOR_ROOT_RE.fullmatch(nm))
+
+
 def _page_root_label(name: str) -> str:
     """Etiqueta estable de un root con nombre: ``Pag N`` normalizado, cara limpia."""
     nm = _clean(name)
@@ -565,6 +602,8 @@ def _nested_pag_groups(inspect_result) -> list[tuple[str, str]]:
         has_face = any(_FACE_RE.match(child) for child, _vis in kids)
         pages = []
         for child, _vis in kids:
+            if _is_decor_section_root(child):
+                continue
             if _is_named_page_root(child):
                 pages.append(child)
             elif has_face and not _GENERIC_GROUP_RE.fullmatch(child) \
@@ -768,9 +807,10 @@ def _group_pages(inspect_result: dict, page_mode=None, page_folders=None) -> lis
                                   if _clean(g.get("path")) == n), True))
                     for n in roots}
     artboard_roots = [n for n in roots
-                      if root_visible[n] and any(_has_visible_price(l, groups)
-                                                 for l in layers
-                                                 if _first_segment(l) == n)]
+                      if root_visible[n] and not _is_decor_section_root(n)
+                      and any(_has_visible_price(l, groups)
+                              for l in layers
+                              if _first_segment(l) == n)]
     if named_roots:
         extra = [n for n in artboard_roots if n not in named_roots]
         return [(_page_root_label(root),
@@ -1244,13 +1284,21 @@ def _psd_embedded_thumbnail(file_path: str):
     return None
 
 
-def _apply_blank_background_status(manifest: dict, status: dict) -> None:
+def _has_icc_warning(warnings) -> bool:
+    return any(("perfil ICC" in str(w)) or ("FOGRA39" in str(w))
+               for w in (warnings or []))
+
+
+def _apply_blank_background_status(manifest: dict, status: dict,
+                                   warnings: list | None = None) -> None:
     if not status.get("background_blank"):
         return
     warning = status.get("preview_warning") or _BLANK_COMPOSITE_WARNING
     manifest["background_blank"] = True
     manifest["preview_warning"] = warning
     manifest.setdefault("warnings", []).append(warning)
+    if warnings is not None and warning not in warnings:
+        warnings.append(warning)
 
 
 def _load_preview_composite(file_path: str, inspected: dict | None = None,
@@ -1635,7 +1683,8 @@ def _rasterize_ai_preview_pages(file_path: str, out_dir: str, inspected: dict | 
         h = int((inspected or {}).get("height") or 1000)
         im = Image.new("CMYK", (max(1, w), max(1, h)), (0, 0, 0, 0))
         bg_path = os.path.join(out_dir, "pag_01_bg.tif")
-        infos.append(_save_preview_cmyk_tif(im, bg_path, 300.0, 1.0, icc))
+        infos.append({**_save_preview_cmyk_tif(im, bg_path, 300.0, 1.0, icc),
+                      "raster_failed": True})
     return infos
 
 
@@ -1661,6 +1710,11 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
 
     if ext == ".ai":
         ai_infos = _rasterize_ai_preview_pages(file_path, out_dir, inspected=inspected)
+        if any(i.get("raster_failed") for i in ai_infos):
+            msg = ("No se pudo rasterizar el .ai: la vista previa quedó vacía. "
+                   "Tus platillos y precios sí se importaron.")
+            if warnings is not None and msg not in warnings:
+                warnings.append(msg)
         manifest_pages = []
         for idx, info in enumerate(ai_infos, start=1):
             p_name = "Pag %d" % idx
@@ -1788,7 +1842,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             **_preview_scale_meta(first_info),
             "pages": manifest_pages,
         }
-        _apply_blank_background_status(manifest, bg_status)
+        _apply_blank_background_status(manifest, bg_status, warnings)
         manifest_path = os.path.join(out_dir, "manifest.json")
         _write_manifest_atomic(manifest_path, manifest)
         meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
@@ -1927,7 +1981,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                         message = ("Maestro CMYK sin perfil ICC embebido; "
                                    "se asumió Coated FOGRA39.")
                         manifest["warnings"] = [message]
-                        if warnings is not None and not any("sin perfil ICC" in str(w) for w in warnings):
+                        if warnings is not None and not _has_icc_warning(warnings):
                             warnings.append(message)
                     manifest_path = os.path.join(out_dir, "manifest.json")
                     _write_manifest_atomic(manifest_path, manifest)
@@ -2003,13 +2057,20 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
                     % len(manifest_pages)
                 ),
             }
+            if len(manifest_pages) > 1 and warnings is not None:
+                message = (
+                    "Vista previa: %d páginas comparten un solo fondo; "
+                    "cada página se compilará a su resolución al exportar."
+                    % len(manifest_pages))
+                if message not in warnings:
+                    warnings.append(message)
             if icc_assumed:
                 message = ("Maestro CMYK sin perfil ICC embebido; "
                            "se asumió Coated FOGRA39.")
                 manifest.setdefault("warnings", []).append(message)
-                if warnings is not None and message not in warnings:
+                if warnings is not None and not _has_icc_warning(warnings):
                     warnings.append(message)
-            _apply_blank_background_status(manifest, bg_status)
+            _apply_blank_background_status(manifest, bg_status, warnings)
             manifest_path = os.path.join(out_dir, "manifest.json")
             _write_manifest_atomic(manifest_path, manifest)
             meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
@@ -2055,7 +2116,7 @@ def _build_preview_manifest(compiled_root, template_id, file_path, template,
             "price_layers": p_layers,
         }],
     }
-    _apply_blank_background_status(manifest, bg_status)
+    _apply_blank_background_status(manifest, bg_status, warnings)
     manifest_path = os.path.join(out_dir, "manifest.json")
     _write_manifest_atomic(manifest_path, manifest)
     meta["compiled_manifest"] = _rel_manifest_path(manifest_path, compiled_root)
@@ -2478,7 +2539,7 @@ def _load_cached_fullres_export_manifest(work_dir: str, source_mtime_ns: int,
     except (OSError, ValueError):
         return None
     if (not isinstance(cached, dict)
-            or cached.get("fullres_cache_version") != 1
+            or cached.get("fullres_cache_version") != 2
             or cached.get("source_mtime_ns") != source_mtime_ns
             or cached.get("source_size") != source_size
             or cached.get("blueprint_sig") != blueprint_sig
@@ -2524,7 +2585,7 @@ def _load_cached_fullres_export_manifest(work_dir: str, source_mtime_ns: int,
 def _cache_fullres_export_manifest(full: dict, work_dir: str, source_mtime_ns: int,
                                    source_size: int, blueprint_sig: str,
                                    page_count: int) -> dict:
-    full["fullres_cache_version"] = 1
+    full["fullres_cache_version"] = 2
     full["source_mtime_ns"] = source_mtime_ns
     full["source_size"] = source_size
     full["blueprint_sig"] = blueprint_sig
@@ -2635,12 +2696,20 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
         page["price_layers"] = _scale_price_layers_for_fullres(
             page.get("price_layers"), k)
 
-    if (manifest.get("generated_by") == "autocarta.exporter.native_compositor"
-            and ext in (".tif", ".tiff", ".psd", ".psb")):
-        from autocarta.exporter import native_compositor as NC
-        doc = NC.open_layered_document(master_path)
-        if not doc.records or doc.width <= 0 or doc.height <= 0:
-            return None
+    native_manifest = (manifest.get("generated_by") == "autocarta.exporter.native_compositor"
+                       and ext in (".tif", ".tiff", ".psd", ".psb"))
+    # PSD plano de una sola hoja: se renderiza el documento completo a su DPI
+    # nativo (no existe grupo "Pag N" que buscar). Los artboards se recortan
+    # por su rect y no entran por aquí.
+    single_flat = (len(pages) == 1 and not pages[0].get("page_root")
+                   and not artboards and ext in (".psd", ".psb"))
+    # .psb multipagina: PIL no lee el composite y el IFD0 de TIFF no existe.
+    psb_native = (ext == ".psb" and not artboards
+                  and (len(pages) > 1 or single_flat))
+    use_native = native_manifest or single_flat or psb_native
+
+    def _native_fullres(doc):
+        nonlocal resize_factor, full_dpi, icc, icc_name
         doc_dpi = float(doc.dpi or source_dpi or 300.0)
         if doc_dpi > 350.0:
             resize_factor = min(resize_factor, 300.0 / doc_dpi)
@@ -2649,9 +2718,11 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             max(1, int(round(max(doc.width, doc.height) * resize_factor)))
             if resize_factor < 0.9999 else None
         )
-        all_roots = set(full.get("all_page_roots") or [
-            str(p.get("page_root") or p.get("name") or "") for p in pages
-        ])
+        all_roots = set(full.get("all_page_roots") or [])
+        for p in pages:
+            pr = p.get("page_root")
+            if pr:
+                all_roots.add(str(pr))
         # Defensa en profundidad: aunque el manifest venga filtrado a 1 sola página,
         # detectar TODOS los grupos raíz de página del maestro para que otras páginas
         # visibles en el TIFF/PSD nunca se pinten encima de la página exportada.
@@ -2668,7 +2739,8 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
 
         def _render_native_page(job):
             idx, page = job
-            p_root = str(page.get("page_root") or page.get("name") or "")
+            p_root = page.get("page_root")
+            p_root = str(p_root) if p_root else None
             hide_idx = {
                 int(pl["layer_index"]) for pl in (page.get("price_layers") or [])
                 if pl.get("layer_index") is not None
@@ -2721,6 +2793,14 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             full, work_dir, source_stat.st_mtime_ns, source_stat.st_size,
             blueprint_sig, len(pages),
         )
+
+    if use_native:
+        from autocarta.exporter import native_compositor as NC
+        doc = NC.open_layered_document(master_path)
+        if doc.records and doc.width > 0 and doc.height > 0:
+            return _native_fullres(doc)
+        if native_manifest:
+            return None
 
     if is_ai:
         _set_icc_name()
@@ -2970,16 +3050,36 @@ def _attach_preview_manifest(compiled_root, template_id, file_path, template,
                 and int(existing_tid) in active_tids
                 and int(existing_tid) != int(template_id)):
             continue
+        # Un manifest multipagina con un solo fondo compartido es el bug de
+        # vista previa vieja: se recompila por pagina en lugar de adoptarlo.
+        if (grouped_pages and len(grouped_pages) > 1
+                and any(p.get("shared_background")
+                        for p in (data.get("pages") or []))):
+            continue
         tpl["id"] = int(template_id)
         data["template"] = tpl
         _write_manifest_atomic(path, data)
         meta["compiled_manifest"] = _rel_manifest_path(path, compiled_root)
         meta["compiled_pages"] = len(data.get("pages") or [])
         return path
+    ext = os.path.splitext(str(file_path))[1].lower()
+    compile_native = bool(
+        grouped_pages and len(grouped_pages) > 1
+        and ext in (".tif", ".tiff", ".psd", ".psb")
+        and _detect_structure(inspected) == "pag_folders"
+    )
+    if compile_native and len(grouped_pages) > _MULTIPAGE_NATIVE_MAX_PAGES:
+        if warnings is not None:
+            warnings.append(
+                "El archivo tiene %d páginas; se generó una vista previa rápida "
+                "compartida y cada página se compilará al exportar."
+                % len(grouped_pages))
+        compile_native = False
     return _build_preview_manifest(compiled_root, template_id, file_path,
                                    template, meta, inspected=inspected,
                                    prepared_slots=prepared_slots,
                                    grouped_pages=grouped_pages,
+                                   compile_multipage_native=compile_native,
                                    warnings=warnings)
 
 
@@ -3144,6 +3244,14 @@ def _trim_portion_description(text: str) -> str:
     return clean
 
 
+_DESC_START_RE = re.compile(
+    r"^(?:base\s+de\b|con\s+crema\b|normal\s+o\b|dos\s+tazas\b|"
+    r"pregunta\s+por\b|caliente\s+o\b|servido\s+con\b|acompa[nñ]ado\b|"
+    r"todos?\s+los\b|todas?\s+las\b|incluye\b|el\s+platillo\b|hecho\s+con\b)",
+    re.IGNORECASE,
+)
+
+
 def _looks_like_description_line(text: str, font_name: str = "") -> bool:
     clean = _clean(text)
     if not clean:
@@ -3157,6 +3265,10 @@ def _looks_like_description_line(text: str, font_name: str = "") -> bool:
     if ".." in low or "lorem ipsum" in low or "consectetur" in low or "adipiscing" in low:
         return True
     if low.startswith("with ") or low.startswith("chips +") or low.startswith("kids special"):
+        return True
+    if _is_section_only_heading(clean):
+        return True
+    if _DESC_START_RE.match(_matcher.strip_accents(clean)):
         return True
     if len(clean) > 48 or len(clean.split()) >= 7:
         return True
@@ -3251,14 +3363,19 @@ def _resolve_single_price_slot_dish_and_label(
                 d_right = float(d_bbox.get("right") or 0.0)
                 p_right = float(p_bbox.get("right") or p_left)
                 same_column = (
-                    d_left < p_left
+                    d_left < p_right - 10.0
                     and d_right <= p_right + 120.0
                     and (p_left - d_right) <= 1200.0
                 )
+                # Un platillo que arranca a la derecha del precio pertenece a
+                # otra columna, aunque comparta el mismo grupo de Photoshop.
+                right_of_price = d_left >= p_right - 10.0
                 if len(d_nonempty) >= 2:
-                    associated = d_parent == p_parent or (same_row and same_column)
+                    associated = not right_of_price and (
+                        d_parent == p_parent or (same_row and same_column))
                 else:
-                    associated = d_parent == p_parent or abs(d_cy - p_cy) <= 65.0
+                    associated = not right_of_price and (
+                        d_parent == p_parent or abs(d_cy - p_cy) <= 65.0)
                 if (not _is_non_dish_layer_path(dish_path)
                         and cleaned_raw.lower() not in heading_texts
                         and associated):
@@ -3328,6 +3445,11 @@ def _resolve_single_price_slot_dish_and_label(
             sz = float(r0.get("font_size") or 0.0)
             is_desc = _looks_like_description_line(o_clean, fn)
             o_bbox = other.get("bbox") or {}
+            o_left = float(o_bbox.get("left") or 0.0)
+            p_right = float(p_bbox.get("right") or p_left)
+            if o_left >= p_right - 10.0:
+                # Nombre a la derecha del precio: es otra columna, no su platillo.
+                continue
             o_cy = 0.5 * (float(o_bbox.get("top") or 0.0) + float(o_bbox.get("bottom") or 0.0))
             siblings.append((is_desc, -sz, abs(o_cy - p_cy), o_clean, other.get("path") or ""))
         if siblings:
@@ -3847,14 +3969,18 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
         for slot in slots:
             split = split_decimals.get((slot.get("layer_index"), slot.get("token_start")))
             if split:
-                slot["detected_amount"] = split["amount"]
+                # La capa fisica solo tiene "$8"; los ".50" viven aparte. Se
+                # conserva la cifra principal para no forzar un reemplazo que
+                # desborde una caja de 34 px al exportar sin editar nada.
                 slot.setdefault("bbox_json", {})["split_decimal"] = split
         if split_decimals:
             warnings.append(
-                f"{page_name}: {len(split_decimals)} precios con centavos en capas separadas; "
-                "requieren confirmacion antes de editar.")
+                f"{page_name}: Hay {len(split_decimals)} precio(s) con centavos en capa "
+                "separada (ej. $8 y .50): se conservó la cifra principal para evitar "
+                "desbordes")
         used_paths = set()
         decorative_copy_groups = set()
+        unnamed_prices = 0
         for slot in slots:
             layer = layer_by_idx.get(slot.get("layer_index")) or {}
             layer_text = str((layer.get("text") or {}).get("text") or "")
@@ -3977,15 +4103,23 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                 dish, dish_path, plabel = _resolve_single_price_slot_dish_and_label(
                     slot, layer, active, layer_by_idx, headings
                 )
+                unmatched_price = False
                 if not dish:
-                    continue
+                    raw = _clean(slot.get("matched_dish_text")) or _clean(layer.get("name"))
+                    if raw and not _is_junk_text(raw):
+                        dish = raw
+                    else:
+                        unnamed_prices += 1
+                        dish = "Platillo sin nombre #%d" % unnamed_prices
+                    unmatched_price = True
+                    slot["unmatched_reason"] = "nombre de platillo no reconocido"
                 slot["matched_dish_text"] = dish
                 if dish_path:
                     slot["dish_layer_path"] = dish_path
                 slot["price_label"] = plabel
                 used_paths.add(slot.get("layer_path"))
                 used_paths.add(slot.get("dish_layer_path"))
-                detections.append({
+                det = {
                     "page": page_name,
                     "section": _section_for(
                         slot.get("layer_path") or slot.get("dish_layer_path"),
@@ -3995,7 +4129,10 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                     "price_label": plabel,
                     "slot": slot,
                     "multi_line": False,
-                })
+                }
+                if unmatched_price:
+                    det["unmatched_price"] = True
+                detections.append(det)
 
         # PLANILLAS SIN PRECIOS: capturar titulos de seccion/platillo igualmente.
         page_body_size = _matcher._document_body_size(
@@ -4018,7 +4155,9 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                 continue
             for t in _matcher._titles_of(recs):
                 dish = _clean(t.get("text"))
-                if not dish or _is_junk_text(dish) or _looks_like_note_line(dish):
+                if (not dish or _is_junk_text(dish)
+                        or _looks_like_note_line(dish)
+                        or _is_section_only_heading(dish)):
                     continue
                 detections.append({
                     "page": page_name,
@@ -4027,6 +4166,11 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                     "name": dish, "price": None, "price_label": "default",
                     "slot": None, "multi_line": False,
                 })
+
+        if unnamed_prices:
+            warnings.append(
+                f"{page_name}: {unnamed_prices} precio(s) sin nombre de platillo "
+                "reconocible; se conservaron como 'Platillo sin nombre' para no perderlos.")
 
     # Normalizar price_label por producto: si un platillo tiene solo 1 precio, conserva "default" exacto.
     by_product: OrderedDict = OrderedDict()
@@ -4073,6 +4217,170 @@ _WARN_NO_PAGES = ("No se detectaron páginas en este archivo "
 _WARN_NO_TEXT_LAYERS = (
     "No se detectaron capas de texto editables en este archivo "
     "(puede estar aplanado, rasterizado, en objeto inteligente o dañado).")
+
+
+def _no_prices_warning(inspected: dict | None, pages: list, prices_count: int) -> str | None:
+    if prices_count > 0:
+        return None
+    text_count = sum(len(page_layers) for _name, page_layers, _root in (pages or []))
+    if text_count <= 0:
+        text_count = len([l for l in ((inspected or {}).get("layers") or [])
+                          if l.get("text")])
+    if text_count > 0:
+        return ("Esta página parece portada o sin precios detectados "
+                "(hay %d capas de texto)." % text_count)
+    return _WARN_NO_TEXT_LAYERS
+
+
+def _build_health_stats(detections: list, pages: list, inspected: dict | None,
+                        manifest_path: str | None = None) -> dict:
+    page_names = [str(name) for name, _layers, _root in (pages or [])]
+    page_prices = {name: 0 for name in page_names}
+    for det in detections or []:
+        if det.get("price") is None or det.get("duplicate_slot"):
+            continue
+        page = str(det.get("page") or "")
+        page_prices[page] = page_prices.get(page, 0) + 1
+    split_prices = 0
+    for det in detections or []:
+        slot = det.get("slot") or {}
+        if (slot.get("bbox_json") or {}).get("split_decimal"):
+            split_prices += 1
+    inspected = inspected or {}
+    try:
+        dpi = float(inspected.get("dpi") or 0.0)
+    except (TypeError, ValueError):
+        dpi = 0.0
+    low_dpi = 1 if 0.0 < dpi < 250.0 else 0
+    cmyk = str(inspected.get("color_mode") or "").upper() == "CMYK"
+    icc_assumed = bool(
+        cmyk and not inspected.get("icc_profile_name")
+        and not inspected.get("icc_profile_bytes"))
+    shared_bg = 0
+    if manifest_path and os.path.isfile(str(manifest_path)):
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            shared_bg = sum(1 for p in (data.get("pages") or [])
+                            if p.get("shared_background"))
+        except (OSError, ValueError):
+            shared_bg = 0
+    return {
+        "pages": len(page_names),
+        "pages_without_prices": sum(1 for n in page_names if page_prices.get(n, 0) <= 0),
+        "unmatched_prices": sum(1 for d in detections or [] if d.get("unmatched_price")),
+        "split_prices": split_prices,
+        "missing_fonts": [],
+        "low_dpi": low_dpi,
+        "low_dpi_value": round(dpi, 1) if low_dpi else 0.0,
+        "icc_assumed": icc_assumed,
+        "shared_background_pages": shared_bg,
+    }
+
+
+def build_import_health_summary(analysis_or_result: dict,
+                                missing_fonts: list[str] | None = None) -> dict | None:
+    """Resumen en español llano de lo que puede fallar al exportar esta carta.
+
+    Acepta el resultado de ``analyze_design_file`` o ``import_new_design_file``.
+    Para lotes, el puente web arma su propio resumen con datos de la BD.
+    """
+    if not isinstance(analysis_or_result, dict):
+        return None
+    data = analysis_or_result
+    stats = data.get("_health_stats") or data.get("health_stats") or {}
+
+    def _int(key, fallback=0):
+        try:
+            return int(stats.get(key, fallback) or 0)
+        except (TypeError, ValueError):
+            return fallback
+
+    pages = _int("pages", int(data.get("pages_count") or len(data.get("pages") or []) or 0))
+    pages_without_prices = _int("pages_without_prices")
+    if not stats and pages and not int(data.get("prices_count") or 0):
+        pages_without_prices = pages
+    unmatched_prices = _int("unmatched_prices")
+    split_prices = _int("split_prices")
+    low_dpi = _int("low_dpi")
+    low_dpi_value = float(stats.get("low_dpi_value") or 0.0)
+    icc_assumed = bool(stats.get("icc_assumed", data.get("icc_assumed", False)))
+    shared_bg = _int("shared_background_pages")
+    fonts = [str(f) for f in (missing_fonts if missing_fonts is not None
+                              else stats.get("missing_fonts")
+                              or data.get("missing_fonts") or []) if str(f).strip()]
+
+    items = []
+    if pages_without_prices:
+        items.append({
+            "code": "pages_without_prices",
+            "severity": "warn",
+            "title": "Páginas sin precios",
+            "detail": ("%d de %d páginas no tienen precios detectados "
+                       "(pueden ser portadas o arte decorativo)."
+                       % (pages_without_prices, pages)),
+        })
+    if unmatched_prices:
+        items.append({
+            "code": "unmatched_prices",
+            "severity": "warn",
+            "title": "Precios sin nombre de platillo",
+            "detail": ("%d precio(s) no encontraron un nombre de platillo; "
+                       "se conservaron como 'Platillo sin nombre'." % unmatched_prices),
+        })
+    if split_prices:
+        items.append({
+            "code": "split_prices",
+            "severity": "warn",
+            "title": "Centavos en capa separada",
+            "detail": ("%d precio(s) tienen los centavos en otra capa; se conservó "
+                       "la cifra principal para evitar desbordes." % split_prices),
+        })
+    if fonts:
+        items.append({
+            "code": "missing_fonts",
+            "severity": "warn",
+            "title": "Fuentes sin instalar",
+            "detail": ("Faltan estas fuentes: %s. Windows las sustituirá y el "
+                       "precio puede desbordarse." % ", ".join(fonts)),
+        })
+    if low_dpi:
+        items.append({
+            "code": "low_dpi",
+            "severity": "warn",
+            "title": "Resolución baja",
+            "detail": ("El maestro está a %.0f DPI (menos de 250); la impresión "
+                       "puede salir borrosa." % low_dpi_value if low_dpi_value
+                       else "El maestro tiene menos de 250 DPI; la impresión "
+                            "puede salir borrosa."),
+        })
+    if icc_assumed:
+        items.append({
+            "code": "icc_assumed",
+            "severity": "info",
+            "title": "Perfil de color asumido",
+            "detail": ("El maestro CMYK no trae perfil ICC; se asumió "
+                       "Coated FOGRA39 para vista previa y exportación."),
+        })
+    if shared_bg:
+        items.append({
+            "code": "shared_background_pages",
+            "severity": "warn",
+            "title": "Páginas con el mismo fondo",
+            "detail": ("%d página(s) comparten un solo fondo de vista previa; "
+                       "al exportar se compilan por separado." % shared_bg),
+        })
+    counts = {
+        "pages": pages,
+        "pages_without_prices": pages_without_prices,
+        "unmatched_prices": unmatched_prices,
+        "split_prices": split_prices,
+        "missing_fonts": len(fonts),
+        "low_dpi": low_dpi,
+        "icc_assumed": 1 if icc_assumed else 0,
+        "shared_background_pages": shared_bg,
+    }
+    return {"status": "warn" if items else "ok", "items": items, "counts": counts}
 
 
 def analyze_design_file(file_path) -> dict:
@@ -4172,9 +4480,10 @@ def analyze_design_file(file_path) -> dict:
                        if det["price"] is not None and not det.get("duplicate_slot"))
     if not pages_meta:
         warnings.append(_WARN_NO_PAGES)
-    elif not any(det.get("slot") or det["price"] is not None
-                 for det in detections):
-        warnings.append(_WARN_NO_TEXT_LAYERS)
+    else:
+        no_prices = _no_prices_warning(inspected, grouped_pages, prices_count)
+        if no_prices and no_prices not in warnings:
+            warnings.append(no_prices)
     multi_price_dishes = sum(
         1 for dets in unique_dishes.values()
         if sum(1 for d in dets
@@ -4197,6 +4506,9 @@ def analyze_design_file(file_path) -> dict:
         "suggested_page_mode": suggested_page_mode,
         "root_folders": root_folders,
     })
+    base_res["_health_stats"] = _build_health_stats(
+        detections, grouped_pages, inspected)
+    base_res["import_health"] = build_import_health_summary(base_res)
     return base_res
 
 
@@ -4437,11 +4749,14 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
     )
     warnings.extend(det_warnings)
     warnings.extend(_smart_object_warnings(inspected, file_path))
+    prices_count = sum(1 for det in detections
+                       if det["price"] is not None and not det.get("duplicate_slot"))
     if not pages:
         warnings.append(_WARN_NO_PAGES)
-    elif not any(det.get("slot") or det["price"] is not None
-                 for det in detections):
-        warnings.append(_WARN_NO_TEXT_LAYERS)
+    else:
+        no_prices = _no_prices_warning(inspected, pages, prices_count)
+        if no_prices and no_prices not in warnings:
+            warnings.append(no_prices)
     priced_vals = [det["price"] for det in detections if det["price"] is not None]
     if priced_vals and all(p == Decimal("0") for p in priced_vals):
         msg_zero = "Precios en $0.00 (plantilla placeholder)"
@@ -4526,8 +4841,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         slot["matched_dish_text"] = det["name"]
                         slot["product_id"] = src_pid
                         slot["price_label"] = src_plabel
-                        slot["status"] = "needs_confirmation" if (
-                            slot.get("bbox_json") or {}).get("split_decimal") else "auto_matched"
+                        slot["status"] = "auto_matched"
                         sk = slot["layer_path"]
                         h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
                         n = occ.get(sk, 0)
@@ -4587,8 +4901,7 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
                         slot["matched_dish_text"] = det["name"]
                         slot["product_id"] = prod["id"]
                         slot["price_label"] = plabel
-                        slot["status"] = "needs_confirmation" if (
-                            slot.get("bbox_json") or {}).get("split_decimal") else "auto_matched"
+                        slot["status"] = "auto_matched"
                         sk = slot["layer_path"]
                         h = hashlib.sha1(sk.encode("utf-8")).hexdigest()[:12]
                         n = occ.get(sk, 0)
@@ -4675,6 +4988,9 @@ def import_new_design_file(file_path, db_path, brand_name=None, category_name=No
         "structure": structure,
         "extra_categories_created": extra_created,
     })
+    result["_health_stats"] = _build_health_stats(
+        detections, pages, inspected, preview_manifest)
+    result["import_health"] = build_import_health_summary(result)
     return result
 
 

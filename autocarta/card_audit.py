@@ -315,7 +315,7 @@ def audit_template_texts(inspect_result: dict, template_id: int | None = None,
 # Cruzar catálogo (Excel) contra las cartas                                    #
 # --------------------------------------------------------------------------- #
 PROBABLE_THRESHOLD = 0.80
-_CONFIDENCE_MIN = 0.85
+_CONFIDENCE_MIN = 0.40
 _PRICE_DIFF_MAX = 0.50
 
 _EQUIV_PHRASES = (
@@ -460,6 +460,20 @@ def _catalog_prices(prices: list) -> dict:
     return out
 
 
+def _catalog_prices_by_label(prices: list) -> dict:
+    """Mapa ``(product_id, price_label) -> precio`` para platillos con varios tamaños/precios."""
+    out = {}
+    for row in prices:
+        pid = row.get("product_id")
+        label = str(row.get("price_label") or "default")
+        val = _to_float(row.get("final_price"))
+        if val is None:
+            val = _to_float(row.get("current_price"))
+        if val is not None and (pid, label) not in out:
+            out[(pid, label)] = val
+    return out
+
+
 class _CardUnits:
     """Líneas de carta indexadas por token para no comparar todo contra todo."""
 
@@ -583,6 +597,7 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
     products, prices, templates, slots = _catalog_snapshot(
         db_path, brand_id, variant_id, template_ids)
     catalog_price = _catalog_prices(prices)
+    catalog_price_by_label = _catalog_prices_by_label(prices)
     template_names = {t["id"]: t.get("name") or "" for t in templates}
     units, text_issues = _gather_texts(
         inspect_by_template, compiled_root, templates, slots, template_ids)
@@ -656,9 +671,15 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         needs_review = bool(slot.get("needs_review"))
         card_price = _parse_amount(slot.get("original_amount")
                                    or slot.get("original_token"))
-        cat_price = catalog_price.get(pid)
+        slot_label = str(slot.get("price_label") or "default")
+        cat_price = catalog_price_by_label.get((pid, slot_label))
+        if cat_price is None:
+            cat_price = catalog_price.get(pid)
         reasons = []
-        if confidence < _CONFIDENCE_MIN:
+        status = str(slot.get("status") or "")
+        if status == "unmatched":
+            reasons.append(f"confianza {confidence:.2f} (precio sin emparejar)")
+        elif 0.0 < confidence < _CONFIDENCE_MIN:
             reasons.append(f"confianza {confidence:.2f} < {_CONFIDENCE_MIN:.2f}")
         if needs_review:
             reasons.append("marcado needs_review")

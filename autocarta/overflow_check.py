@@ -465,13 +465,11 @@ def detect_catalog_overflows(
         slot_params.append(variant["id"])
 
         slots_by_key: dict[tuple[int, str], list[dict]] = {}
-        slots_by_pid: dict[int, list[dict]] = {}
         for srow in conn.execute(slot_sql, slot_params):
             sdict = dict(srow)
             pid = int(sdict["product_id"])
             plbl = _clean_str(sdict.get("price_label")) or "default"
             slots_by_key.setdefault((pid, plbl), []).append(sdict)
-            slots_by_pid.setdefault(pid, []).append(sdict)
     finally:
         repo.close()
 
@@ -485,7 +483,9 @@ def detect_catalog_overflows(
         plabel = _clean_str(row["price_label"]) or "default"
         display_name = _clean_str(row["display_name"])
 
-        cand_slots = slots_by_key.get((pid, plabel)) or slots_by_pid.get(pid) or []
+        # Sin fallback a otra price_label: comparar `opcion_2` contra la caja
+        # angosta de `default` inventa un overflow que no existe.
+        cand_slots = slots_by_key.get((pid, plabel)) or []
         primary_slot = cand_slots[0] if cand_slots else None
 
         # Determinar fuente y tamaño tipográfico real si existe en manifest compilado

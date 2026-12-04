@@ -1950,6 +1950,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     prices_changed = 0
     icc_source_name = icc_final_name = ""
     icc_assumed_any = False
+    low_dpi_values = set()
     page_size = []
     srgb_icc_bytes = icc_profiles.get_srgb_icc_bytes()
 
@@ -2187,6 +2188,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                     "regions": regions,
                     "changed": changed,
                     "dpi": dpi,
+                    "source_dpi": float(page.get("source_dpi")
+                                       or (page.get("background_info") or {}).get("source_dpi")
+                                       or dpi),
                     "w": w,
                     "h": h,
                     "bg_entry": bg_entry,
@@ -2282,6 +2286,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         num = prepared["num"]
         tag = prepared["tag"]
         w, h = prepared["w"], prepared["h"]
+        dpi_val = int(round(prepared["dpi"]))
 
         def write_tick(key, t0):
             write_stages[key] = round(write_stages[key] + time.perf_counter() - t0, 3)
@@ -2308,6 +2313,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             if opts.export_review_jpg:
                 p = os.path.join(out, tag + ".jpg")
                 _atomic_save_image(rgb, p, quality=opts.jpg_quality, subsampling=0,
+                                   dpi=(dpi_val, dpi_val),
                                    icc_profile=srgb_icc_bytes)
                 page_files.append({"type": "review_jpg", "path": p, "page": num,
                                    "width_px": w, "height_px": h})
@@ -2318,6 +2324,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             hl, drawn = draw_change_highlights(rgb, prepared["regions"])
             p = os.path.join(out, tag + "_cambios.jpg")
             _atomic_save_image(hl, p, quality=opts.jpg_quality, subsampling=0,
+                               dpi=(dpi_val, dpi_val),
                                icc_profile=srgb_icc_bytes)
             page_files.append({"type": "changes_jpg", "path": p, "page": num,
                                "width_px": w, "height_px": h})
@@ -2354,6 +2361,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         prices_changed += changed
         page_size.append([w, h])
         icc_assumed_any = icc_assumed_any or bool(prepared.get("icc_assumed"))
+        source_dpi = float(prepared.get("source_dpi") or dpi or 300.0)
+        if source_dpi < 150.0:
+            low_dpi_values.add(source_dpi)
 
         if opts.export_print_pdf:
             pdf_pages.append((arr_final, dpi))
@@ -2411,6 +2421,11 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     if icc_assumed_any:
         report_warnings.append(
             "Fondo sin perfil ICC: se asumió Coated FOGRA39 (ISO 12647-2:2004).")
+    if low_dpi_values:
+        dpi_text = ", ".join("%g" % v for v in sorted(low_dpi_values))
+        report_warnings.append(
+            "El archivo original está a %s DPI (baja resolución para imprenta); "
+            "revisa el tamaño físico del PDF antes de imprimir." % dpi_text)
     report = ExportReport(
         ok=True, slug=slug, out_dir=out, pages=len(pages), files=files,
         prices_changed=prices_changed, prices_skipped=skipped,
