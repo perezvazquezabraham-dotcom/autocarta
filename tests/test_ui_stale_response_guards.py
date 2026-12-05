@@ -246,3 +246,16 @@ async function loadOldProject() {
 """
     )
     assert run_node(script) == {"ok": True, "painted": None}
+
+
+def test_preview_loader_cleared_on_view_switch_and_finally():
+    app_js = APP_JS.read_text(encoding="utf-8")
+    assert re.search(
+        r'if\s*\(\s*nextView\s*!==\s*"preview"\s*\)\s*\{[^}]*proofSeq\s*\+=\s*1;[^}]*previewLoader[^}]*hidden\s*=\s*true',
+        app_js,
+    ), "applyAppView debe invalidar proofSeq y ocultar previewLoader al salir de preview"
+    assert re.search(
+        r'finally\s*\{\s*if\s*\(\s*loaderTimer\s*\)\s*clearTimeout\(\s*loaderTimer\s*\);\s*if\s*\(\s*seq\s*===\s*proofSeq\s*\)\s*loader\.hidden\s*=\s*true;\s*\}',
+        app_js,
+    ), "renderLiveProof debe limpiar loaderTimer y ocultar loader en finally"
+

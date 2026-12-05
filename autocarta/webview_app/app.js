@@ -880,6 +880,10 @@
   function applyAppView(nextView) {
     state.view = nextView;
     document.body.dataset.view = nextView;
+    if (nextView !== "preview") {
+      proofSeq += 1;
+      if ($("previewLoader")) $("previewLoader").hidden = true;
+    }
     if ($("homeWorkspace")) $("homeWorkspace").hidden = nextView !== "home";
     if ($("previewWorkspace")) $("previewWorkspace").hidden = nextView !== "preview";
     if ($("sheetWorkspace")) $("sheetWorkspace").hidden = nextView !== "sheet";
@@ -2609,7 +2613,7 @@
     empty.hidden = true;
     loader.hidden = true;
     const loaderTimer = opts.skipReloadLinks ? null : setTimeout(() => {
-      if (seq === proofSeq) {
+      if (seq === proofSeq && state.view === "preview") {
         loader.title = "Cargando vista real de la página…";
         loader.setAttribute("aria-label", "Cargando vista real de la página…");
         loader.hidden = false;
@@ -2632,14 +2636,18 @@
     const linksRequest = opts.skipReloadLinks
       ? null
       : api("get_page_link_groups", renderTemplateId, renderPageSlug);
-    const [res, guidesRes] = await Promise.all([
-      api("render_preview", ...args),
-      guidesRequest,
-    ]);
-    if (loaderTimer) clearTimeout(loaderTimer);
-    if (seq !== proofSeq) return;
-
-    loader.hidden = true;
+    let res;
+    let guidesRes;
+    try {
+      [res, guidesRes] = await Promise.all([
+        api("render_preview", ...args),
+        guidesRequest,
+      ]);
+    } finally {
+      if (loaderTimer) clearTimeout(loaderTimer);
+      if (seq === proofSeq) loader.hidden = true;
+    }
+    if (seq !== proofSeq || state.view !== "preview") return;
 
     const fontWarnEl = $("previewFontWarn");
     if (res.ok && (res.image_data_uri || res.data_uri)) {
@@ -10884,6 +10892,7 @@
     const img = $("previewImage");
     if (cached && img) {
       proofSeq += 1;
+      if ($("previewLoader")) $("previewLoader").hidden = true;
       img.src = cached;
       img.hidden = false;
       const empty = $("previewEmpty");
