@@ -465,6 +465,45 @@ def _copy_row(conn, table, row, cache: dict, **overrides):
     return conn.execute(sql, [values[c] for c in cols]).lastrowid
 
 
+def _remap_id(value, mapping):
+    """Remapea un id escalar; ``None``/vacío y valores no numéricos quedan igual."""
+    if value is None or value == "":
+        return value
+    try:
+        key = int(value)
+    except (TypeError, ValueError):
+        return value
+    return mapping.get(key, value)
+
+
+def _remap_ids(obj, maps: dict):
+    """Remapea recursivamente las claves de id conocidas (listas incluidas)."""
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in obj.items():
+            mapping = maps.get(key)
+            if mapping is None:
+                out[key] = _remap_ids(value, maps)
+            elif isinstance(value, list):
+                out[key] = [_remap_id(item, mapping) for item in value]
+            else:
+                out[key] = _remap_id(value, mapping)
+        return out
+    if isinstance(obj, list):
+        return [_remap_ids(item, maps) for item in obj]
+    return obj
+
+
+def _remap_json(text, maps) -> str | None:
+    """Remapea los ids de un JSON de estado conservando el resto de campos."""
+    if not text:
+        return text
+    obj = _as_dict(text)
+    if not obj:
+        return text
+    return _dump(_scrub(_remap_ids(obj, maps)))
+
+
 def _remap_payload(text, template_map, slot_map) -> str:
     obj = _as_dict(text)
     if not obj:
@@ -505,11 +544,12 @@ def import_project_archive(db_path: str, compiled_root: str, archive_path: str,
             init_db(conn)
             ensure_links_table(conn)
             old_code, old_name = str(brand_in["code"]), str(brand_in.get("name") or "")
-            existing = _one(conn, "SELECT * FROM brands WHERE LOWER(code)=LOWER(?)",
-                            (old_code,))
             cache: dict[str, list[str]] = {}
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # Dentro de la transacción para cerrar la ventana TOCTOU con overwrite.
+                existing = _one(conn, "SELECT * FROM brands WHERE LOWER(code)=LOWER(?)",
+                                (old_code,))
                 if existing and overwrite:
                     conn.execute("DELETE FROM price_history WHERE product_price_id IN "
                                  "(SELECT pp.id FROM product_prices pp "
@@ -570,25 +610,53 @@ def import_project_archive(db_path: str, compiled_root: str, archive_path: str,
                 batch_map = {}
                 for row in project.get("change_batches") or []:
                     batch_map[row["id"]] = _copy_row(conn, "change_batches", row, cache)
-                for row in project.get("price_history") or []:
-                    _copy_row(conn, "price_history", row, cache,
-                              batch_id=batch_map.get(row.get("batch_id")),
-                              product_price_id=price_map.get(row.get("product_price_id")))
-                for row in project.get("price_bindings") or []:
-                    _copy_row(conn, "price_bindings", row, cache,
-                              template_id=template_map.get(row.get("template_id")),
-                              product_id=product_map.get(row.get("product_id")))
                 slot_map = {}
                 for row in project.get("blueprint_slots") or []:
                     slot_map[row["id"]] = _copy_row(
                         conn, "blueprint_slots", row, cache,
                         template_id=template_map.get(row.get("template_id")),
                         product_id=product_map.get(row.get("product_id")))
+                state_maps = {
+                    "id": price_map,
+                    "batch_id": batch_map,
+                    "product_price_id": price_map,
+                    "product_id": product_map,
+                    "variant_id": variant_map,
+                    "brand_id": {brand_in.get("id"): brand_id},
+                    "template_id": template_map,
+                    "slot_id": slot_map,
+                }
+                for row in project.get("price_history") or []:
+                    _copy_row(conn, "price_history", row, cache,
+                              batch_id=batch_map.get(row.get("batch_id")),
+                              product_price_id=price_map.get(row.get("product_price_id")),
+                              before_state=_remap_json(row.get("before_state"), state_maps),
+                              after_state=_remap_json(row.get("after_state"), state_maps))
+                for row in project.get("price_bindings") or []:
+                    _copy_row(conn, "price_bindings", row, cache,
+                              template_id=template_map.get(row.get("template_id")),
+                              product_id=product_map.get(row.get("product_id")))
                 for row in project.get("price_link_groups") or []:
                     _copy_row(conn, _LINKS_TABLE, row, cache,
                               template_id=template_map.get(row.get("template_id")),
                               payload_json=_remap_payload(
                                   row.get("payload_json"), template_map, slot_map))
+                metadata_maps = {
+                    "batch_id": batch_map,
+                    "rolled_back_batch_id": batch_map,
+                    "product_price_id": price_map,
+                    "product_price_ids": price_map,
+                    "product_id": product_map,
+                    "variant_id": variant_map,
+                    "brand_id": {brand_in.get("id"): brand_id},
+                    "template_id": template_map,
+                    "slot_id": slot_map,
+                }
+                for row in project.get("change_batches") or []:
+                    meta = _scrub(_remap_ids(_as_dict(row.get("metadata_json")),
+                                             metadata_maps))
+                    conn.execute("UPDATE change_batches SET metadata_json=? WHERE id=?",
+                                 (_dump(meta), batch_map[row["id"]]))
                 conn.commit()
             except Exception:
                 conn.rollback()

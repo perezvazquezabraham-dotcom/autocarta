@@ -796,12 +796,15 @@ def apply_import(xlsx_path, db_path, brand="MVC", rounding_rule=None, sheet_map=
     products, skipped, sheet_counts = parse_workbook(xlsx_path, brand, sheet_map)
     repo = CatalogRepository(db_path)
     try:
-        rule = _resolve_rule(repo, brand, rounding_rule)
-        upserts, removals = _build_plan(repo, brand, products, rule, skipped=skipped)
-        defaults = BRAND_DEFAULTS.get(brand, {"name": brand, "variants": []})
         conn = repo.conn
+        # El plan (lecturas de precios vigentes) se calcula dentro del mismo
+        # BEGIN IMMEDIATE que aplica: así ``before`` nunca queda obsoleto si
+        # otro escritor tocó la BD entre el preview y la escritura.
         conn.execute("BEGIN IMMEDIATE")
         try:
+            rule = _resolve_rule(repo, brand, rounding_rule)
+            upserts, removals = _build_plan(repo, brand, products, rule, skipped=skipped)
+            defaults = BRAND_DEFAULTS.get(brand, {"name": brand, "variants": []})
             brand_id = repo.ensure_brand(brand, defaults["name"], rule)
             variant_ids = {}
             for vcode in defaults.get("variants", []):

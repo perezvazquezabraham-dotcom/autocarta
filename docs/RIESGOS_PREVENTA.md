@@ -1,15 +1,6 @@
 # Riesgos abiertos antes de vender AutoCarta
 
-Pendientes abiertos de la auditoría externa (los 7 ítems ya cerrados en `v1.6.7`–`v1.8.0` viven en `CHANGELOG.md` y sus pruebas en `tests/`).
-
-## Datos y portabilidad
-
-- [ ] **Historial de proyectos portables.** Los IDs dentro de `before_state` / `after_state` no se remapean completos al mover un proyecto (`project_archive.py`).
-
-## Consistencia
-
-- [ ] **Ediciones concurrentes.** Algunas lecturas ocurren antes del `BEGIN IMMEDIATE`; leer dentro de la transacción (`db/repository.py`).
-- [ ] **Respuestas antiguas de la UI.** `proofSeq` protege la imagen, pero no todas las tablas y contextos; extender la secuencia a los demás paneles (`webview_app/app.js`).
+Pendientes abiertos de la auditoría externa (los riesgos cerrados en `v1.6.7`–`v1.17.1` viven en `CHANGELOG.md` y sus pruebas en `tests/`).
 
 ## Color e imprenta
 

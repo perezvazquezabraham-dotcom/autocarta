@@ -317,31 +317,37 @@ class CatalogRepository:
     def _bulk_adjust(self, filter_spec: dict, *, percent=None, delta=None,
                      rounding_rule: str = DEFAULT_RULE, dry_run: bool = False,
                      source_type: str, description: str) -> dict:
-        rows = self.iter_filtered_prices(filter_spec)
-        changes = []
-        for r in rows:
-            base = _d(r["final_price"]) or _d(r["raw_excel_price"]) or _d(r["current_price"])
-            if base is None:
-                continue
-            raw = adjust_percent(base, percent) if percent is not None else adjust_fixed(base, delta)
-            new_final = round_price(raw, rounding_rule)
-            if new_final == base:
-                continue
-            changes.append({"product_price_id": r["id"], "name": r["display_name"],
-                            "variant": r["variant_code"], "menu": r["menu_type"],
-                            "section": r["section"], "old_price": str(base),
-                            "new_price": str(new_final),
-                            "change_type": _change_type(base, new_final), "_row": r})
-        report = {"dry_run": dry_run, "source_type": source_type,
-                  "rounding_rule": rounding_rule,
-                  "adjustment": {"percent": percent, "delta": delta},
-                  "matched": len(rows), "changed": len(changes),
-                  "changes": [{k: v for k, v in c.items() if k != "_row"} for c in changes],
-                  "batch_id": None}
-        if dry_run or not changes:
-            return report
-        self.conn.execute("BEGIN IMMEDIATE")
+        # M1: el lock de escritura va ANTES de leer los precios; si se leyera
+        # antes, el ``before_state`` quedaría viejo y se perdería el cambio de
+        # otro escritor que haya entrado entre la lectura y el BEGIN.
+        if not dry_run:
+            self.conn.execute("BEGIN IMMEDIATE")
         try:
+            rows = self.iter_filtered_prices(filter_spec)
+            changes = []
+            for r in rows:
+                base = _d(r["final_price"]) or _d(r["raw_excel_price"]) or _d(r["current_price"])
+                if base is None:
+                    continue
+                raw = adjust_percent(base, percent) if percent is not None else adjust_fixed(base, delta)
+                new_final = round_price(raw, rounding_rule)
+                if new_final == base:
+                    continue
+                changes.append({"product_price_id": r["id"], "name": r["display_name"],
+                                "variant": r["variant_code"], "menu": r["menu_type"],
+                                "section": r["section"], "old_price": str(base),
+                                "new_price": str(new_final),
+                                "change_type": _change_type(base, new_final), "_row": r})
+            report = {"dry_run": dry_run, "source_type": source_type,
+                      "rounding_rule": rounding_rule,
+                      "adjustment": {"percent": percent, "delta": delta},
+                      "matched": len(rows), "changed": len(changes),
+                      "changes": [{k: v for k, v in c.items() if k != "_row"} for c in changes],
+                      "batch_id": None}
+            if dry_run or not changes:
+                if not dry_run:
+                    self.conn.rollback()
+                return report
             batch_id = self.create_batch(source_type, description,
                                          {"filter": filter_spec, "percent": percent,
                                           "delta": delta, "rounding_rule": rounding_rule})
@@ -354,7 +360,8 @@ class CatalogRepository:
                 self.record_history(batch_id, r["id"], before, after, c["change_type"])
             self.conn.commit()
         except Exception:
-            self.conn.rollback()
+            if not dry_run:
+                self.conn.rollback()
             raise
         report["batch_id"] = batch_id
         return report

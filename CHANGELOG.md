@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.17.1 — 2026-12-04 · Blindaje pre-venta: historial portable 100 % remapeado, lecturas dentro de `BEGIN IMMEDIATE` y guardas de respuestas viejas en toda la UI
+
+- **Historial portable (`.autocarta`, `project_archive.py`):** al importar un proyecto ahora se remapean completos los IDs dentro de `price_history.before_state` / `after_state` y `change_batches.metadata_json` (y la búsqueda de marca existente ocurre dentro de `BEGIN IMMEDIATE`), garantizando que Deshacer funcione sin tocar otras marcas.
+- **Concurrencia sin lecturas obsoletas (`db/repository.py`, `excel/importer.py`, `webview_bridge.py`):** movidas dentro de `BEGIN IMMEDIATE` las lecturas previas en `_bulk_adjust`, `apply_import` y los endpoints de edición/undo/redo/variantes del bridge (`tests/test_concurrent_transactions.py`, 20 pruebas).
+- **UI sin respuestas viejas (`webview_app/app.js`):** extendidas las guardas de secuencia monotónica (`nextPanelSeq` / `isPanelSeqCurrent` + invalidación al cambiar de contexto) a tablas, paneles, fuentes, revisor y previsualizaciones (`tests/test_ui_stale_response_guards.py`, 8 pruebas).
+
+---
+
 ## 1.17.0 — 2026-12-04 · Mejoras estructurales de oficina: Photoshop sin cerrar/reabrir, verificador sin falsos bloqueos, parche ligero ~2 MB, versión visible y reconexión de maestros en 1 clic
 
 - **Verificador post-guardado inteligente (`exporter/photoshop_exporter.py`):** separa bloqueos críticos reales (precios no verificados, CMYK/ICC roto, texto distinto, flips de visibilidad o corrupción grave de tamaño >25%/color) de **avisos amarillos** no bloqueantes (`style_runs` cosmético), entregando siempre el `.tif` bien exportado con avisos claros en lugar de secuestrarlo.

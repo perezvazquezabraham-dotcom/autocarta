@@ -198,6 +198,26 @@
   let formulaInputUserEdited = false;
   let overflowSeq = 0;
   let overflowTimer = null;
+  // Secuencias por panel: cada carga anota su turno y, al volver del await,
+  // solo pinta si sigue siendo la última. invalidateContextPanels() descarta
+  // lo que quedó en vuelo al cambiar de proyecto, marca, sucursal o menú.
+  const panelSeqs = new Map();
+  function nextPanelSeq(key) {
+    const seq = (panelSeqs.get(key) || 0) + 1;
+    panelSeqs.set(key, seq);
+    return seq;
+  }
+  function isPanelSeqCurrent(key, seq) {
+    return panelSeqs.get(key) === seq;
+  }
+  function invalidateContextPanels() {
+    for (const key of panelSeqs.keys()) panelSeqs.set(key, (panelSeqs.get(key) || 0) + 1);
+  }
+  // Carreras autocontenidas (no dependen de marca/sucursal): su propia secuencia.
+  let bootstrapSeq = 0;
+  let auditRunSeq = 0;
+  let doctorSeq = 0;
+  let snapshotsSeq = 0;
   let liveProofTimer = null;
   let zoomFrame = 0;
   let sheetProofZoomFrame = 0;
@@ -1078,8 +1098,10 @@
     exitLinksMode();
     applyAppView("home");
     if (refresh && hasBridge()) {
+      const seq = nextPanelSeq("homeProjects");
       const limit = state.homeShowingAll ? 50 : 5;
       const res = await api("list_recent_projects", limit);
+      if (!isPanelSeqCurrent("homeProjects", seq)) return;
       if (res && res.ok) {
         state.recentProjects = res.projects || [];
         state.totalBrands = res.total_brands ?? state.brands.length;
@@ -1170,7 +1192,10 @@
   }
 
   async function loadBootstrap(opts = {}) {
+    invalidateContextPanels();
+    const seq = ++bootstrapSeq;
     const res = await api("get_bootstrap");
+    if (seq !== bootstrapSeq) return;
     if (!res.ok) {
       toast(res.error || "No se pudo cargar el espacio de trabajo", true);
       return;
@@ -1249,7 +1274,9 @@
     }
     const targetBrand = state.brands.find((b) => b.code === uiState.brand_code) || firstBrand;
     await selectBrand(targetBrand.code, true);
+    if (seq !== bootstrapSeq) return;
     await applyRestoredUiState(uiState);
+    if (seq !== bootstrapSeq) return;
     requestAnimationFrame(() => {
       syncLiquidPillTabs(false);
       syncLiquidMenuTabs(false);
@@ -1293,6 +1320,7 @@
       }
     }
     if (contextChanged) {
+      invalidateContextPanels();
       reconcileTemplateContext(true);
       renderCategoryPills();
       renderExportCategoryOptions();
@@ -1614,6 +1642,7 @@
     exitLinksMode();
     const brand = state.brands.find((b) => b.code === brandCode) || state.brands[0];
     if (!brand) return;
+    invalidateContextPanels();
     const previousCategoryCode = state.activeCategory && state.activeCategory.code;
     state.activeBrand = brand;
     $("brandSelect").value = brand.code;
@@ -1761,12 +1790,15 @@
     exitLinksMode();
     const cat = state.categories.find((c) => c.code === catCode);
     if (!cat) return;
+    invalidateContextPanels();
+    const seq = nextPanelSeq("category");
     const previousPageNum = pageNumberFromName(state.activePage && (state.activePage.name || state.activePage.slug));
     state.activeCategory = cat;
     renderCategoryPills();
     $("expCategorySelect").value = cat.code;
 
     let rowsRes = await api("list_sheet_rows", state.activeBrand.code, cat.code, state.activeMenu, null, null);
+    if (!isPanelSeqCurrent("category", seq)) return;
     const hasRows = !!(rowsRes.ok && Array.isArray(rowsRes.rows) && rowsRes.rows.length);
     if (!pickTemplatesForContext(state.activeMenu, cat).length && !hasRows) {
       const variantTpls = state.templates.filter((t) => t.brand_id === state.activeBrand.id
@@ -1780,18 +1812,22 @@
     }
 
     await refreshActiveContext({ rowsRes, preservePageNum: previousPageNum });
+    if (!isPanelSeqCurrent("category", seq)) return;
     scheduleUiStateSave();
   }
 
   async function selectMenu(menu) {
     if (menu === state.activeMenu) return;
     exitLinksMode();
+    invalidateContextPanels();
+    const seq = nextPanelSeq("menu");
     const prevIdx = state.menus.indexOf(state.activeMenu);
     const nextIdx = state.menus.indexOf(menu);
     pendingMenuDir = prevIdx >= 0 && nextIdx >= 0 ? (nextIdx > prevIdx ? 1 : -1) : 0;
     state.activeMenu = menu;
     renderMenuPills(true);
     await refreshActiveContext();
+    if (!isPanelSeqCurrent("menu", seq)) return;
     if (pendingMenuDir) {
       if (state.view === "sheet") {
         triggerDirectionalSlide($("sheetTableBody"), pendingMenuDir);
@@ -2111,9 +2147,11 @@
     }
     state.globalTextsLoading = true;
     renderGlobalTexts();
+    const seq = nextPanelSeq("globalTexts");
     const previous = new Map(state.globalTexts.map((group) => [group.group_key, group]));
     try {
       const res = await api("list_global_texts", state.activeBrand.code, state.activeCategory.code, state.activeMenu);
+      if (!isPanelSeqCurrent("globalTexts", seq)) return;
       const groups = res && res.ok !== false
         ? (Array.isArray(res.groups) ? res.groups : Array.isArray(res.texts) ? res.texts : [])
         : [];
@@ -2128,6 +2166,7 @@
       });
       if (res && res.ok === false) toast(res.error || "No se pudieron cargar los textos repetidos", true);
     } catch (error) {
+      if (!isPanelSeqCurrent("globalTexts", seq)) return;
       state.globalTexts = [];
       toast((error && error.message) || "No se pudieron cargar los textos repetidos", true);
     } finally {
@@ -5600,9 +5639,12 @@
   async function jumpFromSheetToDish(row, targetMeta) {
     if (!row || !targetMeta || !targetMeta.page_name) return;
     exitLinksMode();
+    invalidateContextPanels();
+    const seq = nextPanelSeq("sheetJump");
     if (state.view !== "preview") {
       // Antes renderizaba aquí: await switchView("preview")
       await switchView("preview", { skipRender: true });
+      if (!isPanelSeqCurrent("sheetJump", seq)) return;
     }
 
     let contextChanged = false;
@@ -5623,6 +5665,7 @@
       contextChanged = true;
     }
     if (contextChanged) await refreshActiveContext({ skipRender: true });
+    if (!isPanelSeqCurrent("sheetJump", seq)) return;
 
     const targetName = normalizedPageName(targetMeta.page_name);
     const targetSlug = String(targetMeta.page_slug || "").toLowerCase();
@@ -5646,6 +5689,7 @@
     renderPagePaginator();
     renderPreviewTable();
     await renderLiveProof();
+    if (!isPanelSeqCurrent("sheetJump", seq)) return;
     loadOverflowFlags();
 
     const candidates = state.linkGroups
@@ -8242,8 +8286,10 @@
 
   async function refreshExportPreview() {
     const st = exportPreviewState;
+    const seq = nextPanelSeq("exportPreview");
     drawExportPreviewCanvas();
     const pages = await exportPreviewScopePages();
+    if (!isPanelSeqCurrent("exportPreview", seq)) return;
     st.pages = pages || [];
     // Al abrir Exportar, la vista previa arranca en la página que el usuario veía.
     const focusKey = st.focusKey;
@@ -8485,12 +8531,14 @@
       updateFontReplaceIndicator();
       return null;
     }
+    const seq = nextPanelSeq("fonts");
     const brandTemplates = (state.templates || []).filter(
       (t) => state.activeBrand && Number(t.brand_id) === Number(state.activeBrand.id)
     );
     const brandTids = new Set(brandTemplates.map((t) => Number(t.id)));
     const askAll = brandTids.size > 1;
     const res = await api("get_project_fonts_and_installed", askAll ? null : state.activeTemplate.id);
+    if (!isPanelSeqCurrent("fonts", seq)) return null;
     if (res && res.ok && askAll && Array.isArray(res.used_fonts)) {
       res.used_fonts = res.used_fonts.filter((f) =>
         Array.isArray(f.template_ids) && f.template_ids.some((tid) => brandTids.has(Number(tid)))
@@ -8630,7 +8678,9 @@
       renderFontFamilyPreview();
       return;
     }
+    const seq = nextPanelSeq("fontMap");
     const res = await api("preview_font_family_mapping", sourceFonts, targetFamily);
+    if (!isPanelSeqCurrent("fontMap", seq)) return;
     state.fontFamilyPreview = res && res.ok ? res : null;
     if (!res || !res.ok) toast((res && res.error) || "No se pudo previsualizar el reemplazo", true, "fonts_preview");
     renderFontFamilyPreview();
@@ -8908,7 +8958,11 @@
       toast("Abre una carta para reemplazar sus fuentes", true);
       return;
     }
+    const tplId = state.activeTemplate.id;
+    const seq = nextPanelSeq("fontModal");
     const overview = await refreshFontOverview();
+    if (!isPanelSeqCurrent("fontModal", seq)) return;
+    if (!state.activeTemplate || state.activeTemplate.id !== tplId) return;
     if (!overview) {
       toast("No se pudieron leer las fuentes del proyecto", true);
       return;
@@ -9609,11 +9663,22 @@
       return;
     }
     const target = excelSyncTarget();
+    const seq = nextPanelSeq("excelSync");
     es.busy = true;
     es.error = "";
     es.success = "";
     renderAudit();
     const res = await api("preview_excel_sync", es.file.file_path, selected, target.brandCode, target.variantId);
+    if (!isPanelSeqCurrent("excelSync", seq)) {
+      // La carta cambió mientras comparaba: el resultado ya no corresponde.
+      es.busy = false;
+      es.preview = null;
+      es.removals = new Set();
+      es.additions = new Map();
+      es.error = "La carta cambió mientras se comparaba el Excel. Vuelve a comparar.";
+      renderAudit();
+      return;
+    }
     es.busy = false;
     if (!res || !res.ok) {
       es.error = (res && res.error) || "No se pudo comparar el Excel con la carta.";
@@ -10012,6 +10077,7 @@
   }
 
   async function runAudit() {
+    const seq = ++auditRunSeq;
     auditSelected = new Set();
     auditCustomText = new Map();
     state.lastAuditReport = null;
@@ -10029,21 +10095,34 @@
     }
     const dishPromise = loadRemovableDishes(brandCode);
     const res = await api("run_card_audit", brandCode, categoryCode, null);
+    if (seq !== auditRunSeq) return;
+    // Si la marca/sucursal/menú cambió mientras revisaba, se repite con el
+    // contexto nuevo en vez de pintar hallazgos de la carta anterior.
+    const contextStillCurrent = Boolean(state.activeBrand)
+      && state.activeBrand.code === brandCode
+      && (state.activeCategory ? state.activeCategory.code : null) === categoryCode;
+    if (!contextStillCurrent) {
+      runAudit();
+      return;
+    }
     state.lastAuditReport = res || { ok: false, error: "No se pudo revisar la carta." };
     const issues = Array.isArray(state.lastAuditReport.text_issues)
       ? state.lastAuditReport.text_issues : [];
     issues.forEach((item, idx) => { if (auditIsAutoFix(item)) auditSelected.add(idx); });
     await dishPromise;
+    if (seq !== auditRunSeq) return;
     renderAudit();
   }
 
   async function loadRemovableDishes(brandCode) {
+    const seq = nextPanelSeq("removable");
     let dishRes = null;
     try {
       dishRes = await api("list_removable_dishes", brandCode, null);
     } catch (_e) {
       dishRes = null;
     }
+    if (!isPanelSeqCurrent("removable", seq)) return;
     if (dishRes && dishRes.ok !== false && Array.isArray(dishRes.dishes)) {
       state.removableDishes = dishRes.dishes;
       state.removableDishesHint = dishRes.hint || "";
@@ -10193,6 +10272,8 @@
     const nextTab = AUDIT_TAB_KEYS.includes(tab) ? tab : "text";
     const entry = auditWalkEntries(nextTab).find((candidate) => candidate.idx === Number(idx));
     if (!entry) return;
+    invalidateContextPanels();
+    const seq = nextPanelSeq("auditWalk");
     let targetPage = auditPageForItem(entry.item);
     if (!targetPage) {
       // El hallazgo puede vivir en otra carta (plantilla) o menú: cambia el
@@ -10221,6 +10302,7 @@
           contextChanged = true;
         }
         if (contextChanged) await refreshActiveContext({ skipRender: true });
+        if (!isPanelSeqCurrent("auditWalk", seq)) return;
         targetPage = auditPageForItem(entry.item);
       }
     }
@@ -10249,6 +10331,7 @@
     renderPagePaginator();
     renderPreviewTable();
     await renderLiveProof();
+    if (!isPanelSeqCurrent("auditWalk", seq)) return;
     focusAuditHighlight(entry.item);
     scheduleUiStateSave();
     const identity = auditPageIdentity(entry.item);
@@ -10663,12 +10746,15 @@
   }
 
   async function openDoctorModal() {
+    const seq = ++doctorSeq;
     openModal("doctorModal");
     loadSnapshotsList();
     const engineInfo = await api("get_render_engine_status");
+    if (seq !== doctorSeq) return;
     if (engineInfo && engineInfo.ok !== false) syncRenderEngineUi(engineInfo.render_engine || engineInfo);
     $("doctorReportBox").textContent = "Ejecutando diagnóstico…";
     const res = await api("run_doctor");
+    if (seq !== doctorSeq) return;
     if (!res.ok) {
       $("doctorReportBox").textContent = res.error || "No se pudo ejecutar el diagnóstico.";
       return;
@@ -10710,8 +10796,10 @@
   async function loadSnapshotsList() {
     const list = $("snapshotsList");
     if (!list) return;
+    const seq = ++snapshotsSeq;
     list.innerHTML = `<div class="snapshots-empty">Cargando versiones…</div>`;
     const res = await api("list_named_snapshots");
+    if (seq !== snapshotsSeq) return;
     if (!res || !res.ok) {
       list.innerHTML = `<div class="snapshots-empty">No se pudieron cargar las versiones.</div>`;
       return;
@@ -11704,7 +11792,10 @@
 
   async function setPickedXlsxFile(path) {
     if (!path) return false;
+    const seq = nextPanelSeq("xlsxPick");
     const prev = await api("preview_excel_columns", path);
+    // Otra selección más nueva ya manda: no se pisa ni se reporta error.
+    if (!isPanelSeqCurrent("xlsxPick", seq)) return true;
     if (!prev || !prev.ok) {
       toast((prev && prev.error) || "No se pudo leer el archivo", true);
       return false;
@@ -11741,8 +11832,8 @@
     const brandCode = !inWizard && state.activeBrand ? state.activeBrand.code : "";
     const variantName = !inWizard ? xlsxActiveVariantName() : "";
     const inspection = await inspectXlsxBook(path, brandCode, variantName);
-    // Descarta la inspección si el usuario ya cambió de archivo mientras cargaba.
-    if (state.pickedXlsxPath !== path) return true;
+    // Descarta la inspección si el usuario ya cambió de archivo o de carta mientras cargaba.
+    if (!isPanelSeqCurrent("xlsxPick", seq) || state.pickedXlsxPath !== path) return true;
     state.xlsxInspection = inspection;
     renderXlsxSheets();
     updateQuickApplyState();

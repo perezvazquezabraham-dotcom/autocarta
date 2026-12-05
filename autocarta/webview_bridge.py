@@ -737,11 +737,11 @@ class AutoCartaBridge:
                 # no pague la asignación de disco; no deja filas ni cambia IDs.
                 try:
                     conn = self._edit_repo.conn
+                    conn.execute("BEGIN IMMEDIATE")
                     seq = dict(conn.execute(
                         "SELECT name,seq FROM sqlite_sequence WHERE name IN"
                         " ('change_batches','price_history')"))
                     price_id = conn.execute("SELECT id FROM product_prices LIMIT 1").fetchone()
-                    conn.execute("BEGIN IMMEDIATE")
                     if price_id is not None:
                         batch_id = conn.execute(
                             "INSERT INTO change_batches(source_type,description,created_at)"
@@ -2029,20 +2029,27 @@ class AutoCartaBridge:
             return {"ok": False, "error": "El nombre del platillo no puede estar vacío"}
         repo = self._repo()
         try:
-            row = repo.conn.execute(
-                "SELECT id, display_name FROM products WHERE id=?", (int(product_id),)
-            ).fetchone()
-            if row is None:
-                return {"ok": False, "error": f"Platillo inexistente: {product_id}"}
-            old_name = row["display_name"]
-            batch_id = repo.create_batch(
-                "rename", f"Renombrar platillo: {old_name} → {cleaned}",
-                {"product_id": int(product_id), "old_name": old_name, "new_name": cleaned})
-            repo.conn.execute(
-                "UPDATE products SET display_name=?, canonical_name=?, updated_at=datetime('now') WHERE id=?",
-                (cleaned, cleaned, int(product_id)),
-            )
-            repo.conn.commit()
+            conn = repo.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT id, display_name FROM products WHERE id=?", (int(product_id),)
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return {"ok": False, "error": f"Platillo inexistente: {product_id}"}
+                old_name = row["display_name"]
+                batch_id = repo.create_batch(
+                    "rename", f"Renombrar platillo: {old_name} → {cleaned}",
+                    {"product_id": int(product_id), "old_name": old_name, "new_name": cleaned})
+                conn.execute(
+                    "UPDATE products SET display_name=?, canonical_name=?, updated_at=datetime('now') WHERE id=?",
+                    (cleaned, cleaned, int(product_id)),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             self._session_dirty = True
             return {"ok": True, "batch_id": batch_id, "product_id": int(product_id),
                     "old_name": old_name, "new_name": cleaned}
@@ -2064,19 +2071,21 @@ class AutoCartaBridge:
             return {"ok": False, "error": "El menú no puede estar vacío"}
         repo = self._repo()
         try:
-            brand = self._brand(repo, code)
-            if brand is None:
-                return {"ok": False, "error": "marca inexistente: %s" % code}
-            variants = repo.conn.execute(
-                "SELECT id FROM variants WHERE brand_id=? ORDER BY id", (brand["id"],)
-            ).fetchall()
-            if not variants:
-                return {"ok": False, "error": "La marca no tiene variantes de precio"}
-            raw_price = _decimal(price)
-            final_price = "0" if raw_price is None else _fmt_price(raw_price)
             conn = repo.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
+                brand = self._brand(repo, code)
+                if brand is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "marca inexistente: %s" % code}
+                variants = conn.execute(
+                    "SELECT id FROM variants WHERE brand_id=? ORDER BY id", (brand["id"],)
+                ).fetchall()
+                if not variants:
+                    conn.rollback()
+                    return {"ok": False, "error": "La marca no tiene variantes de precio"}
+                raw_price = _decimal(price)
+                final_price = "0" if raw_price is None else _fmt_price(raw_price)
                 batch_id = repo.create_batch(
                     "product_create", "Alta de producto desde hoja: %s" % cleaned,
                     {"brand_code": brand["code"], "menu": menu_type,
@@ -2113,14 +2122,15 @@ class AutoCartaBridge:
         repo = self._repo()
         try:
             conn = repo.conn
-            product = conn.execute(
-                "SELECT id, display_name FROM products WHERE id=?", (pid,)
-            ).fetchone()
-            if product is None:
-                return {"ok": False, "error": "producto inexistente: %s" % pid}
-            tables = self._table_names(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
+                product = conn.execute(
+                    "SELECT id, display_name FROM products WHERE id=?", (pid,)
+                ).fetchone()
+                if product is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "producto inexistente: %s" % pid}
+                tables = self._table_names(conn)
                 batch_id = repo.create_batch(
                     "product_delete", "Baja de producto: %s" % product["display_name"],
                     {"product_id": pid, "display_name": product["display_name"]})
@@ -2152,32 +2162,35 @@ class AutoCartaBridge:
         repo = self._repo()
         try:
             conn = repo.conn
-            product = conn.execute(
-                "SELECT id, display_name FROM products WHERE id=?", (pid,)).fetchone()
-            if product is None:
-                return {"ok": False, "error": "producto inexistente: %s" % pid}
-            has_bindings = "price_bindings" in self._table_names(conn)
-            # Snapshot completo ANTES de borrar: el undo/redo reconstruye filas exactas.
-            pp_rows = [dict(r) for r in conn.execute(
-                "SELECT * FROM product_prices WHERE product_id=?"
-                " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
-            if not pp_rows:
-                return {"ok": False, "error": "No se encontró esa opción de precio."}
-            ids = [int(r["id"]) for r in pp_rows]
-            marks = ",".join("?" * len(ids))
-            hist_rows = [dict(r) for r in conn.execute(
-                "SELECT * FROM price_history WHERE product_price_id IN (%s)"
-                " ORDER BY id" % marks, ids)]
-            slot_rows = [dict(r) for r in conn.execute(
-                "SELECT * FROM blueprint_slots WHERE product_id=?"
-                " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
-            bind_rows = []
-            if has_bindings:
-                bind_rows = [dict(r) for r in conn.execute(
-                    "SELECT * FROM price_bindings WHERE product_id=?"
-                    " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
             conn.execute("BEGIN IMMEDIATE")
             try:
+                product = conn.execute(
+                    "SELECT id, display_name FROM products WHERE id=?", (pid,)).fetchone()
+                if product is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "producto inexistente: %s" % pid}
+                has_bindings = "price_bindings" in self._table_names(conn)
+                # Snapshot completo ANTES de borrar: el undo/redo reconstruye filas exactas.
+                # Se lee ya con el lock tomado para que el snapshot no quede viejo.
+                pp_rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM product_prices WHERE product_id=?"
+                    " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
+                if not pp_rows:
+                    conn.rollback()
+                    return {"ok": False, "error": "No se encontró esa opción de precio."}
+                ids = [int(r["id"]) for r in pp_rows]
+                marks = ",".join("?" * len(ids))
+                hist_rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM price_history WHERE product_price_id IN (%s)"
+                    " ORDER BY id" % marks, ids)]
+                slot_rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM blueprint_slots WHERE product_id=?"
+                    " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
+                bind_rows = []
+                if has_bindings:
+                    bind_rows = [dict(r) for r in conn.execute(
+                        "SELECT * FROM price_bindings WHERE product_id=?"
+                        " AND lower(price_label)=lower(?) ORDER BY id", (pid, label))]
                 batch_id = repo.create_batch(
                     "price_option_delete",
                     "Eliminar opción %s: %s" % (label, product["display_name"]),
@@ -2238,22 +2251,31 @@ class AutoCartaBridge:
             return {"ok": False, "error": "El nombre de la columna no puede estar vacío"}
         repo = self._repo()
         try:
-            brand = self._brand(repo, brand_code)
-            if brand is None:
-                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
-            variant = self._variant(repo, brand["id"], category_code)
-            if variant is None:
-                return {"ok": False, "error": "categoria inexistente: %s" % category_code}
-            needle = _norm(cleaned)
-            for row in repo.conn.execute(
-                    "SELECT id, name FROM variants WHERE brand_id=? ORDER BY id",
-                    (brand["id"],)):
-                if int(row["id"]) != int(variant["id"]) and _norm(row["name"]) == needle:
-                    return {"ok": False,
-                            "error": "Ya existe una columna con ese nombre: %s" % row["name"]}
-            repo.conn.execute("UPDATE variants SET name=? WHERE id=?",
-                              (cleaned, variant["id"]))
-            repo.conn.commit()
+            conn = repo.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                brand = self._brand(repo, brand_code)
+                if brand is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+                variant = self._variant(repo, brand["id"], category_code)
+                if variant is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+                needle = _norm(cleaned)
+                for row in conn.execute(
+                        "SELECT id, name FROM variants WHERE brand_id=? ORDER BY id",
+                        (brand["id"],)):
+                    if int(row["id"]) != int(variant["id"]) and _norm(row["name"]) == needle:
+                        conn.rollback()
+                        return {"ok": False,
+                                "error": "Ya existe una columna con ese nombre: %s" % row["name"]}
+                conn.execute("UPDATE variants SET name=? WHERE id=?",
+                             (cleaned, variant["id"]))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
             self._session_dirty = True
             return {"ok": True, "category": {"id": int(variant["id"]),
                                              "code": variant["code"], "name": cleaned}}
@@ -2265,21 +2287,24 @@ class AutoCartaBridge:
         """Baja de una columna de precios preservando las plantillas de la marca."""
         repo = self._repo()
         try:
-            brand = self._brand(repo, brand_code)
-            if brand is None:
-                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
-            variant = self._variant(repo, brand["id"], category_code)
-            if variant is None:
-                return {"ok": False, "error": "categoria inexistente: %s" % category_code}
-            variants = repo.conn.execute(
-                "SELECT id FROM variants WHERE brand_id=? ORDER BY id",
-                (brand["id"],)).fetchall()
-            if len(variants) <= 1:
-                return {"ok": False, "error": "No puedes eliminar la única columna de precios"}
-            remaining = [r for r in variants if int(r["id"]) != int(variant["id"])]
             conn = repo.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
+                brand = self._brand(repo, brand_code)
+                if brand is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+                variant = self._variant(repo, brand["id"], category_code)
+                if variant is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "categoria inexistente: %s" % category_code}
+                variants = conn.execute(
+                    "SELECT id FROM variants WHERE brand_id=? ORDER BY id",
+                    (brand["id"],)).fetchall()
+                if len(variants) <= 1:
+                    conn.rollback()
+                    return {"ok": False, "error": "No puedes eliminar la única columna de precios"}
+                remaining = [r for r in variants if int(r["id"]) != int(variant["id"])]
                 conn.execute(
                     "DELETE FROM price_history WHERE product_price_id IN"
                     " (SELECT id FROM product_prices WHERE variant_id=?)", (variant["id"],))
@@ -2598,39 +2623,40 @@ class AutoCartaBridge:
         effective_rule = rule or (DEFAULT_RULE if is_round else "none")
         repo = self._repo()
         try:
-            ids, rows = self._bulk_rows(repo, product_price_ids)
-            items, errors = [], []
-            for pid in ids:
-                row = rows.get(pid)
-                if row is None:
-                    errors.append({"product_price_id": pid, "error": "precio inexistente"})
-                    continue
-                prev_price = _decimal(row["final_price"]) or _decimal(row["current_price"])
-                if prev_price is None:
-                    errors.append({"product_price_id": pid, "error": "precio vacio"})
-                    continue
-                base = prev_price
-                eval_base = base
-                if from_base and _is_relative_formula(value_or_formula):
-                    eval_base = _decimal(row["current_price"]) or _decimal(row["final_price"])
-                try:
-                    if is_round:
-                        new_price = round_price(base, effective_rule)
-                    else:
-                        new_price = _evaluate(value_or_formula, eval_base)
-                        if new_price < 0:
-                            raise ValueError("el precio no puede ser negativo")
-                        new_price = round_price(new_price, effective_rule)
-                except Exception as exc:
-                    errors.append({"product_price_id": pid, "error": str(exc)})
-                    continue
-                if new_price != prev_price:
-                    items.append({"product_price_id": pid, "old_price": _fmt_price(prev_price),
-                                  "new_price": _fmt_price(new_price)})
-            batch_id = None
-            if items:
-                repo.conn.execute("BEGIN IMMEDIATE")
-                try:
+            # M1: filas y cálculo dentro del lock; el before_state sale vigente.
+            repo.conn.execute("BEGIN IMMEDIATE")
+            try:
+                ids, rows = self._bulk_rows(repo, product_price_ids)
+                items, errors = [], []
+                for pid in ids:
+                    row = rows.get(pid)
+                    if row is None:
+                        errors.append({"product_price_id": pid, "error": "precio inexistente"})
+                        continue
+                    prev_price = _decimal(row["final_price"]) or _decimal(row["current_price"])
+                    if prev_price is None:
+                        errors.append({"product_price_id": pid, "error": "precio vacio"})
+                        continue
+                    base = prev_price
+                    eval_base = base
+                    if from_base and _is_relative_formula(value_or_formula):
+                        eval_base = _decimal(row["current_price"]) or _decimal(row["final_price"])
+                    try:
+                        if is_round:
+                            new_price = round_price(base, effective_rule)
+                        else:
+                            new_price = _evaluate(value_or_formula, eval_base)
+                            if new_price < 0:
+                                raise ValueError("el precio no puede ser negativo")
+                            new_price = round_price(new_price, effective_rule)
+                    except Exception as exc:
+                        errors.append({"product_price_id": pid, "error": str(exc)})
+                        continue
+                    if new_price != prev_price:
+                        items.append({"product_price_id": pid, "old_price": _fmt_price(prev_price),
+                                      "new_price": _fmt_price(new_price)})
+                batch_id = None
+                if items:
                     batch_id = repo.create_batch(
                         "bulk_edit", "Edicion masiva de %d celdas" % len(items),
                         {"product_price_ids": [i["product_price_id"] for i in items],
@@ -2645,10 +2671,10 @@ class AutoCartaBridge:
                                             "increased"
                                             if Decimal(item["new_price"]) > Decimal(item["old_price"])
                                             else "decreased")
-                    repo.conn.commit()
-                except Exception:
-                    repo.conn.rollback()
-                    raise
+                repo.conn.commit()
+            except Exception:
+                repo.conn.rollback()
+                raise
             self._session_dirty = True
             return {"ok": True, "batch_id": batch_id, "applied": len(ids) - len(errors),
                     "changed": len(items), "items": items, "errors": errors}
@@ -2663,46 +2689,47 @@ class AutoCartaBridge:
         effective_rule = rule or "none"
         repo = self._repo()
         try:
-            ids, rows = self._bulk_rows(repo, target_price_ids)
-            missing = [pid for pid in ids if pid not in rows]
-            target_rows = []
-            for position, pid in enumerate(pid for pid in ids if pid in rows):
-                row = rows[pid]
-                price = _decimal(row["final_price"])
-                if price is None:
-                    price = _decimal(row["current_price"])
-                target_rows.append({
-                    "row_index": position, "product_price_id": pid,
-                    "final_price": None if price is None else _fmt_price(price),
-                    "current_price": row["current_price"],
-                    "base_price": row["current_price"],
-                })
-            plan = spreadsheet.plan_fill_down(source_expr, target_rows, 0, None,
-                                              effective_rule)
-            items = []
-            errors = []
-            for failure in plan["errors"]:
-                idx = failure.get("row_index")
-                pid = target_rows[idx]["product_price_id"] \
-                    if isinstance(idx, int) and 0 <= idx < len(target_rows) else None
-                errors.append({"product_price_id": pid, "error": failure.get("error")})
-            for pid in missing:
-                errors.append({"product_price_id": pid, "error": "precio inexistente"})
-            for item in plan["items"]:
-                if not item["valid"]:
-                    continue
-                if Decimal(item["new_price"]) == Decimal(item["old_price"]):
-                    continue
-                row_ref = rows.get(item["product_price_id"])
-                items.append({"product_price_id": item["product_price_id"],
-                              "old_price": _fmt_price(item["old_price"]),
-                              "base_price": None if row_ref is None else row_ref["current_price"],
-                              "new_price": _fmt_price(item["new_price"]),
-                              "formula": item["formula"]})
-            batch_id = None
-            if items:
-                repo.conn.execute("BEGIN IMMEDIATE")
-                try:
+            # M1: leer filas y planear dentro del lock para no pisar cambios ajenos.
+            repo.conn.execute("BEGIN IMMEDIATE")
+            try:
+                ids, rows = self._bulk_rows(repo, target_price_ids)
+                missing = [pid for pid in ids if pid not in rows]
+                target_rows = []
+                for position, pid in enumerate(pid for pid in ids if pid in rows):
+                    row = rows[pid]
+                    price = _decimal(row["final_price"])
+                    if price is None:
+                        price = _decimal(row["current_price"])
+                    target_rows.append({
+                        "row_index": position, "product_price_id": pid,
+                        "final_price": None if price is None else _fmt_price(price),
+                        "current_price": row["current_price"],
+                        "base_price": row["current_price"],
+                    })
+                plan = spreadsheet.plan_fill_down(source_expr, target_rows, 0, None,
+                                                  effective_rule)
+                items = []
+                errors = []
+                for failure in plan["errors"]:
+                    idx = failure.get("row_index")
+                    pid = target_rows[idx]["product_price_id"] \
+                        if isinstance(idx, int) and 0 <= idx < len(target_rows) else None
+                    errors.append({"product_price_id": pid, "error": failure.get("error")})
+                for pid in missing:
+                    errors.append({"product_price_id": pid, "error": "precio inexistente"})
+                for item in plan["items"]:
+                    if not item["valid"]:
+                        continue
+                    if Decimal(item["new_price"]) == Decimal(item["old_price"]):
+                        continue
+                    row_ref = rows.get(item["product_price_id"])
+                    items.append({"product_price_id": item["product_price_id"],
+                                  "old_price": _fmt_price(item["old_price"]),
+                                  "base_price": None if row_ref is None else row_ref["current_price"],
+                                  "new_price": _fmt_price(item["new_price"]),
+                                  "formula": item["formula"]})
+                batch_id = None
+                if items:
                     batch_id = repo.create_batch(
                         "fill_down", "Rellenar hacia abajo (%d celdas)" % len(items),
                         {"source_expr": source_expr, "rule": effective_rule,
@@ -2717,10 +2744,10 @@ class AutoCartaBridge:
                                             "increased"
                                             if Decimal(item["new_price"]) > Decimal(item["old_price"])
                                             else "decreased")
-                    repo.conn.commit()
-                except Exception:
-                    repo.conn.rollback()
-                    raise
+                repo.conn.commit()
+            except Exception:
+                repo.conn.rollback()
+                raise
             self._session_dirty = True
             return {"ok": True, "batch_id": batch_id,
                     "applied": sum(1 for item in plan["items"] if item["valid"]),
@@ -2921,22 +2948,25 @@ class AutoCartaBridge:
     def undo_last_batch(self) -> dict:
         repo = self._repo()
         try:
-            row = repo.conn.execute(
-                "SELECT * FROM change_batches WHERE rolled_back_at IS NULL"
-                " AND source_type!='rollback' ORDER BY id DESC LIMIT 1").fetchone()
-            if row is None:
-                return {"ok": True, "rolled_back": None,
-                        "message": "No hay cambios pendientes de revertir"}
-            batch_id = int(row["id"])
-            if row["source_type"] == "price_option_delete":
-                try:
-                    meta = json.loads(row["metadata_json"] or "{}")
-                except (ValueError, TypeError):
-                    meta = {}
-                snapshot = meta.get("snapshot") or {}
-                conn = repo.conn
-                conn.execute("BEGIN IMMEDIATE")
-                try:
+            conn = repo.conn
+            # M1: seleccionar y revertir bajo el mismo lock; si no, otro escritor
+            # puede revertir el mismo batch entre la lectura y la escritura.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM change_batches WHERE rolled_back_at IS NULL"
+                    " AND source_type!='rollback' ORDER BY id DESC LIMIT 1").fetchone()
+                if row is None:
+                    conn.rollback()
+                    return {"ok": True, "rolled_back": None,
+                            "message": "No hay cambios pendientes de revertir"}
+                batch_id = int(row["id"])
+                if row["source_type"] == "price_option_delete":
+                    try:
+                        meta = json.loads(row["metadata_json"] or "{}")
+                    except (ValueError, TypeError):
+                        meta = {}
+                    snapshot = meta.get("snapshot") or {}
                     for key, table in (("product_prices", "product_prices"),
                                        ("price_history", "price_history"),
                                        ("blueprint_slots", "blueprint_slots"),
@@ -2947,40 +2977,37 @@ class AutoCartaBridge:
                         "UPDATE change_batches SET rolled_back_at=datetime('now') WHERE id=?",
                         (batch_id,))
                     conn.commit()
-                except Exception:
-                    conn.rollback()
-                    raise
-                self._session_dirty = True
-                return {"ok": True, "rolled_back": batch_id,
-                        "kind": "price_option_delete",
-                        "product_id": meta.get("product_id"),
-                        "price_label": meta.get("price_label"),
-                        "restored_prices": len(snapshot.get("product_prices") or [])}
-            if row["source_type"] == "rename":
-                try:
-                    meta = json.loads(row["metadata_json"] or "{}")
-                except (ValueError, TypeError):
-                    meta = {}
-                pid = int(meta.get("product_id"))
-                old_name = meta.get("old_name")
-                repo.conn.execute("BEGIN IMMEDIATE")
-                try:
-                    repo.conn.execute(
+                    self._session_dirty = True
+                    return {"ok": True, "rolled_back": batch_id,
+                            "kind": "price_option_delete",
+                            "product_id": meta.get("product_id"),
+                            "price_label": meta.get("price_label"),
+                            "restored_prices": len(snapshot.get("product_prices") or [])}
+                if row["source_type"] == "rename":
+                    try:
+                        meta = json.loads(row["metadata_json"] or "{}")
+                    except (ValueError, TypeError):
+                        meta = {}
+                    pid = int(meta.get("product_id"))
+                    old_name = meta.get("old_name")
+                    conn.execute(
                         "UPDATE products SET display_name=?, canonical_name=?,"
                         " updated_at=datetime('now') WHERE id=?", (old_name, old_name, pid))
                     repo.create_batch("rollback", f"Rollback del batch {batch_id}",
                                       {"rolled_back_batch_id": batch_id, "kind": "rename",
                                        "product_id": pid, "old_name": old_name,
                                        "new_name": meta.get("new_name")})
-                    repo.conn.execute(
+                    conn.execute(
                         "UPDATE change_batches SET rolled_back_at=datetime('now') WHERE id=?",
                         (batch_id,))
-                    repo.conn.commit()
-                except Exception:
-                    repo.conn.rollback()
-                    raise
-                return {"ok": True, "rolled_back": batch_id, "kind": "rename",
-                        "product_id": pid, "restored_name": old_name}
+                    conn.commit()
+                    return {"ok": True, "rolled_back": batch_id, "kind": "rename",
+                            "product_id": pid, "restored_name": old_name}
+                conn.rollback()
+            except Exception:
+                conn.rollback()
+                raise
+            # rollback_batch revalida el batch dentro de su propio BEGIN IMMEDIATE.
             rollback_id = repo.rollback_batch(batch_id)
             return {"ok": True, "rolled_back": batch_id,
                     "rollback_batch_id": rollback_id, "kind": "prices"}
@@ -2991,50 +3018,54 @@ class AutoCartaBridge:
     def redo_last_batch(self) -> dict:
         repo = self._repo()
         try:
-            row = repo.conn.execute(
-                "SELECT * FROM change_batches WHERE rolled_back_at IS NOT NULL"
-                " AND source_type!='rollback'"
-                " ORDER BY datetime(rolled_back_at) DESC, id DESC LIMIT 1").fetchone()
-            if row is None:
-                return {"ok": True, "redone": None,
-                        "message": "No hay cambios para rehacer"}
-            newer = repo.conn.execute(
-                "SELECT 1 FROM change_batches WHERE id>? AND source_type!='rollback'"
-                " AND rolled_back_at IS NULL LIMIT 1", (int(row["id"]),)).fetchone()
-            if newer is not None:
-                return {"ok": True, "redone": None,
-                        "message": "No hay cambios para rehacer"}
-            batch_id = int(row["id"])
+            conn = repo.conn
+            # M1: el batch y sus entradas se leen con el lock tomado.
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                meta = json.loads(row["metadata_json"] or "{}")
-            except (ValueError, TypeError):
-                meta = {}
-            if row["source_type"] == "rename":
-                pid = int(meta.get("product_id"))
-                new_name = meta.get("new_name")
-                cur = repo.conn.execute(
-                    "UPDATE products SET display_name=?, canonical_name=?,"
-                    " updated_at=datetime('now') WHERE id=?", (new_name, new_name, pid))
-                if cur.rowcount == 0:
-                    repo.conn.rollback()
-                    return {"ok": False, "error": f"Platillo inexistente: {pid}"}
-                repo.conn.execute(
-                    "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?", (batch_id,))
-                repo.conn.commit()
-                return {"ok": True, "redone": batch_id, "kind": "rename",
-                        "product_id": pid, "new_name": new_name}
-            if row["source_type"] == "price_option_delete":
-                snapshot = meta.get("snapshot") or {}
-                ids = [int(r["id"]) for r in snapshot.get("product_prices") or []]
-                pid = int(meta.get("product_id"))
-                label = meta.get("price_label") or ""
-                if not ids:
-                    return {"ok": False,
-                            "error": "Snapshot incompleto: no se puede rehacer la eliminación."}
-                marks = ",".join("?" * len(ids))
-                conn = repo.conn
-                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM change_batches WHERE rolled_back_at IS NOT NULL"
+                    " AND source_type!='rollback'"
+                    " ORDER BY datetime(rolled_back_at) DESC, id DESC LIMIT 1").fetchone()
+                if row is None:
+                    conn.rollback()
+                    return {"ok": True, "redone": None,
+                            "message": "No hay cambios para rehacer"}
+                newer = conn.execute(
+                    "SELECT 1 FROM change_batches WHERE id>? AND source_type!='rollback'"
+                    " AND rolled_back_at IS NULL LIMIT 1", (int(row["id"]),)).fetchone()
+                if newer is not None:
+                    conn.rollback()
+                    return {"ok": True, "redone": None,
+                            "message": "No hay cambios para rehacer"}
+                batch_id = int(row["id"])
                 try:
+                    meta = json.loads(row["metadata_json"] or "{}")
+                except (ValueError, TypeError):
+                    meta = {}
+                if row["source_type"] == "rename":
+                    pid = int(meta.get("product_id"))
+                    new_name = meta.get("new_name")
+                    cur = conn.execute(
+                        "UPDATE products SET display_name=?, canonical_name=?,"
+                        " updated_at=datetime('now') WHERE id=?", (new_name, new_name, pid))
+                    if cur.rowcount == 0:
+                        conn.rollback()
+                        return {"ok": False, "error": f"Platillo inexistente: {pid}"}
+                    conn.execute(
+                        "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?", (batch_id,))
+                    conn.commit()
+                    return {"ok": True, "redone": batch_id, "kind": "rename",
+                            "product_id": pid, "new_name": new_name}
+                if row["source_type"] == "price_option_delete":
+                    snapshot = meta.get("snapshot") or {}
+                    ids = [int(r["id"]) for r in snapshot.get("product_prices") or []]
+                    pid = int(meta.get("product_id"))
+                    label = meta.get("price_label") or ""
+                    if not ids:
+                        conn.rollback()
+                        return {"ok": False,
+                                "error": "Snapshot incompleto: no se puede rehacer la eliminación."}
+                    marks = ",".join("?" * len(ids))
                     conn.execute(
                         "DELETE FROM price_history WHERE product_price_id IN (%s)" % marks,
                         ids)
@@ -3051,35 +3082,30 @@ class AutoCartaBridge:
                         "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?",
                         (batch_id,))
                     conn.commit()
-                except Exception:
-                    conn.rollback()
-                    raise
-                self._session_dirty = True
-                return {"ok": True, "redone": batch_id, "kind": "price_option_delete",
-                        "product_id": pid, "price_label": label, "count": len(ids)}
+                    self._session_dirty = True
+                    return {"ok": True, "redone": batch_id, "kind": "price_option_delete",
+                            "product_id": pid, "price_label": label, "count": len(ids)}
 
-            entries = repo.conn.execute(
-                "SELECT * FROM price_history WHERE batch_id=? ORDER BY id",
-                (batch_id,)).fetchall()
-            repo.conn.execute("BEGIN IMMEDIATE")
-            count = 0
-            try:
+                entries = conn.execute(
+                    "SELECT * FROM price_history WHERE batch_id=? ORDER BY id",
+                    (batch_id,)).fetchall()
+                count = 0
                 for entry in entries:
                     after = json.loads(entry["after_state"]) if entry["after_state"] else None
                     if not after:
                         continue
                     pid = entry["product_price_id"]
-                    exists = repo.conn.execute(
+                    exists = conn.execute(
                         "SELECT id FROM product_prices WHERE id=?", (pid,)).fetchone()
                     if exists:
-                        repo.conn.execute(
+                        conn.execute(
                             "UPDATE product_prices SET final_price=?, active_in_variant=?,"
                             " updated_at=? WHERE id=?",
                             (after.get("final_price"), after.get("active_in_variant"),
                              after.get("updated_at") or datetime.now().isoformat(timespec="seconds"),
                              pid))
                     else:
-                        repo.conn.execute(
+                        conn.execute(
                             "INSERT INTO product_prices(id,product_id,variant_id,price_label,"
                             "current_price,raw_excel_price,final_price,cost_amount,cost_pct,"
                             "increment_pct,active_in_variant,updated_at)"
@@ -3091,11 +3117,11 @@ class AutoCartaBridge:
                              after["increment_pct"], after["active_in_variant"],
                              after["updated_at"]))
                     count += 1
-                repo.conn.execute(
+                conn.execute(
                     "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?", (batch_id,))
-                repo.conn.commit()
+                conn.commit()
             except Exception:
-                repo.conn.rollback()
+                conn.rollback()
                 raise
             return {"ok": True, "redone": batch_id, "kind": "prices", "count": count}
         finally:
@@ -5968,18 +5994,20 @@ class AutoCartaBridge:
 
         repo = self._repo()
         try:
-            brand = self._brand(repo, brand_code)
-            if brand is None:
-                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
-            existing = self._variant(repo, brand["id"], clean_name)
-            if existing is not None:
-                return {"ok": False, "error": "Ya existe la tarifa '%s'" % clean_name}
-
-            source_var = self._variant(repo, brand["id"], source_category_code) \
-                if source_category_code else None
             conn = repo.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
+                brand = self._brand(repo, brand_code)
+                if brand is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+                existing = self._variant(repo, brand["id"], clean_name)
+                if existing is not None:
+                    conn.rollback()
+                    return {"ok": False, "error": "Ya existe la tarifa '%s'" % clean_name}
+
+                source_var = self._variant(repo, brand["id"], source_category_code) \
+                    if source_category_code else None
                 new_var_id = repo.ensure_variant(brand["id"], clean_name, clean_name)
                 cloned = 0
                 batch_id = None
@@ -6192,13 +6220,14 @@ class AutoCartaBridge:
         repo = self._repo()
         try:
             conn = repo.conn
-            brand = self._brand(repo, brand_code)
-            if brand is None:
-                return {"ok": False, "error": "marca inexistente: %s" % brand_code}
-            brand_id = int(brand["id"])
-            code = brand["code"]
             conn.execute("BEGIN IMMEDIATE")
             try:
+                brand = self._brand(repo, brand_code)
+                if brand is None:
+                    conn.rollback()
+                    return {"ok": False, "error": "marca inexistente: %s" % brand_code}
+                brand_id = int(brand["id"])
+                code = brand["code"]
                 self._delete_brand_rows(conn, brand_id)
                 conn.commit()
             except Exception:
