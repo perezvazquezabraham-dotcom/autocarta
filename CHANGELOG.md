@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.17.2 — 2026-12-04 · Fábrica QA 21/21: mover platillos con descripción bajo precio sin barra oscura ni cola cortada, y loader de vista previa sin trabarse
+
+- **Mover filas ligadas sin mancha ni corte (`exporter/standalone_exporter.py`, `preview_engine.py`):** al mover una fila ligada cuya descripción corre bajo la columna de precios, el bloque ahora abarca hasta el borde derecho del precio y rellena el hueco con papel real del margen izquierdo de la fila (solo sobre tinta), eliminando la barra oscura y la cola congelada (`B3_moved_links_300dpi` 5/5 OK en Squad B; regresión en `tests/test_links_export_persistence.py`).
+- **Loader de vista previa (`webview_app/app.js`):** limpiado `#previewLoader` con `try/finally` y al salir de la vista previa o usar caché (`C2_double_click_and_rapid_nav` 4/4 OK en Squad C; regresión en `tests/test_ui_stale_response_guards.py`).
+
+---
+
 ## 1.17.1 — 2026-12-04 · Blindaje pre-venta: historial portable 100 % remapeado, lecturas dentro de `BEGIN IMMEDIATE` y guardas de respuestas viejas en toda la UI
 
 - **Historial portable (`.autocarta`, `project_archive.py`):** al importar un proyecto ahora se remapean completos los IDs dentro de `price_history.before_state` / `after_state` y `change_batches.metadata_json` (y la búsqueda de marca existente ocurre dentro de `BEGIN IMMEDIATE`), garantizando que Deshacer funcione sin tocar otras marcas.

@@ -1269,7 +1269,8 @@ def page_price_geometry(manifest: dict, page: dict, db_path: str,
 def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
                      f: float, price_left_px: float,
                      bg_entry: dict | None = None,
-                     x_left_px: float = 0.0) -> dict | None:
+                     x_left_px: float = 0.0,
+                     x_right_px: float | None = None) -> dict | None:
     """Mide tira de tinta por plato y banda X del plato, a la izquierda del precio."""
     if not baselines or font_px <= 0:
         return None
@@ -1281,6 +1282,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             round(float(f), 6),
             round(float(price_left_px), 2),
             round(float(x_left_px), 2),
+            round(float(x_right_px), 2) if x_right_px is not None else 0.0,
         )
         with _CACHE._lock:
             cached = bg_entry.get("dish_layouts", {}).get(cache_key)
@@ -1296,7 +1298,12 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
                 bg_entry["_ink_mean"] = ink
 
     price_left_view = float(price_left_px) * float(f)
-    x_right = int(min(w - 1, max(1, price_left_view - max(3.0, 10.0 * f))))
+    if (x_right_px is not None
+            and float(x_right_px) > float(price_left_px)):
+        x_limit_view = float(x_right_px) * float(f)
+    else:
+        x_limit_view = price_left_view - max(3.0, 10.0 * f)
+    x_right = int(min(w - 1, max(1, x_limit_view)))
     if x_right < 2:
         return None
     x_left_min = int(max(0, round(float(x_left_px) * float(f)))) if x_left_px > 0 else 0
@@ -1712,20 +1719,44 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
 
     # Borrar SOLO las bandas de filas que realmente se movieron, conservando
     # intactos los platillos quietos y las descripciones intermedias.
+    paper_lum = float(paper_color.astype(np.float64).mean())
+    edge = 8
+
+    def _paper_row(y: int, width: int):
+        """Papel real de la misma fila, tomado del margen limpio a la izquierda."""
+        strip = bg_cmyk[y, max(0, x0 - edge):x0]
+        if strip.size:
+            lum = strip.astype(np.float64).mean(axis=1)
+            clean = strip[np.abs(lum - paper_lum) <= 15.0]
+            if clean.size:
+                strip = clean
+        if not strip.size:
+            return np.repeat(paper_color[None, :], width, axis=0)
+        return strip[np.arange(width) % len(strip)]
+
     dy0, dy1, dx0, dx1 = h, 0, x0, x1
     for k in moved_indices:
         ry0, ry1 = rows[k]
         ry0_c, ry1_c = max(0, ry0), min(h, ry1)
         rx1 = row_ends[k]
-        ramp = (np.arange(rx1 - x0)[:, None] / max(1, rx1 - x0 - 1))
-        for y in range(ry0_c, ry1_c):
-            left = bg_cmyk[y, max(0, x0 - sample):x0]
-            right = bg_cmyk[y, rx1:min(w, rx1 + sample)]
-            lcolor = np.median(left, axis=0) if left.size else paper_color
-            rcolor = np.median(right, axis=0) if right.size else paper_color
-            arr[y, x0:rx1] = np.clip(
-                lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
-                0, 255).astype(np.uint8)
+        if safe_mode:
+            ink_ref = bg_cmyk[ry0_c:ry1_c, x0:rx1].astype(np.float64).mean(axis=2)
+            ink_mask = np.abs(ink_ref - paper_lum) > 20.0
+            for yy, y in enumerate(range(ry0_c, ry1_c)):
+                mask = ink_mask[yy]
+                if mask.any():
+                    arr[y, x0:rx1][mask] = _paper_row(y, rx1 - x0)[mask]
+        else:
+            # Modo heredado: solo pruebas exactas; conserva el gradiente original.
+            ramp = (np.arange(rx1 - x0)[:, None] / max(1, rx1 - x0 - 1))
+            for y in range(ry0_c, ry1_c):
+                left = bg_cmyk[y, max(0, x0 - sample):x0]
+                right = bg_cmyk[y, rx1:min(w, rx1 + sample)]
+                lcolor = np.median(left, axis=0) if left.size else paper_color
+                rcolor = np.median(right, axis=0) if right.size else paper_color
+                arr[y, x0:rx1] = np.clip(
+                    lcolor[None, :] + (rcolor - lcolor)[None, :] * ramp,
+                    0, 255).astype(np.uint8)
         dy0 = min(dy0, ry0_c)
         dy1 = max(dy1, ry1_c)
 
@@ -2292,7 +2323,11 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                         x_left_px = max(x_left_px, o_right + 8.0)
                                 layout = _dish_ink_layout(bg["cmyk"], baselines,
                                                           geom0["font_px"], f, left0,
-                                                          bg_entry=bg, x_left_px=x_left_px)
+                                                          bg_entry=bg, x_left_px=x_left_px,
+                                                          x_right_px=(
+                                                              right0
+                                                              if bb0.get("right") is not None
+                                                              else None))
                                 if layout:
                                     drect = _move_dish_with_price(
                                         arr, bg["cmyk"], layout, shifts, dx_views,

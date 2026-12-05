@@ -74,6 +74,47 @@ def _ink_stats(rgb_arr: np.ndarray, x0: int, x1: int, y0: float, y1: float,
     return {"count": count, "cy": cy, "cx": cx, "top": top, "bottom": bottom}
 
 
+def test_move_dish_uses_paper_fill_and_carries_tail_under_price():
+    """Al mover una fila ligada, el hueco se rellena con papel del bloque y la
+    descripción que corre bajo el precio se mueve completa.
+
+    Antes: el color de papel se muestreaba 3 px a la derecha del texto; si esa
+    tira caía sobre la cola de la descripción (bajo el precio), se pintaba una
+    barra oscura a lo ancho de la fila. Además el bloque se cortaba 10 px antes
+    del precio y la cola quedaba estática. Regresión B3 Comidas Pag 1.
+    """
+    from autocarta import preview_engine as PE
+
+    paper, ink = 20, 190
+    bg = np.full((120, 320, 4), paper, dtype=np.uint8)
+    bg[30:50, 40:250] = ink  # fila de plato que pasa por debajo del precio
+    old_layout = {"rows": [(18, 63)], "block": (18, 63), "x0": 37, "x1": 200}
+
+    # 1) Ninguna barra oscura en la banda borrada (el tope x1 cae dentro del texto).
+    arr_old = bg.copy()
+    assert SE._move_dish_with_price(arr_old, bg, old_layout, [12.0], [0.0],
+                                   safe_mode=True) is not None
+    assert int(arr_old[30:40, 60:190].max()) < 60, "se pintó una barra oscura"
+
+    # 2) El bloque nuevo incluye la cola bajo el precio y se mueve con la fila.
+    layout = SE._dish_ink_layout(bg, [45], 20, 1.0, 210.0, x_right_px=270.0)
+    assert layout is not None and layout["x1"] > 200
+    move_layout = {**layout, "rows": [(18, 63)], "block": (18, 63)}
+    arr_new = bg.copy()
+    assert SE._move_dish_with_price(arr_new, bg, move_layout, [12.0], [0.0],
+                                   safe_mode=True) is not None
+    assert int(arr_new[30:40, 210:245].max()) < 60, "la cola se quedó en el viejo Y"
+    assert int(arr_new[50:58, 210:245].max()) > 150, "la cola no se movió"
+
+    # La vista previa usa el mismo modelo: mismo corte extendido y mismo papel.
+    layout_p = PE._dish_ink_layout(bg, [45], 20, 1.0, 210.0, x_right_px=270.0)
+    assert layout_p is not None and layout_p["x1"] > 200
+    arr_p = bg.copy()
+    assert PE._move_dish_with_price(arr_p, bg, old_layout, [12.0], [0.0],
+                                    bg_entry=None, safe_mode=True) is not None
+    assert int(arr_p[30:40, 60:190].max()) < 60, "preview pintó una barra oscura"
+
+
 def _strip_jsx_comments_and_strings(source: str) -> str:
     """Elimina comentarios /*...*/, //... y literales de string/regex para chequeo ES3."""
     out = []
