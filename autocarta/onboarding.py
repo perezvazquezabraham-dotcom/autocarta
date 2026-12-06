@@ -3366,6 +3366,13 @@ def _resolve_single_price_slot_dish_and_label(
     p_cy = 0.5 * (p_top + p_bottom)
     p_left = float(p_bbox.get("left") or 0.0)
     p_parent = _matcher.parent_group(layer.get("path") or "")
+    # El Y del renglon concreto, no el centro de una columna de 13 precios.
+    try:
+        p_recs = _matcher.line_records(layer)
+    except Exception:
+        p_recs = []
+    p_line_y = (float(p_recs[ln_idx].get("y") or 0.0)
+                if isinstance(ln_idx, int) and 0 <= ln_idx < len(p_recs) else p_cy)
 
     if raw_dish and not _is_junk_text(raw_dish):
         cleaned_raw = _strip_price_labels(raw_dish)
@@ -3484,7 +3491,7 @@ def _resolve_single_price_slot_dish_and_label(
                 # Nombre a la derecha del precio: es otra columna, no su platillo.
                 continue
             o_cy = 0.5 * (float(o_bbox.get("top") or 0.0) + float(o_bbox.get("bottom") or 0.0))
-            siblings.append((is_desc, -sz, abs(o_cy - p_cy), o_clean, other.get("path") or ""))
+            siblings.append((is_desc, -sz, abs(o_cy - p_line_y), o_clean, other.get("path") or ""))
         if siblings:
             siblings.sort(key=lambda item: (item[0], item[1], item[2]))
             return siblings[0][3], siblings[0][4], plabel
@@ -3526,7 +3533,7 @@ def _resolve_single_price_slot_dish_and_label(
         o_cy = 0.5 * (o_top + o_bottom)
         if p_left > 0 and o_left >= p_left + 10:
             continue
-        dy = min(abs(o_top - p_top), abs(o_cy - p_cy))
+        dy = min(abs(o_top - p_line_y), abs(o_cy - p_line_y))
         if dy > 95.0:
             continue
         dx = max(0.0, p_left - o_right) if p_left >= o_left else 500.0
@@ -3617,6 +3624,7 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
     ) and any(re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts)
     out = []
     group_prefix = ""
+    group_indented = None
     for r in nonempty:
         line = _clean(r["text"])
         if not line or extract_price_tokens(line):
@@ -3624,7 +3632,19 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
         intro_prefix = _group_intro_prefix(line)
         if intro_prefix:
             group_prefix = intro_prefix
+            group_indented = None
             continue
+        # Un encabezado con ':' agrupa a sus hijos. Si vienen indentados
+        # ("Jarra (1.75 L) de:" + "\tHorchata") el grupo termina al volver
+        # al margen; si la carta los lista sin sangria, se conserva el
+        # comportamiento historico de prefijar los renglones siguientes.
+        indented = bool(str(r.get("text") or "")[:1].isspace())
+        if group_prefix:
+            if group_indented is None:
+                group_indented = indented
+            if group_indented and not indented:
+                group_prefix = ""
+                group_indented = None
         size = float(r.get("size") or 0)
         font = str(r.get("font") or "")
         bold = bool(_BOLD_FONT_RE.search(font)) or bool(r.get("bold"))
@@ -3652,7 +3672,7 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
                 continue
             if cleaned.endswith(".") and not has_portion:
                 continue
-        if group_prefix:
+        if group_prefix and (indented or not group_indented):
             prefix_units = {re.sub(r"\s+", "", _matcher.strip_accents(u).casefold())
                             for u in _GROUP_UNIT_RE.findall(group_prefix)}
             line_units = {re.sub(r"\s+", "", _matcher.strip_accents(u).casefold())
@@ -3668,46 +3688,54 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
     return out
 
 
-def _best_name_layer_for_price(player: dict, price_lines: list, name_layers: list):
-    """Capa de nombres vecina (misma banda vertical y al costado) del precio."""
+def _name_layer_gap(player: dict, nlayer: dict) -> tuple[float, float] | None:
+    """``(gap horizontal, dy vertical)`` si la capa de nombres es columna vecina."""
+    if nlayer.get("index") == player.get("index"):
+        return None
     p_box = player.get("bbox") or {}
+    n_box = nlayer.get("bbox") or {}
     p_left = float(p_box.get("left") or 0.0)
     p_right = float(p_box.get("right") or p_left)
     p_top = float(p_box.get("top") or 0.0)
     p_bottom = float(p_box.get("bottom") or p_top)
+    n_left = float(n_box.get("left") or 0.0)
+    n_right = float(n_box.get("right") or n_left)
+    n_top = float(n_box.get("top") or 0.0)
+    n_bottom = float(n_box.get("bottom") or n_top)
+    if max(p_top, n_top) >= min(p_bottom, n_bottom):
+        return None
+    if n_right <= p_left:
+        gap = p_left - n_right
+    elif n_left >= p_right:
+        gap = n_left - p_right
+    else:
+        # Capas vecinas cuyos bbox se solapan en X (caja de texto ancha):
+        # siguen siendo columnas distintas si comparten grupo y banda Y.
+        gap = 0.0
+    if gap > 500.0:
+        return None
     p_parent = _matcher.parent_group(player.get("path") or "")
+    n_parent = _matcher.parent_group(nlayer.get("path") or "")
+    if p_parent and n_parent and p_parent != n_parent:
+        # Un nombre de capa puede traer ' / ' dentro (p. ej. 'IND $128 / PAQ $197'),
+        # asi que un padre puede ser prefijo valido del otro.
+        if not (p_parent.startswith(n_parent + " / ")
+                or n_parent.startswith(p_parent + " / ")):
+            return None
+    return gap, abs(p_top - n_top)
+
+
+def _best_name_layer_for_price(player: dict, price_lines: list, name_layers: list):
+    """Capa de nombres vecina (misma banda vertical y al costado) del precio."""
     best = None
     for nlayer, names in name_layers:
-        if nlayer.get("index") == player.get("index"):
-            continue
         if len(names) < len(price_lines):
             continue
-        n_parent = _matcher.parent_group(nlayer.get("path") or "")
-        if p_parent and n_parent and p_parent != n_parent:
-            # Un nombre de capa puede traer ' / ' dentro (p. ej. 'IND $128 / PAQ $197'),
-            # asi que un padre puede ser prefijo valido del otro.
-            if not (p_parent.startswith(n_parent + " / ")
-                    or n_parent.startswith(p_parent + " / ")):
-                continue
-        n_box = nlayer.get("bbox") or {}
-        n_left = float(n_box.get("left") or 0.0)
-        n_right = float(n_box.get("right") or n_left)
-        n_top = float(n_box.get("top") or 0.0)
-        n_bottom = float(n_box.get("bottom") or n_top)
-        if max(p_top, n_top) >= min(p_bottom, n_bottom):
-            continue
-        if n_right <= p_left:
-            gap = p_left - n_right
-        elif n_left >= p_right:
-            gap = n_left - p_right
-        else:
-            # Capas vecinas cuyos bbox se solapan en X (caja de texto ancha):
-            # siguen siendo columnas distintas si comparten grupo y banda Y.
-            gap = 0.0
-        if gap > 500.0:
+        prox = _name_layer_gap(player, nlayer)
+        if prox is None:
             continue
         first_dy = abs(float(price_lines[0].get("y") or 0.0) - names[0][2])
-        score = (gap, first_dy)
+        score = (prox[0], first_dy)
         if best is None or score < best[0]:
             best = (score, names, nlayer)
     if best is None:
@@ -3715,12 +3743,102 @@ def _best_name_layer_for_price(player: dict, price_lines: list, name_layers: lis
     return best[1], best[2]
 
 
+def _median_y_gap(lines: list) -> float:
+    ys = sorted(float(line[2]) for line in lines)
+    gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b > a)
+    return gaps[len(gaps) // 2] if gaps else 0.0
+
+
+def _pair_cap(lines: list) -> float:
+    gap = _median_y_gap(lines)
+    return max(110.0, 1.8 * gap) if gap else 160.0
+
+
+def _align_names_by_y(price_lines: list, names: list, cap: float) -> dict[int, int]:
+    """Alinea precios y nombres por Y real, en orden y sin saltarse huecos.
+
+    A diferencia del ``zip`` por indice, admite capas de nombres con renglones
+    de mas (descripciones/encabezados filtrados) y deja sin pareja al precio
+    cuyo nombre quede fuera del tope vertical.
+    """
+    n, m = len(price_lines), len(names)
+    if not n or not m:
+        return {}
+    INF = float("inf")
+    dp = [[INF] * (m + 1) for _ in range(n + 1)]
+    bk = [[None] * (m + 1) for _ in range(n + 1)]
+    dp[0][0] = 0.0
+    for i in range(n + 1):
+        for j in range(m + 1):
+            cur = dp[i][j]
+            if cur == INF:
+                continue
+            if i < n and j < m:
+                dy = abs(float(price_lines[i].get("y") or 0.0) - names[j][2])
+                if dy <= cap:
+                    cost = cur + dy + 0.001 * abs(i - j)
+                    if cost < dp[i + 1][j + 1]:
+                        dp[i + 1][j + 1] = cost
+                        bk[i + 1][j + 1] = ("m", i, j)
+            if i < n and cur + cap < dp[i + 1][j]:
+                dp[i + 1][j] = cur + cap
+                bk[i + 1][j] = ("p", i, j)
+            if j < m and cur + cap < dp[i][j + 1]:
+                dp[i][j + 1] = cur + cap
+                bk[i][j + 1] = ("n", i, j)
+    pairs = {}
+    i, j = n, m
+    while (i, j) != (0, 0):
+        step = bk[i][j]
+        if step is None:
+            break
+        kind, pi, nj = step
+        if kind == "m":
+            pairs[pi] = nj
+        i, j = pi, nj
+    return pairs
+
+
+def _stacked_name_lines_for_price(player: dict, name_layers: list):
+    """Renglones de 2+ capas de nombres apiladas en la misma columna del precio."""
+    candidates = []
+    for nlayer, names in name_layers:
+        prox = _name_layer_gap(player, nlayer)
+        if prox is None:
+            continue
+        box = nlayer.get("bbox") or {}
+        top = float(box.get("top") or 0.0)
+        bottom = float(box.get("bottom") or top)
+        candidates.append((top, bottom, names, nlayer))
+    if len(candidates) < 2:
+        return None
+    candidates.sort(key=lambda c: (c[0], c[1]))
+    # Dos columnas lado a lado no se mezclan: las apiladas comparten columna X.
+    lefts = [float((c[3].get("bbox") or {}).get("left") or 0.0) for c in candidates]
+    if max(lefts) - min(lefts) > 200.0:
+        return None
+    # Tampoco se mezclan versiones solapadas (alternativas de la misma pagina).
+    for a, b in zip(candidates, candidates[1:]):
+        height = min(a[1] - a[0], b[1] - b[0])
+        overlap = min(a[1], b[1]) - max(a[0], b[0])
+        if height > 0 and overlap > 0.2 * height:
+            return None
+    pooled = []
+    for _top, _bottom, names, nlayer in candidates:
+        for _i, text, y in names:
+            pooled.append((text, nlayer.get("path") or "", float(y)))
+    pooled.sort(key=lambda item: (item[2], item[0]))
+    return pooled or None
+
+
 def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tuple[str, str]]:
     """Empareja cada renglon de precio con su renglon de nombre en paralelo.
 
     Los disenos reales guardan nombres y precios en capas de texto distintas
     con un salto de linea por renglon. Se alinean por indice de renglon y por
-    banda horizontal, ignorando cabeceras decorativas de gran tamano.
+    banda horizontal, ignorando cabeceras decorativas de gran tamano. Una
+    columna de precios puede cruzar 2+ capas de nombres apiladas (p. ej. un
+    subgrupo visible 'Nuevo'); ahi se alinea cada precio por su Y real.
     """
     price_layers = []
     name_layers = []
@@ -3757,12 +3875,26 @@ def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tupl
     for player, price_lines in price_layers:
         best = _best_name_layer_for_price(player, price_lines, name_layers)
         if best is None:
+            stacked = _stacked_name_lines_for_price(player, name_layers)
+            if stacked:
+                for pi, nj in _align_names_by_y(
+                        price_lines, stacked, _pair_cap(stacked)).items():
+                    pairs[(player.get("index"), int(price_lines[pi]["i"]))] = (
+                        stacked[nj][0], stacked[nj][1])
+                continue
             continue
         names, nlayer = best
         if len(price_lines) >= 2:
-            for pline, (_nidx, ntext, _ny) in zip(price_lines, names):
-                pairs[(player.get("index"), int(pline["i"]))] = (
-                    ntext, nlayer.get("path") or ""
+            if len(names) == len(price_lines):
+                for pline, (_nidx, ntext, _ny) in zip(price_lines, names):
+                    pairs[(player.get("index"), int(pline["i"]))] = (
+                        ntext, nlayer.get("path") or ""
+                    )
+                continue
+            for pi, nj in _align_names_by_y(
+                    price_lines, names, _pair_cap(names)).items():
+                pairs[(player.get("index"), int(price_lines[pi]["i"]))] = (
+                    names[nj][1], nlayer.get("path") or ""
                 )
             continue
         key = nlayer.get("index")

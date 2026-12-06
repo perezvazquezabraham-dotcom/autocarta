@@ -31,6 +31,26 @@ def _layer(index, path, lines, top=400, left=100, right=800,
     }
 
 
+def _text_layer(index, path, lines, top=400, left=100, right=800,
+                bottom=1200, visible=True):
+    """Como ``_layer`` pero el run incluye el ``\\r`` (lineas vacias y tabs)."""
+    text = "\r".join(txt for txt, _f, _s in lines)
+    runs, pos = [], 0
+    for txt, font, size in lines:
+        end = min(pos + len(txt) + 1, len(text))
+        runs.append({"start": pos, "end": end, "font_name": font,
+                     "font_size": size, "leading": size * 1.2,
+                     "auto_leading": True, "substring": text[pos:end]})
+        pos += len(txt) + 1
+    return {
+        "index": index, "name": path.split(" / ")[-1], "path": path,
+        "visible": visible, "effective_visible": visible,
+        "bbox": {"top": top, "left": left, "bottom": bottom, "right": right},
+        "text": {"text": text, "transform": [1, 0, 0, 1, left, top],
+                 "engine": {"style_runs": runs}},
+    }
+
+
 def _inspected(layers, groups):
     return {"file": "sintetica.tif", "filename": "sintetica.tif",
             "layers": layers, "text_layers": list(layers),
@@ -43,6 +63,14 @@ def _names_for(page_name, layers, groups):
     detections, _sections, _warnings = onboarding._extract_detections(
         inspected, pages, "desayunos", "Desayunos")
     return [d["name"] for d in detections if d.get("price") is not None]
+
+
+def _bebidas_detections(page_name, layers, groups):
+    inspected = _inspected(layers, groups)
+    pages = [(page_name, layers, page_name)]
+    detections, _sections, _warnings = onboarding._extract_detections(
+        inspected, pages, "bebidas", "Bebidas")
+    return [d for d in detections if d.get("price") is not None]
 
 
 PAG4_TITLES = [
@@ -129,6 +157,136 @@ def test_pag5_seis_precios_una_capa_de_nombres():
     names = _names_for("Pag 5", _pag5_layers(), groups)
     assert sorted(names) == sorted(PAG5_NAMES), names
     assert not any(n.startswith("Opcion_") for n in names), names
+
+
+STACK_A_NAMES = [
+    "Refresco normal o light (355 ml)",
+    "Agua embotellada alcalina (500 ml)",
+    "Naranjada (400 ml)",
+    "Limonada (400 ml)",
+    "Limonada rosa (400 ml)",
+]
+STACK_B_NAMES = [
+    ("Agua de jamaica (400 ml)", BOLD),
+    ("Agua de limón con pepino (400 ml)", BOLD),
+    ("Agua de horchata (400 ml)", BOLD),
+    ("Jarra (1.75 L)\tde:", BOLD),
+    ("\tHorchata", BOLD),
+    ("\tJamaica", BOLD),
+    ("Cerveza regular", BOLD),
+    ("Dos Equis Lager o Ámbar (325 ml), Indio (325 ml).", REGULAR),
+    ("Cerveza Premium", BOLD),
+    ("Bohemia clara u oscura (355 ml)", REGULAR),
+    ("Heineken (355 ml)", REGULAR),
+    ("Vaso Michelado", BOLD),
+]
+STACK_EXPECTED = STACK_A_NAMES + [
+    "Agua de jamaica (400 ml)",
+    "Agua de limón con pepino (400 ml)",
+    "Agua de horchata (400 ml)",
+    "Jarra (1.75 L) de Horchata",
+    "Jarra (1.75 L) de Jamaica",
+    "Cerveza regular",
+    "Cerveza Premium",
+    "Vaso Michelado",
+]
+
+
+def _stacked_page_layers():
+    names_a = _text_layer(
+        1, "Pag 13 / primeros / nombres",
+        [(n, BOLD, 50.0) for n in STACK_A_NAMES],
+        top=400, left=100, right=800, bottom=699)
+    names_b = _text_layer(
+        2, "Pag 13 / Nuevo / nombres",
+        [(n, font, 50.0) for n, font in STACK_B_NAMES],
+        top=700, left=100, right=800, bottom=1450)
+    prices = _text_layer(
+        3, "Pag 13 / precios",
+        [("$11", BOLD, 50.0), ("$12", BOLD, 50.0), ("$13", BOLD, 50.0),
+         ("$14", BOLD, 50.0), ("$15", BOLD, 50.0),
+         ("$21", BOLD, 50.0), ("$22", BOLD, 50.0), ("$23", BOLD, 50.0),
+         ("", BOLD, 50.0),
+         ("$24", BOLD, 50.0), ("$25", BOLD, 50.0), ("$26", BOLD, 50.0),
+         ("", BOLD, 50.0),
+         ("$27", BOLD, 50.0),
+         ("", BOLD, 50.0), ("", BOLD, 50.0),
+         ("$28", BOLD, 50.0)],
+        top=400, left=900, right=1000, bottom=1450)
+    return [names_a, names_b, prices]
+
+
+def test_columna_de_precios_cruza_dos_capas_de_nombres_apiladas():
+    groups = [{"path": "Pag 13", "name": "Pag 13", "visible": False},
+              {"path": "Pag 13 / primeros", "name": "primeros", "visible": True},
+              {"path": "Pag 13 / Nuevo", "name": "Nuevo", "visible": True}]
+    layers = _stacked_page_layers()
+    dets = _bebidas_detections("Pag 13", layers, groups)
+    assert [d["name"] for d in dets] == STACK_EXPECTED, [d["name"] for d in dets]
+    assert not any("Platillo sin nombre" in d["name"] for d in dets)
+    assert not any(d["name"].startswith(("Dos Equis", "Bohemia", "Heineken"))
+                   for d in dets)
+    paths = {l["path"] for l in layers}
+    for d in dets:
+        slot = d["slot"]
+        assert slot["dish_layer_path"] in paths, slot["dish_layer_path"]
+        assert slot["price_label"] == "default"
+
+
+def test_encabezado_con_de_solo_prefija_a_sus_hijos_indentados():
+    layer = _text_layer(
+        50, "Pag 13 / Nuevo / nombres",
+        [("Jarra (1.75 L)\tde:", BOLD, 50.0),
+         ("\tHorchata", BOLD, 50.0),
+         ("\tJamaica", BOLD, 50.0),
+         ("Cerveza regular", BOLD, 50.0),
+         ("Cerveza Premium", BOLD, 50.0)],
+        top=400, left=100, right=800, bottom=700)
+    names = [n[1] for n in onboarding._name_like_lines(layer)]
+    assert names == [
+        "Jarra (1.75 L) de Horchata",
+        "Jarra (1.75 L) de Jamaica",
+        "Cerveza regular",
+        "Cerveza Premium",
+    ], names
+
+
+def test_dos_columnas_lado_a_lado_no_se_mezclan():
+    layers = [
+        _text_layer(1, "Pag 13 / izq / nombres",
+                    [("Platillo A", BOLD, 50.0), ("Platillo B", BOLD, 50.0)],
+                    top=400, left=100, right=700, bottom=520),
+        _text_layer(2, "Pag 13 / izq / precios",
+                    [("$10", BOLD, 50.0), ("$11", BOLD, 50.0)],
+                    top=400, left=750, right=850, bottom=520),
+        _text_layer(3, "Pag 13 / der / nombres",
+                    [("Platillo C", BOLD, 50.0), ("Platillo D", BOLD, 50.0)],
+                    top=400, left=1100, right=1700, bottom=520),
+        _text_layer(4, "Pag 13 / der / precios",
+                    [("$20", BOLD, 50.0), ("$21", BOLD, 50.0)],
+                    top=400, left=1750, right=1850, bottom=520),
+    ]
+    groups = [{"path": "Pag 13", "name": "Pag 13", "visible": False}]
+    dets = _bebidas_detections("Pag 13", layers, groups)
+    assert [d["name"] for d in dets] == [
+        "Platillo A", "Platillo B", "Platillo C", "Platillo D"], dets
+
+
+def test_encabezado_decorativo_no_se_usa_como_platillo():
+    layers = [
+        _text_layer(1, "Pag 13 / BEBIDAS", [("BEBIDAS", BOLD, 120.0)],
+                    top=250, left=100, right=700, bottom=360),
+        _text_layer(2, "Pag 13 / nombres",
+                    [("Platillo A", BOLD, 50.0), ("Platillo B", BOLD, 50.0)],
+                    top=400, left=100, right=700, bottom=520),
+        _text_layer(3, "Pag 13 / precios",
+                    [("$10", BOLD, 50.0), ("$11", BOLD, 50.0)],
+                    top=400, left=750, right=850, bottom=520),
+    ]
+    groups = [{"path": "Pag 13", "name": "Pag 13", "visible": False}]
+    dets = _bebidas_detections("Pag 13", layers, groups)
+    assert [d["name"] for d in dets] == ["Platillo A", "Platillo B"], dets
+    assert not any(d["name"] == "BEBIDAS" for d in dets)
 
 
 @pytest.mark.skipif(not os.environ.get("AUTOCARTA_REAL_MASTERS"),

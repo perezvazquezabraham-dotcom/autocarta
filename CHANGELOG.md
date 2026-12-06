@@ -9,6 +9,13 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.17.3 — 2026-12-05 · Emparejamiento exacto en columnas partidas y con `space_before` (0 `Platillo sin nombre` en Bebidas Pag 13 y +5 precios recuperados)
+
+- **Cálculo de altura `Y` con `space_before` (`blueprint/matcher.py`):** `line_records` ahora suma el `space_before` de `paragraph_runs`, evitando desfases verticales que descartaban precios reales al final de la columna (`$84 Cerveza Premium`, `$12 Vaso Michelado`, `Tisana ixil $78`, `Citrux $86`, `Toast de huevo $163`).
+- **Columnas de nombres partidas en 2+ capas y subtítulos indentados (`onboarding.py`):** `_parallel_price_name_pairs` ahora combina capas de nombres apiladas verticalmente en la misma columna (incluyendo subgrupos visibles), alinea por `Y` real con DP monótono, y `_name_like_lines` acota encabezados con `:` (`Jarra (1.75 L) de:` → `Horchata` / `Jamaica`) sin contaminar los platillos siguientes (`tests/test_onboarding_dish_pairing.py`, 4 pruebas nuevas).
+
+---
+
 ## 1.17.2 — 2026-12-04 · Fábrica QA 21/21: mover platillos con descripción bajo precio sin barra oscura ni cola cortada, y loader de vista previa sin trabarse
 
 - **Mover filas ligadas sin mancha ni corte (`exporter/standalone_exporter.py`, `preview_engine.py`):** al mover una fila ligada cuya descripción corre bajo la columna de precios, el bloque ahora abarca hasta el borde derecho del precio y rellena el hueco con papel real del margen izquierdo de la fila (solo sobre tinta), eliminando la barra oscura y la cola congelada (`B3_moved_links_300dpi` 5/5 OK en Squad B; regresión en `tests/test_links_export_persistence.py`).

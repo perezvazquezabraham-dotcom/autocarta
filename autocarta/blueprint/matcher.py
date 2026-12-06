@@ -459,13 +459,28 @@ def parent_group(path: str) -> str:
 
 
 def line_records(layer: dict) -> list:
-    """Renglones con offsets, estilo dominante y baseline Y estimada."""
+    """Renglones con offsets, estilo dominante y baseline Y estimada.
+
+    El flujo de Photoshop suma ``space_before`` de cada parrafo; los diseños
+    reales lo usan (a veces negativo) para comprimir renglones vacios. Ignorarlo
+    desplaza hasta 4 renglones el Y de las ultimas lineas y rompe el emparejado.
+    """
     t = layer.get("text") or {}
     text = t.get("text") or ""
-    runs = ((t.get("engine") or {}).get("style_runs")) or []
+    engine = t.get("engine") or {}
+    runs = engine.get("style_runs") or []
     tr = t.get("transform") or [1, 0, 0, 1, 0, 0]
     sy = tr[3] or 1.0
     ty = tr[5]
+    space_before = {}
+    for p in engine.get("paragraph_runs") or []:
+        try:
+            offset = int(p.get("start") or 0)
+            sb = float(p.get("space_before") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if sb:
+            space_before[offset] = sb
     char_run = [None] * len(text)
     for r in runs:
         for p in range(r.get("start", 0), min(r.get("end", 0), len(text))):
@@ -473,6 +488,7 @@ def line_records(layer: dict) -> list:
     recs = []
     y = 0.0
     for k, (s, e) in enumerate(split_lines(text)):
+        y += space_before.get(s, 0.0)
         seg = text[s:e]
         p = s
         while p < e and seg[p - s] in " \t":
