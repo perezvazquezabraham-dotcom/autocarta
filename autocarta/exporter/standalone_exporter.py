@@ -2042,7 +2042,8 @@ def _font_fallback_mode(opts: ExportOptions) -> str:
 def export_manifest(manifest: dict | str, out_dir: str,
                     options: ExportOptions | None = None,
                     pdf_options: dict | None = None,
-                    doc_title: str = "") -> ExportReport:
+                    doc_title: str = "",
+                    so_replacements: list[dict] | None = None) -> ExportReport:
     previous = getattr(_FONT_FALLBACK_STATE, "state", None)
     opts = options or ExportOptions()
     _FONT_FALLBACK_STATE.state = {
@@ -2051,7 +2052,8 @@ def export_manifest(manifest: dict | str, out_dir: str,
     }
     try:
         return _export_manifest_impl(manifest, out_dir, options,
-                                     pdf_options=pdf_options, doc_title=doc_title)
+                                     pdf_options=pdf_options, doc_title=doc_title,
+                                     so_replacements=so_replacements)
     finally:
         _FONT_FALLBACK_STATE.state = previous
 
@@ -2059,7 +2061,8 @@ def export_manifest(manifest: dict | str, out_dir: str,
 def _export_manifest_impl(manifest: dict | str, out_dir: str,
                           options: ExportOptions | None = None,
                           pdf_options: dict | None = None,
-                          doc_title: str = "") -> ExportReport:
+                          doc_title: str = "",
+                          so_replacements: list[dict] | None = None) -> ExportReport:
     t_total = time.perf_counter()
     if isinstance(manifest, str):
         with open(manifest, encoding="utf-8") as f:
@@ -2107,6 +2110,34 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         or (opts.allow_font_fallback and not opts.export_print_pdf and not opts.export_flat_tiff)
     )
     fallback_mode = _font_fallback_mode(opts)
+    # 100% opt-in: sin reemplazos la clave de cache y el render quedan igual.
+    so_tag = (tuple(sorted(
+        (str(rep.get("group_key") or ""),
+         os.path.abspath(str(rep.get("image_path") or rep.get("path") or "")),
+         json.dumps(rep.get("bbox") or {}, sort_keys=True, default=str))
+        for rep in so_replacements if isinstance(rep, dict)))
+        if so_replacements else None)
+
+    def _same_page_label(a, b) -> bool:
+        if str(a).strip().casefold() == str(b).strip().casefold():
+            return True
+        ma = re.search(r"\d+", str(a))
+        mb = re.search(r"\d+", str(b))
+        return bool(ma and mb and int(ma.group()) == int(mb.group()))
+
+    def _reps_for_page(page) -> list[dict]:
+        if not so_replacements:
+            return []
+        label = page.get("page") or page.get("name") or ""
+        selected = []
+        for rep in so_replacements:
+            if not isinstance(rep, dict):
+                continue
+            rep_page = rep.get("page_name")
+            if rep_page and not _same_page_label(rep_page, label):
+                continue
+            selected.append(rep)
+        return selected
 
     def _page_identity(page):
         bg_path = page["background"]
@@ -2135,8 +2166,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             round(ratio, 6),
             dst_digest,
             bool(opts.ascii_arrow),
+            *((so_tag,) if so_tag else ()),
             # Un render con fuente de respaldo (Arial) NUNCA puede compartir entrada
-            # de cache con un export estricto de imprenta: se etiqueta el modo.
+            # de cache con un export estricto de imprenta: se etiqueta al final.
             fallback_mode,
         )
         return (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
@@ -2310,6 +2342,16 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                 finally:
                     _RENDER_DIRTY_TLS.target_arr = prev_target
                     _RENDER_DIRTY_TLS.rects = prev_rects
+                page_reps = _reps_for_page(page)
+                if page_reps:
+                    from autocarta.smart_object_blocks import paste_smart_object_replacements
+                    pasted = paste_smart_object_replacements(
+                        arr, page_reps,
+                        canvas_width=float(manifest.get("width") or w),
+                        canvas_height=float(manifest.get("height") or h),
+                        dst_icc=src_icc,
+                    )
+                    dirty_rects.extend(pasted)
                 merged_dirty = _merge_dirty_boxes(dirty_rects, h, w)
                 page_tick("render_s", t)
 
@@ -3119,7 +3161,8 @@ def _calibration_after_edit(cal: dict) -> dict:
 
 
 def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
-                         options: ExportOptions | None = None) -> ExportReport:
+                         options: ExportOptions | None = None,
+                         so_replacements: list[dict] | None = None) -> ExportReport:
     """Exportacion rapida 0% Photoshop desde el ``manifest.json`` compilado.
 
     Acepta el formato nativo de ``template_compiler`` (``manifest_version: 1``:
@@ -3148,6 +3191,9 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     is_v1 = manifest.get("manifest_version") == 1 or any(
         "price_layers" in p for p in pages)
     if not is_v1:
+        if so_replacements:
+            return export_manifest(manifest, out_dir, options,
+                                   so_replacements=so_replacements)
         return export_manifest(manifest, out_dir, options)
     opts = options if options is not None else ExportOptions(ascii_arrow=True)
     if not os.path.isfile(db_path):
@@ -3469,4 +3515,6 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
               "size_ratio": opts.size_ratio,
               "plan_summary": {k: plan[k] for k in ("unchanged", "blocked", "unconfirmed")},
               "pages": legacy_pages}
+    if so_replacements:
+        return export_manifest(legacy, out_dir, opts, so_replacements=so_replacements)
     return export_manifest(legacy, out_dir, opts)

@@ -52,6 +52,8 @@
     globalsTab: "prices",
     globalTexts: [],
     globalTextsLoading: false,
+    smartObjectBlocks: [],
+    smartObjectBlocksLoading: false,
     excludedGlobalIds: new Set(),
     sheetRows: [], // filas consolidadas multi-categoría
     spellFlags: {}, // product_id -> spellcheck result
@@ -238,6 +240,8 @@
     "undo_last_batch",
     "redo_last_batch",
     "update_global_complement_price",
+    "replace_smart_object_block",
+    "restore_smart_object_block",
   ]);
 
   // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
@@ -1965,16 +1969,18 @@
   // ---------- Globals (Complementos enlazados) ----------
   function renderGlobalsToggle() {
     const btn = $("btnToggleGlobals");
+    if (!btn) return;
     const total = state.globals.length;
     const linked = state.globals.filter((g) => g.linked === true).length;
-    if (total > 0) {
+    const hasActiveProject = Boolean(state.activeBrand && state.templates && state.templates.length > 0);
+    if (total > 0 || hasActiveProject) {
       btn.hidden = false;
       const badge = $("globalsCount");
       if (badge) {
         badge.hidden = linked === 0;
         badge.textContent = linked > 0 ? String(linked) : "";
       }
-      btn.classList.toggle("has-candidates", linked === 0);
+      btn.classList.toggle("has-candidates", total > 0 && linked === 0);
       renderGlobalsModal();
     } else {
       btn.hidden = true;
@@ -2010,6 +2016,10 @@
   function renderGlobalsModal() {
     const list = $("globalsList");
     list.innerHTML = "";
+    if (!state.globals.length) {
+      list.innerHTML = `<div class="globals-empty">No hay precios repetidos en texto en este menú. Revisa <strong>Textos y legales</strong> o <strong>Bloques (SO)</strong>.</div>`;
+      return;
+    }
     for (const g of state.globals) {
       const linked = g.linked === true;
       const item = document.createElement("div");
@@ -2180,7 +2190,7 @@
   }
 
   function selectGlobalsTab(tab) {
-    state.globalsTab = tab === "texts" ? "texts" : "prices";
+    state.globalsTab = tab === "texts" ? "texts" : tab === "blocks" ? "blocks" : "prices";
     document.querySelectorAll("[data-globals-tab]").forEach((btn) => {
       const active = btn.dataset.globalsTab === state.globalsTab;
       btn.classList.toggle("is-active", active);
@@ -2188,9 +2198,12 @@
     });
     const prices = $("globalsList");
     const texts = $("globalsTextsList");
+    const blocks = $("globalsBlocksPanel");
     if (prices) prices.hidden = state.globalsTab !== "prices";
     if (texts) texts.hidden = state.globalsTab !== "texts";
+    if (blocks) blocks.hidden = state.globalsTab !== "blocks";
     if (state.globalsTab === "texts") loadGlobalTexts();
+    if (state.globalsTab === "blocks") loadSmartObjectBlocks();
   }
 
   function onGlobalTextInput(e) {
@@ -2231,6 +2244,134 @@
     if (!group) return;
     group.text = String(group._originalText ?? "");
     renderGlobalTexts();
+  }
+
+  // ---------- Bloques repetidos (Smart Objects) ----------
+  const SO_BLOCK_STATUS = {
+    linked_missing: ["Archivo enlazado faltante", "is-missing"],
+    linked_ok: ["Enlazado", "is-linked"],
+    embedded: ["Incrustado", "is-embedded"],
+    replaced: ["Reemplazado", "is-replaced"],
+  };
+
+  function smartObjectMeasure(group) {
+    const wMm = Number(group.width_mm);
+    const hMm = Number(group.height_mm);
+    const wPx = Number(group.width_px);
+    const hPx = Number(group.height_px);
+    const parts = [];
+    if (wMm > 0 && hMm > 0) parts.push(`${wMm.toFixed(1)} × ${hMm.toFixed(1)} mm`);
+    if (wPx > 0 && hPx > 0) parts.push(`${wPx}×${hPx} px`);
+    return parts.join(" · ");
+  }
+
+  function renderSmartObjectBlocks() {
+    const list = $("globalsBlocksList");
+    if (!list) return;
+    if (state.smartObjectBlocksLoading) {
+      list.innerHTML = `<div class="audit-empty">Buscando imágenes repetidas…</div>`;
+      return;
+    }
+    if (!state.smartObjectBlocks.length) {
+      list.innerHTML = `<div class="audit-empty">No encontramos imágenes repetidas (Smart Objects) en esta carta.</div>`;
+      return;
+    }
+    list.innerHTML = state.smartObjectBlocks.map((group) => {
+      const key = escapeHtml(group.group_key);
+      const status = SO_BLOCK_STATUS[group.status] || ["Sin estado", "is-embedded"];
+      const labels = globalPageLabels(group);
+      const pagesText = labels.length > 6 ? `${labels.slice(0, 6).join(", ")}…` : labels.join(", ");
+      const measure = smartObjectMeasure(group);
+      const thumb = group.replacement_data_uri || group.thumbnail_data_uri;
+      return `
+        <div class="so-block-card">
+          <div class="so-block-thumb">${thumb ? `<img src="${escapeHtml(thumb)}" alt="">` : "Sin miniatura"}</div>
+          <div class="so-block-body">
+            <div class="so-block-head">
+              <span class="so-block-name">${escapeHtml(group.name || group.group_key)}</span>
+              <span class="so-block-badge ${status[1]}">${escapeHtml(status[0])}</span>
+            </div>
+            <div class="so-block-meta">${escapeHtml([pagesText, measure].filter(Boolean).join(" · ") || "Sin ubicaciones detectadas")}</div>
+            <div class="so-block-actions">
+              <button type="button" class="secondary-btn" data-so-replace="${key}">Reemplazar imagen…</button>
+              ${group.status === "replaced" ? `<button type="button" class="secondary-btn" data-so-restore="${key}">Restaurar original</button>` : ""}
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  async function loadSmartObjectBlocks() {
+    if (!state.activeBrand) {
+      state.smartObjectBlocks = [];
+      renderSmartObjectBlocks();
+      return;
+    }
+    state.smartObjectBlocksLoading = true;
+    renderSmartObjectBlocks();
+    const seq = nextPanelSeq("soBlocks");
+    try {
+      const categoryCode = state.activeCategory ? state.activeCategory.code : null;
+      const res = await api("list_smart_object_blocks", state.activeBrand.code, categoryCode, state.activeMenu);
+      if (!isPanelSeqCurrent("soBlocks", seq)) return;
+      state.smartObjectBlocks = res && res.ok !== false && Array.isArray(res.groups) ? res.groups : [];
+      if (res && res.ok === false) toast(res.error || "No se pudieron cargar los bloques repetidos", true);
+    } catch (error) {
+      if (!isPanelSeqCurrent("soBlocks", seq)) return;
+      state.smartObjectBlocks = [];
+      toast((error && error.message) || "No se pudieron cargar los bloques repetidos", true);
+    } finally {
+      state.smartObjectBlocksLoading = false;
+      if (isPanelSeqCurrent("soBlocks", seq)) renderSmartObjectBlocks();
+    }
+  }
+
+  async function onSmartObjectBlockClick(e) {
+    const replaceBtn = e.target.closest("[data-so-replace]");
+    if (replaceBtn) {
+      const group = state.smartObjectBlocks.find((item) => item.group_key === replaceBtn.dataset.soReplace);
+      if (!group || !state.activeBrand) return;
+      replaceBtn.disabled = true;
+      try {
+        const picked = await api("pick_smart_object_replacement_file");
+        if (!picked || picked.ok === false) {
+          if (picked && picked.error && !/cancel/i.test(String(picked.error))) toast(picked.error, true);
+          return;
+        }
+        const res = await api("replace_smart_object_block", state.activeBrand.code, group.group_key, picked.path, group.occurrences || []);
+        if (!res || res.ok === false) {
+          toast((res && res.error) || "No se pudo reemplazar la imagen", true);
+          return;
+        }
+        toast("Imagen reemplazada en Vista Previa y exportación rápida");
+        await loadSmartObjectBlocks();
+        await renderLiveProof();
+      } catch (error) {
+        toast((error && error.message) || "No se pudo reemplazar la imagen", true);
+      } finally {
+        replaceBtn.disabled = false;
+      }
+      return;
+    }
+    const restoreBtn = e.target.closest("[data-so-restore]");
+    if (!restoreBtn) return;
+    const group = state.smartObjectBlocks.find((item) => item.group_key === restoreBtn.dataset.soRestore);
+    if (!group || !state.activeBrand) return;
+    restoreBtn.disabled = true;
+    try {
+      const res = await api("restore_smart_object_block", state.activeBrand.code, group.group_key);
+      if (!res || res.ok === false) {
+        toast((res && res.error) || "No se pudo restaurar la imagen original", true);
+        return;
+      }
+      toast("Imagen original restaurada");
+      await loadSmartObjectBlocks();
+      await renderLiveProof();
+    } catch (error) {
+      toast((error && error.message) || "No se pudo restaurar la imagen original", true);
+    } finally {
+      restoreBtn.disabled = false;
+    }
   }
 
   function updatePageSpecsLabel(page) {
@@ -13254,14 +13395,24 @@
       if (e.code === "Backslash") setShowOriginal(false);
     });
 
-    // Complementos enlazados
-    $("btnToggleGlobals").addEventListener("click", () => openModal("globalsModal"));
+    // Complementos, textos y bloques repetidos
+    $("btnToggleGlobals").addEventListener("click", () => {
+      openModal("globalsModal");
+      if (!state.globals.length && state.globalsTab === "prices") {
+        selectGlobalsTab("blocks");
+      } else {
+        selectGlobalsTab(state.globalsTab);
+      }
+    });
     document.querySelectorAll("[data-globals-tab]").forEach((btn) => {
       btn.addEventListener("click", () => selectGlobalsTab(btn.dataset.globalsTab));
     });
     if ($("globalsTextsList")) {
       $("globalsTextsList").addEventListener("input", onGlobalTextInput);
       $("globalsTextsList").addEventListener("click", onGlobalTextClick);
+    }
+    if ($("globalsBlocksList")) {
+      $("globalsBlocksList").addEventListener("click", onSmartObjectBlockClick);
     }
 
     // Modals close

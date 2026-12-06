@@ -1009,6 +1009,100 @@ body.is-resizing-split .preview-table-wrap {
   padding: 0 9px;
   font-size: 11.5px;
 }
+.globals-blocks-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.globals-blocks-note {
+  margin: 2px 2px 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+.so-block-card {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-canvas);
+}
+.so-block-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 64px;
+  height: 64px;
+  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  color: var(--ink-muted);
+  font-size: 10px;
+  text-align: center;
+}
+.so-block-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.so-block-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+.so-block-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.so-block-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.so-block-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.so-block-badge.is-missing {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.so-block-badge.is-replaced {
+  background: var(--brand-primary-tint);
+  color: var(--brand-primary-ink);
+}
+.so-block-meta {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-muted);
+}
+.so-block-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.so-block-actions .secondary-btn {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
 #globalsModal .global-item {
   align-items: flex-start;
   padding: 10px 12px;

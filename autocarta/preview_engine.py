@@ -1948,10 +1948,14 @@ def _line_window_layers(layer: dict, old_text: str, new_text: str,
     return [patch]
 
 
-def _encode_jpeg_base64(rgb_arr: np.ndarray, quality: int = JPEG_QUALITY) -> str:
+def _encode_jpeg_base64(rgb_arr: np.ndarray, quality: int = JPEG_QUALITY,
+                        sampler: int | None = None) -> str:
     """Codifica un array RGB uint8 a JPEG base64 con OpenCV C++ (libjpeg-turbo)."""
     bgr = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
-    ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+    if sampler is not None:
+        params += [int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR), int(sampler)]
+    ok, enc = cv2.imencode(".jpg", bgr, params)
     if not ok:
         buf = io.BytesIO()
         Image.fromarray(rgb_arr, mode="RGB").save(buf, format="JPEG", quality=quality, optimize=False)
@@ -2049,7 +2053,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                          prewarm: bool = True,
                          show_original: bool = False,
                          template_id_override: int | None = None,
-                         db_conn: sqlite3.Connection | None = None) -> dict:
+                         db_conn: sqlite3.Connection | None = None,
+                         so_replacements: list[dict] | None = None) -> dict:
     """Renderiza una pagina real con los precios actualizados, como JPEG sRGB.
 
     Con ``icc_profile`` se aplica soft-proofing CMYK real: la imagen CMYK se
@@ -2101,7 +2106,9 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         render_key = (compiled_dir, template_id, page_key, int(variant_id), icc_key,
                       bool(show_original),
                       int(max_height), bool(highlight_changes), page_hash, fonts_sig)
-        cached_render = _CACHE.get_render(render_key)
+        # 100% opt-in: con bloques reemplazados se evita el cache de render para
+        # no mezclar el arte nuevo con la vista original del mismo manifest.
+        cached_render = None if so_replacements else _CACHE.get_render(render_key)
         if cached_render is not None:
             result = dict(cached_render)
             result["font_warnings"] = list(cached_render.get("font_warnings") or [])
@@ -2456,7 +2463,21 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         if page_layers and not show_original and not highlight_changes:
             _CACHE.put_canvas(canvas_key, {"rgb": rgb_arr, "texts": current_texts,
                                           "rects": layer_rects})
-        uri = _encode_jpeg_base64(rgb_arr, quality=JPEG_QUALITY)
+        sampler = None
+        if so_replacements:
+            # El fondo compilado ya trae el bloque viejo: el reemplazo lo cubre
+            # dentro de su bbox (cero pixeles fuera). Copia para no contaminar
+            # los arrays sRGB cacheados del fondo.
+            from autocarta.smart_object_blocks import paste_smart_object_replacements
+            rgb_arr = rgb_arr.copy()
+            paste_smart_object_replacements(
+                rgb_arr, so_replacements,
+                canvas_width=float(manifest.get("width") or rgb_arr.shape[1]),
+                canvas_height=float(manifest.get("height") or rgb_arr.shape[0]),
+            )
+            # 4:4:4 evita el halo de 1 px del 4:2:0 alrededor del bbox pegado.
+            sampler = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444", None)
+        uri = _encode_jpeg_base64(rgb_arr, quality=JPEG_QUALITY, sampler=sampler)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         result = {
             "ok": True,
@@ -2473,7 +2494,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             "fast_path": bool(fast_path),
             "icc_assumed": bool(bg.get("icc_assumed")),
         }
-        _CACHE.put_render(render_key, {**result, "font_warnings": list(font_warnings)})
+        if not so_replacements:
+            _CACHE.put_render(render_key, {**result, "font_warnings": list(font_warnings)})
         if prewarm:
             prewarm_adjacent_pages(
                 manifest_path, page_slug, icc_profile, max_height,

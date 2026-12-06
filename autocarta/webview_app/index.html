@@ -180,10 +180,10 @@
             <div class="editor-stats" id="editorStats"></div>
           </div>
           <div class="editor-header-actions">
-            <button type="button" id="btnToggleGlobals" class="globals-toggle-btn" title="Precios repetidos en varias páginas" hidden>
+            <button type="button" id="btnToggleGlobals" class="globals-toggle-btn" title="Precios, textos y bloques repetidos en varias páginas" hidden>
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Enlazados</span>
-              <span class="badge-count" id="globalsCount">0</span>
+              <span>Repetidos</span>
+              <span class="badge-count" id="globalsCount" hidden>0</span>
             </button>
           </div>
         </div>
@@ -979,10 +979,15 @@
       <div class="globals-tabs" role="tablist">
         <button type="button" class="audit-tab is-active" data-globals-tab="prices" role="tab" aria-selected="true">Precios repetidos</button>
         <button type="button" class="audit-tab" data-globals-tab="texts" role="tab" aria-selected="false">Textos y legales</button>
+        <button type="button" class="audit-tab" data-globals-tab="blocks" role="tab" aria-selected="false">Bloques (SO)</button>
       </div>
       <div class="modal-body">
         <div id="globalsList" class="globals-list"></div>
         <div id="globalsTextsList" class="globals-list" hidden></div>
+        <div id="globalsBlocksPanel" class="globals-blocks-panel" hidden>
+          <div id="globalsBlocksList" class="globals-list"></div>
+          <p class="globals-blocks-note">Aplica en Vista Previa y exportación rápida (JPG/PDF 300 DPI). El archivo maestro y el TIFF editable en Photoshop se mantienen intactos.</p>
+        </div>
       </div>
       <div class="modal-foot">
         <button type="button" class="primary-btn" data-close-modal="globalsModal">Listo</button>

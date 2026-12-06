@@ -241,9 +241,24 @@ def _search_dirs(compiled_root, meta_dirs, db_path) -> list[str]:
     return list(dict.fromkeys(dirs))
 
 
+def _file_url_to_path(value: str) -> str:
+    """Convierte URIs ``file:///...`` de Photoshop a ruta local y decodifica ``%20``."""
+    text = str(value or "").strip()
+    if not text.lower().startswith("file:"):
+        return text
+    from urllib.parse import unquote, urlsplit
+    parsed = urlsplit(text)
+    path = unquote(parsed.path or "")
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        path = "//" + parsed.netloc + path
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return path.replace("/", os.sep)
+
+
 def _linked_exists(rec, dirs) -> bool:
     filename = _so_filename(rec)
-    declared = _so_paths(rec)
+    declared = [_file_url_to_path(value) for value in _so_paths(rec)]
     for value in declared:
         if os.path.isfile(value):
             return True

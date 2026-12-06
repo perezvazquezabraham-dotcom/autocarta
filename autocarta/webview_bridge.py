@@ -67,6 +67,7 @@ spreadsheet = _LazyModule("autocarta.spreadsheet", "spreadsheet")
 workspace = _LazyModule("autocarta.workspace", "workspace")
 IP = _LazyModule("autocarta.exporter.icc_profiles", "IP")
 SE = _LazyModule("autocarta.exporter.standalone_exporter", "SE")
+smart_object_blocks = _LazyModule("autocarta.smart_object_blocks", "smart_object_blocks")
 fonts_check = _LazyModule("autocarta.inspector.fonts_check", "fonts_check")
 
 
@@ -3311,14 +3312,42 @@ class AutoCartaBridge:
             if variant is None:
                 return {"ok": False, "error": "categoria inexistente: %s" % category_code}
             variant_id = variant["id"]
+            brand_code = ""
+            _bid = tpl["brand_id"] if "brand_id" in tpl.keys() else None
+            if getattr(repo, "conn", None) is not None and _bid is not None:
+                _bcur = repo.conn.execute(
+                    "SELECT code FROM brands WHERE id=?", (int(_bid),))
+                brand_row = _bcur.fetchone() if _bcur is not None else None
+                if brand_row:
+                    brand_code = str(brand_row["code"])
         self._ensure_page_preview_background(
             int(template_id), str(page_slug), path, manifest)
+        # Reemplazos de bloques repetidos (Smart Objects): solo si hay, la
+        # llamada original queda idéntica cuando el usuario no usó el panel.
+        preview_kwargs = {}
+        page_name = str(page_slug)
+        for page in (manifest or {}).get("pages") or []:
+            if str(page_slug) in (str(page.get("slug")), str(page.get("name"))):
+                page_name = str(page.get("name") or page_slug)
+                break
+        so_replacements = self._page_so_replacements(
+            brand_code, template_id, page_name)
+        if so_replacements:
+            import inspect
+            try:
+                preview_params = inspect.signature(
+                    preview_engine.render_page_preview).parameters
+            except (TypeError, ValueError):
+                preview_params = {}
+            if "so_replacements" in preview_params:
+                preview_kwargs["so_replacements"] = so_replacements
         with self._preview_connection() as repo:
             return preview_engine.render_page_preview(
                 path, self.db_path, variant_id, page_slug,
                 highlight_changes=bool(highlight_changes), icc_profile=icc_profile,
                 show_original=bool(show_original), template_id_override=int(template_id),
-                db_conn=repo.conn if getattr(self, "_hot_connections", False) else None)
+                db_conn=repo.conn if getattr(self, "_hot_connections", False) else None,
+                **preview_kwargs)
 
     @_guard
     def get_guides(self, template_id, page_slug: str) -> dict:
@@ -4926,6 +4955,24 @@ class AutoCartaBridge:
                     _export_kwargs["pdf_options"] = dict(pdf_options)
                 if "per_page_pdf" in _callee_params:
                     _export_kwargs["per_page_pdf"] = per_page_pdf
+                # Bloques repetidos (Smart Objects): opt-in, sin reemplazos no
+                # se toca la llamada existente.
+                so_replacements = []
+                _so_brand = str(brand["code"] or "") if brand else ""
+                _so_tid = (data.get("template") or {}).get("id") or trow["id"]
+                for _page in data.get("pages") or []:
+                    _page_name = str(_page.get("name") or _page.get("slug") or "").strip()
+                    if not _page_name or not _so_brand:
+                        continue
+                    for _entry in self._page_so_replacements(
+                            _so_brand, _so_tid, _page_name):
+                        if not isinstance(_entry, dict):
+                            continue
+                        _entry = dict(_entry)
+                        _entry.setdefault("page_name", _page_name)
+                        so_replacements.append(_entry)
+                if so_replacements and "so_replacements" in _callee_params:
+                    _export_kwargs["so_replacements"] = so_replacements
                 report = SE.export_from_manifest(
                     data, self.db_path, out_path, opts, **_export_kwargs)
                 reports.append(("standalone", trow, report, data))
@@ -7063,6 +7110,87 @@ class AutoCartaBridge:
         return {"ok": True, "group_key": group_key, "deleted": deleted,
                 "edited_text": None if deleted else new_text,
                 "occurrence_count": len(safe_occurrences) if not deleted else 0}
+
+    def _page_so_replacements(self, brand_code: str, template_id,
+                              page_name: str) -> list:
+        """Reemplazos de bloques repetidos para una página ([] si no hay)."""
+        # Un fallo del módulo opt-in jamás debe tumbar vista previa ni exportación.
+        try:
+            items = smart_object_blocks.load_page_so_replacements(
+                self.workspace_dir, str(brand_code), int(template_id), str(page_name))
+        except Exception:
+            return []
+        return items if isinstance(items, list) else []
+
+    def _invalidate_so_preview_cache(self, occurrences=None) -> None:
+        template_ids = set()
+        for occurrence in occurrences or []:
+            if isinstance(occurrence, dict):
+                try:
+                    template_ids.add(int(occurrence.get("template_id")))
+                except (TypeError, ValueError):
+                    continue
+        if not template_ids:
+            try:
+                cache = preview_engine._CACHE
+                with cache._lock:
+                    cache._renders.clear()
+                    cache._canvases.clear()
+            except Exception:
+                pass
+            return
+        for tid in template_ids:
+            try:
+                path, _manifest = self._find_manifest(int(tid))
+            except Exception:
+                path = None
+            if path:
+                self._invalidate_preview_cache(path)
+
+    @_guard
+    def list_smart_object_blocks(self, brand_code: str,
+                                 category_code: str | None = None,
+                                 menu_type: str | None = None) -> dict:
+        menu_arg = None if not menu_type or _norm(menu_type) in ("all", "todas", "todos") \
+            else menu_type
+        return smart_object_blocks.detect_repeated_smart_objects(
+            self.db_path, brand_code, category_code,
+            menu_type=menu_arg, compiled_root=self.compiled_root,
+            workspace_dir=self.workspace_dir)
+
+    @_guard
+    def pick_smart_object_replacement_file(self) -> dict:
+        return self._dialog(
+            "file",
+            file_types=(
+                "Imágenes (*.png;*.tif;*.tiff;*.jpg;*.jpeg;*.psd;*.webp)",
+                "Todos los archivos (*.*)",
+            ),
+        )
+
+    @_guard
+    def replace_smart_object_block(self, brand_code: str, group_key: str,
+                                   source_path: str,
+                                   occurrences: list | None = None) -> dict:
+        source_path = os.path.abspath(str(source_path or "").strip().strip('"'))
+        if not os.path.isfile(source_path):
+            return {"ok": False, "error": "No se encontró la imagen seleccionada."}
+        result = smart_object_blocks.save_smart_object_replacement(
+            self.workspace_dir, str(brand_code), str(group_key), source_path,
+            occurrences or [])
+        self._invalidate_so_preview_cache(occurrences)
+        if result.get("ok"):
+            self._session_dirty = True
+        return result
+
+    @_guard
+    def restore_smart_object_block(self, brand_code: str, group_key: str) -> dict:
+        result = smart_object_blocks.restore_smart_object_replacement(
+            self.workspace_dir, str(brand_code), str(group_key))
+        self._invalidate_so_preview_cache(None)
+        if result.get("ok"):
+            self._session_dirty = True
+        return result
 
     @_guard
     def list_global_complements(self, brand_code: str, category_code: str,
