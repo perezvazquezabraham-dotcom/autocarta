@@ -100,7 +100,7 @@ def test_overflow_price_is_skipped_and_never_uses_full_dish_layer():
             price_lines.append(("", BOLD, 50.0))
     prices = _layer(8, "Pag 15 / NUEVOS / $59  $52  $52  $103  $107  $78  $78"
                     "  $76   $76  $78  $78", price_lines,
-                    top=507, left=2021, right=2156, bottom=1326)
+                    top=507, left=2021, right=2156, bottom=1350)
     groups = [{"path": "Pag 15", "name": "Pag 15", "visible": False},
               {"path": "Pag 15 / NUEVOS", "name": "NUEVOS", "visible": True}]
 

@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.18.0 — 2026-12-06 · Motor de extracción auditado en 52 cartas reales (0 precios perdidos, 0 recortes fantasma, 0 sin nombre) y mejoras en modal Nuevo proyecto
+
+- **Recuperación de precios visibles y recorte real de cajas Area Text (`blueprint/matcher.py`, `onboarding.py`):** cada slot guarda su `price_y` real separado del `title_y` para `_slot_is_hidden_overflow`, recuperando los 4 precios visibles `$59` de Chilacos Pag 4 (UP/UG/Zacatlán) y ocultando limpiamente los 37 precios recortados fuera de caja *Area Text* de Photoshop en Hospitales y San Pedro (0 precios visibles perdidos y 0 precios ocultos filtrados en 52 cartas reales / 240 páginas).
+- **Emparejamiento de nombres y etiquetas (`onboarding.py`, `tests/test_price_extraction_traps.py`):** corregidas columnas partidas (Desayunos 1-4 Pag 3), columna de cervezas y corrimiento de media línea (`SIN ALCOHOL`) en Zacatlán Bebidas Pag 14, tope vertical al respaldo por hermanos, filtro de leyendas (`TODOS NUESTROS…`, `INCLUYE…`) y encabezados de sección, títulos en minúscula sin descripción pegada (NONNA / `cecina de yecapixtla`), unión de títulos partidos en dos líneas, etiqueta `COMBO` → `paquete` y aviso explícito ante columnas de precio visibles encimadas con importes distintos.
+- **Modal «Nuevo proyecto» y filtro de carpetas (`webview_bridge.py`, `webview_app/app.js`, `styles.css`, `index.html`, `tests/test_project_folder_and_modal_ux.py`):** botón `×` por archivo para quitar diseños individuales (con protección ante análisis en vuelo), botón «Limpiar lista» al cargar 2+ archivos, y omisión automática de subcarpetas basura (`obsoletos`, `out`, `backups`, `_respaldos`, `entregas`, `compiled`, ocultas y archivos `*_bg_cmyk.tif`) al elegir una carpeta de proyecto.
+
+---
+
 ## 1.17.3 — 2026-12-05 · Emparejamiento exacto en columnas partidas y con `space_before` (0 `Platillo sin nombre` en Bebidas Pag 13 y +5 precios recuperados)
 
 - **Cálculo de altura `Y` con `space_before` (`blueprint/matcher.py`):** `line_records` ahora suma el `space_before` de `paragraph_runs`, evitando desfases verticales que descartaban precios reales al final de la columna (`$84 Cerveza Premium`, `$12 Vaso Michelado`, `Tisana ixil $78`, `Citrux $86`, `Toast de huevo $163`).

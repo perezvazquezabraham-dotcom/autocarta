@@ -131,6 +131,27 @@ def is_placeholder_text(text: str) -> bool:
                              re.IGNORECASE))
 
 
+# Leyendas de carta que nunca son un platillo ("TODOS NUESTROS ... INCLUYEN ...").
+_LEGEND_TEXT_RE = re.compile(
+    r"^(?:todos?\s+(?:nuestros?|los?|las?)\b|todas?\s+(?:las?|nuestras?)\b|"
+    r"incluyen?\b|todo\s+ingrediente\b|el\s+gramaje\b|precio\s+por\b|"
+    r"acompanad[oa]s?\s+de\b)", re.IGNORECASE)
+
+
+def is_legend_text(text: str) -> bool:
+    return bool(_LEGEND_TEXT_RE.match(_clean_text(text)))
+
+
+# Encabezados de seccion que no deben ganarle al platillo alineado de su fila.
+_SECTION_LABEL_RE = re.compile(
+    r"^(?:clasicos?\s+mvc|huevos\s+revueltos|omelettes?|our\s+grill|aves|cortes)"
+    r"(?:\s*\([^)]*\))?$", re.IGNORECASE)
+
+
+def is_section_label_text(text: str) -> bool:
+    return bool(_SECTION_LABEL_RE.fullmatch(_clean_text(text)))
+
+
 def _ends_with_hanging_connector(text: str) -> bool:
     """Titulo que continua en la linea siguiente ("HIGO Y", "ENSALADA A LA")."""
     tail = _clean_text(text).casefold().rstrip(".")
@@ -578,7 +599,7 @@ def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
     text = _clean_text(" ".join(r["text"] for r in nonempty))
     if not re.search(r"[a-zA-Z]", text) or extract_price_tokens(text):
         return False
-    if is_non_dish_text(text):
+    if is_non_dish_text(text) or is_legend_text(text) or is_section_label_text(text):
         return True
     path = str(layer.get("path") or "")
     parts = [_clean_text(p) for p in path.split(" / ")]
@@ -625,22 +646,38 @@ def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
 
 def _plain_titles(recs: list) -> list:
     """Nombres regulares de una tarjeta; excluye descripciones claras."""
+    sizes = [float(r.get("size") or 0.0) for r in recs
+             if r["text"].strip() and (r.get("size") or 0) > 0]
+    max_size = max(sizes) if sizes else 0.0
+    min_size = min(sizes) if sizes else 0.0
+    has_size_hierarchy = bool(min_size > 0 and max_size >= min_size * 1.15)
     titles = []
     for r in recs:
         txt = r["text"].split("\t")[0].strip()
         font = str(r.get("font") or "").lower()
         if not txt or not re.search(r"[a-zA-Z]", txt) or is_non_dish_text(txt):
             continue
+        if is_legend_text(txt) or is_section_label_text(txt):
+            continue
         if re.search(r"light|italic|oblique", font) and "bold" not in font:
             continue
         if extract_price_tokens(txt) or normalize_name(txt) in ("precio", "precios"):
             continue
-        if len(txt) > 64 or len(txt.split()) > 9 or txt[0].islower() \
+        if has_size_hierarchy and float(r.get("size") or 0.0) < max_size * 0.88:
+            # Descripcion chica: nunca es titulo.
+            continue
+        if len(txt) > 64 or len(txt.split()) > 9 \
                 or txt.rstrip().endswith((".", ";", ":")):
             continue
+        if txt[0].islower() and (not has_size_hierarchy or titles):
+            # Titulo en minusculas solo en tarjetas con descripcion (diseno NONNA);
+            # un renglon suelto en minusculas suele ser una instruccion de la carta.
+            continue
         if re.match(r"^(?:fried|grilled|served|topped|with|con|creamy|spicy|"
-                    r"classic|layers|romaine|tomatoes|mixed greens|a classic)\b",
-                    txt, re.IGNORECASE) and ("," in txt or len(txt.split()) >= 6):
+                    r"classic|layers|romaine|tomatoes|mixed greens|a classic|"
+                    r"base de|salsa de|rellen|acompa|ba[nñ]ad|servid|preparad|"
+                    r"hecho con|incluye)\b",
+                    txt, re.IGNORECASE) and ("," in txt or len(txt.split()) >= 4):
             continue
         if titles and r["i"] == titles[-1]["last_i"] + 1 \
                 and r["font"] == titles[-1]["font"] \
@@ -672,9 +709,11 @@ def _titles_of(recs: list) -> list:
             continue
         if normalize_name(txt) in ("precio", "precios") or is_non_dish_text(txt):
             continue
+        if is_legend_text(txt) or is_section_label_text(txt):
+            continue
         if not re.search(r"[a-zA-Z]", txt):
             continue
-        if titles and (txt[0] in "(" or txt[0].islower()
+        if titles and (txt[0] == "("
                        or (r["i"] == titles[-1]["last_i"] + 1
                            and _ends_with_hanging_connector(titles[-1]["text"]))):
             titles[-1]["text"] += " " + txt
@@ -732,6 +771,8 @@ def _mixed_layer_titles(recs: list, tokens: list) -> list:
         if not re.search(r"[a-zA-Z]", txt):
             continue
         if re.match(r"^\([^)]*\)$", txt):
+            continue
+        if is_legend_text(txt) or is_section_label_text(txt):
             continue
         cands.append(r)
     if not cands:
@@ -1186,6 +1227,9 @@ def _pair_name_layer(pv: dict, name_layers: list):
     for nv in name_layers:
         nl = nv["layer"]
         nb = nl["bbox"]
+        if nv.get("headings"):
+            # Un encabezado de seccion/grupo nunca es el platillo de una fila.
+            continue
         if not normalize_name(" ".join(t["text"] for t in nv["titles"])):
             continue
         if nb["right"] > pb["left"] + 150 and not standalone:
@@ -1246,7 +1290,7 @@ def _nearby_title(entry: dict, price_bbox: dict, name_layers: list,
     y = float(entry.get("y") or 0.0)
     best, best_score = None, None
     for nv in name_layers:
-        if nv["layer"]["index"] in exclude:
+        if nv["layer"]["index"] in exclude or nv.get("headings"):
             continue
         nb = nv["layer"]["bbox"]
         if float(nb["right"]) > float(price_bbox["left"]) + 150:
@@ -1310,8 +1354,9 @@ def _make_slot(pv: dict, t: dict, dish: str, dish_path: str, inline: bool,
         "status": match["status"],
         "candidates_json": match["candidates"],
         "unmatched_reason": reason,
-        "bbox_json": {"layer_bbox": bb, "line_y": round(title_y if title_y is not None
-                                                       else rec["y"], 2),
+        "bbox_json": {"layer_bbox": bb,
+                      "line_y": round(title_y if title_y is not None else rec["y"], 2),
+                      "price_y": round(float(rec["y"]), 2),
                       "line_top": bb["top"], "line_bottom": bb["bottom"]},
     }
 

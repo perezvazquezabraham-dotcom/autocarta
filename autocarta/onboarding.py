@@ -114,7 +114,8 @@ _PRICE_LABEL_PATTERNS = (
     ("mediano", re.compile(r"\b(?:mediano|mediana|medium)\b", re.IGNORECASE)),
     ("grande", re.compile(r"\b(?:grande|grde|large|lrg)\b|^\s*l\s*$", re.IGNORECASE)),
     ("individual", re.compile(r"\b(?:individual|ind)\b", re.IGNORECASE)),
-    ("paquete", re.compile(r"\b(?:hazlo\s+paquete|paquete|paq)\b", re.IGNORECASE)),
+    ("paquete", re.compile(r"\b(?:hazlo\s+paquete|paquete|paq|combo|meal|package)\b",
+                           re.IGNORECASE)),
     ("copa", re.compile(r"\b(?:copa|glass)\b", re.IGNORECASE)),
     ("botella", re.compile(r"\b(?:botella|bot|bottle)\b", re.IGNORECASE)),
     ("sencillo", re.compile(r"\b(?:sencillo|sencilla|single)\b", re.IGNORECASE)),
@@ -122,8 +123,8 @@ _PRICE_LABEL_PATTERNS = (
 )
 _ALL_LABEL_WORDS_RE = re.compile(
     r"\b(?:hazlo\s+paquete|chico|chica|small|sml|mediano|mediana|medium|"
-    r"grande|grde|large|lrg|individual|ind|paquete|paq|copa|glass|"
-    r"botella|bot|bottle|sencillo|sencilla|single|doble|double)\b\.?",
+    r"grande|grde|large|lrg|individual|ind|paquete|paq|combo|meal|package|"
+    r"copa|glass|botella|bot|bottle|sencillo|sencilla|single|doble|double)\b\.?",
     re.IGNORECASE,
 )
 # ``COPA DE`` introduce subplatillos; no es una etiqueta de precio.
@@ -3257,7 +3258,11 @@ def _looks_like_note_line(text: str) -> bool:
     if not clean:
         return True
     low = _matcher.strip_accents(clean)
-    if _NOTE_LINE_RE.match(low):
+    if _NOTE_LINE_RE.match(low) or _matcher.is_legend_text(clean):
+        return True
+    if re.match(r"^(?:arma\s+tus?|elige\s+tus?|escoge\s+tus?|pregunta\s+por)\b",
+                low, re.IGNORECASE):
+        # Instruccion de "arma tu platillo", no un producto.
         return True
     return bool(re.search(r"\bincluyen\b", low, re.IGNORECASE))
 
@@ -3321,6 +3326,51 @@ def _group_name_from_path(path: str) -> str:
             continue
         return seg
     return ""
+
+
+def _title_block_join(names: list, recs: list) -> str:
+    """Une el titulo partido en renglones consecutivos de UNA misma tarjeta."""
+    if not names or len(names) > 4:
+        return ""
+    if int(names[-1][0]) - int(names[0][0]) != len(names) - 1:
+        return ""
+    if float(names[-1][2]) - float(names[0][2]) > 250.0:
+        return ""
+    sizes = [float(r.get("size") or 0.0) for r in recs if r["text"].strip()]
+    if not sizes or min(sizes) <= 0 or max(sizes) < min(sizes) * 1.35:
+        return ""
+    max_size = max(sizes)
+    last_y = float(names[-1][2])
+    for r in recs:
+        if not r["text"].strip() or extract_price_tokens(r["text"]):
+            continue
+        size = float(r.get("size") or 0.0)
+        if size < max_size * 0.75 and float(r.get("y") or 0.0) < last_y + 5.0:
+            # Hay descripcion entre los renglones: son dos platillos, no un titulo.
+            return ""
+    return " ".join(n[1] for n in names)
+
+
+def _dish_from_layer_name(layer: dict) -> str:
+    """Nombre de emergencia desde el nombre/capa, sin precio ni descripcion pegada."""
+    name = _clean(layer.get("name"))
+    if not name:
+        return ""
+    text = ((layer.get("text") or {}).get("text") or "")
+    first = ""
+    for s, e in split_lines(text):
+        first = _clean(text[s:e])
+        if first:
+            break
+    if extract_price_tokens(name) or len(name) > 60:
+        name = first or name
+    if not name or extract_price_tokens(name):
+        return ""
+    name = _trim_portion_description(_strip_price_labels(name))
+    if (_is_junk_text(name) or _looks_like_note_line(name)
+            or _matcher.is_section_label_text(name)):
+        return ""
+    return name
 
 
 def _resolve_single_price_slot_dish_and_label(
@@ -3387,10 +3437,25 @@ def _resolve_single_price_slot_dish_and_label(
                 d_bbox = dish_layer.get("bbox") or {}
                 d_cy = 0.5 * (float(d_bbox.get("top") or 0.0) + float(d_bbox.get("bottom") or 0.0))
                 d_parent = _matcher.parent_group(dish_path)
+                try:
+                    d_recs = _matcher.line_records(dish_layer)
+                except Exception:
+                    d_recs = []
+                # Titulo partido ('LASAÑa a la' + 'boloñesa'): usar el nombre completo.
+                d_names = _name_like_lines(dish_layer)
+                full_title = ""
+                if len(d_names) == 1:
+                    full_title = d_names[0][1]
+                elif 2 <= len(d_names) <= 4:
+                    full_title = _title_block_join(d_names, d_recs)
+                if full_title:
+                    raw_norm = _matcher.normalize_name(cleaned_raw)
+                    full_norm = _matcher.normalize_name(full_title)
+                    if raw_norm and raw_norm in full_norm and len(full_norm) > len(raw_norm):
+                        cleaned_raw = full_title
                 p_recs = _matcher.line_records(layer)
                 p_y = (float(p_recs[ln_idx].get("y") or 0.0)
                        if isinstance(ln_idx, int) and ln_idx < len(p_recs) else p_cy)
-                d_recs = _matcher.line_records(dish_layer)
                 wanted = _matcher.normalize_name(cleaned_raw)
                 matching_y = [float(r.get("y") or 0.0) for r in d_recs
                               if wanted and _matcher.normalize_name(r.get("text")) == wanted]
@@ -3433,13 +3498,25 @@ def _resolve_single_price_slot_dish_and_label(
             srecs = _matcher.line_records(layer)
         except Exception:
             srecs = []
+        titles = _matcher._mixed_layer_titles(srecs, extract_price_tokens(full_text))
+        title = _matcher._title_before(titles, ln_idx) if titles else None
+        if title is not None:
+            cleaned = _trim_portion_description(
+                _strip_price_labels(_clean(title.get("text"))))
+            if (cleaned and not _is_junk_text(cleaned)
+                    and not _looks_like_note_line(cleaned)
+                    and not _matcher.is_section_label_text(cleaned)
+                    and not _looks_like_description_line(
+                        cleaned, str(title.get("font") or ""))):
+                return cleaned, (layer.get("path") or ""), plabel
         base_size = float(srecs[ln_idx].get("size") or 0.0) if ln_idx < len(srecs) else 0.0
         for r in reversed(srecs[:ln_idx]):
             txt = _clean(r.get("text"))
             if not txt or extract_price_tokens(txt):
                 continue
             cleaned = _trim_portion_description(_strip_price_labels(txt))
-            if not cleaned or _is_junk_text(cleaned) or _looks_like_note_line(cleaned):
+            if (not cleaned or _is_junk_text(cleaned) or _looks_like_note_line(cleaned)
+                    or _matcher.is_section_label_text(cleaned)):
                 continue
             if _looks_like_description_line(cleaned, str(r.get("font") or "")):
                 continue
@@ -3450,9 +3527,62 @@ def _resolve_single_price_slot_dish_and_label(
                 continue
             return cleaned, (layer.get("path") or ""), plabel
 
-    # 1. Buscar en el mismo subgrupo de PSD (p. ej. 'Menu 01 / 01' o 'Back Side / Group 3')
+    # 1. Renglon/encabezado de nombre a la misma altura en una capa vecina.
+    #     (columnas de nombres: cervezas, guisos; titulos partidos en 2 renglones.)
+    line_cands = []
+    p_right = float(p_bbox.get("right") or p_left)
+    for other in active_layers:
+        if other.get("index") == layer.get("index") or not other.get("text"):
+            continue
+        o_path = other.get("path") or ""
+        if _is_non_dish_layer_path(o_path):
+            continue
+        o_text = ((other.get("text") or {}).get("text") or "")
+        if extract_price_tokens(o_text):
+            continue
+        try:
+            o_recs = _matcher.line_records(other)
+        except Exception:
+            continue
+        if _matcher._is_heading_layer(other, o_recs):
+            continue
+        o_names = _name_like_lines(other)
+        if not o_names:
+            continue
+        o_bbox = other.get("bbox") or {}
+        o_left = float(o_bbox.get("left") or 0.0)
+        o_right = float(o_bbox.get("right") or o_left)
+        if o_left >= p_right - 10.0:
+            continue
+        gap = max(0.0, p_left - o_right)
+        if gap > 600.0:
+            continue
+        same_parent = _matcher.parent_group(o_path) == p_parent
+        # Titulo partido en 2-3 renglones dentro de una misma tarjeta:
+        # 'ravioles' / 'fritos(6 pz)' es un solo platillo, no dos filas.
+        if 2 <= len(o_names) <= 4:
+            joined = _title_block_join(o_names, o_recs)
+            if joined:
+                y_first = float(o_names[0][2])
+                y_last = float(o_names[-1][2])
+                if y_first - 60.0 <= p_line_y <= y_last + 60.0:
+                    if not (_is_junk_text(joined) or _looks_like_note_line(joined)):
+                        dy = abs(0.5 * (y_first + y_last) - p_line_y)
+                        line_cands.append((dy - 1.0, gap, 0 if same_parent else 1,
+                                           joined, o_path))
+                    continue
+        for _i, ntext, ny in o_names:
+            dy = abs(float(ny) - p_line_y)
+            if dy > 90.0:
+                continue
+            line_cands.append((dy, gap, 0 if same_parent else 1, ntext, o_path))
+    if line_cands:
+        line_cands.sort(key=lambda item: (item[0], item[2], item[1]))
+        return line_cands[0][3], line_cands[0][4], plabel
+
+    # 1b. Buscar en el mismo subgrupo de PSD (p. ej. 'Menu 01 / 01' o 'Back Side / Group 3')
     note_seen = False
-    if p_parent and " / " in p_parent:
+    if p_parent:
         siblings = []
         for other in active_layers:
             if other.get("index") == layer.get("index") or not other.get("text"):
@@ -3464,20 +3594,38 @@ def _resolve_single_price_slot_dish_and_label(
             o_text = ((other.get("text") or {}).get("text") or "")
             if extract_price_tokens(o_text):
                 continue
+            if _looks_like_note_line(o_text):
+                note_seen = True
+                continue
             try:
                 o_recs = _matcher.line_records(other)
             except Exception:
                 o_recs = []
             if _decorative_heading(other, o_recs):
                 continue
-            o_clean = _strip_price_labels(_clean(o_text))
+            if _matcher._is_heading_layer(other, o_recs):
+                continue
+            o_names = _name_like_lines(other)
+            if len(o_names) >= 2:
+                # Nunca usar el texto completo de una capa con varios platillos.
+                continue
+            if o_names:
+                o_clean = o_names[0][1]
+                o_y = float(o_names[0][2])
+            else:
+                o_clean = ""
+                o_y = 0.5 * (float((other.get("bbox") or {}).get("top") or 0.0)
+                             + float((other.get("bbox") or {}).get("bottom") or 0.0))
+                for r in o_recs:
+                    txt = _clean(r.get("text"))
+                    if txt and not extract_price_tokens(txt):
+                        o_clean = _strip_price_labels(txt)
+                        o_y = float(r.get("y") or 0.0)
+                        break
             if not o_clean or _is_junk_text(o_clean) or o_clean.lower() in heading_texts:
                 continue
-            if _looks_like_note_line(o_clean):
+            if _looks_like_note_line(o_clean) or _matcher.is_section_label_text(o_clean):
                 note_seen = True
-                continue
-            # Nunca usar el texto completo de una capa con varios platillos.
-            if len(_name_like_lines(other)) >= 2:
                 continue
             runs = ((other.get("text") or {}).get("engine") or {}).get("style_runs") or []
             r0 = runs[0] if runs else {}
@@ -3486,15 +3634,22 @@ def _resolve_single_price_slot_dish_and_label(
             is_desc = _looks_like_description_line(o_clean, fn)
             o_bbox = other.get("bbox") or {}
             o_left = float(o_bbox.get("left") or 0.0)
+            o_right = float(o_bbox.get("right") or o_left)
             p_right = float(p_bbox.get("right") or p_left)
             if o_left >= p_right - 10.0:
                 # Nombre a la derecha del precio: es otra columna, no su platillo.
                 continue
-            o_cy = 0.5 * (float(o_bbox.get("top") or 0.0) + float(o_bbox.get("bottom") or 0.0))
-            siblings.append((is_desc, -sz, abs(o_cy - p_line_y), o_clean, other.get("path") or ""))
+            dy = abs(o_y - p_line_y)
+            # Un precio nunca toma una tarjeta lejana (otra seccion de la pagina).
+            if dy > 350.0:
+                continue
+            col_gap = max(0.0, p_left - o_right)
+            siblings.append((is_desc, 0 if col_gap <= 200.0 else 1,
+                             dy, -sz, col_gap, o_clean,
+                             other.get("path") or ""))
         if siblings:
-            siblings.sort(key=lambda item: (item[0], item[1], item[2]))
-            return siblings[0][3], siblings[0][4], plabel
+            siblings.sort(key=lambda item: (item[0], item[1], item[2], item[4], item[3]))
+            return siblings[0][5], siblings[0][6], plabel
         if note_seen:
             group_name = _group_name_from_path(layer.get("path") or "")
             if group_name:
@@ -3517,8 +3672,21 @@ def _resolve_single_price_slot_dish_and_label(
             orecs = []
         if orecs and _matcher._is_heading_layer(other, orecs):
             continue
-        o_clean = _strip_price_labels(_clean(o_text))
+        o_names = _name_like_lines(other)
+        if len(o_names) >= 2:
+            continue
+        if o_names:
+            o_clean = o_names[0][1]
+        else:
+            o_clean = ""
+            for r in orecs:
+                txt = _clean(r.get("text"))
+                if txt:
+                    o_clean = _strip_price_labels(txt)
+                    break
         if not o_clean or _is_junk_text(o_clean) or o_clean.lower() in heading_texts:
+            continue
+        if _looks_like_note_line(o_clean) or _matcher.is_section_label_text(o_clean):
             continue
         runs = ((other.get("text") or {}).get("engine") or {}).get("style_runs") or []
         r0 = runs[0] if runs else {}
@@ -3545,6 +3713,37 @@ def _resolve_single_price_slot_dish_and_label(
     if row_cands:
         row_cands.sort(key=lambda item: (item[0], item[1], item[2]))
         return row_cands[0][3], row_cands[0][4], plabel
+
+    # 3. Encabezado de seccion inmediato arriba (precio base sin nombre propio,
+    #    p. ej. el precio general de 'CHILAQUILES' debajo de su titulo).
+    head_best, head_dy = None, 800.0
+    for other in active_layers:
+        if other.get("index") == layer.get("index") or not other.get("text"):
+            continue
+        o_path = other.get("path") or ""
+        if _is_non_dish_layer_path(o_path):
+            continue
+        if extract_price_tokens(str((other.get("text") or {}).get("text") or "")):
+            continue
+        try:
+            o_recs = _matcher.line_records(other)
+        except Exception:
+            continue
+        if not o_recs or not _matcher._is_heading_layer(other, o_recs):
+            continue
+        o_names = _name_like_lines(other)
+        if not o_names:
+            continue
+        cand = o_names[0][1]
+        if (_is_junk_text(cand) or _looks_like_note_line(cand)
+                or _matcher.is_section_label_text(cand)):
+            continue
+        o_bottom = float((other.get("bbox") or {}).get("bottom") or 0.0)
+        dy = p_line_y - o_bottom
+        if -20.0 <= dy <= head_dy:
+            head_best, head_dy = (cand, o_path), dy
+    if head_best is not None:
+        return head_best[0], head_best[1], plabel
 
     if raw_dish and not _is_junk_text(raw_dish):
         return raw_dish, dish_path, plabel
@@ -3597,6 +3796,15 @@ def _decorative_heading(layer: dict, recs: list, body_size: float | None = None)
 _BOLD_FONT_RE = re.compile(r"bold|black|heavy|semibold|demi|extrabold", re.IGNORECASE)
 
 
+_TITLE_CONTINUATION_RE = re.compile(
+    r"\b(?:de|del|con|en|al|y|o|a\s+la|para)$", re.IGNORECASE)
+
+
+def _title_continues(text: str) -> bool:
+    """Titulo que claramente sigue en el renglon de abajo ('Agua de', 'LASAÑa a la')."""
+    return bool(_TITLE_CONTINUATION_RE.search(_clean(text).rstrip(".")))
+
+
 def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
     """Renglones de nombre real de una capa de texto multi-linea.
 
@@ -3623,11 +3831,14 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
         not re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts
     ) and any(re.search(r"light|italic|oblique", f, re.IGNORECASE) for f in fonts)
     out = []
+    out_meta = []  # (ultimo renglon, tamano) para unir titulos partidos
     group_prefix = ""
     group_indented = None
     for r in nonempty:
         line = _clean(r["text"])
         if not line or extract_price_tokens(line):
+            continue
+        if _looks_like_note_line(line) or _matcher.is_section_label_text(line):
             continue
         intro_prefix = _group_intro_prefix(line)
         if intro_prefix:
@@ -3660,7 +3871,7 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
             clear_title = True
         elif med and size < med * 0.7:
             continue
-        if line[0].islower():
+        if line[0].islower() and not clear_title:
             continue
         cleaned = _trim_portion_description(
             _strip_price_labels(_RESUME_DOTS_RE.sub(" ", line)))
@@ -3684,7 +3895,15 @@ def _name_like_lines(layer: dict) -> list[tuple[int, str, float]]:
                 line_words = _matcher.strip_accents(_clean(line)).casefold().split()
                 if prefix_words and prefix_words[0] not in line_words:
                     cleaned = f"{group_prefix} {cleaned}"
+        if (out and int(r["i"]) == out_meta[-1][0] + 1
+                and abs(size - out_meta[-1][1]) < 1.0
+                and _title_continues(out[-1][1])):
+            # 'LASAÑa a la' + 'boloñesa' es un solo nombre partido en dos renglones.
+            out[-1] = (out[-1][0], out[-1][1] + " " + cleaned, out[-1][2])
+            out_meta[-1] = (int(r["i"]), size)
+            continue
         out.append((int(r["i"]), cleaned, float(r.get("y") or 0.0)))
+        out_meta.append((int(r["i"]), size))
     return out
 
 
@@ -3831,6 +4050,78 @@ def _stacked_name_lines_for_price(player: dict, name_layers: list):
     return pooled or None
 
 
+def _rows_zip_by_index(price_lines: list, names: list) -> bool:
+    """Las filas se emparejan 1:1 por orden cuando la primera coincide.
+
+    En muchas cartas el texto del precio esta centrado dentro de su caja y su
+    primer renglon cae ~media linea abajo del primer nombre; alinear por Y puro
+    desplaza toda la columna un renglon (p. ej. 'SIN ALCOHOL').
+    """
+    if not price_lines or not names:
+        return False
+    pitch = _median_y_gap(names) or 100.0
+    try:
+        first_price = float(price_lines[0].get("y") or 0.0)
+        first_name = float(names[0][2])
+    except (TypeError, ValueError, IndexError):
+        return False
+    return abs(first_price - first_name) <= 0.7 * pitch
+
+
+def _x_overlap_ratio(a: dict, b: dict) -> float:
+    left = max(float(a.get("left") or 0.0), float(b.get("left") or 0.0))
+    right = min(float(a.get("right") or 0.0), float(b.get("right") or 0.0))
+    inter = max(0.0, right - left)
+    width = min(float(a.get("right") or 0.0) - float(a.get("left") or 0.0),
+                float(b.get("right") or 0.0) - float(b.get("left") or 0.0))
+    return inter / width if width > 0 else 0.0
+
+
+def _price_column_groups(price_layers: list) -> list:
+    """Agrupa capas de precio que continuan la MISMA columna vertical.
+
+    Las columnas viejas apiladas encima de la vigente se solapan en Y: esas no
+    se agrupan (cada una conserva su propio emparejamiento y se avisa aparte).
+    """
+    groups = []
+    for player, price_lines in sorted(
+            price_layers,
+            key=lambda item: (min(float(r.get("y") or 0.0) for r in item[1]),
+                              item[0].get("index") or 0)):
+        box = player.get("bbox") or {}
+        top = float(box.get("top") or 0.0)
+        bottom = float(box.get("bottom") or top)
+        placed = False
+        for group in groups:
+            gbox = group["box"]
+            if _x_overlap_ratio(box, gbox) < 0.6:
+                continue
+            gtop, gbottom = group["top"], group["bottom"]
+            gap = 0.0
+            if top >= gbottom:
+                gap = top - gbottom
+            elif bottom <= gtop:
+                gap = gtop - bottom
+            else:
+                continue  # columnas solapadas: version vieja vs nueva
+            if gap > 400.0:
+                continue
+            group["players"].append((player, price_lines))
+            group["top"] = min(gtop, top)
+            group["bottom"] = max(gbottom, bottom)
+            group["box"] = {"left": min(float(gbox.get("left") or 0.0),
+                                        float(box.get("left") or 0.0)),
+                            "right": max(float(gbox.get("right") or 0.0),
+                                         float(box.get("right") or 0.0)),
+                            "top": group["top"], "bottom": group["bottom"]}
+            placed = True
+            break
+        if not placed:
+            groups.append({"players": [(player, price_lines)],
+                           "top": top, "bottom": bottom, "box": dict(box)})
+    return groups
+
+
 def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tuple[str, str]]:
     """Empareja cada renglon de precio con su renglon de nombre en paralelo.
 
@@ -3872,27 +4163,62 @@ def _parallel_price_name_pairs(active: list[dict]) -> dict[tuple[int, int], tupl
 
     pairs: dict[tuple[int, int], tuple[str, str]] = {}
     single_groups: dict = {}
+    handled: set = set()
+    for group in _price_column_groups(price_layers):
+        players = group["players"]
+        if len(players) >= 2:
+            all_lines = []
+            owner_by_id = {}
+            for player, price_lines in players:
+                all_lines.extend(price_lines)
+                for r in price_lines:
+                    owner_by_id[id(r)] = player
+            all_lines.sort(key=lambda r: (float(r.get("y") or 0.0), int(r.get("i") or 0)))
+            synthetic = {"bbox": group["box"],
+                         "path": players[0][0].get("path") or ""}
+            stacked = _stacked_name_lines_for_price(synthetic, name_layers)
+            if stacked and len(stacked) >= len(all_lines):
+                if _rows_zip_by_index(all_lines, stacked):
+                    matched = list(zip(range(len(all_lines)), range(len(all_lines))))
+                else:
+                    matched = list(_align_names_by_y(
+                        all_lines, stacked, _pair_cap(stacked)).items())
+                for pi, nj in matched:
+                    pline = all_lines[pi]
+                    owner = owner_by_id[id(pline)]
+                    pairs[(owner.get("index"), int(pline["i"]))] = (
+                        stacked[nj][0], stacked[nj][1])
+                for player, _lines in players:
+                    handled.add(player.get("index"))
     for player, price_lines in price_layers:
+        if player.get("index") in handled:
+            continue
         best = _best_name_layer_for_price(player, price_lines, name_layers)
         if best is None:
             stacked = _stacked_name_lines_for_price(player, name_layers)
             if stacked:
-                for pi, nj in _align_names_by_y(
-                        price_lines, stacked, _pair_cap(stacked)).items():
+                if _rows_zip_by_index(price_lines, stacked):
+                    matched = list(zip(range(len(price_lines)),
+                                       range(min(len(price_lines), len(stacked)))))
+                else:
+                    matched = list(_align_names_by_y(
+                        price_lines, stacked, _pair_cap(stacked)).items())
+                for pi, nj in matched:
                     pairs[(player.get("index"), int(price_lines[pi]["i"]))] = (
                         stacked[nj][0], stacked[nj][1])
                 continue
             continue
         names, nlayer = best
         if len(price_lines) >= 2:
-            if len(names) == len(price_lines):
-                for pline, (_nidx, ntext, _ny) in zip(price_lines, names):
-                    pairs[(player.get("index"), int(pline["i"]))] = (
-                        ntext, nlayer.get("path") or ""
-                    )
-                continue
-            for pi, nj in _align_names_by_y(
-                    price_lines, names, _pair_cap(names)).items():
+            if _rows_zip_by_index(price_lines, names):
+                matched = list(zip(range(len(price_lines)),
+                                   range(min(len(price_lines), len(names)))))
+            elif len(names) == len(price_lines):
+                matched = list(zip(range(len(price_lines)), range(len(names))))
+            else:
+                matched = list(_align_names_by_y(
+                    price_lines, names, _pair_cap(names)).items())
+            for pi, nj in matched:
                 pairs[(player.get("index"), int(price_lines[pi]["i"]))] = (
                     names[nj][1], nlayer.get("path") or ""
                 )
@@ -3957,26 +4283,99 @@ def _augment_missing_price_slots(slots: list, active: list, cat: dict,
     return extra
 
 
+def _slot_price_line_y(slot: dict, layer: dict) -> float | None:
+    """Y real del renglon del precio (nunca el Y del titulo)."""
+    bbox_json = slot.get("bbox_json") or {}
+    price_y = bbox_json.get("price_y")
+    if price_y is not None:
+        try:
+            return float(price_y)
+        except (TypeError, ValueError):
+            pass
+    try:
+        recs = _matcher.line_records(layer)
+        ln_idx = slot.get("line_index")
+        if isinstance(ln_idx, int) and 0 <= ln_idx < len(recs):
+            return float(recs[ln_idx].get("y") or 0.0)
+    except Exception:
+        pass
+    line_y = bbox_json.get("line_y")
+    try:
+        return float(line_y) if line_y is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _slot_is_hidden_overflow(slot: dict, layer: dict) -> bool:
     """Precio debajo del text box visible de Photoshop (recortado, no se ve)."""
     bbox_json = slot.get("bbox_json") or {}
-    line_y = bbox_json.get("line_y")
+    price_y = _slot_price_line_y(slot, layer)
     layer_bbox = bbox_json.get("layer_bbox") or layer.get("bbox") or {}
     bottom = layer_bbox.get("bottom")
-    if line_y is None or bottom is None:
+    if price_y is None or bottom is None:
         return False
     try:
-        if float(line_y) <= float(bottom) + 2.0:
+        if price_y <= float(bottom) + 2.0:
             return False
     except (TypeError, ValueError):
         return False
+    # Caja de Area Text (shape_type == 1): el disenador la encogio a proposito
+    # y Photoshop no dibuja las lineas que sobran. Aunque la cola recortada
+    # incluya nombres o descripciones, nada de eso se ve en la carta.
+    eng = (layer.get("text") or {}).get("engine") or {}
+    if eng.get("shape_type") == 1 and eng.get("box_bounds"):
+        return True
     try:
         recs = _matcher.line_records(layer)
     except Exception:
         return False
-    nonempty = [r for r in recs if r["text"].strip()]
+    limit = _matcher._visible_line_limit(layer, recs)
+    visible = recs if limit is None else recs[:limit]
+    nonempty = [r for r in visible if r["text"].strip()]
     return len(nonempty) >= 2 and all(
         _is_price_only_line(r["text"]) for r in nonempty)
+
+
+def _stacked_price_layer_warning(page_name: str, detections: list) -> str | None:
+    """Aviso cuando dos capas visibles de precio se pisan en la misma columna.
+
+    No se descarta nada: puede ser una columna vieja debajo de la vigente y el
+    usuario debe decidir cual editar.
+    """
+    rows = [d for d in detections
+            if d.get("price") is not None and d.get("slot")
+            and not d.get("placeholder")]
+    conflicts = 0
+    layers = set()
+    for i, a in enumerate(rows):
+        sa = a.get("slot") or {}
+        ba = (sa.get("bbox_json") or {}).get("layer_bbox") or {}
+        ya = _slot_price_line_y(sa, {})
+        if ya is None or not ba:
+            continue
+        for b in rows[i + 1:]:
+            sb = b.get("slot") or {}
+            if sb.get("layer_index") == sa.get("layer_index"):
+                continue
+            bb = (sb.get("bbox_json") or {}).get("layer_bbox") or {}
+            yb = _slot_price_line_y(sb, {})
+            if yb is None or not bb or a.get("price") == b.get("price"):
+                continue
+            if abs(ya - yb) > 60.0:
+                continue
+            if abs(float(ba.get("left") or 0.0) - float(bb.get("left") or 0.0)) > 60.0:
+                continue
+            if abs(float(ba.get("right") or 0.0) - float(bb.get("right") or 0.0)) > 60.0:
+                continue
+            conflicts += 1
+            layers.add(sa.get("layer_index"))
+            layers.add(sb.get("layer_index"))
+    if not conflicts:
+        return None
+    nums = ", ".join(str(n) for n in sorted(n for n in layers if n is not None))
+    return (f"{page_name}: {conflicts} precio(s) visibles apilados en la misma "
+            f"columna con valores distintos (capas {nums}); puede haber una "
+            f"version vieja debajo de la vigente: revisar antes de editar.")
 
 
 def _is_decorative_copy_price(layer: dict, active: list[dict]) -> bool:
@@ -4087,12 +4486,22 @@ def _is_duplicate_stacked_detection(a: dict, b: dict) -> bool:
         return False
     if sa.get("layer_index") == sb.get("layer_index"):
         return False
-    if _boxes_near_identical((sa.get("bbox_json") or {}).get("layer_bbox") or {},
-                             (sb.get("bbox_json") or {}).get("layer_bbox") or {}):
+    ba = (sa.get("bbox_json") or {}).get("layer_bbox") or {}
+    bb = (sb.get("bbox_json") or {}).get("layer_bbox") or {}
+    if _boxes_near_identical(ba, bb):
         return True
     ta = _clean(sa.get("expected_line_context")).lower()
     tb = _clean(sb.get("expected_line_context")).lower()
-    return bool(ta) and ta == tb
+    if not ta or ta != tb:
+        return False
+    # Mismo precio y mismo texto NO bastan: dos filas distintas pueden costar
+    # lo mismo (Menu 06: Ceasar y otra fila de $13.50). Deben compartir renglon.
+    try:
+        overlap = min(float(ba.get("bottom") or 0.0), float(bb.get("bottom") or 0.0)) \
+            - max(float(ba.get("top") or 0.0), float(bb.get("top") or 0.0))
+    except (TypeError, ValueError):
+        return False
+    return overlap > 0
 
 
 def _extract_detections(inspected: dict, pages: list, menu_type: str,
@@ -4270,7 +4679,7 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                 )
                 unmatched_price = False
                 if not dish:
-                    raw = _clean(slot.get("matched_dish_text")) or _clean(layer.get("name"))
+                    raw = _clean(slot.get("matched_dish_text")) or _dish_from_layer_name(layer)
                     if raw and not _is_junk_text(raw):
                         dish = raw
                     else:
@@ -4336,6 +4745,11 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
             warnings.append(
                 f"{page_name}: {unnamed_prices} precio(s) sin nombre de platillo "
                 "reconocible; se conservaron como 'Platillo sin nombre' para no perderlos.")
+
+        page_dets = [d for d in detections if d.get("page") == page_name]
+        stacked_warning = _stacked_price_layer_warning(page_name, page_dets)
+        if stacked_warning:
+            warnings.append(stacked_warning)
 
     # Normalizar price_label por producto: si un platillo tiene solo 1 precio, conserva "default" exacto.
     by_product: OrderedDict = OrderedDict()

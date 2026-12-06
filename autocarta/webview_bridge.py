@@ -248,7 +248,44 @@ def _is_archive_dir(name) -> bool:
     return bool(_ARCHIVE_DIR_RE.match(_norm(name).strip()))
 
 
+# Subcarpetas de salida/archivo que nunca son fuente al escanear un proyecto.
+_SKIP_SCAN_DIRS = frozenset({
+    "out", "output", "compiled", "compiled_all", "entregas", "entrega",
+    "export", "exports", "exportados", "build", "dist", "tmp", "temp",
+    "__pycache__", ".git", "node_modules",
+    "obsoletos", "obsoleto", "old", "viejos", "viejo", "antiguos", "antiguo",
+    "archivo", "archivo_viejo", "backups", "backup", "respaldos", "respaldo",
+    "_respaldos", "_backup", "_old", "trash", "papelera", "descartados",
+})
+
+# Archivos que genera AutoCarta: no se re-importan como diseños del cliente.
+_SKIP_SCAN_FILE_RE = re.compile(r"_(?:bg_cmyk|flat)\.tiff?$|_preview\.png$",
+                                re.IGNORECASE)
+
+# Ruido de desarrollo: se poda y no se reporta al usuario.
+_SILENT_SCAN_DIRS = frozenset({"__pycache__", "node_modules"})
+
+
+def _is_output_dir(name) -> bool:
+    """Carpeta de salida, archivo o basura: se poda al escanear."""
+    key = _norm(name).strip()
+    if not key or key.startswith("."):
+        return True
+    return key in _SKIP_SCAN_DIRS or _is_archive_dir(key)
+
+
 _MASTER_FILE_EXTS = (".tif", ".tiff", ".psd", ".psb", ".ai")
+_SCAN_FILE_EXTS = _MASTER_FILE_EXTS + (".xlsx",)
+
+
+def _folder_has_designs(path) -> bool:
+    """¿La carpeta podada tenía diseños/Excel? Solo para avisar al usuario."""
+    for _base, _dirs, names in os.walk(path):
+        for name in names:
+            low = name.lower()
+            if low.endswith(_SCAN_FILE_EXTS) and not low.startswith(("resumen_cambios", "~$", ".")):
+                return True
+    return False
 
 
 def _master_stem_key(value) -> str:
@@ -6493,18 +6530,28 @@ class AutoCartaBridge:
         root = os.path.abspath(str(folder_path or ""))
         if not root or not os.path.isdir(root):
             return {"ok": False, "error": "Carpeta no encontrada"}
-        skip_dirs = {".git", "__pycache__", "backups", "exports",
-                     "compiled", "node_modules"}
         design_exts = (".psd", ".psb", ".tif", ".tiff", ".ai")
-        designs, xlsx, variants = [], [], []
+        designs, xlsx, variants, skipped_folders = [], [], [], []
         for base, dirs, names in os.walk(root):
-            dirs[:] = sorted(d for d in dirs
-                             if d.lower() not in skip_dirs and not d.startswith(".")
-                             and not _is_archive_dir(d))
+            # La raíz elegida se escanea siempre (aunque se llame "obsoletos");
+            # solo se podan sus subcarpetas de salida/archivo.
+            kept = []
+            for name in sorted(dirs):
+                full_dir = os.path.join(base, name)
+                if not _is_output_dir(name):
+                    kept.append(name)
+                    continue
+                if (not name.startswith(".") and _norm(name) not in _SILENT_SCAN_DIRS
+                        and _folder_has_designs(full_dir)):
+                    rel_dir = os.path.relpath(full_dir, root)
+                    if rel_dir not in skipped_folders:
+                        skipped_folders.append(rel_dir)
+            dirs[:] = kept
             for name in sorted(names):
                 low = name.lower()
                 if (low.startswith("~$") or low.startswith(".")
-                        or low.endswith((".crdownload", ".tmp"))):
+                        or low.endswith((".crdownload", ".tmp"))
+                        or _SKIP_SCAN_FILE_RE.search(name)):
                     continue
                 full = os.path.join(base, name)
                 rel = os.path.relpath(full, root)
@@ -6534,7 +6581,9 @@ class AutoCartaBridge:
                                  "variant_name": variant_name})
         return {"ok": True, "root": root,
                 "suggested_brand": os.path.basename(root.rstrip("\\/")),
-                "designs": designs, "xlsx": xlsx, "variants": variants}
+                "designs": designs, "xlsx": xlsx, "variants": variants,
+                "skipped_folders": skipped_folders,
+                "skipped_count": len(skipped_folders)}
 
     @_guard
     def pick_excel_for_sync(self, brand_code: str | None = None,

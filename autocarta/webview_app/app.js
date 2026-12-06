@@ -12419,12 +12419,56 @@
     });
   }
 
+  // Refresca lista, tabla de menús y botones tras quitar archivos.
+  function afterDesignFilesChanged() {
+    if (!state.pickedDesignFiles.length) {
+      // Invalida el análisis en vuelo: ya no hay filas donde aplicar respuestas.
+      analysisPollToken += 1;
+      state.analysisJobId = null;
+      const box = $("designImportResult");
+      if (box) {
+        box.hidden = true;
+        box.innerHTML = "";
+        if (box.classList) box.classList.remove("is-health");
+      }
+      const brand = $("designBrandName");
+      if (brand && brand.dataset && brand.dataset.suggested
+          && brand.value.trim() === brand.dataset.suggested) {
+        brand.value = "";
+        brand.dataset.suggested = "";
+      }
+    }
+    renderDesignFileList();
+    renderDesignMenuTable();
+    updateImportChrome();
+  }
+
+  function removeDesignFile(idx) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= state.pickedDesignFiles.length) return;
+    state.pickedDesignFiles.splice(idx, 1);
+    afterDesignFilesChanged();
+  }
+
+  function clearDesignFiles() {
+    if (!state.pickedDesignFiles.length) return;
+    state.pickedDesignFiles = [];
+    afterDesignFilesChanged();
+  }
+
   function renderDesignFileList() {
     const list = $("designFileList");
     const empty = $("designFileListEmpty");
     const hero = $("wizardUploadHero");
+    const toolbar = $("designFileToolbar");
+    const count = $("designFileCount");
     const total = state.pickedDesignFiles.length;
     if (hero) hero.classList.toggle("is-compact", total > 0);
+    if (toolbar) toolbar.hidden = total < 2;
+    if (count) {
+      count.textContent = total === 1
+        ? "1 archivo seleccionado"
+        : `${total} archivos seleccionados`;
+    }
     if (list) {
       list.innerHTML = total ? state.pickedDesignFiles.map((row, idx) => {
         const badge = designStatus(row);
@@ -12437,6 +12481,7 @@
           ${row.variant_name ? `<span class="design-variant-pill" title="Variante detectada">${escapeHtml(row.variant_name)}</span>` : ""}
           <span class="design-status-badge ${badge.cls}" title="${escapeHtml(badge.title || badge.text)}">${escapeHtml(badge.text)}</span>
           ${warnChip}
+          <button type="button" class="design-file-remove" data-design-remove="${idx}" aria-label="Quitar ${escapeHtml(row.file_name)}" title="Quitar de la lista">×</button>
         </div>`;
         const needsQuestion = row.status === "done"
           && row.needs_layer_question
@@ -12445,6 +12490,13 @@
         return needsQuestion ? rowHtml + layerQuestionPanel(row, idx) : rowHtml;
       }).join("") : "";
       bindLayerQuestionEvents(list);
+      list.querySelectorAll("[data-design-remove]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          removeDesignFile(Number(btn.dataset.designRemove));
+        });
+      });
     }
     if (empty) empty.hidden = true;
     if ($("btnWizNext1")) $("btnWizNext1").disabled = !total;
@@ -12635,6 +12687,12 @@
     state.autoDetectedXlsxList = Array.isArray(scan.xlsx) ? scan.xlsx.map((x) => x.file_path) : [];
     if ($("designBrandName") && !$("designBrandName").value.trim() && scan.suggested_brand) {
       $("designBrandName").value = scan.suggested_brand;
+      $("designBrandName").dataset.suggested = scan.suggested_brand;
+    }
+    const skipped = Array.isArray(scan.skipped_folders) ? scan.skipped_folders : [];
+    if (skipped.length) {
+      const shown = skipped.slice(0, 3).map((rel) => rel.split(/[\\/]/).filter(Boolean).pop()).join(", ");
+      toast(`Se omitieron ${skipped.length} ${skipped.length === 1 ? "carpeta" : "carpetas"} (${shown}${skipped.length > 3 ? "…" : ""})`);
     }
     if ($("designImportResult")) $("designImportResult").hidden = true;
     if (state.autoDetectedXlsxList.length) {
@@ -13467,6 +13525,7 @@
     if ($("btnPickProjectFolder")) $("btnPickProjectFolder").addEventListener("click", pickProjectFolder);
     if ($("btnAddExtraCat")) $("btnAddExtraCat").addEventListener("click", addExtraCategory);
     if ($("btnRunImportDesign")) $("btnRunImportDesign").addEventListener("click", commitDesignImportBatch);
+    if ($("btnClearDesignFiles")) $("btnClearDesignFiles").addEventListener("click", clearDesignFiles);
     if ($("btnQuickAddDesign")) $("btnQuickAddDesign").addEventListener("click", openImportWizard);
 
     document.querySelectorAll("[data-price-tab]").forEach((btn) => {

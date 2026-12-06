@@ -4712,7 +4712,7 @@ body[data-reduced-motion="true"] *::after {
   font-size: 10.5px;
   font-weight: 600;
 }
-.design-file-row .design-variant-pill { margin-top: 0; flex-shrink: 0; }
+.design-file-row .design-variant-pill { margin-top: 0; flex-shrink: 1; min-width: 0; }
 .design-other-input { margin-top: 4px; }
 
 /* ==========================================================================
@@ -5726,6 +5726,45 @@ body[data-reduced-motion="true"] *::after {
 .wizard-folder-link:hover { color: var(--brand-primary); text-decoration-color: currentColor; }
 
 .design-file-list { display: flex; flex-direction: column; gap: 6px; }
+.design-file-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 10px 0 6px;
+  padding: 0 2px;
+}
+.design-file-toolbar[hidden] { display: none; }
+.design-file-count { font-size: 11px; font-weight: 600; color: var(--ink-muted); }
+.design-file-clear {
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+.design-file-clear:hover { background: var(--surface-muted); color: var(--danger); }
+.design-file-clear:focus-visible { outline: 2px solid var(--brand-primary); outline-offset: 1px; }
+.design-file-remove {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.design-file-remove:hover { background: var(--danger-bg); color: var(--danger); }
+.design-file-remove:focus-visible { outline: 2px solid var(--brand-primary); outline-offset: 1px; }
 .design-file-row {
   display: flex;
   align-items: center;
@@ -5736,7 +5775,7 @@ body[data-reduced-motion="true"] *::after {
   border-radius: var(--radius-sm);
   background: var(--surface-white);
 }
-.design-file-row .design-file-name { min-width: 0; }
+.design-file-row .design-file-name { min-width: 0; flex: 1 1 auto; }
 .design-file-row .design-status-badge { margin-top: 0; flex-shrink: 0; max-width: 48%; }
 .design-warn-chip {
   flex-shrink: 0;
