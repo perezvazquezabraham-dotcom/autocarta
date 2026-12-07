@@ -399,3 +399,69 @@ def test_merge_text_fixes_new_combined_and_safe_rejections():
         "hidden": "hidden_layer",
         "missing": "layer_not_found",
     }
+
+
+# --------------------------------------------------------------------------- #
+# Enlaces dudosos: slots ocultos y platillo equivocado                        #
+# --------------------------------------------------------------------------- #
+def test_hidden_bound_slot_does_not_hide_missing_product(tmp_path):
+    db_path = str(tmp_path / "catalogo.sqlite")
+    _build_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE blueprint_slots SET product_id=5 WHERE slot_key='b6'")
+    conn.commit()
+    conn.close()
+
+    report = audit_catalog_vs_cards(db_path, brand_id=1, variant_id=1)
+
+    by_name = {m["name"]: m for m in report["missing_in_cards"]}
+    assert "Sopa de tortilla" in by_name, (
+        "un slot oculto no debe contar como platillo presente en la carta")
+    assert by_name["Sopa de tortilla"]["status"] == "missing"
+
+
+def test_bound_slot_with_wrong_dish_warns_but_does_not_block(tmp_path):
+    db_path = str(tmp_path / "catalogo.sqlite")
+    _build_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE blueprint_slots SET matched_dish_text='Enchiladas suizas'"
+                 " WHERE slot_key='b5'")
+    conn.commit()
+    conn.close()
+
+    report = audit_catalog_vs_cards(db_path, brand_id=1, variant_id=1)
+
+    risk = next(r for r in report["price_risks"] if r["product_id"] == 3)
+    assert "Posible enlace a platillo distinto" in risk["reason"]
+    assert risk["kind"] == "possible_wrong_binding"
+    assert "Enchiladas suizas" in risk["reason"]
+    assert "Lasagna" in risk["reason"]
+    # Aviso no bloqueante: el platillo sigue enlazado y no se marca como faltante.
+    assert "Lasagna" not in {m["name"] for m in report["missing_in_cards"]}
+
+
+def test_bilingual_binding_is_not_flagged_as_wrong(tmp_path):
+    db_path = str(tmp_path / "catalogo.sqlite")
+    _build_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO products(id,brand_id,menu_type,section,canonical_name,"
+        "display_name,is_active,created_at,updated_at)"
+        " VALUES(7,1,'comidas','Sopas','Chicken Soup','Chicken Soup',1,'t','t')")
+    conn.execute(
+        "INSERT INTO product_prices(product_id,variant_id,price_label,current_price,"
+        "final_price,updated_at) VALUES(7,1,'default','90','90','t')")
+    conn.execute(
+        "INSERT INTO blueprint_slots(template_id,slot_key,page_name,layer_index,"
+        "layer_path,layer_name,layer_visible,token_start,token_end,amount_start,"
+        "amount_end,original_token,original_amount,matched_dish_text,product_id,"
+        "confidence,status,updated_at)"
+        " VALUES(10,'c7','Pag 17',7,'Pag 17 / 7','Sopa',1,0,0,0,0,'$90','90',"
+        "'Sopa de pollo',7,0.95,'confirmed','t')")
+    conn.commit()
+    conn.close()
+
+    report = audit_catalog_vs_cards(db_path, brand_id=1, variant_id=1)
+
+    assert not [r for r in report["price_risks"] if r["product_id"] == 7]
+

@@ -53,6 +53,18 @@ def _scrub(obj):
     if isinstance(obj, (list, tuple)):
         return [_scrub(v) for v in obj]
     if isinstance(obj, str):
+        # Columnas como metadata_json/before_state/after_state llegan aquí
+        # como texto JSON. Escanearlas con regex rompía los escapes de barras
+        # invertidas de rutas absolutas e invalidaba el JSON al importar;
+        # se parsean y se vuelven a serializar.
+        stripped = obj.lstrip()
+        if stripped[:1] in ("{", "["):
+            try:
+                parsed = json.loads(obj)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return _dump(_scrub(parsed))
         return _scrub_string(obj)
     return obj
 

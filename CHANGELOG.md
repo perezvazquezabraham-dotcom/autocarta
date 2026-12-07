@@ -9,6 +9,32 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.19.0 — 2026-12-07 · Blindaje completo de estrés nivel 2: precios de 4 dígitos, hojas oscuras, Excel con errores, deshacer/rehacer rápido, Revisor de carta, JSX de oficina y 0 costuras en franjas 300 DPI
+
+- **Compositor 300 DPI sin costuras en franjas de 512 filas (`exporter/native_compositor.py`, `tests/test_native_compositor_banded_ram.py`):** corregido el trazo vectorial cerrado (`vstk`) que dibujaba costuras horizontales de 8–10 px cada 512 filas en páginas oscuras con marco (`Bebidas Pag 15`), además del origen vertical en rellenos/overlays de degradado vectorial (`GrFl`) y el margen de franja para efectos internos (`IrSh`, `IrGl`, `ebbl`); verificado con `max_diff = 0` en 9 páginas reales y pico < 2.5 GB en `.psb` de 65 MP.
+- **Precios de 4 dígitos y ligas en hojas oscuras (`exporter/standalone_exporter.py`, `preview_engine.py`, `tests/test_exporter_4digit_and_dark_links.py`):**
+  - Las líneas base nominales ya no se arrastran cuando un precio de 4 dígitos (`$1050`) se encoge (0.0 px de desplazamiento en las líneas de abajo).
+  - El ajuste al borde derecho usa `min(box_w, clip_w)` para que nunca se rebane el último dígito (`$1050`, `$1299`).
+  - `_is_atomic_price_line` se acota a etiquetas de precio (`IND`, `PAQ`, `COMBO`, `HAZLO PAQUETE`) para mantener `IND $1050 / PAQ $197` en una línea sin impedir el salto en nombres largos en mayúsculas.
+  - Mover filas ligadas sobre páginas negras/oscuras ahora detecta texto blanco por contraste bidireccional (`|tinta - papel| > 45`), eliminando rastros fantasma tanto en vista previa como a 300 DPI.
+- **Excel tolerante a errores humanos e ida y vuelta multiprecio (`onboarding.py`, `tests/test_excel_roundtrip_and_fuzzy_fixes.py`):**
+  - Eliminados falsos emparejamientos difusos entre platillos distintos (`Omelette de jamón` ≠ `Omelette de verduras`, `Panino de arrachera` ≠ `roast beef`).
+  - `preview_excel_columns` prioriza la columna editable de la sucursal sobre «Actual»; `_price_value` rechaza valores corruptos (`"2 x 150"`, `"10%"`, `"=150*1.1"`, `"150-200"`).
+  - `export_excel_from_catalog` conserva columnas multiprecio (`default` + `paquete` / `IND` / `PAQ` / `S/PQ` / `C/PQ` / `COMBO`) al reimportar, reporta `missing_products`/`skipped_details` y emite aviso no bloqueante ante precios sospechosos (`≥10,000` o `>5x`).
+- **Deshacer/Rehacer rápido y `.autocarta` portable (`db/repository.py`, `webview_bridge.py`, `project_archive.py`, `tests/test_redo_and_archive_fixes.py`, `tests/test_office_reviewer_polish.py`):**
+  - Marcas de tiempo UTC monotónicas con microsegundos + desempate por ID para que 5 Deshacer y 5 Rehacer seguidos (<1 s) funcionen siempre en orden exacto, restaurando todos los campos de precio y `products.is_active`.
+  - `.autocarta` limpia rutas absolutas dentro de columnas JSON (`metadata_json`, `before_state`, `after_state`) parseando el JSON antes de serializar, sin romper escapes ni filtrar rutas locales.
+  - Caché LRU acotado (`24`) en inspección de auditoría y tope de 2 hilos paralelos en archivos > 100 MB.
+- **Revisor de carta, sincronización `S/PQ` + `C/PQ` y bajas por sucursal (`excel_sync.py`, `card_audit.py`, `webview_app/app.js`, `tests/test_excel_sync.py`, `tests/test_card_audit.py`):**
+  - `_parse_mvp` lee ambos precios `S/PQ` (`default`) y `C/PQ` (`paquete`) y aplica cada cambio por etiqueta desde el modal del Revisor.
+  - Dar de baja un platillo ahora solo apaga `active_in_variant` de la sucursal elegida (dejando intactas las demás), es reversible con Deshacer, y las altas respetan sección y reactivan productos previos sin choque `UNIQUE`.
+  - Altas en cajas *Area Text* insertan antes del texto desbordado oculto con aviso `area_text_tight`; `card_audit` ignora slots ocultos y emite aviso `possible_wrong_binding`; el Revisor ya no premarca `missing_period` por defecto y avisa si un cambio de texto/baja del Revisor se omite en exportación 0-PSD o si falta una fuente de título.
+- **Exportación editable en Photoshop (`engines/jsx/batch_update.jsx`, `engines/jsx/surgical_replace.jsx`, `exporter/photoshop_exporter.py`, `tests/test_office_jsx_range_and_export_fonts.py`):**
+  - `verify_editable` detecta recorte post-guardado en cajas *Area Text* (`area_text_clipped`).
+  - `batch_update.jsx` desambigua capas duplicadas con `expected_visible` + `layer_index` y bloquea activar capas ocultas (`assertEditableVisibility`); `surgical_replace.jsx` adopta `adjustFromTo` tolerante.
+
+---
+
 ## 1.18.2 — 2026-12-06 · Ancla horizontal al editar calibradas (`IND/PAQ`), `baseline_shift` visual en desborde y caché de geometría de vista previa
 
 - **Ancla horizontal conservada al editar (`exporter/standalone_exporter.py`, `tests/test_exporter_fit_and_wrap_fixes.py`):** `_calibration_after_edit` conserva `anchor`, `left_dx`, `center_dx`, `right_dx` y `line_dx/dy_offsets` al aplicar `rerender`, eliminando el corrimiento de 126 px a la izquierda en `IND $128 / PAQ $197` (Zacatlán Pares Pag 2) y el desfase de centrado en `Chilaquiles` (Pag 4).

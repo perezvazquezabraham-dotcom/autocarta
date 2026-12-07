@@ -220,17 +220,53 @@ function layerInArray(arr, layer) {
     return false;
 }
 
+// Regla 1/4: el artboard de pagina ("Pag N") puede estar oculto sin desactivar
+// su contenido; un subgrupo INTERNO oculto si desactiva la capa.
+function hiddenAncestorInfo(layer) {
+    var names = pageNames(), chain = [], p = layer ? layer.parent : null, i;
+    while (p && p.typename === "LayerSet") { chain.push(p); p = p.parent; }
+    var pageIdx = -1;
+    for (i = 0; i < chain.length; i++) {
+        if (isPageName(names, chain[i].name)) { pageIdx = i; break; }
+    }
+    var groupHidden = false, artboardHidden = false;
+    for (i = 0; i < chain.length; i++) {
+        if (chain[i].visible !== false) { continue; }
+        if (pageIdx < 0 || i >= pageIdx) { artboardHidden = true; }
+        else { groupHidden = true; }
+    }
+    return { group_hidden: groupHidden, artboard_hidden: artboardHidden };
+}
+
+// Prioridad de un candidato duplicado (misma ruta+texto) segun el bit visible
+// real del job: 0 = coincide, 1 = oculto solo por el artboard de pagina,
+// 2 = oculto de verdad (subgrupo interno o bit propio en false).
+function visibilityScore(layer, expectedVisible) {
+    if (expectedVisible === undefined || expectedVisible === null) { return 0; }
+    if (expectedVisible) {
+        if (layer.visible) { return 0; }
+        var info = hiddenAncestorInfo(layer);
+        if (info.artboard_hidden && !info.group_hidden) { return 1; }
+        return 2;
+    }
+    return layer.visible ? 1 : 0;
+}
+
 // Con ``used`` (capas ya asignadas) cada entrada del job recibe una capa
 // FISICA distinta aunque varias compartan ruta y texto (p. ej. 4x "$125").
 // Escaneo inverso: container.layers es top-to-bottom y los layer_index del
 // inspector van bottom-to-top (orden de registros PSD); el job llega en orden
 // ascendente de layer_index, asi que el duplicado k-esimo del job corresponde
 // al k-esimo match contando desde el fondo.
-function findLayerByPathAndText(doc, layerPath, matchText, used) {
+// ``expectedVisible`` (bit real del PSD, nunca el DOM efectivo) desempata
+// duplicados apilados: un hidden y un visible con la misma ruta+texto no se
+// cruzan (el visible no se edita en el lugar del oculto ni al reves).
+function findLayerByPathAndText(doc, layerPath, matchText, used, expectedVisible) {
     var all = resolveContainersAndLeaf(doc, layerPath);
     if (!all.length) { return null; }
     var want = normText(matchText), alt = stripTrailingCR(want);
-    var cIdx, i, it, c, container, leaf;
+    var cIdx, i, it, c, container, leaf, score;
+    var best = null, bestScore = 0;
     for (cIdx = 0; cIdx < all.length; cIdx++) {
         container = all[cIdx].container;
         leaf = all[cIdx].leaf;
@@ -241,11 +277,15 @@ function findLayerByPathAndText(doc, layerPath, matchText, used) {
             if (used && layerInArray(used, it)) { continue; }
             c = "";
             try { c = normText(it.textItem.contents); } catch (e) {}
-            if (c === want || c === alt) { return it; }
+            if (c !== want && c !== alt) { continue; }
+            score = visibilityScore(it, expectedVisible);
+            if (best === null || score < bestScore) { best = it; bestScore = score; }
+            if (bestScore === 0) { return best; }
         }
     }
+    if (best !== null) { return best; }
     // fallback: busqueda por texto unico dentro de los contenedores de la ruta
-    var avail = [];
+    var avail = [], preferred;
     for (cIdx = 0; cIdx < all.length; cIdx++) {
         container = all[cIdx].container;
         if (!container) { continue; }
@@ -254,8 +294,29 @@ function findLayerByPathAndText(doc, layerPath, matchText, used) {
             if (!used || !layerInArray(used, found[i])) { avail.push(found[i]); }
         }
     }
+    if (avail.length > 1 && expectedVisible !== undefined && expectedVisible !== null) {
+        preferred = [];
+        for (i = 0; i < avail.length; i++) {
+            if (visibilityScore(avail[i], expectedVisible) === 0) { preferred.push(avail[i]); }
+        }
+        if (preferred.length === 1) { return preferred[0]; }
+    }
     if (avail.length === 1) { return avail[0]; }
     return null;
+}
+
+// Regla 3: nunca activar/editar una capa oculta. Tras mostrar SOLO el artboard
+// de su pagina, si la capa sigue oculta esta oculta de verdad (o su subgrupo
+// interno lo esta): se aborta, jamas se fuerza visible = true.
+function assertEditableVisibility(jl, layer) {
+    if (layer && layer.visible) { return; }
+    if (layer && jl.expected_visible !== false) {
+        var info = hiddenAncestorInfo(layer);
+        // Solo el artboard de pagina oculto: su bit real sigue siendo el del job.
+        if (info.artboard_hidden && !info.group_hidden) { return; }
+    }
+    throw new Error("capa objetivo oculta; no se activa a la fuerza (regla 3): " +
+        jl.id + " (" + jl.layer_path + ")");
 }
 
 // ---- Visibilidad ------------------------------------------------------------
@@ -1108,11 +1169,12 @@ try {
     if (flag("apply_edits", false)) {
         for (i = 0; i < JOB.layers.length; i++) {
             var jl0 = JOB.layers[i];
-            var loc = findLayerByPathAndText(doc, jl0.layer_path, jl0.match_text, usedEdit);
+            var loc = findLayerByPathAndText(doc, jl0.layer_path, jl0.match_text, usedEdit,
+                                             jl0.expected_visible);
             if (!loc) { throw new Error("capa no encontrada o texto no coincide: " + jl0.id + " (" + jl0.layer_path + ")"); }
             LY[jl0.id] = loc;
             usedEdit.push(loc);
-            log("capa " + jl0.id + " -> '" + loc.name + "' visible=" + loc.visible);
+            log("capa " + jl0.id + " (idx " + jl0.layer_index + ") -> '" + loc.name + "' visible=" + loc.visible);
         }
     }
 
@@ -1130,7 +1192,8 @@ try {
             var arr = [];
             var specs = pg.price_layer_specs || [];
             for (j = 0; j < specs.length; j++) {
-                var pl = findLayerByPathAndText(doc, specs[j].layer_path, specs[j].match_text, usedPrice);
+                var pl = findLayerByPathAndText(doc, specs[j].layer_path, specs[j].match_text, usedPrice,
+                                                specs[j].expected_visible);
                 if (!pl) { throw new Error("capa de precio no encontrada: " + specs[j].layer_path); }
                 usedPrice.push(pl);
                 arr.push({ layer: pl, expected: (specs[j].expected_visible !== false) });
@@ -1205,6 +1268,7 @@ try {
                 continue;
             }
             if (jl.page_name) { setPageVisible(doc, jl.page_name, true); }
+            assertEditableVisibility(jl, LY[jl.id]);
             doc.activeLayer = LY[jl.id];
             var rec = editTextLayerAM(jl);
             // doc.activeLayer puede volver visible una capa oculta: se impone el

@@ -24,8 +24,8 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from .bilingual_glossary import bilingual_similarity
-from .blueprint.matcher import normalize_name, section_prefix_score
-from .blueprint.tokens import is_pure_price_column
+from .blueprint.matcher import line_records, normalize_name, section_prefix_score
+from .blueprint.tokens import is_pure_price_column, split_lines
 from .card_audit import _similarity
 from .dish_removal import (
     _active_text_layers,
@@ -239,8 +239,15 @@ def _parse_mvc(rows, start):
     return products
 
 
+_MVP_LABELS = ("default", "paquete")
+
+
 def _parse_mvp(rows, hdr_idx):
-    price_cols = [j for j, _label in _mvp_price_columns(rows[hdr_idx])]
+    all_cols = _mvp_price_columns(rows[hdr_idx])
+    price_cols = [(j, label) for j, label in all_cols if label in _MVP_LABELS]
+    if not price_cols:
+        price_cols = all_cols
+    single_col_sheet = len(price_cols) == 1
     products = []
     section = ""
     for idx in range(hdr_idx + 1, len(rows)):
@@ -251,14 +258,23 @@ def _parse_mvp(rows, hdr_idx):
         name = clean_text(cells[1])
         if not name or name.upper() == "PRODUCTO":
             continue
-        price = None
-        for j in price_cols:
-            price = _as_price(cells[j]) if j < len(cells) else None
-            if price is not None:
-                break
-        if price is None:
+        prices = {}
+        for j, label in price_cols:
+            value = _as_price(cells[j]) if j < len(cells) else None
+            if value is not None:
+                prices.setdefault(label, value)
+        if not prices:
             continue
-        products.append(_product(name, None, section, price, idx + 1))
+        # Con una sola columna de precio en el encabezado se conserva el
+        # comportamiento previo ("default"); en hojas S/PQ + C/PQ se respeta
+        # la etiqueta aunque una fila solo traiga precio de paquete.
+        if single_col_sheet:
+            prices = {"default": next(iter(prices.values()))}
+        product = _product(name, None, section,
+                           prices.get("default", next(iter(prices.values()))),
+                           idx + 1)
+        product["prices"] = prices
+        products.append(product)
     return products
 
 
@@ -378,6 +394,22 @@ def _price_map(conn, variant_id):
     return out
 
 
+def _price_map_by_label(conn, variant_id):
+    """Precios activos de la variante por ``(product_id, price_label)``."""
+    out = {}
+    rows = conn.execute(
+        "SELECT product_id, price_label, current_price, final_price"
+        " FROM product_prices WHERE variant_id=? AND active_in_variant=1"
+        " ORDER BY id", (variant_id,)).fetchall()
+    for r in rows:
+        key = (r["product_id"], str(r["price_label"] or "default"))
+        if key in out:
+            continue
+        out[key] = _to_float(r["current_price"] if r["current_price"] is not None
+                             else r["final_price"])
+    return out
+
+
 def _template_rows(conn, brand_id, variant_id):
     rows = conn.execute(
         "SELECT id, name, menu_type, file_path FROM templates"
@@ -472,6 +504,10 @@ def _parse_selected(xlsx_path, selected, inspection):
                 info.get(title, {}).get("suggested_menu_type") or ""
             _fmt, products = _parse_sheet_rows(_read_rows(wb[title]))
             for product in products:
+                excel_prices = {label: _to_float(value)
+                                for label, value in (product.get("prices") or {}).items()}
+                if not excel_prices and product["price"] is not None:
+                    excel_prices = {"default": _to_float(product["price"])}
                 out.append({
                     "row_id": f"{title}:{product['row']}",
                     "sheet_name": title,
@@ -481,6 +517,7 @@ def _parse_selected(xlsx_path, selected, inspection):
                     "portion": product["portion"],
                     "section": product["section"],
                     "excel_price": _to_float(product["price"]),
+                    "excel_prices": excel_prices,
                 })
     finally:
         wb.close()
@@ -619,6 +656,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         excel_rows = _parse_selected(xlsx_path, selected, inspection)
         catalog = _catalog_rows(conn, brand_id, variant_id)
         prices = _price_map(conn, variant_id)
+        prices_by_label = _price_map_by_label(conn, variant_id)
         templates = _template_rows(conn, brand_id, variant_id)
         slots = _slot_pages(conn, [t["id"] for t in templates])
     finally:
@@ -683,6 +721,28 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         row, product = candidate["row"], candidate["product"]
         old_price = prices.get(product["id"])
         new_price = row["excel_price"]
+        row_prices = row.get("excel_prices") or {}
+        current_label_prices, price_changes = {}, []
+        for label in sorted(row_prices):
+            label_old = prices_by_label.get((product["id"], label))
+            if label_old is None:
+                continue
+            current_label_prices[label] = label_old
+            if abs(label_old - row_prices[label]) > 1e-9:
+                price_changes.append({
+                    "price_label": label,
+                    "current_price": label_old,
+                    "excel_price": row_prices[label],
+                })
+        # Compatibilidad: catálogos viejos con una sola etiqueta no estándar.
+        if not current_label_prices and old_price is not None \
+                and new_price is not None and abs(old_price - new_price) > 1e-9:
+            current_label_prices["default"] = old_price
+            price_changes.append({
+                "price_label": "default",
+                "current_price": old_price,
+                "excel_price": new_price,
+            })
         item = {
             "product_id": product["id"],
             "display_name": product["display_name"],
@@ -690,8 +750,10 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
             "menu_type": product["menu_type"],
             "current_price": old_price,
             "excel_price": new_price,
-            "price_differs": (old_price is not None and new_price is not None
-                              and abs(old_price - new_price) > 1e-9),
+            "current_prices": current_label_prices,
+            "excel_prices": row_prices,
+            "price_changes": price_changes,
+            "price_differs": bool(price_changes),
             "row_id": row["row_id"],
             "sheet_name": row["sheet_name"],
             "match_score": round(candidate["score"], 4),
@@ -748,6 +810,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
             "sheet_name": row["sheet_name"],
             "menu_type": row["menu_type"],
             "excel_price": row["excel_price"],
+            "excel_prices": row.get("excel_prices") or {},
             "suggested_template_id": chosen["template_id"] if chosen else None,
             "suggested_page_name": chosen["page_name"] if chosen else "",
             "insert_mode": "mvc_list" if chosen and chosen["mode"] == "mvc_list"
@@ -828,6 +891,51 @@ def _spacer_count(price_raw: str, has_description: bool) -> int:
     return 1 if has_description else 0
 
 
+_AREA_TEXT_TIGHT = (
+    "Caja de texto (Area Text) al limite: el platillo nuevo puede quedar "
+    "recortado. Si no se ve completo, agranda la caja hacia abajo en Photoshop."
+)
+
+
+def _insert_pos(layer, raw, end_pos):
+    """Offset de insercion y aviso para una capa de texto.
+
+    En Area Text (``shape_type == 1``) Photoshop no dibuja los renglones que
+    caen debajo de ``bbox.bottom`` (texto recortado que sigue vivo en
+    ``EngineData``). Agregar al final de ``raw`` mete el platillo nuevo en esa
+    cola invisible, asi que se inserta despues del ultimo renglon visible.
+    Devuelve ``(pos, warning)``; sin recorte conocido conserva ``end_pos``.
+    """
+    eng = (layer.get("text") or {}).get("engine") or {}
+    if eng.get("shape_type") != 1:
+        return end_pos, None
+    try:
+        bottom = float((layer.get("bbox") or {}).get("bottom"))
+    except (KeyError, TypeError, ValueError):
+        return end_pos, None
+    if bottom <= 0:
+        return end_pos, None
+    recs = line_records(layer)
+    lines = split_lines(raw)
+    if not recs or len(recs) != len(lines):
+        return end_pos, None
+
+    def _visual_y(rec):
+        return float(rec.get("visual_y", rec.get("y", 0.0)))
+
+    if all(_visual_y(r) <= bottom + 2.0 for r in recs):
+        last = recs[-1]
+        fits = _visual_y(last) + float(last.get("advance") or 0.0) <= bottom + 2.0
+        return end_pos, (None if fits else _AREA_TEXT_TIGHT)
+    for i in range(len(recs) - 1, -1, -1):
+        if _visual_y(recs[i]) > bottom + 2.0:
+            continue
+        s, e = lines[i]
+        if raw[s:e].strip():
+            return e - 1, _AREA_TEXT_TIGHT
+    return end_pos, _AREA_TEXT_TIGHT
+
+
 def _best_list_layer(active, page):
     active_layers = [layer for _fb, layer in active]
     best = None
@@ -879,10 +987,11 @@ def plan_dish_additions(inspect_result: dict, additions: list) -> dict:
         dish_layer, price_layer = group["dish"], group["price"]
         items = group["items"]
         raw = _raw_text(dish_layer)
-        pos = len(raw.rstrip("\r")) - 1
-        if pos < 0:
+        end_pos = len(raw.rstrip("\r")) - 1
+        if end_pos < 0:
             catalog_only.extend(dict(a, reason="empty_dish_layer") for a in items)
             continue
+        pos, warning = _insert_pos(dish_layer, raw, end_pos)
         old = raw[pos:pos + 1]
         blocks = []
         for addition in items:
@@ -891,7 +1000,7 @@ def plan_dish_additions(inspect_result: dict, additions: list) -> dict:
             if description:
                 block += "\r" + description
             blocks.append(block)
-        text_replacements.append({
+        fix = {
             "id": f"dish_addition:{dish_idx}:{price_idx}",
             "kind": "dish_addition",
             "template_id": items[0].get("template_id"),
@@ -901,7 +1010,11 @@ def plan_dish_additions(inspect_result: dict, additions: list) -> dict:
             "end": pos + 1,
             "old": old,
             "new": old + "".join(blocks),
-        })
+        }
+        if warning:
+            fix["area_text_tight"] = True
+            fix["warning"] = warning
+        text_replacements.append(fix)
         planned += len(items)
 
         priced = [(a, _price_text(a.get("price"))) for a in items]
@@ -909,16 +1022,17 @@ def plan_dish_additions(inspect_result: dict, additions: list) -> dict:
         if not priced:
             continue
         price_raw = _raw_text(price_layer)
-        price_pos = len(price_raw.rstrip("\r")) - 1
-        if price_pos < 0:
+        price_end = len(price_raw.rstrip("\r")) - 1
+        if price_end < 0:
             continue
+        price_pos, price_warning = _insert_pos(price_layer, price_raw, price_end)
         has_description = any(str(a.get("description") or "").strip()
                               for a, _text in priced)
         spacers = _spacer_count(price_raw, has_description)
         price_old = price_raw[price_pos:price_pos + 1]
         appended = "".join("\r" * (1 + spacers) + f"${text}"
                            for _a, text in priced)
-        text_replacements.append({
+        fix = {
             "id": f"dish_addition_price:{dish_idx}:{price_idx}",
             "kind": "dish_addition",
             "template_id": items[0].get("template_id"),
@@ -928,7 +1042,11 @@ def plan_dish_additions(inspect_result: dict, additions: list) -> dict:
             "end": price_pos + 1,
             "old": price_old,
             "new": price_old + appended,
-        })
+        }
+        if price_warning:
+            fix["area_text_tight"] = True
+            fix["warning"] = price_warning
+        text_replacements.append(fix)
 
     return {
         "ok": True,
@@ -942,24 +1060,70 @@ def plan_dish_additions(inspect_result: dict, additions: list) -> dict:
 # --------------------------------------------------------------------------- #
 # 4. Aplicar decisiones                                                       #
 # --------------------------------------------------------------------------- #
-def _apply_removals(conn, brand_id, removals):
+def _apply_removals(conn, brand_id, variant_id, removals):
     removed = 0
     dish_removals = []
+    history = []
+    now = _now()
     for removal in removals or []:
         if not isinstance(removal, dict):
             continue
         product_id = removal.get("product_id")
-        row = conn.execute("SELECT id FROM products WHERE id=? AND brand_id=?",
-                           (product_id, brand_id)).fetchone()
-        if row is None:
+        product = conn.execute(
+            "SELECT id FROM products WHERE id=? AND brand_id=?",
+            (product_id, brand_id)).fetchone()
+        if product is None:
             continue
-        conn.execute("UPDATE products SET is_active=0, updated_at=? WHERE id=?",
-                     (_now(), product_id))
+        price_rows = conn.execute(
+            "SELECT * FROM product_prices WHERE product_id=? AND variant_id=?"
+            " AND active_in_variant=1 ORDER BY id",
+            (product_id, variant_id)).fetchall()
+        if not price_rows:
+            continue
+        for price_row in price_rows:
+            before = dict(price_row)
+            conn.execute(
+                "UPDATE product_prices SET active_in_variant=0, updated_at=? WHERE id=?",
+                (now, price_row["id"]))
+            after = dict(conn.execute(
+                "SELECT * FROM product_prices WHERE id=?", (price_row["id"],)).fetchone())
+            history.append((price_row["id"], before, after))
+        # Solo se apaga el platillo completo si ya ninguna sucursal lo conserva.
+        still_active = conn.execute(
+            "SELECT 1 FROM product_prices WHERE product_id=? AND active_in_variant=1"
+            " LIMIT 1", (product_id,)).fetchone()
+        conn.execute(
+            "UPDATE products SET is_active=?, updated_at=? WHERE id=?",
+            (1 if still_active else 0, now, product_id))
         removed += 1
         payload = removal.get("removal_payload")
         if isinstance(payload, dict):
             dish_removals.append(payload)
+    if history:
+        cur = conn.execute(
+            "INSERT INTO change_batches (source_type, description, metadata_json,"
+            " created_at) VALUES ('excel_sync','Excel sync dish removals',?,?)",
+            (json.dumps({"variant_id": variant_id, "count": len(history)},
+                        sort_keys=True), now))
+        batch_id = cur.lastrowid
+        for price_id, before, after in history:
+            conn.execute(
+                "INSERT INTO price_history (batch_id, product_price_id, old_price,"
+                " new_price, old_raw_price, new_raw_price, change_type,"
+                " before_state, after_state, product_created, created_at)"
+                " VALUES (?,?,?,?,?,?,'removed',?,?,0,?)",
+                (batch_id, price_id, before["final_price"], after["final_price"],
+                 before["raw_excel_price"], after["raw_excel_price"],
+                 json.dumps(before, sort_keys=True),
+                 json.dumps(after, sort_keys=True), now))
     return removed, dish_removals
+
+
+def _addition_price(addition):
+    value = addition.get("price")
+    if value is None:
+        value = addition.get("excel_price")
+    return _price_text(value)
 
 
 def _apply_additions(conn, brand_id, variant_id, additions):
@@ -972,71 +1136,126 @@ def _apply_additions(conn, brand_id, variant_id, additions):
             continue
         canonical = canonical_name(name)
         menu_type = str(addition.get("menu_type") or "")
-        exists = conn.execute(
-            "SELECT id FROM products WHERE brand_id=? AND canonical_name=?"
-            " AND is_active=1", (brand_id, canonical)).fetchone()
-        if exists is not None:
-            continue
         page_name = str(addition.get("page_name") or "")
+        section = clean_text(addition.get("section")) or page_name
         now = _now()
-        cur = conn.execute(
-            "INSERT INTO products (brand_id, menu_type, section, canonical_name,"
-            " display_name, portion, notes, is_active, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,1,?,?)",
-            (brand_id, menu_type, page_name, canonical, name,
-             clean_text(addition.get("portion")), None, now, now))
-        product_id = cur.lastrowid
-        price = _price_text(addition.get("price"))
-        conn.execute(
-            "INSERT INTO product_prices (product_id, variant_id, price_label,"
-            " current_price, raw_excel_price, final_price, active_in_variant,"
-            " updated_at) VALUES (?,?,'default',?,?,?,1,?)",
-            (product_id, variant_id, price, price, price, now))
+        existing = conn.execute(
+            "SELECT id, is_active FROM products WHERE brand_id=? AND menu_type=?"
+            " AND section=? AND canonical_name=?",
+            (brand_id, menu_type, section, canonical)).fetchone()
+        if existing is not None:
+            product_id = existing["id"]
+            if existing["is_active"]:
+                has_variant_active = conn.execute(
+                    "SELECT 1 FROM product_prices WHERE product_id=? AND variant_id=?"
+                    " AND active_in_variant=1 LIMIT 1",
+                    (product_id, variant_id)).fetchone()
+                if has_variant_active is not None:
+                    continue
+            conn.execute(
+                "UPDATE products SET is_active=1, display_name=?, portion=?,"
+                " updated_at=? WHERE id=?",
+                (name, clean_text(addition.get("portion")), now, product_id))
+        else:
+            cur = conn.execute(
+                "INSERT INTO products (brand_id, menu_type, section, canonical_name,"
+                " display_name, portion, notes, is_active, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,1,?,?)",
+                (brand_id, menu_type, section, canonical, name,
+                 clean_text(addition.get("portion")), None, now, now))
+            product_id = cur.lastrowid
+        price = _addition_price(addition)
+        price_row = conn.execute(
+            "SELECT id FROM product_prices WHERE product_id=? AND variant_id=?"
+            " AND price_label='default'", (product_id, variant_id)).fetchone()
+        if price_row is not None:
+            conn.execute(
+                "UPDATE product_prices SET current_price=?, raw_excel_price=?,"
+                " final_price=?, active_in_variant=1, updated_at=? WHERE id=?",
+                (price, price, price, now, price_row["id"]))
+        else:
+            conn.execute(
+                "INSERT INTO product_prices (product_id, variant_id, price_label,"
+                " current_price, raw_excel_price, final_price, active_in_variant,"
+                " updated_at) VALUES (?,?,'default',?,?,?,1,?)",
+                (product_id, variant_id, price, price, price, now))
         inserted.append(addition)
     return inserted
 
 
+def _update_targets(update):
+    """``(price_label, precio)`` de una actualización, aceptando 1 o varias etiquetas."""
+    raw = update.get("new_prices")
+    if isinstance(raw, dict):
+        return [(str(label or "default"), value) for label, value in raw.items()]
+    changes = update.get("price_changes")
+    if isinstance(changes, list) and changes:
+        targets = []
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            value = change.get("new_price")
+            if value is None:
+                value = change.get("excel_price")
+            targets.append((str(change.get("price_label") or "default"), value))
+        if targets:
+            return targets
+    raw_excel = update.get("excel_prices")
+    if isinstance(raw_excel, dict):
+        return [(str(label or "default"), value) for label, value in raw_excel.items()]
+    value = update.get("new_price")
+    if value is None:
+        value = update.get("excel_price")
+    return [(str(update.get("price_label") or "default"), value)]
+
+
 def _apply_price_updates(conn, brand_id, variant_id, updates):
     applied = []
+    now = _now()
     for update in updates or []:
         if not isinstance(update, dict):
             continue
         product_id = update.get("product_id")
-        new_price = _price_text(update.get("new_price"))
-        if product_id is None or new_price is None:
+        if product_id is None:
             continue
         product = conn.execute("SELECT id FROM products WHERE id=? AND brand_id=?",
                                (product_id, brand_id)).fetchone()
         if product is None:
             continue
-        price_row = conn.execute(
-            "SELECT id, final_price FROM product_prices WHERE product_id=?"
-            " AND variant_id=? AND price_label='default'",
-            (product_id, variant_id)).fetchone()
-        if price_row is None:
-            continue
-        old_price = price_row["final_price"]
-        conn.execute("UPDATE product_prices SET final_price=?, updated_at=?"
-                     " WHERE id=?", (new_price, _now(), price_row["id"]))
-        applied.append((price_row["id"], old_price, new_price))
+        for price_label, new_value in _update_targets(update):
+            new_price = _price_text(new_value)
+            if new_price is None:
+                continue
+            price_row = conn.execute(
+                "SELECT * FROM product_prices WHERE product_id=?"
+                " AND variant_id=? AND price_label=?",
+                (product_id, variant_id, price_label)).fetchone()
+            if price_row is None:
+                continue
+            before = dict(price_row)
+            conn.execute("UPDATE product_prices SET final_price=?, updated_at=?"
+                         " WHERE id=?", (new_price, now, price_row["id"]))
+            after = dict(conn.execute(
+                "SELECT * FROM product_prices WHERE id=?", (price_row["id"],)).fetchone())
+            applied.append((price_row["id"], before, after))
     if not applied:
         return 0
-    now = _now()
     cur = conn.execute(
         "INSERT INTO change_batches (source_type, description, metadata_json,"
         " created_at) VALUES ('excel_sync','Excel sync price updates',?,?)",
         (json.dumps({"variant_id": variant_id, "count": len(applied)},
                     sort_keys=True), now))
     batch_id = cur.lastrowid
-    for price_id, old_price, new_price in applied:
+    for price_id, before, after in applied:
         conn.execute(
             "INSERT INTO price_history (batch_id, product_price_id, old_price,"
             " new_price, old_raw_price, new_raw_price, change_type,"
             " before_state, after_state, product_created, created_at)"
             " VALUES (?,?,?,?,?,?,'excel_sync',?,?,0,?)",
-            (batch_id, price_id, old_price, new_price, old_price, new_price,
-             json.dumps({"final_price": old_price}, sort_keys=True),
-             json.dumps({"final_price": new_price}, sort_keys=True), now))
+            (batch_id, price_id, before["final_price"], after["final_price"],
+             before["raw_excel_price"], after["raw_excel_price"],
+             json.dumps(before, sort_keys=True),
+             json.dumps(after, sort_keys=True), now))
     return len(applied)
 
 
@@ -1064,7 +1283,7 @@ def _plan_additions_in_art(conn, additions):
             "dish_name": str(a.get("excel_name") or ""),
             "portion": str(a.get("portion") or ""),
             "description": str(a.get("description") or ""),
-            "price": a.get("price"),
+            "price": _addition_price(a),
         } for a in by_template[tid]]
         try:
             inspected = inspect_file(path)
@@ -1092,7 +1311,7 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
         removed, dish_removals = _apply_removals(
-            conn, brand_id, decisions.get("removals"))
+            conn, brand_id, variant_id, decisions.get("removals"))
         inserted = _apply_additions(
             conn, brand_id, variant_id, decisions.get("additions"))
         prices_updated = _apply_price_updates(

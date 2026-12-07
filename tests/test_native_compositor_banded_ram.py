@@ -352,6 +352,103 @@ def test_banded_group_shadow_has_no_seam(tmp_path, monkeypatch):
     assert np.array_equal(full_bg[rows], band_bg[rows]), "costura en la banda 512"
 
 
+def test_banded_vector_stroke_crossing_band_has_no_seam(tmp_path, monkeypatch):
+    """Un marco vectorial con trazo (vstk) cruzando la fila 512 no debe dibujar costura horizontal."""
+    doc = _make_doc(tmp_path, 240, 700, 3, "RGB")
+    chfile = _ChannelFile()
+    bg = _solid(1, "Fondo oscuro", _rgb((15, 15, 18)),
+                {"top": 0, "left": 0, "bottom": 700, "right": 240})
+    vm = _vector_mask(240, 700, 80, 640, 30, 210)
+    vstk = {
+        "fillEnabled": False,
+        "strokeEnabled": True,
+        "strokeStyleLineWidth": {"unit": "#Pxl", "value": 10.0},
+        "strokeStyleOpacity": 100.0,
+        "strokeStyleContent": {"Clr ": _rgb((255, 255, 255))},
+    }
+    frame = _solid(2, "Marco", _rgb((255, 255, 255)),
+                   {"top": 0, "left": 0, "bottom": 0, "right": 0},
+                   vector_mask=vm, vector_stroke=vstk, effects=_shadow_fx(dist=4.0, blur=6.0))
+    # Tambien con relleno activo + trazo + mascara de usuario
+    vm2 = _vector_mask(240, 700, 400, 610, 60, 180)
+    vstk2 = {
+        "fillEnabled": True,
+        "strokeEnabled": True,
+        "strokeStyleLineWidth": {"unit": "#Pxl", "value": 8.0},
+        "strokeStyleOpacity": 100.0,
+        "strokeStyleContent": {"Clr ": _rgb((250, 210, 40))},
+    }
+    box = _solid(3, "Caja", _rgb((40, 90, 180)),
+                 {"top": 0, "left": 0, "bottom": 0, "right": 0},
+                 vector_mask=vm2, vector_stroke=vstk2)
+    box["mask"] = {
+        "top": 420, "left": 50, "bottom": 600, "right": 190,
+        "default_color": 255, "invert": False, "disabled": False,
+    }
+    box["channel_offsets"][-2] = chfile.add((_soft_alpha(180, 140) * 255.0).astype(np.uint8))
+    doc.records.extend([bg, frame, box])
+    _finish_doc(doc, chfile, [bg, frame, box])
+
+    full_bg, _ = _render(doc, monkeypatch, banded=False, orig=False)
+    band_bg, _ = _render(doc, monkeypatch, banded=True, orig=False)
+    assert np.array_equal(full_bg, band_bg), "costura horizontal en trazo vectorial (vstk) en fila 512"
+
+
+def test_banded_vector_gradient_and_inner_fx_have_no_seam(tmp_path, monkeypatch):
+    """Gradiente vectorial, GrFl, IrSh, IrGl y ebbl cruzando la fila 512 empatan pixel a pixel."""
+    doc = _make_doc(tmp_path, 240, 700, 3, "RGB")
+    chfile = _ChannelFile()
+    bg = _solid(1, "Fondo", _rgb((20, 25, 30)),
+                {"top": 0, "left": 0, "bottom": 700, "right": 240})
+
+    # Forma vectorial con gradient_fill cruzando y=512
+    vm_grad = _vector_mask(240, 700, 120, 660, 20, 110)
+    vgrad = _gradient(
+        2, "FormaGrad",
+        [(0, _rgb((255, 20, 20))), (4096, _rgb((20, 60, 255)))],
+        {"top": 0, "left": 0, "bottom": 0, "right": 0},
+        angle=90.0, vector_mask=vm_grad,
+    )
+
+    # Forma con IrSh + IrGl + ebbl + GrFl cruzando y=512
+    inner_fx = {
+        "masterFXSwitch": True,
+        "global_angle": 120.0,
+        "effects": [
+            {"key": "GrFl", "enabled": True, "params": {
+                "Opct": 70.0, "Md": "Nrml", "Angl": 90.0, "Rvrs": False,
+                "Grad": {"Clrs": [
+                    {"Lctn": 0, "Clr ": _rgb((240, 200, 40))},
+                    {"Lctn": 4096, "Clr ": _rgb((40, 180, 220))},
+                ]},
+            }},
+            {"key": "IrSh", "enabled": True, "params": {
+                "Dstn": 6.0, "blur": 8.0, "Ckmt": 0.0, "Opct": 65.0,
+                "Md": "Mltp", "uglg": True, "color": _rgb((0, 0, 0)),
+            }},
+            {"key": "IrGl", "enabled": True, "params": {
+                "blur": 6.0, "Ckmt": 0.0, "Opct": 50.0,
+                "Md": "Scrn", "color": _rgb((255, 255, 200)),
+            }},
+            {"key": "ebbl", "enabled": True, "params": {
+                "blur": 5.0, "uglg": True, "Lald": 30.0,
+                "hglO": 60.0, "sdOp": 60.0,
+            }},
+        ],
+    }
+    fx_shape = _shape(
+        3, "FormaInnerFX", _rgb((180, 90, 50)),
+        {"top": 350, "left": 125, "bottom": 640, "right": 225},
+        240, 700, effects=inner_fx,
+    )
+    doc.records.extend([bg, vgrad, fx_shape])
+    _finish_doc(doc, chfile, [bg, vgrad, fx_shape])
+
+    full_bg, _ = _render(doc, monkeypatch, banded=False, orig=False)
+    band_bg, _ = _render(doc, monkeypatch, banded=True, orig=False)
+    assert np.array_equal(full_bg, band_bg), "costura en gradiente vectorial o efectos internos en fila 512"
+
+
 def test_banded_gradient_matches_full_gradient():
     stops = [
         {"Lctn": 0, "Clr ": _rgb((255, 0, 0))},

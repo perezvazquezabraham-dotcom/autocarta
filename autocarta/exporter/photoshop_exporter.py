@@ -26,7 +26,7 @@ import sqlite3
 from decimal import Decimal
 
 from autocarta import links_model
-from autocarta.blueprint import validator
+from autocarta.blueprint import matcher, validator
 from autocarta.blueprint.store import BlueprintStore
 from autocarta.blueprint.validator import plan_updates
 from autocarta.blueprint.visibility import is_layer_active_in_page
@@ -306,6 +306,7 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         src = source_by_index.get(upd["layer_index"]) or {}
         layers.append({
             "id": "layer_%d" % upd["layer_index"],
+            "layer_index": upd["layer_index"],
             "page_name": TC._slot_page({"layer_path": path}),
             "layer_path": path,
             "layer_name": upd.get("layer_name"),
@@ -799,6 +800,117 @@ def _resolve_layer(new_layers: list, path: str, layer_index=None, expected_text=
     return None
 
 
+def _text_engine(layer: dict) -> dict:
+    return ((layer.get("text") or {}).get("engine") or {})
+
+
+def _area_line_inside(rec: dict, bbox: dict, engine: dict,
+                      transform: list | None) -> bool:
+    """Misma regla que ``matcher._visible_line_limit``: baseline visual dentro
+    del bbox raster y de la altura de la caja Area Text (``box_bounds``)."""
+    try:
+        bottom = float((bbox or {}).get("bottom"))
+    except (TypeError, ValueError):
+        return True
+    if bottom <= 0:
+        return True
+    try:
+        vy = float(rec.get("visual_y", rec.get("y", 0.0)))
+    except (TypeError, ValueError):
+        return True
+    if vy > bottom + 2.0:
+        return False
+    box = (engine or {}).get("box_bounds")
+    if isinstance(box, (list, tuple)) and len(box) == 4:
+        tr = transform or [1, 0, 0, 1, 0, 0]
+        try:
+            sy = abs(float(tr[3] or 1.0)) or 1.0
+            ty = float(tr[5] or 0.0)
+            height = abs(float(box[3]) - float(box[1]))
+        except (TypeError, ValueError, IndexError):
+            return True
+        if height > 0 and (vy - ty) / sy > height + 1.0:
+            return False
+    return True
+
+
+def _line_at(recs: list, pos: int) -> dict | None:
+    for rec in recs:
+        if rec.get("s", 0) <= pos < rec.get("e", 0):
+            return rec
+    return recs[-1] if recs else None
+
+
+def _replacement_new_spans(replacements: list) -> list:
+    """``(rep, pos_original, inicio_nuevo, fin_nuevo)`` de cada reemplazo ya
+    aplicado sobre el texto nuevo (mismo corrimiento que ``applyReplacements``)."""
+    ordered = sorted(replacements or [], key=lambda r: int(r.get("start", 0)))
+    shift = 0
+    spans = []
+    for rep in ordered:
+        start = int(rep.get("start", 0))
+        end = int(rep.get("end", start))
+        new_start = start + shift
+        new_end = new_start + len(str(rep.get("new", "")))
+        spans.append((rep, start, new_start, new_end))
+        shift += (new_end - new_start) - (end - start)
+    return spans
+
+
+def _area_text_clip_issues(old_layer: dict, new_layer: dict, replacements: list,
+                           layer_path: str) -> tuple[bool, list, list]:
+    """Precios que Photoshop recorto fuera de una caja Area Text al guardar.
+
+    En ``shape_type == 1`` el texto puede seguir en ``EngineData`` mucho mas
+    alla de la caja: existe pero NO se ve en la carta. Se compara el renglon
+    del token editado ANTES de editar (dentro) contra el guardado (bbox y
+    altura de caja reales). Devuelve ``(aplica, problems, warnings)``.
+    """
+    old_eng = _text_engine(old_layer)
+    if old_eng.get("shape_type") != 1:
+        return False, [], []
+    new_bbox = new_layer.get("bbox") or {}
+    try:
+        if float(new_bbox.get("bottom")) <= 0:
+            return False, [], []
+    except (TypeError, ValueError):
+        return False, [], []
+    # shortcut: line_records separa solo por "\r" explicito (no modela el
+    # auto-wrap del Area Text), medir glifos si aparecen recortes por wrap.
+    old_recs = matcher.line_records(old_layer)
+    new_recs = matcher.line_records(new_layer)
+    if not old_recs or not new_recs:
+        return False, [], []
+    old_bbox = old_layer.get("bbox") or {}
+    old_tr = (old_layer.get("text") or {}).get("transform")
+    new_tr = (new_layer.get("text") or {}).get("transform")
+    new_eng = _text_engine(new_layer)
+    problems, warnings = [], []
+    for rep, old_pos, new_start, new_end in _replacement_new_spans(replacements):
+        if new_end <= new_start:
+            continue
+        old_rec = _line_at(old_recs, old_pos)
+        if old_rec is None or not _area_line_inside(old_rec, old_bbox, old_eng, old_tr):
+            continue  # ya estaba fuera antes: no lo causo el guardado
+        new_rec = _line_at(new_recs, new_start)
+        if new_rec is not None and _area_line_inside(new_rec, new_bbox, new_eng, new_tr):
+            continue
+        problems.append(
+            "area_text_clipped: Precio recortado fuera de la caja de texto tras "
+            "guardar en Photoshop en %s (token %r)" % (layer_path, rep.get("new")))
+    # Renglones que antes se veian completos y tras guardar quedaron fuera de
+    # la caja (aunque el token editado no se haya podido ubicar).
+    old_limit = matcher._visible_line_limit(old_layer, old_recs)
+    new_limit = matcher._visible_line_limit(new_layer, new_recs)
+    if (old_limit is not None and old_limit >= len(old_recs)
+            and new_limit is not None and new_limit < len(new_recs)):
+        warnings.append(
+            "area_text_clipped: %s tiene %d renglon(es) fuera de la caja Area "
+            "Text tras guardar en Photoshop"
+            % (layer_path, len(new_recs) - new_limit))
+    return True, problems, warnings
+
+
 def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
                     plan: dict, db_prices: dict, font_map: dict | None = None,
                     expected_hidden_paths: set[str] | None = None,
@@ -845,6 +957,8 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
     layers_checked = []
     renamed_layers = []
     resolved_by_index = {}
+    area_checked = 0
+    area_clipped = []
     for li, upd in sorted(ready_by_index.items()):
         old_layer = source_by_index.get(li)
         new_layer = _resolve_layer(new.get("layers") or [], upd["layer_path"],
@@ -857,6 +971,15 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
         if new_layer.get("path") != upd["layer_path"]:
             renamed_layers.append({"layer_index": li, "old_path": upd["layer_path"],
                                    "new_path": new_layer.get("path")})
+        if old_layer is not None:
+            applies, clip_problems, clip_warnings = _area_text_clip_issues(
+                old_layer, new_layer, upd.get("replacements") or [],
+                upd["layer_path"])
+            if applies:
+                area_checked += 1
+                problems.extend(clip_problems)
+                warnings.extend(clip_warnings)
+                area_clipped.extend(clip_problems + clip_warnings)
         new_text = ((new_layer.get("text") or {}).get("text")) or ""
         if _norm_cr(new_text) != _norm_cr(upd["new_text"]):
             problems.append("texto no coincide en %s" % upd["layer_path"])
@@ -1002,6 +1125,7 @@ def verify_editable(editable_path: str, source_inspect: dict, blueprint: dict,
                   "violations": font_violations,
                   "futura_75_bold_runs": futura75_runs,
                   "edited_layers_checked": layers_checked},
+        "area_text": {"checked": area_checked, "clipped": area_clipped},
         "visibility": {"ok": not vis_failures, "layers_checked": vis_checked,
                        "groups_checked": groups_checked, "flips": vis_flips},
         "hidden_skipped": plan.get("hidden_skipped") or [],

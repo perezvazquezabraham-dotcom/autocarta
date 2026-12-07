@@ -1328,10 +1328,11 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
     band_y1 = int(min(h, round(max(baselines) * f + 2.5 * font_view)))
     band_slice = ink[band_y0:max(band_y0 + 1, band_y1), x_left_min:x_right]
     paper = float(np.median(band_slice)) if band_slice.size else float(np.median(ink))
-    if paper > 90.0:
-        dark = ink < max(60.0, paper - 45.0)
-    else:
-        dark = ink > max(70.0, paper + 55.0)
+    # Tinta = pixel LEJOS del papel en cualquier direccion: texto oscuro sobre
+    # papel crema o texto blanco sobre pagina negra. El umbral direccional
+    # (`ink < paper - 45` / `ink > paper + 55`) dejaba quietos los platillos
+    # blancos de las paginas oscuras.
+    ink_mask = np.abs(ink - paper) > 45.0
     margin_y = max(2, int(round(0.05 * font_view)))
     gap_limit = max(8, int(round(0.85 * font_view)))
     lead_limit = 0.95 * font_view
@@ -1351,7 +1352,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             continue
         # Zona X del texto: bloque de columnas con tinta a la izquierda del
         # precio dentro de su columna, para no mezclar columnas ni fotos.
-        col_ink = dark[wy0:max_y, x_left_min:x_right].sum(axis=0)
+        col_ink = ink_mask[wy0:max_y, x_left_min:x_right].sum(axis=0)
         ink_cols = np.nonzero(col_ink > 1)[0] + x_left_min
         if ink_cols.size == 0:
             # Fila sin tinta en la ventana (el precio puede ir desfasado de la
@@ -1362,7 +1363,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             if int(c) - xb > gap_limit:
                 break
             xb = int(c)
-        counts = dark[wy0:max_y, xa:xb + 1].sum(axis=1)
+        counts = ink_mask[wy0:max_y, xa:xb + 1].sum(axis=1)
         bands = []
         in_band = False
         start = 0
@@ -1394,7 +1395,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         return None
     block0 = min(r[0] for r in rows)
     block1 = max(r[1] for r in rows)
-    col_counts = dark[block0:block1, x_left_min:x_right].sum(axis=0)
+    col_counts = ink_mask[block0:block1, x_left_min:x_right].sum(axis=0)
     ink_cols = np.nonzero(col_counts > 0)[0] + x_left_min
     if ink_cols.size == 0:
         return None
@@ -1699,7 +1700,9 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
         y_top = max(0, min(int(r[0]) for r in rows))
         y_bot = min(h, max(int(r[1]) for r in rows))
         lum = arr[y_top:y_bot, x0:x1].astype(np.float32).mean(axis=2)
-        ink = lum > max(70.0, float(np.median(lum)) + 55.0)
+        # Contraste en AMBOS sentidos: texto oscuro sobre papel claro o texto
+        # claro sobre pagina oscura.
+        ink = np.abs(lum - float(np.median(lum))) > 55.0
         gap = max(8.0, 2.0 * float(layout.get("gap") or 0))
         keep = []
         for k in moved_indices:

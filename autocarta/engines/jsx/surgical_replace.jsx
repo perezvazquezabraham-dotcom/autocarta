@@ -279,18 +279,29 @@ function applyReplacements(text, reps) {
     return out;
 }
 
-// Ajusta from/to (replica exacta de text_edit.adjust_ranges).
 function adjustFromTo(f, t, reps) {
+    // Reparte el texto nuevo de un reemplazo [s,e)->new entre los rangos que
+    // toca (un precio puede venir partido en 2 StyleRuns cosmeticos). El rango
+    // que contiene `s` absorbe lo insertado, los intermedios colapsan y el
+    // ultimo conserva su cola. NUNCA lanza (igual que batch_update.jsx).
     var ordered = reps.slice(0).sort(function (a, b) { return b.start - a.start; });
     for (var i = 0; i < ordered.length; i++) {
         var s = ordered[i].start, e = ordered[i].end;
-        var delta = ordered[i]["new"].length - (e - s);
-        if (t <= s) { continue; }
-        if (f >= e) { f += delta; t += delta; }
-        else {
-            if (!(f <= s && t >= e)) { throw new Error("reemplazo cruza el limite de un rango"); }
-            t += delta;
+        var L = String(ordered[i]["new"]).length;
+        var delta = L - (e - s);
+        if (e === s) {
+            // insercion pura: el run que arranca en `s` absorbe el texto nuevo
+            if (t <= s) { continue; }
+            if (f > s) { f += L; t += L; }
+            else { t += L; }
+            continue;
         }
+        if (t <= s) { continue; }
+        if (f >= e) { f += delta; t += delta; continue; }
+        if (f <= s && t >= e) { t += delta; continue; }
+        if (f <= s) { t = s + L; continue; }
+        if (t <= e) { f = s + L; t = s + L; continue; }
+        f = s + L; t += delta;
     }
     return [f, t];
 }

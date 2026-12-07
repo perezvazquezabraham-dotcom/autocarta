@@ -9476,7 +9476,11 @@
     const price_updates = es.priceUpdate
       ? (Array.isArray(preview.matched) ? preview.matched : [])
         .filter((m) => m.price_differs)
-        .map((m) => ({ product_id: m.product_id, new_price: m.excel_price }))
+        .map((m) => ({
+          product_id: m.product_id,
+          new_price: m.excel_price,
+          price_changes: Array.isArray(m.price_changes) ? m.price_changes : undefined,
+        }))
       : [];
     return { removals, additions, price_updates };
   }
@@ -10116,7 +10120,14 @@
     state.lastAuditReport = res || { ok: false, error: "No se pudo revisar la carta." };
     const issues = Array.isArray(state.lastAuditReport.text_issues)
       ? state.lastAuditReport.text_issues : [];
-    issues.forEach((item, idx) => { if (auditIsAutoFix(item)) auditSelected.add(idx); });
+    issues.forEach((item, idx) => {
+      if (!auditIsAutoFix(item)) return;
+      // missing_period es heurística: queda a mano para no meter puntos en
+      // subtítulos o encabezados por accidente. Los typos sí se marcan solos.
+      const kind = String(auditPick(item, ["kind", "tipo"]) || "").toLowerCase();
+      if (kind === "missing_period") return;
+      auditSelected.add(idx);
+    });
     await dishPromise;
     if (seq !== auditRunSeq) return;
     renderAudit();

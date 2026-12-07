@@ -26,6 +26,7 @@ import re
 import sqlite3
 from difflib import SequenceMatcher
 
+from .bilingual_glossary import bilingual_similarity
 from .blueprint.matcher import (core_tokens, name_similarity, normalize_name,
                                 strip_accents)
 from .blueprint.visibility import is_layer_active_in_page
@@ -318,6 +319,10 @@ def audit_template_texts(inspect_result: dict, template_id: int | None = None,
 PROBABLE_THRESHOLD = 0.80
 _CONFIDENCE_MIN = 0.40
 _PRICE_DIFF_MAX = 0.50
+# Un enlace se sospecha "a platillo distinto" solo si el texto no se parece casi
+# nada al producto; los enlaces bilingües (carta ES vs catálogo EN) se perdonan.
+_WRONG_BINDING_MAX = 0.30
+_BILINGUAL_BINDING_MIN = 0.80
 
 _EQUIV_PHRASES = (
     ("cerveza regular", "cerveza"),
@@ -851,7 +856,7 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         p["id"]: normalize_name(product_names[p["id"]]) for p in active}
     product_equiv = {pid: _equiv(norm) for pid, norm in product_norms.items()}
     bound_ids = {s.get("product_id") for s in slots
-                 if s.get("product_id") is not None}
+                 if s.get("product_id") is not None and s.get("layer_visible", 1)}
 
     missing = []
     for p in active:
@@ -919,6 +924,24 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         if cat_price is None:
             cat_price = catalog_price.get(pid)
         reasons = []
+        dish_text = str(slot.get("matched_dish_text") or "").strip()
+        product_name = product_names.get(pid) or ""
+        wrong_binding = False
+        _dish_low = dish_text.casefold()
+        _is_generic_or_size = (
+            bool(re.match(r"^platillo(?:\s+\w+)?$", _dish_low))
+            or (slot_label != "default" and slot_label.casefold() in _dish_low)
+            or _dish_low in {"vaso", "jarra", "copa", "botella", "chico", "mediano",
+                             "grande", "individual", "paquete", "combo", "ind", "paq"}
+        )
+        if dish_text and product_name and not _is_generic_or_size:
+            score = _similarity(dish_text, normalize_name(product_name))
+            if score < _WRONG_BINDING_MAX and bilingual_similarity(
+                    dish_text, product_name) < _BILINGUAL_BINDING_MIN:
+                wrong_binding = True
+                reasons.append(
+                    f'Posible enlace a platillo distinto: la carta dice '
+                    f'"{dish_text}" y el catálogo "{product_name}"')
         status = str(slot.get("status") or "")
         if status == "unmatched":
             reasons.append(f"confianza {confidence:.2f} (precio sin emparejar)")
@@ -933,7 +956,7 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
                     f"precio carta {card_price:g} vs catálogo {cat_price:g} "
                     f"({diff * 100:.0f}% de diferencia)")
         if reasons:
-            price_risks.append({
+            risk = {
                 "slot_id": slot.get("id"),
                 "template_id": tid,
                 "template_name": tname,
@@ -944,7 +967,10 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
                 "catalog_price": cat_price,
                 "confidence": round(confidence, 4),
                 "reason": "; ".join(reasons),
-            })
+            }
+            if wrong_binding:
+                risk["kind"] = "possible_wrong_binding"
+            price_risks.append(risk)
 
     text_issues.sort(key=lambda t: (
         t.get("template_id") or 0, t.get("layer_index") or 0, t["start"], t["kind"]))

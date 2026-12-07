@@ -189,25 +189,42 @@ def _clean(value) -> str:
     return " ".join(str(value).replace("\xa0", " ").split())
 
 
+# Celda de precio limpia: moneda opcional, "+", miles y decimales. Cualquier
+# otra palabra (``10%``, ``2 x 150``, ``150-200``) no es un precio: tomar el
+# primer numero que aparezca rompe la carta (``Salmón Roll 211 -> 2``).
+_PRICE_TEXT_RE = re.compile(
+    r"^[+]?[ \t]*(?:(?:\$|€)[ \t]*)?(?:(?:MXN|USD|EUR)[ \t]*)?"
+    r"(?P<num>\d{1,3}(?:\.\d{3})+,\d{1,2}"
+    r"|\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+    r"|\d+,\d{1,2}"
+    r"|\d+(?:\.\d+)?)"
+    r"[ \t]*(?:(?:\$|€)[ \t]*)?(?:(?:MXN|USD|EUR))?$",
+    re.IGNORECASE,
+)
+
+
 def _price_value(value):
-    """Decimal desde numero o texto sucio (``$1,250``, ``+ $90``, ``145 IND``)."""
+    """Decimal desde un numero o una celda de precio limpia (``$1,250``)."""
     if value is None or isinstance(value, bool):
         return None
     try:
         if isinstance(value, (int, float, Decimal)):
             dec = Decimal(str(value))
         else:
-            txt = _clean(value).replace("$", "").replace("€", "").replace("+", "")
-            txt = re.sub(r"\s*\.\s*", ".", txt)
-            if re.search(r"^\d+,\d{1,2}$", txt.strip()):
-                txt = txt.replace(",", ".")
-            else:
-                txt = txt.replace(",", "")
-            txt = txt.replace("MXN", "").replace("USD", "").replace("EUR", "").strip()
-            m = re.search(r"-?\d+(?:\.\d+)?", txt)
-            if not m:
+            txt = _clean(value)
+            if not txt or txt.startswith(("=", "'=")):
                 return None
-            dec = Decimal(m.group(0))
+            match = _PRICE_TEXT_RE.match(txt)
+            if not match:
+                return None
+            num = match.group("num")
+            if re.match(r"^\d{1,3}(?:\.\d{3})+,\d{1,2}$", num):
+                num = num.replace(".", "").replace(",", ".")
+            elif re.match(r"^\d+,\d{1,2}$", num):
+                num = num.replace(",", ".")
+            else:
+                num = num.replace(",", "")
+            dec = Decimal(num)
         return dec if dec.is_finite() else None
     except (InvalidOperation, ValueError):
         return None
@@ -5616,11 +5633,11 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
 
         rows = conn.execute(
             "SELECT p.menu_type, p.section, p.display_name, p.canonical_name, p.portion, "
-            "v.code AS variant, pp.current_price, pp.final_price "
+            "v.code AS variant, pp.price_label, pp.current_price, pp.final_price "
             "FROM products p JOIN product_prices pp ON pp.product_id=p.id "
             "JOIN variants v ON v.id=pp.variant_id JOIN brands b ON b.id=p.brand_id "
             "WHERE b.code=? AND pp.active_in_variant=1 "
-            "ORDER BY p.menu_type, p.section, p.canonical_name, v.id",
+            "ORDER BY p.menu_type, p.section, p.canonical_name, v.id, pp.id",
             (brand_code,)).fetchall()
     finally:
         conn.close()
@@ -5636,12 +5653,21 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
         s = m.setdefault(r["section"] or "", OrderedDict())
         key = r["canonical_name"]
         entry = s.setdefault(key, {"name": r["display_name"], "portion": r["portion"],
-                                   "actual": None, "prices": {}})
-        if entry["actual"] is None:
-            entry["actual"] = _price_value(r["current_price"])
-        final = _price_value(r["final_price"])
-        if final is not None or variant not in entry["prices"]:
-            entry["prices"][variant] = final
+                                   "actual": None, "prices": {}, "labels": {}})
+        label = _clean(r["price_label"]) or "default"
+        if label in ("default", "individual"):
+            if entry["actual"] is None:
+                entry["actual"] = _price_value(r["current_price"])
+            final = _price_value(r["final_price"])
+            if final is not None or variant not in entry["prices"]:
+                entry["prices"][variant] = final
+        else:
+            # Etiquetas extra (paquete, opcion...): una columna propia por
+            # variante para que el round-trip no pierda ningun precio.
+            val = _price_value(r["final_price"])
+            if val is None:
+                val = _price_value(r["current_price"])
+            entry["labels"].setdefault(label, {})[variant] = val
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -5653,8 +5679,19 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
     for menu in sorted(data):
         ws = wb.create_sheet(_safe_sheet_name(menu))
         sheet_names.append(ws.title)
+        menu_labels = sorted({lab for sec in data[menu].values()
+                              for p in sec.values() for lab in p["labels"]})
+        label_cols = []  # (etiqueta, variante|None, encabezado)
+        for lab in menu_labels:
+            pretty = _price_col_label(lab.replace("_", " "), 0)
+            if len(variants) > 1:
+                for v in variants:
+                    label_cols.append((lab, v, "%s %s" % (pretty, v)))
+            else:
+                label_cols.append((lab, None, pretty))
         headers = [escape_excel_cell_text(v) for v in
-                   ["Platillo", "Porción", "Actual"] + variants]
+                   ["Platillo", "Porción", "Actual"] + variants +
+                   [h for _lab, _v, h in label_cols]]
         ws.append(headers)
         for cell in ws[1]:
             cell.fill = _HDR_FILL
@@ -5677,6 +5714,12 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
                           float(p["actual"]) if p["actual"] is not None else None]
                 for v in variants:
                     val = p["prices"].get(v)
+                    values.append(float(val) if val is not None else None)
+                for lab, v, _h in label_cols:
+                    if v is None:
+                        val = next(iter(p["labels"].get(lab, {}).values()), None)
+                    else:
+                        val = p["labels"].get(lab, {}).get(v)
                     values.append(float(val) if val is not None else None)
                 ws.append(values)
                 rows_written += 1
@@ -6049,18 +6092,31 @@ def _excel_header_row(rows: list) -> tuple[int, str]:
 
 def _price_col_label(value, index: int) -> str:
     text = _clean(value) or get_column_letter(index + 1)
-    if text.isupper() or text.islower():
+    # "IND"/"PAQ"/"S/PQ" son siglas de carta: no se parten en Title Case.
+    if len(text) >= 6 and (text.isupper() or text.islower()):
         text = text[:1].upper() + text[1:].lower()
     return text
+
+
+_PKG_PRICE_PAT = r"c\s*/\s*pq|paquete|\bpaq\b|\bcombo\b"
+_IND_PRICE_PAT = r"s\s*/\s*pq|sin paquete|\bind\b|\bindividual\b"
+# Columnas que traen numeros pero nunca son el precio del platillo.
+_NON_PRICE_HEADER_RE = re.compile(
+    r"%|costo|cost|utilidad|margen|incremento|cantidad|qty|unidades|"
+    r"notas?|comentario|clave|sku", re.IGNORECASE)
 
 
 def _price_col_rank(label: str) -> int:
     from autocarta import excel_sync as _es
 
     norm = _es.canonical_name(label)
-    if "final" in norm or "2027" in norm or "nuevo" in norm:
+    if re.search(_PKG_PRICE_PAT, norm):
+        return -1
+    if "final" in norm or "2027" in norm or "nuevo" in norm or "nueva" in norm:
         return 3
-    if "s/pq" in norm or "sin paquete" in norm:
+    if re.search(_IND_PRICE_PAT, norm):
+        return 2
+    if _branch_key(label):
         return 2
     if "actual" in norm:
         return 1
@@ -6123,7 +6179,10 @@ def preview_excel_columns(xlsx_path, sheet_name=None) -> dict:
 
     for j, cell in enumerate(header):
         norm = _es.canonical_name(cell)
-        if not re.search(r"precio|price|pvp|s\s*/\s*pq|sin paquete", norm):
+        if re.search(_PKG_PRICE_PAT, norm):
+            continue
+        if not (re.search(r"precio|price|pvp", norm)
+                or re.search(_IND_PRICE_PAT, norm)):
             continue
         if j == name_col:
             continue
@@ -6136,25 +6195,42 @@ def preview_excel_columns(xlsx_path, sheet_name=None) -> dict:
         for j in range(width):
             if j == name_col:
                 continue
+            norm = _es.canonical_name(header[j] if j < len(header) else None)
+            if norm and (re.search(_PKG_PRICE_PAT, norm)
+                         or _NON_PRICE_HEADER_RE.search(norm)):
+                continue
             if any(j < len(r) and _es._as_price(r[j]) is not None for r in below):
                 price_col_options.append(_price_option(j))
 
+    def _best_price_option(options):
+        return max(options, key=lambda o: (_price_col_rank(o["name"]), o["index"]),
+                   default=None)
+
     # En empate gana la ultima columna numerica: el precio 2027 vive a la
     # derecha del 2026 y ambas suelen llamarse "precio actual".
-    best_price = max(price_col_options,
-                     key=lambda o: (_price_col_rank(o["name"]), o["index"]),
-                     default=None)
+    best_price = _best_price_option(price_col_options)
+    # "Actual" es la foto del precio viejo: manda la columna editable que
+    # esta a su derecha (Puebla, Teziutlan, General...). Sin esto, el
+    # round-trip del Excel exportado aplica 0 cambios.
+    if best_price is not None and "actual" in _es.canonical_name(best_price["name"]):
+        right = [o for o in price_col_options
+                 if o["index"] > best_price["index"]
+                 and not _NON_PRICE_HEADER_RE.search(
+                     _es.canonical_name(o["name"]))]
+        if right:
+            # Mejor rango; entre sucursales empatadas, la primera a la derecha.
+            best_price = max(right, key=lambda o: (
+                _price_col_rank(o["name"]), -o["index"]))
 
-    pkg_pat = r"c\s*/\s*pq|paquete|combo"
     return {"ok": True, "sheets": sheets, "sheet_name": target,
             "header_row": hdr_idx + 1, "columns": columns, "samples": samples,
             "header": list(header),
             "name_col": name_col,
             "price_col": best_price["index"] if best_price else
-            _find(r"precio|price", exclude=pkg_pat),
+            _find(r"precio|price", exclude=_PKG_PRICE_PAT),
             "price_col_label": best_price["label"] if best_price else None,
             "price_col_options": price_col_options,
-            "package_price_col": _find(pkg_pat),
+            "package_price_col": _find(_PKG_PRICE_PAT),
             "family_col": _find(r"familia|categoria|seccion|grupo|tipo")}
 
 
@@ -6298,6 +6374,21 @@ def inspect_excel_for_import(xlsx_path, db_path=None, brand_code="",
         pv = preview_excel_columns(xlsx_path, sh)
         if not pv.get("ok"):
             pv = {}
+        price_col = pv.get("price_col")
+        price_label = pv.get("price_col_label")
+        # Libro con una columna por sucursal: recomendar la de la sucursal de
+        # la hoja (Puebla vs Teziutlan), no la ultima columna numerica.
+        branch = (matched or base) if (sheet_hint or file_hint) \
+            else (active or matched or base)
+        branch_toks = set(_norm_tokens("%s %s" % (
+            (branch or {}).get("code") or "", (branch or {}).get("name") or "")))
+        if branch_toks:
+            for opt in pv.get("price_col_options") or []:
+                if any(t in branch_toks and len(t) >= 3
+                       for t in _norm_tokens(opt.get("name") or "")):
+                    price_col = opt.get("index")
+                    price_label = opt.get("label")
+                    break
         sheets_out.append({
             "sheet_name": sh,
             "variant_hint": hint,
@@ -6308,8 +6399,8 @@ def inspect_excel_for_import(xlsx_path, db_path=None, brand_code="",
             "selected_by_default": bool(sheet.get("selected_by_default")),
             "reason": reason,
             "name_col": pv.get("name_col"),
-            "price_col": pv.get("price_col"),
-            "price_col_label": pv.get("price_col_label"),
+            "price_col": price_col,
+            "price_col_label": price_label,
             "price_col_options": pv.get("price_col_options") or [],
         })
     return {"ok": True, "file_name": os.path.basename(str(xlsx_path)),
@@ -6322,14 +6413,16 @@ def _resolve_column(value, header: tuple) -> int:
     if isinstance(value, int):
         return value
     text = _clean(value)
-    if re.fullmatch(r"[A-Za-z]{1,3}", text):
-        return column_index_from_string(text.upper()) - 1
     if text.isdigit():
         return int(text)
     norm = _matcher.normalize_name(text)
+    # El encabezado manda antes que la letra: "IND"/"PAQ" son columnas de
+    # precio, no las letras I-N-D (columna 247 en Excel).
     for i, cell in enumerate(header):
         if _matcher.normalize_name(_clean(cell)) == norm:
             return i
+    if re.fullmatch(r"[A-Za-z]{1,3}", text):
+        return column_index_from_string(text.upper()) - 1
     raise ValueError("columna no encontrada: %r" % value)
 
 
@@ -6454,6 +6547,18 @@ def _price_fit(new_price, old_price) -> float:
     return lo / hi if hi > 0 else 0.5
 
 
+def _suspicious_price_reason(old, new) -> str | None:
+    """Aviso de posible error de dedo; nunca bloquea la importacion."""
+    if new is None:
+        return None
+    if new >= Decimal("10000"):
+        return "es demasiado alto"
+    if (old is not None and old >= Decimal("20") and new > old * 5
+            and new - old >= Decimal("1000")):
+        return "sube mas de 5 veces"
+    return None
+
+
 _PORTION_TAIL_RE = re.compile(r"\(.*$")
 _MEASURE_TAIL_RE = re.compile(
     r"\b\d+(?:[.,]\d+)?\s*(?:ml|g|gr|kg|l|lt|oz|pz|pza|pzas|pcs)\b.*$", re.I
@@ -6469,16 +6574,68 @@ def _excel_core(name) -> str:
     return " ".join(t for t in text.split() if t not in ("el", "la", "los", "las"))
 
 
+_NAME_STOPWORDS = frozenset({
+    "de", "del", "la", "las", "los", "el", "con", "y", "o", "a", "al",
+    "en", "para", "por", "su", "tu", "un", "una", "e", "u", "the", "of",
+    "and", "with",
+})
+# Categoria que comparten dos platillos ("Omelette de jamon" vs "Omelette de
+# verduras"): no distingue por si sola; el contenido de la derecha manda.
+_CATEGORY_WORDS = frozenset({
+    "omelette", "omelettes", "omelet", "omelets", "huevo", "huevos",
+    "chilaquiles", "chilaquil", "panino", "panini", "taco", "tacos",
+    "sopa", "sopas", "ensalada", "ensaladas", "agua", "aguas", "jugo",
+    "jugos", "cafe", "cafes", "te", "tes", "cerveza", "cervezas", "bowl",
+    "bowls", "toast", "tostada", "tostadas",
+})
+# Productos de una sola palabra que son ingrediente/guarnicion: no deben
+# absorber un platillo compuesto ("Sopa de tortilla" vs "TORTILLA").
+_INGREDIENT_ONLY = frozenset({
+    "tortilla", "tortillas", "salsa", "salsas", "guacamole", "guacamoles",
+})
+
+
+def _match_word(left: str, right: str) -> bool:
+    """Igualdad o error de dedo real entre dos palabras del nombre."""
+    if left == right:
+        return True
+    if min(len(left), len(right)) < 4:
+        return False
+    return _matcher.name_similarity(left, right) >= 0.84
+
+
+def _significant_tokens(core: str) -> list[str]:
+    return [t for t in core.split()
+            if t not in _NAME_STOPWORDS and t not in _CATEGORY_WORDS]
+
+
+def _core_compatible(left_core: str, right_core: str) -> bool:
+    """Los dos nombres pueden ser el mismo platillo (misma cabeza y contenido)."""
+    left = _significant_tokens(left_core)
+    right = _significant_tokens(right_core)
+    if not left or not right:
+        return True
+    # Cabeza distinta = otro platillo ("Rib eye" vs "Guacamole de rib eye").
+    if len(left) >= 2 and len(right) >= 2 and not (
+            any(_match_word(left[0], w) for w in right)
+            and any(_match_word(right[0], w) for w in left)):
+        return False
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    return all(any(_match_word(w, other) for other in long) for w in short)
+
+
 def _excel_match_score(excel_name, prod, family_text="", row_menu="") -> float:
     score = _matcher.name_similarity(
         _matcher.normalize_name(excel_name), prod["norm"])
     e_core = _excel_core(excel_name)
     p_core = _excel_core(prod.get("display_name") or prod.get("canonical_name"))
+    compatible = True
     if e_core and p_core:
         score = max(score, _matcher.name_similarity(e_core, p_core))
+        compatible = e_core == p_core or _core_compatible(e_core, p_core)
     if e_core and e_core == p_core:
         score = max(score, 0.95)
-    if len(e_core) >= 10 and len(p_core) >= 10:
+    if compatible and len(e_core) >= 10 and len(p_core) >= 10:
         if e_core.startswith(p_core) or p_core.startswith(e_core):
             score = max(score, 0.93)
         else:
@@ -6490,10 +6647,12 @@ def _excel_match_score(excel_name, prod, family_text="", row_menu="") -> float:
             if shared >= 10:
                 score = max(score, 0.90)
     fam_core = _excel_core(family_text)
+    family_supported = False
     if fam_core and e_core and p_core:
         combo = (fam_core + " " + e_core).strip()
         combo_sim = _matcher.name_similarity(combo, p_core)
         if combo == p_core:
+            family_supported = True
             combo_sim = max(combo_sim, 0.96)
         if combo_sim >= _MATCH_THRESHOLD and fam_core.split()[0] in p_core.split():
             score = max(score, combo_sim)
@@ -6508,6 +6667,11 @@ def _excel_match_score(excel_name, prod, family_text="", row_menu="") -> float:
             score -= 0.30
     if row_menu and _lookup_norm(prod.get("menu_type")) == row_menu:
         score += 0.06
+    # Un ingrediente suelto nunca gana a un platillo compuesto por el nombre.
+    ingredient_only = bool(len(p_toks) == 1 and p_toks[0] in _INGREDIENT_ONLY
+                           and len(e_toks) > 1)
+    if (not compatible or ingredient_only) and not family_supported:
+        score = min(score, 0.78)
     return min(score, 1.0)
 
 
@@ -6531,7 +6695,7 @@ def _sheet_columns(pv, name_col, price_col, package_price_col, family_col):
                 return j
         return None
 
-    pkg_pat = r"c\s*/\s*pq|paquete|combo"
+    pkg_pat = _PKG_PRICE_PAT
     ni = _try(name_col)
     if ni is None:
         ni = pv.get("name_col")
@@ -6618,6 +6782,8 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         "collisions": [], "sheet_routing": [], "skipped_sheets": [],
         "applied_sheets": [], "ignored_sheets": ignored_sheets,
         "skipped": 0, "batch_id": None, "menu_counts": {}, "dual_prices": 0,
+        "missing_products": [], "skipped_details": [],
+        "suspicious_prices": [], "warnings": [],
     }
     repo = CatalogRepository(db_path)
     try:
@@ -6709,6 +6875,8 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         # Registro por price_id para elegir el mejor ajuste ante duplicados y reportar colisiones.
         best_for_price: dict[int, dict] = {}
         claimed_price_ids: set[int] = set()
+        matched_products: dict[int, set[int]] = {}
+        target_vids: list[int] = []
         wb = load_workbook(xlsx_path, data_only=True, read_only=True)
         try:
             for sh, pv, cols in sheets:
@@ -6746,6 +6914,31 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                     var_products = products_by_variant.get(target_vid) or {}
                     var_prices = price_rows_by_variant.get(target_vid) or {}
 
+                target_vids.append(target_vid)
+                # Export con varias sucursales y etiquetas: usar la columna
+                # "Paquete Puebla"/"Paquete Teziutlan" que corresponde a la hoja.
+                header_cells = pv.get("header") or ()
+                pkg_cols = [j for j, h in enumerate(header_cells)
+                            if re.search(_PKG_PRICE_PAT, _clean(h), re.IGNORECASE)]
+                if pki is not None and len(pkg_cols) > 1:
+                    var_toks = set(_norm_tokens("%s %s" % (
+                        target_var.get("code") or "", target_var.get("name") or "")))
+                    for j in pkg_cols:
+                        if any(t in var_toks and len(t) >= 3
+                               for t in _norm_tokens(_clean(header_cells[j]))):
+                            pki = j
+                            break
+                # La columna de precio tambien debe ser la de la sucursal
+                # destino cuando el libro trae una por sucursal.
+                if forced_price is None and pi is not None:
+                    var_toks = set(_norm_tokens("%s %s" % (
+                        target_var.get("code") or "", target_var.get("name") or "")))
+                    for opt in pv.get("price_col_options") or []:
+                        if any(t in var_toks and len(t) >= 3
+                               for t in _norm_tokens(opt.get("name") or "")):
+                            pi = int(opt["index"])
+                            break
+
                 # Particionar productos por menu_type para evitar que Desayunos pise Comidas (y viceversa).
                 by_menu: dict[str, list[dict]] = {}
                 for prod in var_products.values():
@@ -6757,11 +6950,22 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                 hdr_idx = pv["header_row"] - 1
                 for excel_row, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
                     name = _clean(row[ni]) if ni < len(row) else ""
-                    price = _price_value(row[pi]) if pi < len(row) else None
+                    raw_price = row[pi] if pi < len(row) else None
+                    price = _price_value(raw_price)
                     # Precio <= 0 = encabezado de seccion (JUGOS, SOPAS, ...),
                     # no un platillo sin match.
                     if not name or price is None or price <= 0:
+                        if not name:
+                            reason = "sin nombre"
+                        elif price is None:
+                            reason = "precio vacío o no reconocido"
+                        else:
+                            reason = "precio cero o negativo"
                         report["skipped"] += 1
+                        report["skipped_details"].append({
+                            "row": excel_row, "raw_name": name,
+                            "raw_price": _clean(raw_price), "reason": reason,
+                            "sheet": sh})
                         continue
                     pkg_price = None
                     if pki is not None and pki < len(row):
@@ -6852,6 +7056,7 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                     best_sim, best = max(near, key=_cand_rank)
                     report["matched"] += 1
                     sheet_matched += 1
+                    matched_products.setdefault(target_vid, set()).add(int(best["id"]))
                     targets = []
                     for pr in eff_prices.get(best["id"], []):
                         if pr["price_label"] in ("default", "individual"):
@@ -6883,6 +7088,21 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
                                     raw_excel, "psychological_mvc")
                         old = _price_value(pr["final_price"] or pr["current_price"])
                         pfit = _price_fit(new_price, old)
+                        risky = _suspicious_price_reason(old, new_price)
+                        if risky:
+                            report["suspicious_prices"].append({
+                                "excel_row": excel_row, "excel_name": name,
+                                "catalog_name": best["display_name"],
+                                "variant": eff_var_code,
+                                "price_label": pr["price_label"],
+                                "old_price": _price_str(old),
+                                "new_price": _price_str(new_price),
+                                "reason": risky})
+                            report["warnings"].append(
+                                "Fila %d: '%s' pasaría de %s a %s (%s). "
+                                "Revisa el Excel antes de imprimir." % (
+                                    excel_row, name, _price_str(old),
+                                    _price_str(new_price), risky))
                         entry = {
                             "excel_row": excel_row, "excel_name": name,
                             "catalog_name": best["display_name"],
@@ -6940,6 +7160,29 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
         finally:
             wb.close()
 
+        # Productos activos de cada carta destino que el Excel no menciono.
+        seen_targets = set()
+        for vid in target_vids:
+            if vid in seen_targets:
+                continue
+            seen_targets.add(vid)
+            matched_ids = matched_products.get(vid) or set()
+            v_code = (variant_by_id.get(vid) or {}).get("code") or ""
+            for pid, prod in (products_by_variant.get(vid) or {}).items():
+                if pid in matched_ids:
+                    continue
+                prs = (price_rows_by_variant.get(vid) or {}).get(pid) or []
+                first = prs[0] if prs else {}
+                report["missing_products"].append({
+                    "product_id": pid,
+                    "catalog_name": prod.get("display_name"),
+                    "variant": v_code,
+                    "menu_type": prod.get("menu_type"),
+                    "section": prod.get("section"),
+                    "price": _price_str(first.get("final_price")
+                                        or first.get("current_price")),
+                })
+
         changes = []
         for entry in best_for_price.values():
             entry.pop("_pfit", None)
@@ -6968,7 +7211,7 @@ def import_universal_excel(xlsx_path, db_path, brand_code, category_code,
             try:
                 batch_id = repo.create_batch(
                     "universal_excel_import", "Importación Excel universal",
-                    {"file": str(xlsx_path), "brand": brand_code,
+                    {"file": os.path.basename(str(xlsx_path)), "brand": brand_code,
                      "category": category_code, "sheets": report["sheets"],
                      "sheet_routing": report["sheet_routing"]})
                 for c in changes:

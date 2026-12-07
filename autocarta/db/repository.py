@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from ..pricing import DEFAULT_RULE, round_price, to_decimal
@@ -20,9 +21,27 @@ from .schema import init_db
 _PRICE_FIELDS = ("current_price", "raw_excel_price", "final_price",
                  "cost_amount", "cost_pct", "increment_pct")
 
+_STAMP_LOCK = threading.Lock()
+_LAST_STAMP: str | None = None
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def utcnow_iso() -> str:
+    """ISO-8601 UTC con microsegundos y estrictamente creciente en el proceso.
+
+    El orden de Undo/Redo depende de este string: con resolución de segundos,
+    varios rollbacks caían en el mismo instante y el redo se atoraba.
+    """
+    global _LAST_STAMP
+    with _STAMP_LOCK:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        if _LAST_STAMP is not None and stamp <= _LAST_STAMP:
+            stamp = (datetime.fromisoformat(_LAST_STAMP)
+                     + timedelta(microseconds=1)).isoformat(timespec="microseconds")
+        _LAST_STAMP = stamp
+        return stamp
+
+
+_now = utcnow_iso
 
 
 def _s(value):
@@ -196,6 +215,49 @@ class CatalogRepository:
     def get_batch(self, batch_id: int):
         return self.conn.execute("SELECT * FROM change_batches WHERE id=?", (batch_id,)).fetchone()
 
+    def batch_brand_id(self, batch_id: int) -> int | None:
+        """Marca dueña de un lote (para Undo/Redo por marca activa).
+
+        Usa ``metadata_json.product_id`` y, si no, el ``product_id`` guardado
+        en los estados de ``price_history``. Devuelve ``None`` si el platillo
+        ya no existe (no se puede atribuir con certeza).
+        """
+        row = self.get_batch(batch_id)
+        if row is None:
+            return None
+        try:
+            meta = json.loads(row["metadata_json"] or "{}")
+        except (ValueError, TypeError):
+            meta = {}
+        brand = self._product_brand_id(meta.get("product_id"))
+        if brand is not None:
+            return brand
+        history = self.conn.execute(
+            "SELECT before_state, after_state FROM price_history WHERE batch_id=?",
+            (batch_id,)).fetchall()
+        for entry in history:
+            for text in (entry["before_state"], entry["after_state"]):
+                try:
+                    state = json.loads(text) if text else None
+                except (ValueError, TypeError):
+                    state = None
+                if isinstance(state, dict):
+                    brand = self._product_brand_id(state.get("product_id"))
+                    if brand is not None:
+                        return brand
+        return None
+
+    def _product_brand_id(self, product_id) -> int | None:
+        if product_id is None:
+            return None
+        try:
+            product_id = int(product_id)
+        except (TypeError, ValueError):
+            return None
+        row = self.conn.execute(
+            "SELECT brand_id FROM products WHERE id=?", (product_id,)).fetchone()
+        return int(row["brand_id"]) if row is not None else None
+
     def rollback_batch(self, batch_id: int, force: bool = False) -> int:
         """Revierte atómicamente un batch; devuelve el id del batch de rollback."""
         # M1: todo (lectura incluida) dentro de BEGIN IMMEDIATE para cerrar la
@@ -276,6 +338,11 @@ class CatalogRepository:
                         rev_type = "removed"
                     else:
                         rev_type = _change_type(_d(after["final_price"]), _d(before["final_price"]))
+                    if int(before.get("active_in_variant") or 0) == 1 and before.get("product_id"):
+                        self.conn.execute(
+                            "UPDATE products SET is_active=1 WHERE id=? AND is_active=0",
+                            (before["product_id"],),
+                        )
                 self.record_history(rb_id, pid, after, before, rev_type,
                                     product_created=bool(h["product_created"]))
             self.conn.execute("UPDATE change_batches SET rolled_back_at=? WHERE id=?", (_now(), batch_id))

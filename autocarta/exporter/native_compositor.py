@@ -632,21 +632,21 @@ def _sample_bezier_subpath(knots: list, closed: bool, doc_w: int, doc_h: int) ->
     return np.asarray(pts, dtype=np.float32)
 
 
-def rasterize_vector_mask(
+def _rasterize_vector_mask_with_full_bounds(
     vmask: dict, doc_w: int, doc_h: int,
     clip_rows: tuple[int, int] | None = None,
-) -> tuple[np.ndarray, tuple[int, int, int, int]]:
-    """Rasteriza ``vmask`` devolviendo ``(alpha_float32_roi, (top, left, bottom, right))``.
+) -> tuple[np.ndarray, tuple[int, int, int, int], tuple[int, int]]:
+    """Rasteriza ``vmask`` devolviendo ``(alpha, (top, left, bottom, right), (full_top, full_bottom))``.
 
     ``clip_rows`` limita la rasterizacion a esas filas del documento (bandas): el
     ROI devuelto es la interseccion y el resultado es identico al recorte del ROI
     completo (OpenCV rellena por pixel, sin dependencia entre filas).
     """
     if not vmask or vmask.get("disable"):
-        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0), (0, 0)
     subpaths = vmask.get("subpaths") or []
     if not subpaths:
-        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0), (0, 0)
 
     polys = []
     min_x, min_y = doc_w, doc_h
@@ -662,7 +662,7 @@ def rasterize_vector_mask(
         max_y = max(max_y, int(math.ceil(poly[:, 1].max())) + 2)
 
     if not polys:
-        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0), (0, 0)
 
     invert = bool(vmask.get("invert")) or bool(vmask.get("initial_fill_all"))
     if invert:
@@ -673,7 +673,7 @@ def rasterize_vector_mask(
         right = min(doc_w, max_x)
         bottom = min(doc_h, max_y)
     if bottom <= top or right <= left:
-        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+        return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0), (0, 0)
 
     # El rasterizado AA de OpenCV no es invariante al trasladar el poligono si el
     # ROI lo recorta: se dibuja sobre el ROI completo del poligono (igual que sin
@@ -683,7 +683,7 @@ def rasterize_vector_mask(
         top = max(top, int(clip_rows[0]))
         bottom = min(bottom, int(clip_rows[1]))
         if bottom <= top:
-            return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0)
+            return np.zeros((0, 0), dtype=np.float32), (0, 0, 0, 0), (full_top, full_bottom)
 
     rh, rw = full_bottom - full_top, right - left
     mask = np.full((rh, rw), 255 if vmask.get("initial_fill_all") else 0, dtype=np.uint8)
@@ -712,7 +712,18 @@ def rasterize_vector_mask(
         mask = mask[top - full_top:bottom - full_top]
     out = mask.astype(np.float32)
     out /= 255.0
-    return out, (top, left, bottom, right)
+    return out, (top, left, bottom, right), (full_top, full_bottom)
+
+
+def rasterize_vector_mask(
+    vmask: dict, doc_w: int, doc_h: int,
+    clip_rows: tuple[int, int] | None = None,
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Rasteriza ``vmask`` devolviendo ``(alpha_float32_roi, (top, left, bottom, right))``."""
+    out, bounds, _full_v = _rasterize_vector_mask_with_full_bounds(
+        vmask, doc_w, doc_h, clip_rows=clip_rows,
+    )
+    return out, bounds
 
 
 def rasterize_vector_stroke_paths(
@@ -1112,6 +1123,8 @@ def composite_layer_with_effects(
     opacity: float,
     fill_opacity: float,
     effects: dict | None,
+    grad_origin_y: int = 0,
+    grad_full_h: int | None = None,
 ) -> None:
     """Compone una capa junto con todos sus efectos ``lfx2`` activos."""
     n_ch = canvas_c.shape[-1]
@@ -1205,7 +1218,10 @@ def composite_layer_with_effects(
             md = _fx_blend_name(p.get("Md"), "norm")
             ang = float(p.get("Angl", 90.0))
             rev_g = bool(p.get("Rvrs", False))
-            grad = _render_gradient_array(p.get("Grad"), sh, sw, ang, n_ch, reverse=rev_g)
+            grad = _render_gradient_array(
+                p.get("Grad"), sh, sw, ang, n_ch, reverse=rev_g,
+                origin_y=grad_origin_y, full_h=grad_full_h,
+            )
             blended = blend_colors(layer_c, grad, md)
             layer_c = layer_c * (1.0 - op) + blended * op
             del grad, blended
@@ -2025,7 +2041,7 @@ def _apply_raster_mask_to_alpha(f, doc: LayeredDocument, rec: dict,
 
 
 def _layer_fx_pad(rec: dict) -> int:
-    """Margen en pixeles que los efectos externos (sombra/resplandor/trazo) pueden proyectar."""
+    """Margen en pixeles que los efectos de capa (sombra/resplandor/trazo/bisel) necesitan."""
     fx_obj = rec.get("effects")
     if not isinstance(fx_obj, dict) or not fx_obj.get("masterFXSwitch", True):
         return 0
@@ -2039,9 +2055,69 @@ def _layer_fx_pad(rec: dict) -> int:
             pad = max(pad, int(math.ceil(float(p.get("blur", 0.0)) * 1.5 + abs(float(p.get("Dstn", 0.0))))) + 8)
         elif k == "OrGl":
             pad = max(pad, int(math.ceil(float(p.get("blur", 5.0)) * 1.5)) + 8)
+        elif k == "IrSh":
+            pad = max(pad, int(math.ceil(float(p.get("blur", 5.0)) * 1.5 + abs(float(p.get("Dstn", 5.0))))) + 8)
+        elif k == "IrGl":
+            pad = max(pad, int(math.ceil(float(p.get("blur", 5.0)) * 1.5)) + 8)
+        elif k == "ebbl":
+            pad = max(pad, int(math.ceil(max(1.0, float(p.get("blur", 5.0))) * 1.5)) + 8)
         elif k == "FrFX":
             pad = max(pad, int(math.ceil(float(p.get("Sz", 1.0)))) + 6)
     return pad
+
+
+def _effects_have_grfl(effects: dict | None) -> bool:
+    """True si los efectos activos incluyen un Gradient Overlay (GrFl)."""
+    if not isinstance(effects, dict) or not effects.get("masterFXSwitch", True):
+        return False
+    return any(fx.get("enabled", True) and fx.get("key") == "GrFl" for fx in (effects.get("effects") or []))
+
+
+def _layer_full_vertical_span(rec: dict, doc: LayeredDocument, fx_pad: int) -> tuple[int, int]:
+    """Devuelve ``(full_top, full_bottom)`` sin recorte por banda para efectos posicionales (GrFl)."""
+    if rec.get("solid_color") is not None or rec.get("gradient_fill") is not None:
+        vm = rec.get("vector_mask")
+        has_real_m = (-3 in rec["channel_offsets"] and (rec.get("mask") or {}).get("real"))
+        has_user_m = (-2 in rec["channel_offsets"] and rec.get("mask") is not None)
+        vstk = rec.get("vector_stroke") or {}
+        if vm and not vm.get("disable") and not has_real_m:
+            subpaths = vm.get("subpaths") or []
+            if any(not sp.get("closed", True) for sp in subpaths) and vstk.get("strokeEnabled"):
+                sw_px = _extract_unit_float(vstk.get("strokeStyleLineWidth"), 1.0)
+                pad_o = int(math.ceil(sw_px)) + 3
+                min_y, max_y = doc.height, 0
+                for sp in subpaths:
+                    poly = _sample_bezier_subpath(sp["knots"], bool(sp.get("closed", True)), doc.width, doc.height)
+                    if poly.shape[0] >= 2:
+                        min_y = min(min_y, int(math.floor(poly[:, 1].min())) - pad_o)
+                        max_y = max(max_y, int(math.ceil(poly[:, 1].max())) + pad_o)
+                return max(0, min_y), min(doc.height, max_y)
+            invert = bool(vm.get("invert")) or bool(vm.get("initial_fill_all"))
+            if invert:
+                ft, fb = 0, doc.height
+            else:
+                min_y, max_y = doc.height, 0
+                for sp in subpaths:
+                    poly = _sample_bezier_subpath(sp["knots"], sp["closed"], doc.width, doc.height)
+                    if poly.shape[0] >= 3:
+                        min_y = min(min_y, int(math.floor(poly[:, 1].min())) - 2)
+                        max_y = max(max_y, int(math.ceil(poly[:, 1].max())) + 2)
+                ft, fb = max(0, min_y), min(doc.height, max_y)
+            if fb > ft and vstk.get("strokeEnabled"):
+                sw_px = _extract_unit_float(vstk.get("strokeStyleLineWidth"), 1.0)
+                if sw_px > 0.1 and INSP._color_from_desc(vstk.get("strokeStyleContent") or {}):
+                    pad = int(math.ceil(sw_px)) + 2
+                    return ft - pad, fb + pad
+            return ft, fb
+        if has_real_m or has_user_m:
+            m = rec["mask"]["real"] if has_real_m else rec["mask"]
+            default_on = (m["default_color"] > 0) ^ bool(m.get("invert"))
+            if default_on:
+                return 0, doc.height
+            return max(0, m["top"]), min(doc.height, m["bottom"])
+        return 0, doc.height
+    b = rec["bbox"]
+    return max(b["top"], -fx_pad), min(b["bottom"], doc.height + fx_pad)
 
 
 def _scale_effects(effects: dict | None, scale: float) -> dict | None:
@@ -2150,14 +2226,15 @@ def _build_layer_pixels(
                             )
                         out_a *= m_full
                     return out_c, out_a, st_t, st_l
-            va, (vt, vl, vb, vr) = rasterize_vector_mask(
+            vstk_sw = _extract_unit_float(vstk.get("strokeStyleLineWidth"), 1.0) if vstk.get("strokeEnabled") else 0.0
+            vstk_pad = (int(math.ceil(vstk_sw)) + 4) if (clip is not None and vstk.get("strokeEnabled") and vstk_sw > 0.1) else 0
+            va, (vt, vl, vb, vr), (full_vt0, full_vb0) = _rasterize_vector_mask_with_full_bounds(
                 vm, doc.width, doc.height,
-                clip_rows=None if clip is None else (band_y0 - fx_pad, band_y1 + fx_pad),
+                clip_rows=None if clip is None else (band_y0 - fx_pad - vstk_pad, band_y1 + fx_pad + vstk_pad),
             )
             if va.size == 0:
                 return None
             if va.size > 0:
-                vt0, vb0 = vt, vb
                 vh, vw = vb - vt, vr - vl
                 orig_vt, orig_vl, orig_vb, orig_vr = vt, vl, vb, vr
                 va_sil = None
@@ -2196,7 +2273,7 @@ def _build_layer_pixels(
                     col = np.broadcast_to(clr[None, None, :], (vh, vw, n_ch)).copy()
                 else:
                     ang = _extract_unit_float((rec["gradient_fill"] or {}).get("Angl"), 90.0)
-                    grad_origin, grad_full_h = (vt - vt0, vb0 - vt0) if clip is not None else (0, vh)
+                    grad_origin, grad_full_h = (vt - full_vt0, full_vb0 - full_vt0) if clip is not None else (0, vh)
                     col = _render_gradient_array(
                         (rec["gradient_fill"] or {}).get("Grad"), vh, vw, ang, n_ch,
                         reverse=bool((rec["gradient_fill"] or {}).get("Rvrs", False)),
@@ -2249,7 +2326,20 @@ def _build_layer_pixels(
                                     interpolation=cv2.INTER_AREA,
                                 )
                             out_a *= m_full
-                        return out_c, out_a, vt - pad, vl - pad
+                        out_top = vt - pad
+                        out_bot = out_top + out_a.shape[0]
+                        if clip is not None:
+                            # Si la franja recorto el vector arriba o abajo, recorta las filas
+                            # artificiales del borde (donde copyMakeBorder dibujo un trazo falso).
+                            keep_t = max(out_top, band_y0 - fx_pad) if orig_vt > full_vt0 else out_top
+                            keep_b = min(out_bot, band_y1 + fx_pad) if orig_vb < full_vb0 else out_bot
+                            if keep_b <= keep_t:
+                                return None
+                            if keep_t != out_top or keep_b != out_bot:
+                                out_c = out_c[keep_t - out_top:keep_b - out_top]
+                                out_a = out_a[keep_t - out_top:keep_b - out_top]
+                                out_top = keep_t
+                        return out_c, out_a, out_top, vl - pad
                 if has_user_m and user_mask_full is not None:
                     if user_mask_full.shape != va.shape:
                         user_mask_full = cv2.resize(
@@ -2632,6 +2722,8 @@ def _render_children(
                 composite_layer_with_effects(
                     canvas_c, canvas_a, sub_c, sub_a, sy0 - origin_y, 0,
                     eff_mode, g_op, 1.0, g_fx,
+                    grad_origin_y=sy0 if clip is not None else 0,
+                    grad_full_h=doc.height if clip is not None else None,
                 )
                 del sub_c, sub_a
             continue
@@ -2680,7 +2772,10 @@ def _render_children(
                     # Ajuste recortado a la capa base
                     apply_adjustment_to_canvas(clip_c, clip_a, crec["adjustment"], None, c_op, crec["blend_mode"])
                     continue
-                cbuilt = _build_layer_pixels(f, doc, crec, scale=scale, clip_rows=clip)
+                cbuilt = _build_layer_pixels(
+                    f, doc, crec, scale=scale,
+                    clip_rows=None if clip is None else (top, top + bh),
+                )
                 if cbuilt is None:
                     continue
                 ccol, calpha, ctop, cleft = cbuilt
@@ -2689,9 +2784,18 @@ def _render_children(
             col = clip_c
             del clip_a
 
+        eff_scaled = _scale_effects(rec.get("effects"), scale)
+        g_orig_y, g_full_h = 0, None
+        if clip is not None and _effects_have_grfl(eff_scaled):
+            full_t, full_b = _layer_full_vertical_span(rec, doc, _layer_fx_pad(rec))
+            if full_b > full_t:
+                g_orig_y = top - full_t
+                g_full_h = full_b - full_t
+
         composite_layer_with_effects(
             canvas_c, canvas_a, col, alpha, top - origin_y, left,
-            rec["blend_mode"], op, fill_op, _scale_effects(rec.get("effects"), scale),
+            rec["blend_mode"], op, fill_op, eff_scaled,
+            grad_origin_y=g_orig_y, grad_full_h=g_full_h,
         )
         del col, alpha
 

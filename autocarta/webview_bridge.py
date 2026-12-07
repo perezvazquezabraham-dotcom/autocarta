@@ -19,9 +19,10 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 
@@ -611,6 +612,47 @@ def _insert_snapshot_row(conn, table: str, row: dict) -> None:
         "INSERT OR REPLACE INTO %s(%s) VALUES(%s)"
         % (table, ",".join(cols), ",".join("?" * len(cols))),
         [row[c] for c in cols])
+
+
+def _batch_stamp(value) -> datetime:
+    """``rolled_back_at`` comparable: ISO con o sin zona y con o sin microsegundos."""
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _latest_undone_batch(conn, repo, brand_id=None):
+    """Lote a rehacer: el revertido más recientemente (LIFO real, no id mayor).
+
+    Ordenar con ``datetime(rolled_back_at)`` perdía los microsegundos y atoraba
+    el Redo cuando varios Undo caían en el mismo segundo.
+    """
+    rows = conn.execute(
+        "SELECT * FROM change_batches WHERE rolled_back_at IS NOT NULL"
+        " AND source_type!='rollback'").fetchall()
+    if brand_id is not None:
+        rows = [r for r in rows if repo.batch_brand_id(int(r["id"])) == brand_id]
+    if not rows:
+        return None
+    stamps = {_batch_stamp(r["rolled_back_at"]) for r in rows}
+    if len(stamps) == len(rows):
+        return max(rows, key=lambda r: (_batch_stamp(r["rolled_back_at"]), int(r["id"])))
+    # Empate de timestamps (BD vieja con resolución de segundos): el batch de
+    # rollback que marcó cada Undo sí tiene id creciente.
+    ranks: dict[int, int] = {}
+    for rb in conn.execute(
+            "SELECT id, metadata_json FROM change_batches"
+            " WHERE source_type='rollback' ORDER BY id DESC"):
+        try:
+            meta = json.loads(rb["metadata_json"] or "{}")
+            target = int(meta.get("rolled_back_batch_id"))
+        except (ValueError, TypeError):
+            continue
+        ranks.setdefault(target, int(rb["id"]))
+    return max(rows, key=lambda r: (_batch_stamp(r["rolled_back_at"]),
+                                    ranks.get(int(r["id"]), 0), int(r["id"])))
 
 
 class AutoCartaBridge:
@@ -2982,17 +3024,26 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
-    def undo_last_batch(self) -> dict:
+    def undo_last_batch(self, brand_id=None) -> dict:
+        from autocarta.db.repository import utcnow_iso
+
         repo = self._repo()
         try:
             conn = repo.conn
+            brand_id = None if brand_id is None else int(brand_id)
             # M1: seleccionar y revertir bajo el mismo lock; si no, otro escritor
             # puede revertir el mismo batch entre la lectura y la escritura.
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    "SELECT * FROM change_batches WHERE rolled_back_at IS NULL"
-                    " AND source_type!='rollback' ORDER BY id DESC LIMIT 1").fetchone()
+                if brand_id is None:
+                    row = conn.execute(
+                        "SELECT * FROM change_batches WHERE rolled_back_at IS NULL"
+                        " AND source_type!='rollback' ORDER BY id DESC LIMIT 1").fetchone()
+                else:
+                    row = next((c for c in conn.execute(
+                        "SELECT * FROM change_batches WHERE rolled_back_at IS NULL"
+                        " AND source_type!='rollback' ORDER BY id DESC")
+                        if repo.batch_brand_id(int(c["id"])) == brand_id), None)
                 if row is None:
                     conn.rollback()
                     return {"ok": True, "rolled_back": None,
@@ -3011,8 +3062,8 @@ class AutoCartaBridge:
                         for saved in snapshot.get(key) or []:
                             _insert_snapshot_row(conn, table, saved)
                     conn.execute(
-                        "UPDATE change_batches SET rolled_back_at=datetime('now') WHERE id=?",
-                        (batch_id,))
+                        "UPDATE change_batches SET rolled_back_at=? WHERE id=?",
+                        (utcnow_iso(), batch_id))
                     conn.commit()
                     self._session_dirty = True
                     return {"ok": True, "rolled_back": batch_id,
@@ -3035,8 +3086,8 @@ class AutoCartaBridge:
                                        "product_id": pid, "old_name": old_name,
                                        "new_name": meta.get("new_name")})
                     conn.execute(
-                        "UPDATE change_batches SET rolled_back_at=datetime('now') WHERE id=?",
-                        (batch_id,))
+                        "UPDATE change_batches SET rolled_back_at=? WHERE id=?",
+                        (utcnow_iso(), batch_id))
                     conn.commit()
                     return {"ok": True, "rolled_back": batch_id, "kind": "rename",
                             "product_id": pid, "restored_name": old_name}
@@ -3052,29 +3103,37 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
-    def redo_last_batch(self) -> dict:
+    def redo_last_batch(self, brand_id=None) -> dict:
+        from autocarta.db.repository import utcnow_iso
+
         repo = self._repo()
         try:
             conn = repo.conn
+            brand_id = None if brand_id is None else int(brand_id)
             # M1: el batch y sus entradas se leen con el lock tomado.
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    "SELECT * FROM change_batches WHERE rolled_back_at IS NOT NULL"
-                    " AND source_type!='rollback'"
-                    " ORDER BY datetime(rolled_back_at) DESC, id DESC LIMIT 1").fetchone()
+                row = _latest_undone_batch(conn, repo, brand_id)
                 if row is None:
                     conn.rollback()
                     return {"ok": True, "redone": None,
                             "message": "No hay cambios para rehacer"}
-                newer = conn.execute(
-                    "SELECT 1 FROM change_batches WHERE id>? AND source_type!='rollback'"
-                    " AND rolled_back_at IS NULL LIMIT 1", (int(row["id"]),)).fetchone()
+                batch_id = int(row["id"])
+                if brand_id is None:
+                    newer = conn.execute(
+                        "SELECT 1 FROM change_batches WHERE id>?"
+                        " AND source_type!='rollback'"
+                        " AND rolled_back_at IS NULL LIMIT 1", (batch_id,)).fetchone()
+                else:
+                    newer = next((c for c in conn.execute(
+                        "SELECT id FROM change_batches WHERE id>?"
+                        " AND source_type!='rollback'"
+                        " AND rolled_back_at IS NULL ORDER BY id DESC", (batch_id,))
+                        if repo.batch_brand_id(int(c["id"])) == brand_id), None)
                 if newer is not None:
                     conn.rollback()
                     return {"ok": True, "redone": None,
                             "message": "No hay cambios para rehacer"}
-                batch_id = int(row["id"])
                 try:
                     meta = json.loads(row["metadata_json"] or "{}")
                 except (ValueError, TypeError):
@@ -3135,12 +3194,17 @@ class AutoCartaBridge:
                     exists = conn.execute(
                         "SELECT id FROM product_prices WHERE id=?", (pid,)).fetchone()
                     if exists:
+                        # Restaura el estado completo: si current_price/raw_excel_price
+                        # quedan viejos, el siguiente Undo detecta conflicto y falla.
                         conn.execute(
-                            "UPDATE product_prices SET final_price=?, active_in_variant=?,"
-                            " updated_at=? WHERE id=?",
-                            (after.get("final_price"), after.get("active_in_variant"),
-                             after.get("updated_at") or datetime.now().isoformat(timespec="seconds"),
-                             pid))
+                            "UPDATE product_prices SET current_price=?, raw_excel_price=?,"
+                            " final_price=?, cost_amount=?, cost_pct=?, increment_pct=?,"
+                            " active_in_variant=?, updated_at=? WHERE id=?",
+                            (after.get("current_price"), after.get("raw_excel_price"),
+                             after.get("final_price"), after.get("cost_amount"),
+                             after.get("cost_pct"), after.get("increment_pct"),
+                             after.get("active_in_variant"),
+                             after.get("updated_at") or utcnow_iso(), pid))
                     else:
                         conn.execute(
                             "INSERT INTO product_prices(id,product_id,variant_id,price_label,"
@@ -3153,6 +3217,21 @@ class AutoCartaBridge:
                              after["cost_amount"], after["cost_pct"],
                              after["increment_pct"], after["active_in_variant"],
                              after["updated_at"]))
+                    prod_id = after.get("product_id")
+                    if prod_id is not None:
+                        if int(after.get("active_in_variant") or 0) == 1:
+                            conn.execute(
+                                "UPDATE products SET is_active=1 WHERE id=? AND is_active=0",
+                                (prod_id,))
+                        else:
+                            still_on = conn.execute(
+                                "SELECT 1 FROM product_prices WHERE product_id=?"
+                                " AND active_in_variant=1 LIMIT 1",
+                                (prod_id,)).fetchone()
+                            if still_on is None:
+                                conn.execute(
+                                    "UPDATE products SET is_active=0 WHERE id=?",
+                                    (prod_id,))
                     count += 1
                 conn.execute(
                     "UPDATE change_batches SET rolled_back_at=NULL WHERE id=?", (batch_id,))
@@ -4237,6 +4316,51 @@ class AutoCartaBridge:
                             "file_name": expected})
         return missing
 
+    def _missing_fonts_from_names(self, font_names,
+                                  photoshop_exe: str | None = None) -> list[str]:
+        """Fuentes de ``font_names`` sin instalar (con empaquetadas y overrides aplicados)."""
+        def _nslug(value: str) -> str:
+            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
+
+        font_names = [str(fn) for fn in (font_names or []) if fn]
+        if not font_names:
+            return []
+        bundled_fonts: set[str] = set()
+        if photoshop_exe and os.path.isfile(photoshop_exe):
+            ps_dir = os.path.dirname(os.path.abspath(photoshop_exe))
+            for sub in ("Required/PDFL/Resource/Fonts", "Required/Fonts"):
+                fdir = os.path.join(ps_dir, *sub.split("/"))
+                if not os.path.isdir(fdir):
+                    continue
+                try:
+                    names = os.listdir(fdir)
+                except OSError:
+                    continue
+                for name in names:
+                    stem, ext = os.path.splitext(name)
+                    if ext.lower() in (".otf", ".ttf"):
+                        bundled_fonts.add(_nslug(stem))
+        try:
+            font_overrides = fonts_check.load_font_overrides(self.db_path)
+            # Se verifica el destino del override (subset/capitalizacion incluidos)
+            # y se reporta el nombre ORIGINAL del PSD si de verdad falta.
+            effective_fonts = []
+            source_of = {}
+            for fn in font_names:
+                target = fonts_check.resolve_font_override(fn, font_overrides) or fn
+                source_of.setdefault(target, fn)
+                if target not in effective_fonts:
+                    effective_fonts.append(target)
+            fchk = fonts_check.check_fonts(effective_fonts)
+            missing = [source_of.get(m, m) for m in (fchk.get("missing") or [])]
+            if bundled_fonts:
+                missing = [m for m in missing if _nslug(m) not in bundled_fonts]
+            return missing
+        except Exception:
+            logger.exception("No se pudieron verificar las fuentes requeridas para exportar")
+            missing = [fn for fn in font_names if _nslug(fn) not in bundled_fonts]
+            return sorted(set(missing), key=str.casefold)
+
     def _collect_missing_fonts(self, tpl_rows, wanted_slugs: set[str] | None = None,
                                photoshop_exe: str | None = None) -> list[str]:
         """Devuelve la lista exacta (sin truncar) de fuentes sin instalar usadas en precios."""
@@ -4280,43 +4404,36 @@ class AutoCartaBridge:
                         fn = pl.get("font_name")
                         if fn and fn not in used_price_fonts:
                             used_price_fonts.append(str(fn))
-        if not used_price_fonts:
-            return []
-        bundled_fonts: set[str] = set()
-        if photoshop_exe and os.path.isfile(photoshop_exe):
-            ps_dir = os.path.dirname(os.path.abspath(photoshop_exe))
-            for sub in ("Required/PDFL/Resource/Fonts", "Required/Fonts"):
-                fdir = os.path.join(ps_dir, *sub.split("/"))
-                if not os.path.isdir(fdir):
-                    continue
-                try:
-                    names = os.listdir(fdir)
-                except OSError:
-                    continue
-                for name in names:
-                    stem, ext = os.path.splitext(name)
-                    if ext.lower() in (".otf", ".ttf"):
-                        bundled_fonts.add(_nslug(stem))
-        try:
-            font_overrides = fonts_check.load_font_overrides(self.db_path)
-            # Se verifica el destino del override (subset/capitalizacion incluidos)
-            # y se reporta el nombre ORIGINAL del PSD si de verdad falta.
-            effective_fonts = []
-            source_of = {}
-            for fn in used_price_fonts:
-                target = fonts_check.resolve_font_override(fn, font_overrides) or fn
-                source_of.setdefault(target, fn)
-                if target not in effective_fonts:
-                    effective_fonts.append(target)
-            fchk = fonts_check.check_fonts(effective_fonts)
-            missing = [source_of.get(m, m) for m in (fchk.get("missing") or [])]
-            if bundled_fonts:
-                missing = [m for m in missing if _nslug(m) not in bundled_fonts]
-            return missing
-        except Exception:
-            logger.exception("No se pudieron verificar las fuentes requeridas para exportar")
-            missing = [fn for fn in used_price_fonts if _nslug(fn) not in bundled_fonts]
-            return sorted(set(missing), key=str.casefold)
+        return self._missing_fonts_from_names(used_price_fonts, photoshop_exe)
+
+    def _collect_missing_text_fonts(self, tpl_rows,
+                                    photoshop_exe: str | None = None) -> list[str]:
+        """Fuentes de títulos/descripciones sin instalar; solo avisa, nunca bloquea.
+
+        Se apoya en ``fonts_used`` que el compilador ya dejó en el manifiesto: no
+        relee el PSD/PSB (evita minutos y RAM en maestros gigantes). El manifiesto
+        no separa fuentes por página, así que el aviso es por carta completa.
+        """
+        def _nslug(value: str) -> str:
+            return "".join(ch for ch in str(value or "").strip().lower() if ch.isalnum())
+
+        text_fonts: list[str] = []
+        price_slugs: set[str] = set()
+        for trow in tpl_rows or []:
+            _path, manifest = self._find_manifest(int(trow["id"]))
+            if not manifest:
+                continue
+            for name in (manifest.get("fonts_used") or {}):
+                if name and str(name) not in text_fonts:
+                    text_fonts.append(str(name))
+            for mp in manifest.get("pages") or []:
+                for pl in (mp.get("price_layers") or []):
+                    names = [sr.get("font_name") for sr in (pl.get("style_runs") or [])]
+                    names.append(pl.get("font_name"))
+                    price_slugs.update(_nslug(n) for n in names if n)
+        # Las fuentes de precio ya tienen su propio bloqueo: aquí solo las demás.
+        candidates = [fn for fn in text_fonts if _nslug(fn) not in price_slugs]
+        return self._missing_fonts_from_names(candidates, photoshop_exe)
 
     def _collect_catalog_overflows(self, tpl_rows, category_code: str) -> dict:
         from autocarta import overflow_check
@@ -4647,9 +4764,41 @@ class AutoCartaBridge:
                 warnings.append(
                     "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
                 )
+        if not use_photoshop_editable and (raw_text_fixes or raw_dish_removals):
+            export_tids = {str(int(r["id"])) for r in tpl_rows}
+
+            def _targets_export(items):
+                return [it for it in items if isinstance(it, dict)
+                        and (it.get("template_id") is None
+                             or str(it.get("template_id")) in export_tids)]
+
+            n_text = len(_targets_export(raw_text_fixes))
+            n_rem = len(_targets_export(raw_dish_removals))
+            if n_text or n_rem:
+                partes = []
+                if n_text:
+                    partes.append("%d corrección(es) de texto" % n_text)
+                if n_rem:
+                    partes.append("%d baja(s) de platillo" % n_rem)
+                warnings.append(
+                    "Tienes %s del Revisor aprobadas que solo se aplican al exportar "
+                    "TIF editable (Photoshop); en PDF/JPG 0-PSD no se aplicaron."
+                    % " y ".join(partes))
         missing_fonts = self._collect_missing_fonts(
             tpl_rows, wanted_set or None,
             photoshop_exe=eng_st.get("photoshop_exe") if use_photoshop_editable else None)
+        title_missing_fonts = [
+            fn for fn in self._collect_missing_text_fonts(
+                tpl_rows,
+                photoshop_exe=eng_st.get("photoshop_exe") if use_photoshop_editable else None)
+            if fn not in missing_fonts
+        ]
+        if title_missing_fonts:
+            warnings.append(
+                "Fuente de texto (no precio) no instalada en Windows: %s. "
+                "Windows la sustituirá al exportar títulos/descripciones; "
+                "los precios no se ven afectados."
+                % ", ".join(title_missing_fonts))
         font_fallback_forced = bool(missing_fonts and force_missing_fonts)
         if font_fallback_forced:
             warnings.append(
@@ -4666,6 +4815,7 @@ class AutoCartaBridge:
             )
             return {
                 "ok": False, "blocked": True, "missing_fonts": missing_fonts,
+                "title_missing_fonts": title_missing_fonts,
                 "error": msg, "errors": [msg], "warnings": warnings,
                 "out_dir": None, "files": [], "qa_ok": False,
                 "elapsed_s": 0.0, "doctor": doc,
@@ -5392,6 +5542,7 @@ class AutoCartaBridge:
                 "errors": errors, "warnings": warnings,
                 "brand_codes": brand_codes,
                 "missing_fonts": list(missing_fonts),
+                "title_missing_fonts": list(title_missing_fonts),
                 "font_fallback_forced": font_fallback_forced,
                 "font_resolutions": font_resolutions,
                 "text_fixes_applied": text_fixes_applied_total,
@@ -5400,6 +5551,107 @@ class AutoCartaBridge:
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),
                            "warnings": doc.get("warnings")}}
+
+    _AUDIT_CACHE_MAX = 24
+    _AUDIT_BIG_MASTER_BYTES = 100 * 1024 * 1024
+
+    def _audit_cache(self):
+        cache = getattr(self, "_audit_inspect_cache", None)
+        if cache is None:
+            cache = self._audit_inspect_cache = OrderedDict()
+        lock = getattr(self, "_audit_inspect_lock", None)
+        if lock is None:
+            lock = self._audit_inspect_lock = threading.Lock()
+        return cache
+
+    def _audit_cache_get(self, key):
+        cache = self._audit_cache()
+        with self._audit_inspect_lock:
+            data = cache.get(key)
+            if data is not None:
+                cache.move_to_end(key)  # LRU: lo recién usado se conserva
+            return data
+
+    def _audit_cache_put(self, key, data):
+        cache = self._audit_cache()
+        with self._audit_inspect_lock:
+            cache[key] = data
+            cache.move_to_end(key)
+            while len(cache) > self._AUDIT_CACHE_MAX:
+                cache.popitem(last=False)
+
+    def _inspect_audit_templates(self, tpl_rows) -> dict:
+        """Inspecciona los maestros del Revisor con RAM acotada.
+
+        La caché LRU guarda 24 inspecciones (antes crecía sin límite) y un maestro
+        de más de 100 MB limita el lote a 2 hilos: abrir 6 PSB/TIF de 1-2.5 GB a
+        la vez terminaba en MemoryError.
+        """
+        from autocarta.inspector.tiff_psd_inspector import inspect_file
+
+        inspect_by_template: dict[int, dict] = {}
+        to_inspect: list[tuple[int, str, tuple[str, float]]] = []
+        for trow in tpl_rows:
+            fp = str(trow["file_path"] or "").strip()
+            if not fp:
+                continue
+            cand = fp if os.path.isabs(fp) else os.path.join(self.workspace_dir, fp)
+            if not os.path.isfile(cand):
+                continue
+            if not cand.lower().endswith((".tif", ".tiff", ".psd", ".psb")):
+                continue
+            try:
+                ckey = (os.path.abspath(cand), os.path.getmtime(cand))
+            except OSError:
+                continue
+            cached = self._audit_cache_get(ckey)
+            if cached is not None:
+                inspect_by_template[int(trow["id"])] = cached
+            else:
+                to_inspect.append((int(trow["id"]), cand, ckey))
+
+        if not to_inspect:
+            return inspect_by_template
+
+        # Deduplicate identical files across templates and inspect in parallel without linked blobs.
+        unique_cands: dict[tuple[str, float], str] = {}
+        for _tid, cand, ckey in to_inspect:
+            unique_cands.setdefault(ckey, cand)
+
+        def _run_inspect(item):
+            ckey, cand = item
+            try:
+                return ckey, inspect_file(cand, include_linked=False)
+            except Exception:
+                return ckey, None
+
+        def _is_big(path: str) -> bool:
+            try:
+                return os.path.getsize(path) > self._AUDIT_BIG_MASTER_BYTES
+            except OSError:
+                return False
+
+        fresh: dict[tuple[str, float], dict] = {}
+        if len(unique_cands) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            workers = 2 if any(_is_big(p) for p in unique_cands.values()) else 6
+            with ThreadPoolExecutor(max_workers=min(workers, len(unique_cands))) as pool:
+                for ckey, data in pool.map(_run_inspect, unique_cands.items()):
+                    if data is not None:
+                        fresh[ckey] = data
+                        self._audit_cache_put(ckey, data)
+        else:
+            for item in unique_cands.items():
+                ckey, data = _run_inspect(item)
+                if data is not None:
+                    fresh[ckey] = data
+                    self._audit_cache_put(ckey, data)
+
+        for tid_i, _cand, ckey in to_inspect:
+            data = fresh.get(ckey) or self._audit_cache_get(ckey)
+            if data is not None:
+                inspect_by_template[tid_i] = data
+        return inspect_by_template
 
     @_guard
     def run_card_audit(self, brand_code: str | None = None,
@@ -5451,61 +5703,7 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
-        inspect_by_template = {}
-        cache = getattr(self, "_audit_inspect_cache", None)
-        if cache is None:
-            cache = {}
-            self._audit_inspect_cache = cache
-        from autocarta.inspector.tiff_psd_inspector import inspect_file
-        to_inspect: list[tuple[int, str, tuple[str, float]]] = []
-        for trow in tpl_rows:
-            fp = str(trow["file_path"] or "").strip()
-            if not fp:
-                continue
-            cand = fp if os.path.isabs(fp) else os.path.join(self.workspace_dir, fp)
-            if not os.path.isfile(cand):
-                continue
-            if not cand.lower().endswith((".tif", ".tiff", ".psd", ".psb")):
-                continue
-            try:
-                mtime = os.path.getmtime(cand)
-                ckey = (os.path.abspath(cand), mtime)
-                cached = cache.get(ckey)
-                if cached is not None:
-                    inspect_by_template[int(trow["id"])] = cached
-                else:
-                    to_inspect.append((int(trow["id"]), cand, ckey))
-            except Exception:
-                continue
-
-        if to_inspect:
-            # Deduplicate identical files across templates and inspect in parallel without linked blobs.
-            unique_cands: dict[tuple[str, float], str] = {}
-            for _tid, cand, ckey in to_inspect:
-                unique_cands.setdefault(ckey, cand)
-
-            def _run_inspect(item):
-                ckey, cand = item
-                try:
-                    return ckey, inspect_file(cand, include_linked=False)
-                except Exception:
-                    return ckey, None
-
-            if len(unique_cands) > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=min(6, len(unique_cands))) as pool:
-                    for ckey, data in pool.map(_run_inspect, unique_cands.items()):
-                        if data is not None:
-                            cache[ckey] = data
-            else:
-                for item in unique_cands.items():
-                    ckey, data = _run_inspect(item)
-                    if data is not None:
-                        cache[ckey] = data
-
-            for tid_i, _cand, ckey in to_inspect:
-                if ckey in cache:
-                    inspect_by_template[tid_i] = cache[ckey]
+        inspect_by_template = self._inspect_audit_templates(tpl_rows)
 
         result = dict(card_audit.audit_catalog_vs_cards(
             self.db_path, brand_id, variant_id, template_ids=tids,
@@ -5548,61 +5746,7 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
-        inspect_by_template = {}
-        cache = getattr(self, "_audit_inspect_cache", None)
-        if cache is None:
-            cache = {}
-            self._audit_inspect_cache = cache
-        from autocarta.inspector.tiff_psd_inspector import inspect_file
-        to_inspect: list[tuple[int, str, tuple[str, float]]] = []
-        for trow in tpl_rows:
-            fp = str(trow["file_path"] or "").strip()
-            if not fp:
-                continue
-            cand = fp if os.path.isabs(fp) else os.path.join(self.workspace_dir, fp)
-            if not os.path.isfile(cand):
-                continue
-            if not cand.lower().endswith((".tif", ".tiff", ".psd", ".psb")):
-                continue
-            try:
-                mtime = os.path.getmtime(cand)
-                ckey = (os.path.abspath(cand), mtime)
-                cached = cache.get(ckey)
-                if cached is not None:
-                    inspect_by_template[int(trow["id"])] = cached
-                else:
-                    to_inspect.append((int(trow["id"]), cand, ckey))
-            except Exception:
-                continue
-
-        if to_inspect:
-            # Deduplicate identical files across templates and inspect in parallel without linked blobs.
-            unique_cands: dict[tuple[str, float], str] = {}
-            for _tid, cand, ckey in to_inspect:
-                unique_cands.setdefault(ckey, cand)
-
-            def _run_inspect(item):
-                ckey, cand = item
-                try:
-                    return ckey, inspect_file(cand, include_linked=False)
-                except Exception:
-                    return ckey, None
-
-            if len(unique_cands) > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=min(6, len(unique_cands))) as pool:
-                    for ckey, data in pool.map(_run_inspect, unique_cands.items()):
-                        if data is not None:
-                            cache[ckey] = data
-            else:
-                for item in unique_cands.items():
-                    ckey, data = _run_inspect(item)
-                    if data is not None:
-                        cache[ckey] = data
-
-            for tid_i, _cand, ckey in to_inspect:
-                if ckey in cache:
-                    inspect_by_template[tid_i] = cache[ckey]
+        inspect_by_template = self._inspect_audit_templates(tpl_rows)
 
         if not inspect_by_template:
             return {"ok": True, "brand_code": brand_code_out, "dishes": [],
@@ -5783,6 +5927,11 @@ class AutoCartaBridge:
                 photoshop_exe = eng_st.get("photoshop_exe") or None
         missing_fonts = self._collect_missing_fonts(
             tpl_rows, wanted or None, photoshop_exe=photoshop_exe)
+        title_missing_fonts = [
+            fn for fn in self._collect_missing_text_fonts(
+                tpl_rows, photoshop_exe=photoshop_exe)
+            if fn not in missing_fonts
+        ]
         blocking_errors = [] if force_missing_fonts else [
             "Exportación bloqueada: falta instalar la fuente '%s' en Windows "
             "(sin ella el texto puede desbordarse y cortar dígitos de precios)."
@@ -5804,6 +5953,11 @@ class AutoCartaBridge:
                     % ", ".join(missing_fonts))
             else:
                 pf_warnings.append("Fuentes sin instalar: %s" % ", ".join(missing_fonts))
+        if title_missing_fonts:
+            pf_warnings.append(
+                "Fuente(s) de texto (no precio) sin instalar: %s "
+                "(se sustituirán títulos/descripciones; los precios no se ven afectados)"
+                % ", ".join(title_missing_fonts))
         if unlinked_products:
             pf_warnings.append("%d platillo(s) sin vínculo en la carta" % unlinked_products)
         if overflow_count:
@@ -5825,6 +5979,7 @@ class AutoCartaBridge:
             "uncompiled_multipage_count": len(uncompiled_multipage),
             "uncompiled_multipage_templates": uncompiled_multipage,
             "missing_fonts": missing_fonts,
+            "title_missing_fonts": title_missing_fonts,
             "unlinked_masters": unlinked_masters,
             "has_unlinked_masters": bool(unlinked_masters),
             "can_force_missing_fonts": bool(missing_fonts),

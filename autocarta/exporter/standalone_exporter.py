@@ -81,8 +81,47 @@ _RENDER_PLAN_MAX = 128
 _SEG_BBOX_CACHE: dict[int, tuple[weakref.ReferenceType, tuple | None]] = {}
 _RENDER_DIRTY_TLS = threading.local()
 
-# Un precio (`$ 103`, `+ $ 229`) es atomico: nunca partir el simbolo del numero.
-_ATOMIC_PRICE_LINE_RE = re.compile(r"^[ \t]*[+-]?[ \t]*[$€][ \t]*\d+(?:[.,]\d+)?[ \t]*$")
+# Un precio (`$ 103`, `+ $ 229`, `IND $128 / PAQ $197`) es atomico: nunca
+# partir el simbolo del numero.
+_PRICE_TOKEN_RE = re.compile(r"[+-]?[ \t]*[$€][ \t]*\d+(?:[.,]\d+)?")
+
+
+_ATOMIC_LABEL_RE = re.compile(
+    r"^(?:IND(?:IVIDUAL)?|PAQ(?:UETE)?|COMBO|HAZLO\s+PAQUETE|S/PQ|C/PQ|"
+    r"CH(?:ICO)?|MED(?:IANO)?|GDE|GRANDE|VASO|JARRA|COPA|BOTELLA|EXTRA|\+)*$",
+    re.IGNORECASE,
+)
+
+
+def _is_atomic_price_line(line: str) -> bool:
+    """Linea de puros precios/etiquetas (`IND $128 / PAQ $197`, `COMBO +$79`).
+
+    Estas lineas NUNCA se envuelven: al editar un precio a 4 digitos deben
+    encogerse en la MISMA linea. Partirlas empuja los renglones de abajo y
+    desalinea toda la columna de precios contra los nombres de los platos.
+    Una linea de plato (`$10 Comida con pollo` o `ENSALADA CESAR CON POLLO $145`)
+    NO es atomica y debe envolver normal en Area Text.
+    """
+    s = (line or "").strip()
+    if not s:
+        return False
+    parts = s.split("/")
+    if len(parts) > 1 and any(not p.strip() for p in parts):
+        return False
+    for part in parts:
+        p = part.strip()
+        tokens = list(_PRICE_TOKEN_RE.finditer(p))
+        if not tokens or p[tokens[-1].end():].strip():
+            return False
+        rest = re.sub(r"\s+", " ", _PRICE_TOKEN_RE.sub("", p)).strip(" .:-+")
+        if not rest:
+            continue
+        if any(ch.isdigit() or ch.islower() for ch in rest):
+            return False
+        if not _ATOMIC_LABEL_RE.fullmatch(rest):
+            return False
+    return True
+
 
 _RENDERED_PAGE_CACHE: dict[tuple, dict] = {}
 _RENDERED_PAGE_MAX = 16
@@ -864,7 +903,7 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
         adv, max_size = _line_advance(line, ls, sr, pr, scale, size_ratio)
         pieces = [(0, len(line))]
         if (wrap and box_w > 0 and adv > box_w * 1.03 and " " in line
-                and not _ATOMIC_PRICE_LINE_RE.match(line)):
+                and not _is_atomic_price_line(line)):
             pieces = _wrap_piece_offsets(line, ls, sr, pr, scale, size_ratio, box_w)
         for start, end in pieces:
             piece = line[start:end]
@@ -900,13 +939,14 @@ def _limit_rendered_hard_lines(vlines: list, rendered_lines) -> list:
 def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
                             scale: float, size_ratio: float, box_w: float,
                             wrap: bool, edited: bool, rendered_lines=None,
-                            original_text: str | None = None):
+                            original_text: str | None = None,
+                            clip_w: float = 0.0):
     try:
         cache_key = (
             tuple(lines), tuple(offsets), _layout_runs_key(sr, pr),
             round(float(scale), 6), round(float(size_ratio), 6),
             round(float(box_w), 6), bool(wrap), bool(edited), rendered_lines,
-            original_text,
+            original_text, round(float(clip_w), 6),
         )
     except (TypeError, ValueError):
         cache_key = None
@@ -927,17 +967,23 @@ def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
             for ln in orig_lines:
                 orig_offsets.append(pos)
                 pos += len(ln) + 1
+        # El ancho REAL de recorte manda: ``box_bounds`` puede ser mas ancho que
+        # el bbox de tinta y ``_contain_fitted_ink`` recorta a ese bbox. Ajustar
+        # al marco mas ancho rebanaba el ultimo digito de ``$1050``/``$1299``.
+        eff_w = float(box_w)
+        if clip_w and float(clip_w) > 0:
+            eff_w = min(eff_w, float(clip_w)) if eff_w > 0 else float(clip_w)
         fit_ratio = 1.0
         for v in vlines:
             adv = float(v["adv"])
             frac = 1.0
-            if adv > box_w * 1.02:
+            if eff_w > 0 and adv > eff_w * 1.02:
                 li = int(v.get("line", 0))
                 orig_adv = 0.0
                 unchanged = False
+                new_line = (lines[li].rstrip(" \t") if li < len(lines) else "")
                 if orig_lines is not None and 0 <= li < len(orig_lines):
                     orig_line = orig_lines[li].rstrip(" \t")
-                    new_line = (lines[li].rstrip(" \t") if li < len(lines) else "")
                     unchanged = orig_line == new_line
                     if orig_line:
                         orig_adv = _line_advance(
@@ -945,10 +991,10 @@ def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
                 # Nunca encoger por una linea intacta. En Area Text la caja es
                 # un marco real: si el maestro ya la desbordaba, tampoco se
                 # encoge. En Point Text se conserva el fit historico al bbox.
-                limit = (max(box_w * 1.02, orig_adv * 1.02) if wrap
-                         else box_w * 1.02)
+                limit = (max(eff_w * 1.02, orig_adv * 1.02) if wrap
+                         else eff_w * 1.02)
                 if not unchanged and adv > limit:
-                    frac = max(0.05, min(1.0, (box_w * 0.96) / adv))
+                    frac = max(0.05, min(1.0, (eff_w * 0.96) / adv))
             v["fit"] = frac
             fit_ratio = min(fit_ratio, frac)
         result = (fit_ratio, vlines) if fit_ratio < 1.0 else (1.0, vlines)
@@ -1019,14 +1065,14 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
     bsh0 = 0.0
     if not visual_deltas and hard_map is None and vlines:
         r0 = _run_at(sr, vlines[0]["ls"] + max(0, len(vlines[0]["text"]) - 1))
-        bsh0 = (float(r0.get("baseline_shift") or 0.0) * size_ratio
-                * float(vlines[0].get("fit") or 1.0) * scale)
+        # El fit encoge el glifo para caber a lo ancho; la baseline es vertical
+        # y NO debe moverse: se mide siempre con el tamano nominal.
+        bsh0 = float(r0.get("baseline_shift") or 0.0) * size_ratio * scale
     extra = 0.0
     line_start = None
     prev_line = None
     for idx, vline in enumerate(vlines):
         li = vline.get("line", idx)
-        v_ratio = size_ratio * float(vline.get("fit") or 1.0)
         if visual_deltas:
             baselines.append(acc)
         elif hard_map is not None:
@@ -1038,11 +1084,11 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
                 b = hard_map.get(li, (baselines[-1] if baselines else y0)) + extra
                 line_start = b
             else:
-                b = baselines[-1] + _line_step(vline, sr, scale, v_ratio)
+                b = baselines[-1] + _line_step(vline, sr, scale, size_ratio)
             baselines.append(b)
         else:
             r_cur = _run_at(sr, vline["ls"] + max(0, len(vline["text"]) - 1))
-            bsh = float(r_cur.get("baseline_shift") or 0.0) * v_ratio * scale
+            bsh = float(r_cur.get("baseline_shift") or 0.0) * size_ratio * scale
             baselines.append(acc - (bsh - bsh0))
         if idx + 1 >= len(vlines):
             prev_line = li
@@ -1066,8 +1112,7 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
                 for k in range(li_a + 1, li_b):
                     acc += _line_step({"text": "", "ls": offsets[k], "line": k},
                                       sr, scale, size_ratio)
-            acc += _line_step(vlines[idx + 1], sr, scale,
-                              size_ratio * float(vlines[idx + 1].get("fit") or 1.0))
+            acc += _line_step(vlines[idx + 1], sr, scale, size_ratio)
         prev_line = li
     if not visual_deltas and hard_map is None and bbox and len(vlines) >= 2:
         bb_bottom = bbox.get("bottom")
@@ -1231,6 +1276,9 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     rendered_lines = cal.get("rendered_lines")
     deltas = cal.get("baseline_deltas")
     box_w = _layer_box_width(layer, scale, size_ratio)
+    clip_w = 0.0
+    if bb.get("right") is not None and bb.get("left") is not None:
+        clip_w = max(0.0, float(bb["right"]) - float(bb["left"]))
     allow_wrap = layer.get("shape_type") != 0
     fit_ratio, vlines = _fit_layer_visual_lines(
         lines, offsets, sr, pr, scale, size_ratio, box_w,
@@ -1238,19 +1286,19 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         edited=text != layer["original_text"],
         rendered_lines=rendered_lines,
         original_text=layer["original_text"],
+        clip_w=clip_w,
     )
     effective_size_ratio = size_ratio * fit_ratio
     if not vlines:
         return []
     first = vlines[0]
     first_run = _run_at(sr, first["ls"])
-    first_ratio = float(first.get("fit") or 1.0)
-    first_size = float(first_run["font_size"]) * size_ratio * first_ratio * scale
+    first_size = float(first_run["font_size"]) * size_ratio * scale
     first_dy = cal.get("first_baseline_dy")
     if first_dy is None:
         first_dy = _fallback_first_dy([lines[first["line"]]],
                                       [offsets[first["line"]]], 0, sr, pr,
-                                      scale, size_ratio * first_ratio, first_size, ty, bb,
+                                      scale, size_ratio, first_size, ty, bb,
                                       leading_empty=first["line"] > 0)
     y0 = ty + float(first_dy)
     baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
@@ -2627,12 +2675,16 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         rendered_lines = cal.get("rendered_lines")
         deltas = cal.get("baseline_deltas")
         box_w = _layer_box_width(layer, scale, size_ratio)
+        clip_w = 0.0
+        if bb.get("right") is not None and bb.get("left") is not None:
+            clip_w = max(0.0, float(bb["right"]) - float(bb["left"]))
         fit_ratio, vlines = _fit_layer_visual_lines(
             lines, offsets, sr, pr, scale, size_ratio, box_w,
             wrap=layer.get("shape_type") != 0,
             edited=text != layer["original_text"],
             rendered_lines=rendered_lines,
             original_text=layer["original_text"],
+            clip_w=clip_w,
         )
         if not vlines:
             return None
@@ -2644,7 +2696,7 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         if first_dy is None:
             first_dy = _fallback_first_dy([lines[first["line"]]],
                                           [offsets[first["line"]]], 0, sr, pr,
-                                          scale, size_ratio * first_ratio, font_px, ty, bb,
+                                          scale, size_ratio, font_px, ty, bb,
                                           leading_empty=first["line"] > 0)
         y0 = ty + float(first_dy)
         ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
@@ -2680,8 +2732,6 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
         return None
     h, w = arr.shape[:2]
     ink = arr.astype(np.float64).mean(axis=2)
-    paper = float(np.median(ink))
-    dark = ink > max(70.0, paper + 55.0)
     price_left_view = float(price_left_px) * float(f)
     if (x_right_px is not None
             and float(x_right_px) > float(price_left_px)):
@@ -2692,6 +2742,15 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
     if x_right < 2:
         return None
     font_view = font_px * f
+    # Tinta = cualquier pixel LEJOS del papel, sea mas oscuro (texto negro en
+    # papel crema) o mas claro (texto blanco en pagina negra). El modelo viejo
+    # `ink > paper + 55` asumia texto siempre mas oscuro y dejaba quietos los
+    # platillos blancos de las paginas oscuras.
+    band_y0 = int(max(0, round(min(baselines) * f - 1.5 * font_view)))
+    band_y1 = int(min(h, round(max(baselines) * f + 2.5 * font_view)))
+    band_slice = ink[band_y0:max(band_y0 + 1, band_y1), :x_right]
+    paper = float(np.median(band_slice)) if band_slice.size else float(np.median(ink))
+    ink_mask = np.abs(ink - paper) > 55.0
     margin_y = max(2, int(round(0.05 * font_view)))
     gap_limit = max(8, int(round(0.85 * font_view)))
     lead_limit = 0.95 * font_view
@@ -2711,7 +2770,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             return None
         # Zona X del texto: primer bloque de columnas con tinta a la izquierda del
         # precio, para que una foto a la derecha no fabrique bandas falsas.
-        col_ink = dark[wy0:max_y, :x_right].sum(axis=0)
+        col_ink = ink_mask[wy0:max_y, :x_right].sum(axis=0)
         ink_cols = np.nonzero(col_ink > 1)[0]
         if ink_cols.size == 0:
             return None
@@ -2720,7 +2779,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
             if int(c) - xb > gap_limit:
                 break
             xb = int(c)
-        counts = dark[wy0:max_y, xa:xb + 1].sum(axis=1)
+        counts = ink_mask[wy0:max_y, xa:xb + 1].sum(axis=1)
         bands = []
         in_band = False
         start = 0
@@ -2750,7 +2809,7 @@ def _dish_ink_layout(arr: np.ndarray, baselines: list[float], font_px: float,
                      min(h, wy0 + last[1] + margin_y + 1)))
     block0 = min(r[0] for r in rows)
     block1 = max(r[1] for r in rows)
-    col_counts = dark[block0:block1, :x_right].sum(axis=0)
+    col_counts = ink_mask[block0:block1, :x_right].sum(axis=0)
     ink_cols = np.nonzero(col_counts > 0)[0]
     if ink_cols.size == 0:
         return None
@@ -2826,7 +2885,10 @@ def _move_dish_with_price(arr: np.ndarray, bg_cmyk: np.ndarray, layout: dict,
         y_top = max(0, min(int(r[0]) for r in rows))
         y_bot = min(h, max(int(r[1]) for r in rows))
         lum = arr[y_top:y_bot, x0:x1].astype(np.float32).mean(axis=2)
-        ink = lum > max(70.0, float(np.median(lum)) + 55.0)
+        # Contraste en AMBOS sentidos: texto oscuro sobre papel claro o texto
+        # claro sobre pagina oscura. Solo "mas oscuro que el papel" dejaba
+        # filas blancas de paginas negras sin recortar.
+        ink = np.abs(lum - float(np.median(lum))) > 55.0
         gap = max(8.0, 2.0 * float(layout.get("gap") or 0))
         keep = []
         for k in moved_indices:
