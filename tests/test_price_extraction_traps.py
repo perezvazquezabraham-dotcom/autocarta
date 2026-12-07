@@ -354,3 +354,148 @@ def test_tarjeta_lejana_no_le_roba_el_nombre_al_precio():
     rows = _priced(dets)
     assert len(rows) == 1
     assert "MEZCALINA" not in rows[0]["name"], rows
+
+
+# ---------------------------------------------------------------------------
+# Bebidas Pag 15 (Puebla / Teziutlan): 8 bandas de tinta reales + 3 recortadas
+# ---------------------------------------------------------------------------
+# EngineData real de la capa de precios (idx 44 Teziutlan / 52 Puebla):
+# leading 62.77612 con auto_leading, space_before en los renglones 8/10/12/14 y
+# baseline_shift en 10/12/13/14/17/21. La caja Area Text mide 146.5681 x 921.96552.
+_PAG15_TEZ = ("$62\r\r$46\r\r$52\r\r$90\r\r$58\r\r$93\r\r$84\r\r$82\r\r\r"
+              "$76\r\r$78\r\r$78\r\r")
+_PAG15_PUEBLA = ("$59\r\r$52\r\r$52\r\r$103\r\r$107\r\r$78\r\r$78\r\r$76\r\r\r"
+                 "$76\r\r$78\r\r$78\r\r")
+_PAG15_BOX = [0.0, 0.0, 146.5681, 921.96552]
+_PAG15_TY = 509.55756673878625
+# Raster real de la capa (alpha): 8 bandas de tinta, la ultima termina en el bbox.
+_PAG15_BAND_TOPS = [507, 617, 727, 837, 997, 1057, 1166, 1276]
+_PAG15_NAMES = ["Macciato (30 ml)", "Americano (200 ml)",
+                "Americano refill (300 ml)", "Té Chai Latte (350 ml)",
+                "Té tradicional (400 ml)", "Matcha latte (350 ml)",
+                "Tisana jocotepec (350 ml)", "Tisana paso de oveja (350 ml)"]
+
+
+def _engine_layer(index, path, lines, top, left, right, bottom,
+                  shape_type=0, box_bounds=None, ty=None,
+                  leading=62.77612, auto_leading=True):
+    """Capa multilinea con EngineData explicito.
+
+    ``lines`` = [(texto, fuente, tamano, baseline_shift, space_before), ...];
+    cada renglon termina en ``\\r`` como en Photoshop.
+    """
+    text = "".join(txt + "\r" for txt, *_ in lines)
+    runs, paras, pos = [], [], 0
+    for txt, font, size, shift, space in lines:
+        seg = txt + "\r"
+        runs.append({"start": pos, "end": pos + len(seg), "font_name": font,
+                     "font_size": size, "leading": leading,
+                     "auto_leading": auto_leading, "baseline_shift": shift,
+                     "substring": seg})
+        para = {"start": pos, "end": pos + len(seg), "justification": "left"}
+        if space:
+            para["space_before"] = space
+        paras.append(para)
+        pos += len(seg)
+    engine = {"style_runs": runs, "paragraph_runs": paras}
+    if shape_type:
+        engine["shape_type"] = shape_type
+        engine["box_bounds"] = box_bounds or [0, 0, right - left, bottom - top]
+    return {
+        "index": index, "name": path.split(" / ")[-1], "path": path,
+        "visible": True, "effective_visible": True,
+        "bbox": {"top": top, "left": left, "bottom": bottom, "right": right},
+        "text": {"text": text, "transform": [1, 0, 0, 1, left, top if ty is None else ty],
+                 "engine": engine},
+    }
+
+
+def _pag15_lines(text):
+    """Runs reales de Pag 15 por renglon (tamano, shift y space_before exactos)."""
+    shifts = {10: 12.5, 12: -25.0, 13: 25.0, 14: -16.66667, 17: -6.25, 21: 12.5}
+    spaces = {8: 50.0, 10: -47.91667, 12: -47.91667, 14: -2.08333}
+    return [(ln, BOLD, 41.66667 if i in (1, 3, 5, 7) else 50.0,
+             shifts.get(i, 0.0), spaces.get(i))
+            for i, ln in enumerate(text.split("\r")[:-1])]
+
+
+def _pag15_price_layer(index, text, bottom):
+    return _engine_layer(index, "Pag 15 / Bebidas Calientes (15) / NUEVOS1 / precios",
+                         _pag15_lines(text), top=507, left=2020, right=2108,
+                         bottom=bottom, shape_type=1, box_bounds=_PAG15_BOX,
+                         ty=_PAG15_TY)
+
+
+def _pag15_names_layer():
+    lines = [(name, BOLD, 50.0, 0.0, None) for name in _PAG15_NAMES]
+    return _engine_layer(45, "Pag 15 / platillos", lines, top=507, left=538,
+                         right=1815, bottom=1382, ty=509.49, leading=110.0,
+                         auto_leading=False)
+
+
+def _price_hidden_flags(layer):
+    """[(line_index, token, oculto)] con el mismo criterio que el pipeline."""
+    recs = matcher.line_records(layer)
+    tokens = matcher.extract_price_tokens(layer["text"]["text"])
+    pv = {"layer": layer, "recs": recs, "tokens": tokens}
+    cat = {"products": [], "brand_id": 0, "variant_id": 0,
+           "brand_code": "NEW", "variant_code": "Bebidas"}
+    out = []
+    for t in tokens:
+        slot = matcher._make_slot(pv, t, "", "", False, [], None, cat,
+                                  "bebidas", no_dish=True)
+        out.append((t["line_index"], t["token"],
+                    onboarding._slot_is_hidden_overflow(slot, layer)))
+    return out
+
+
+def test_pag15_teziutlan_ocho_visibles_y_tres_recortados():
+    """El 8vo precio ($82) se ve; el $76 y los dos $78 quedan bajo el text box."""
+    prices = _pag15_price_layer(44, _PAG15_TEZ, bottom=1320)
+    recs = matcher.line_records(prices)
+    priced = [r for r in recs if r["text"].strip()]
+    assert [round(r["y"], 2) for r in priced] == [
+        509.56, 619.56, 729.56, 839.56, 999.56, 1071.64, 1143.72, 1261.64,
+        1441.64, 1561.64, 1681.64]
+    # El Y visual aplica baseline_shift: coincide con el raster (±2.5 px de cap).
+    assert [round(r["visual_y"], 2) for r in priced] == [
+        509.56, 619.56, 729.56, 839.56, 999.56, 1059.14, 1168.72, 1278.31,
+        1447.89, 1561.64, 1669.14]
+    for band_top, r in zip(_PAG15_BAND_TOPS, priced[:8]):
+        assert abs((r["visual_y"] - 2.5) - band_top) <= 3, (band_top, r)
+    assert matcher._visible_line_limit(prices, recs) == 15
+    flags = _price_hidden_flags(prices)
+    assert [tok for _ln, tok, hidden in flags if not hidden] == [
+        "$62", "$46", "$52", "$90", "$58", "$93", "$84", "$82"]
+    assert [tok for _ln, tok, hidden in flags if hidden] == ["$76", "$78", "$78"]
+
+
+def test_pag15_puebla_conserva_el_76_visible_y_oculta_su_duplicado():
+    """Puebla: el primer $76 (8vo renglon) se ve y empareja; el 2do $76 y $78 no."""
+    prices = _pag15_price_layer(52, _PAG15_PUEBLA, bottom=1326)
+    flags = _price_hidden_flags(prices)
+    assert [tok for _ln, tok, hidden in flags if not hidden] == [
+        "$59", "$52", "$52", "$103", "$107", "$78", "$78", "$76"]
+    assert [tok for _ln, tok, hidden in flags if hidden] == ["$76", "$78", "$78"]
+    dets, _w = _detections("Pag 15", [_pag15_names_layer(), prices], menu="bebidas")
+    assert [(str(d["price"]), d["name"]) for d in _priced(dets)] == [
+        ("59", "Macciato (30 ml)"), ("52", "Americano (200 ml)"),
+        ("52", "Americano refill (300 ml)"), ("103", "Té Chai Latte (350 ml)"),
+        ("107", "Té tradicional (400 ml)"), ("78", "Matcha latte (350 ml)"),
+        ("78", "Tisana jocotepec (350 ml)"), ("76", "Tisana paso de oveja (350 ml)")]
+    assert not any("Platillo sin nombre" in d["name"] for d in _priced(dets))
+
+
+def test_precio_levantado_por_baseline_shift_no_se_descarta():
+    """+25 de BaselineShift sube el glifo: el renglon cae bajo el bbox pero se ve."""
+    layer = _engine_layer(9, "Pag 1 / precios",
+                          [("$90", BOLD, 50.0, 0.0, None),
+                           ("", BOLD, 50.0, 0.0, None),
+                           ("$76", BOLD, 50.0, 25.0, None)],
+                          top=1210, left=1000, right=1100, bottom=1320,
+                          shape_type=1, box_bounds=[0, 0, 100, 300])
+    recs = matcher.line_records(layer)
+    assert recs[2]["y"] == pytest.approx(1330.0)
+    assert recs[2]["visual_y"] == pytest.approx(1305.0)
+    assert matcher._visible_line_limit(layer, recs) == 3
+    assert onboarding._slot_is_hidden_overflow(_slot(layer, token_index=1), layer) is False

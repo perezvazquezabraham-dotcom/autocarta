@@ -520,10 +520,15 @@ def line_records(layer: dict) -> list:
         lead = r.get("leading")
         adv = (1.2 * size if r.get("auto_leading") else (lead or 1.2 * size))
         font = r.get("font_name") or ""
-        recs.append({"i": k, "s": s, "e": e, "text": seg, "y": ty + y * sy,
+        shift = float(r.get("baseline_shift") or 0.0)
+        baseline = ty + y * sy
+        recs.append({"i": k, "s": s, "e": e, "text": seg, "y": baseline,
                      "font": font, "size": size,
                      "bold": ("bold" in font.lower()) or bool(r.get("faux_bold")),
-                     "advance": adv * sy})
+                     "advance": adv * sy, "baseline_shift": shift,
+                     # Photoshop mueve el glifo, no el renglon: el Y visual es el
+                     # que decide si el precio cae dentro de la caja recortada.
+                     "visual_y": baseline - shift * sy})
         y += adv
     return recs
 
@@ -554,10 +559,11 @@ def _visible_line_limit(layer: dict, recs: list) -> int | None:
     # box_bounds es [left, top, right, bottom] en coordenadas locales.
     height = (float(box[3]) - float(box[1])) if len(box) == 4 else 0.0
     for i, r in enumerate(recs):
-        if float(r.get("y", 0.0)) > bottom:
+        ry = float(r.get("visual_y", r.get("y", 0.0)))
+        if ry > bottom:
             limit = i
             break
-        if height > 0 and (float(r.get("y", 0.0)) - ty) / sy > height + 1.0:
+        if height > 0 and (ry - ty) / sy > height + 1.0:
             limit = i
             break
     return max(0, limit)
@@ -1357,6 +1363,7 @@ def _make_slot(pv: dict, t: dict, dish: str, dish_path: str, inline: bool,
         "bbox_json": {"layer_bbox": bb,
                       "line_y": round(title_y if title_y is not None else rec["y"], 2),
                       "price_y": round(float(rec["y"]), 2),
+                      "price_visual_y": round(float(rec.get("visual_y", rec["y"])), 2),
                       "line_top": bb["top"], "line_bottom": bb["bottom"]},
     }
 

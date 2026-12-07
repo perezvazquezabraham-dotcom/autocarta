@@ -4309,7 +4309,14 @@ def _slot_price_line_y(slot: dict, layer: dict) -> float | None:
 def _slot_is_hidden_overflow(slot: dict, layer: dict) -> bool:
     """Precio debajo del text box visible de Photoshop (recortado, no se ve)."""
     bbox_json = slot.get("bbox_json") or {}
-    price_y = _slot_price_line_y(slot, layer)
+    price_y = bbox_json.get("price_visual_y")
+    if price_y is None:
+        price_y = _slot_price_line_y(slot, layer)
+    else:
+        try:
+            price_y = float(price_y)
+        except (TypeError, ValueError):
+            price_y = _slot_price_line_y(slot, layer)
     layer_bbox = bbox_json.get("layer_bbox") or layer.get("bbox") or {}
     bottom = layer_bbox.get("bottom")
     if price_y is None or bottom is None:

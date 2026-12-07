@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.18.2 — 2026-12-06 · Ancla horizontal al editar calibradas (`IND/PAQ`), `baseline_shift` visual en desborde y caché de geometría de vista previa
+
+- **Ancla horizontal conservada al editar (`exporter/standalone_exporter.py`, `tests/test_exporter_fit_and_wrap_fixes.py`):** `_calibration_after_edit` conserva `anchor`, `left_dx`, `center_dx`, `right_dx` y `line_dx/dy_offsets` al aplicar `rerender`, eliminando el corrimiento de 126 px a la izquierda en `IND $128 / PAQ $197` (Zacatlán Pares Pag 2) y el desfase de centrado en `Chilaquiles` (Pag 4).
+- **Línea base visual en recorte de caja (`blueprint/matcher.py`, `onboarding.py`, `tests/test_price_extraction_traps.py`):** `line_records` ahora expone `baseline_shift` y `visual_y` (`price_visual_y`), evitando falsos descartes cuando un desplazamiento positivo sube el glifo dentro de la caja visible (y confirmando sobre el raster alfa de `Bebidas Pag 15` que Teziutlán imprime 8 precios reales y Puebla 8 con `$76` visible).
+- **Caché de geometría de vista previa (`preview_engine.py`, `tests/test_preview_geom_cache.py`):** `_geom_cache_key` ahora incluye `new_text`, `shape_type`, `box_bounds`, `replacements`, `size_ratio` y ancla horizontal para nunca devolver hitboxes obsoletos tras editar texto.
+- **Política de modelos (`AGENTS.md`):** actualizado a `opencode-go/subq-savant-1.4-free` (`max`) como predeterminado y `opencode-go/deepseek-v4.1-flash` (`max`) como respaldo rápido.
+
+---
+
 ## 1.18.1 — 2026-12-06 · Estrés masivo de 33 cartas: fin al encogimiento en MVP, precios desaparecidos en `pag 18` y `MemoryError` en `.psb` de 65 MP
 
 - **Exportador 0-PSD sin encogimiento ni desaparición (`exporter/standalone_exporter.py`, `exporter/template_compiler.py`, `blueprint/validator.py`, `tests/test_exporter_fit_and_wrap_fixes.py`):**

@@ -3037,6 +3037,25 @@ def _load_db_prices(db_path: str, variant_id: int) -> dict:
     return prices
 
 
+def _calibration_after_edit(cal: dict) -> dict:
+    """Calibracion de una capa cuyo texto cambio (Photoshop recompone).
+
+    ``rerender`` manda en las metricas verticales (tamano nominal, baseline
+    desde el bbox), pero el ancla horizontal se conserva: ``left_dx``/
+    ``center_dx``/``right_dx`` y los offsets por linea son posiciones medidas
+    en el raster y no dependen del tamano del glifo. Descartarlas mandaba la
+    linea al origen del marco y la corria cientos de px.
+    """
+    if not (cal and cal.get("rerender")):
+        return cal
+    merged = {k: cal[k] for k in (
+        "baseline_deltas", "rendered_lines", "drop_shadow",
+        "anchor", "left_dx", "center_dx", "right_dx",
+        "line_dx_offsets", "line_dy_offsets") if k in cal}
+    merged.update(cal["rerender"])
+    return merged
+
+
 def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                          options: ExportOptions | None = None) -> ExportReport:
     """Exportacion rapida 0% Photoshop desde el ``manifest.json`` compilado.
@@ -3182,11 +3201,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
             edited = any(str(r.get("old")) != str(r.get("new"))
                          for r in u.get("replacements") or [])
             if cal and edited and cal.get("rerender"):
-                # Photoshop recompone con la fuente instalada: glifos nominales
-                merged = {k: cal[k] for k in ("baseline_deltas", "rendered_lines",
-                                              "drop_shadow") if k in cal}
-                merged.update(cal["rerender"])
-                cal = merged
+                cal = _calibration_after_edit(cal)
             if cal:
                 cal = copy.deepcopy(cal)
                 d["calibration"] = cal

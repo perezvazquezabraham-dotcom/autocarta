@@ -1203,15 +1203,26 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
 def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
     cal = pl.get("calibration") or {}
     bbox = pl.get("bbox") or {}
+    box_bounds = pl.get("box_bounds")
+    reps = pl.get("replacements") or ()
     return (
         pl.get("layer_index"),
         pl.get("layer_path"),
         pl.get("text") or "",
+        pl.get("new_text"),
+        pl.get("shape_type"),
+        tuple(float(v) for v in box_bounds) if isinstance(box_bounds, (list, tuple)) else None,
+        pl.get("size_ratio"),
+        tuple((r.get("start"), r.get("end"), r.get("new")) for r in reps if isinstance(r, dict)),
         round(float(base_ratio), 6),
         tuple(float(v) for v in (pl.get("transform") or ())),
         (bbox.get("top"), bbox.get("bottom"), bbox.get("left"), bbox.get("right")),
         cal.get("size_ratio"),
         cal.get("first_baseline_dy"),
+        cal.get("anchor"),
+        cal.get("left_dx"),
+        cal.get("center_dx"),
+        cal.get("right_dx"),
         tuple(float(v) for v in (cal.get("baseline_deltas") or ())),
         tuple(sorted((int(k), float(v)) for k, v in
                      (cal.get("line_dx_offsets") or {}).items())),

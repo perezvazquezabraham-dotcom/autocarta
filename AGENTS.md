@@ -33,7 +33,8 @@ El dueño paga cada llamada. Elige el modelo más barato que resuelva la tarea.
 
 | Tarea | Modelo | Motivo |
 |---|---|---|
-| **Por defecto: casi todo** | **`opencode-go/deepseek-v4.1-flash` (`max`)** | Modelo principal elegido por el dueño. Código, depuración, pruebas, investigación, refactors |
+| **Por defecto: casi todo** | **`opencode-go/subq-savant-1.4-free` (`max`)** | Modelo principal elegido por el dueño (gratis). Código, depuración, arquitectura, pruebas, investigación, refactors |
+| Respaldo rápido / si se satura | `opencode-go/deepseek-v4.1-flash` (`max`) | Respaldo cuando `subq-savant-1.4-free` deje de ser gratis o se requiera respuesta exprés |
 | Alternativa gratis rápida | `opencode-go/hy4-flash-free` / `opencode-go/beam-free` | Ediciones mecánicas, renombres, formato, docs |
 | Arquitectura o algo atascado | Preguntar antes | `deepseek-v4-pro`, `kimi-k3.1-pro` — solo con autorización explícita |
 | Orquestar y decidir | Lo elige el dueño | No lo cambies por iniciativa propia |
@@ -49,7 +50,7 @@ cayó al proveedor equivocado, no que falte dinero.
 - **Subagentes con Hydrogen o Neon**: consumen la cuota que el dueño necesita para orquestar.
 - **`hermes-local/qwen4-max`**: devuelve 429 y tarda minutos; no está disponible hoy.
 
-**Subagentes:** usar **`opencode-go/deepseek-v4.1-flash`** (`variant: "max"`) por defecto. Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
+**Subagentes:** usar **`opencode-go/subq-savant-1.4-free`** (`variant: "max"`) por defecto (respaldo: **`opencode-go/deepseek-v4.1-flash`**, `variant: "max"`). Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 
 ## 9. Entrega, versiones y respaldos
 

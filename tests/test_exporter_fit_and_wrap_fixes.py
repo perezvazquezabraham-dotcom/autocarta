@@ -252,6 +252,84 @@ def test_template_compiler_line_ink_metrics_ignores_trailing_spaces():
     assert used == [0, 2]
 
 
+# --------------------------------------------------------------------------- #
+# 7. Texto editado: `rerender` no pierde el ancla horizontal calibrada
+# --------------------------------------------------------------------------- #
+
+def test_rerender_keeps_horizontal_anchor_and_line_offsets():
+    cal = {
+        "size_ratio": 0.9412,
+        "first_baseline_dy": 15.55,
+        "baseline_deltas": [125.0, 170.0],
+        "anchor": "left",
+        "left_dx": 126.16,
+        "line_dx_offsets": {2: 7.5},
+        "line_dy_offsets": {2: -3.0},
+        "drop_shadow": {"opacity": 0.2},
+        "rendered_lines": 5,
+        "rerender": {"size_ratio": 1.0, "first_baseline_dy": 18.1},
+    }
+    merged = SE._calibration_after_edit(cal)
+
+    # El modelo de re-render manda solo en lo vertical.
+    assert merged["size_ratio"] == 1.0
+    assert merged["first_baseline_dy"] == pytest.approx(18.1)
+    # ... y el ancla/offsets horizontales del raster sobreviven intactos.
+    assert merged["anchor"] == "left"
+    assert merged["left_dx"] == pytest.approx(126.16)
+    assert merged["line_dx_offsets"] == {2: 7.5}
+    assert merged["line_dy_offsets"] == {2: -3.0}
+    assert merged["baseline_deltas"] == [125.0, 170.0]
+    assert merged["drop_shadow"] == {"opacity": 0.2}
+    assert merged["rendered_lines"] == 5
+
+    # Sin `rerender` no se toca nada.
+    plain = {"anchor": "center", "center_dx": 10.0}
+    assert SE._calibration_after_edit(plain) == plain
+    assert SE._calibration_after_edit({}) == {}
+
+
+@pytest.mark.parametrize("anchor, dx_key, dx", [
+    ("left", "left_dx", 126.16),
+    ("center", "center_dx", 75.6),
+    ("right", "right_dx", 30.0),
+])
+def test_edited_layer_keeps_calibrated_horizontal_position(anchor, dx_key, dx):
+    """Antes del fix, editar el texto borraba el ancla y la linea saltaba al
+    origen del marco (cientos de px a la izquierda)."""
+    text = "$100\r"
+    layer = {
+        "layer_index": 7, "layer_path": "Pag 1 / Precio",
+        "text": text, "match_text": text, "original_text": text,
+        "bbox": {"top": 50, "left": 100, "bottom": 120, "right": 400},
+        "transform": [1.0, 0.0, 0.0, 1.0, 100.0, 50.0],
+        "style_runs": [dict(_run(text), start=0, end=len(text))],
+        "paragraph_runs": [dict(_pr(text)[0])],
+        "calibration": {"size_ratio": 0.9, "first_baseline_dy": 20.0,
+                        "anchor": anchor, dx_key: dx,
+                        "rerender": {"size_ratio": 1.0,
+                                     "first_baseline_dy": 22.0}},
+    }
+
+    def anchored_edge(cal, ratio):
+        lay = dict(layer, calibration=cal)
+        arr = np.full((300, 700, 4), 255, dtype=np.uint8)
+        SE.render_layer(arr, lay, ratio)
+        xs = np.nonzero((arr < 250).any(axis=2))[1]
+        if anchor == "right":
+            return int(xs.max())
+        if anchor == "center":
+            return (int(xs.min()) + int(xs.max())) / 2.0
+        return int(xs.min())
+
+    preview = anchored_edge(layer["calibration"], 0.9)
+    edited = anchored_edge(SE._calibration_after_edit(layer["calibration"]), 1.0)
+
+    assert edited == pytest.approx(preview, abs=8)
+    # No cae al origen del marco (x=100).
+    assert abs(edited - 100.0) > dx * 0.5
+
+
 def test_export_from_manifest_preserves_shape_type_and_box_bounds(tmp_path, monkeypatch):
     import sqlite3
     from autocarta.db.schema import init_db
