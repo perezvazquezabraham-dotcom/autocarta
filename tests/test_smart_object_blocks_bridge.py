@@ -134,6 +134,17 @@ def test_replace_rejects_missing_image_without_touching_module(tmp_path, fake_so
     assert bridge.invalidated == []
 
 
+def test_replace_and_restore_reject_blank_group_key(tmp_path, fake_so):
+    bridge = _StubBridge(tmp_path)
+    image = tmp_path / "nueva.png"
+    image.write_bytes(b"png")
+    replaced = AutoCartaBridge.replace_smart_object_block(
+        bridge, "MVC", "   ", str(image), [])
+    restored = AutoCartaBridge.restore_smart_object_block(bridge, "MVC", "")
+    assert replaced["ok"] is False and restored["ok"] is False
+    assert not fake_so.calls and bridge.invalidated == []
+
+
 def test_restore_invalidates_preview(tmp_path, fake_so):
     bridge = _StubBridge(tmp_path)
     res = AutoCartaBridge.restore_smart_object_block(bridge, "MVC", "ext:1")

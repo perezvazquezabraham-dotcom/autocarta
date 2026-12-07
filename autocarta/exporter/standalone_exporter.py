@@ -2111,12 +2111,22 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
     )
     fallback_mode = _font_fallback_mode(opts)
     # 100% opt-in: sin reemplazos la clave de cache y el render quedan igual.
-    so_tag = (tuple(sorted(
-        (str(rep.get("group_key") or ""),
-         os.path.abspath(str(rep.get("image_path") or rep.get("path") or "")),
-         json.dumps(rep.get("bbox") or {}, sort_keys=True, default=str))
-        for rep in so_replacements if isinstance(rep, dict)))
-        if so_replacements else None)
+    # La firma incluye mtime+tamano del PNG: reemplazar el mismo bloque dos
+    # veces escribe la misma ruta y, sin la firma, se exportaria el arte viejo.
+    def _rep_tag(rep: dict) -> tuple:
+        path = os.path.abspath(str(rep.get("image_path") or rep.get("path") or ""))
+        try:
+            st = os.stat(path)
+            stamp = "%d:%d" % (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = ""
+        return (str(rep.get("group_key") or ""), path, stamp,
+                "%sx%s" % (rep.get("doc_width"), rep.get("doc_height")),
+                json.dumps(rep.get("bbox") or {}, sort_keys=True, default=str))
+
+    so_tag = (tuple(sorted(_rep_tag(rep) for rep in so_replacements
+                           if isinstance(rep, dict)))
+              if so_replacements else None)
 
     def _same_page_label(a, b) -> bool:
         if str(a).strip().casefold() == str(b).strip().casefold():

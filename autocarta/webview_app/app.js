@@ -214,6 +214,11 @@
   }
   function invalidateContextPanels() {
     for (const key of panelSeqs.keys()) panelSeqs.set(key, (panelSeqs.get(key) || 0) + 1);
+    // Los bloques ya cargados pertenecen al proyecto anterior: no deben quedar
+    // clickeables mientras llega la lista nueva (reemplazarian el grupo equivocado).
+    state.smartObjectBlocks = [];
+    state.smartObjectBlocksLoading = false;
+    if (document.getElementById("globalsBlocksList")) renderSmartObjectBlocks();
   }
   // Carreras autocontenidas (no dependen de marca/sucursal): su propia secuencia.
   let bootstrapSeq = 0;

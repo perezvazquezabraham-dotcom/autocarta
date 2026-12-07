@@ -3332,15 +3332,9 @@ class AutoCartaBridge:
                 break
         so_replacements = self._page_so_replacements(
             brand_code, template_id, page_name)
+        preview_kwargs = {}
         if so_replacements:
-            import inspect
-            try:
-                preview_params = inspect.signature(
-                    preview_engine.render_page_preview).parameters
-            except (TypeError, ValueError):
-                preview_params = {}
-            if "so_replacements" in preview_params:
-                preview_kwargs["so_replacements"] = so_replacements
+            preview_kwargs["so_replacements"] = so_replacements
         with self._preview_connection() as repo:
             return preview_engine.render_page_preview(
                 path, self.db_path, variant_id, page_slug,
@@ -7172,23 +7166,29 @@ class AutoCartaBridge:
     def replace_smart_object_block(self, brand_code: str, group_key: str,
                                    source_path: str,
                                    occurrences: list | None = None) -> dict:
+        group_key = str(group_key or "").strip()
+        if not group_key:
+            return {"ok": False, "error": "Bloque de imagen inválido."}
         source_path = os.path.abspath(str(source_path or "").strip().strip('"'))
         if not os.path.isfile(source_path):
             return {"ok": False, "error": "No se encontró la imagen seleccionada."}
         result = smart_object_blocks.save_smart_object_replacement(
-            self.workspace_dir, str(brand_code), str(group_key), source_path,
+            self.workspace_dir, str(brand_code), group_key, source_path,
             occurrences or [])
-        self._invalidate_so_preview_cache(occurrences)
         if result.get("ok"):
+            self._invalidate_so_preview_cache(occurrences)
             self._session_dirty = True
         return result
 
     @_guard
     def restore_smart_object_block(self, brand_code: str, group_key: str) -> dict:
+        group_key = str(group_key or "").strip()
+        if not group_key:
+            return {"ok": False, "error": "Bloque de imagen inválido."}
         result = smart_object_blocks.restore_smart_object_replacement(
-            self.workspace_dir, str(brand_code), str(group_key))
-        self._invalidate_so_preview_cache(None)
+            self.workspace_dir, str(brand_code), group_key)
         if result.get("ok"):
+            self._invalidate_so_preview_cache(None)
             self._session_dirty = True
         return result
 

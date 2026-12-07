@@ -41,6 +41,7 @@ __all__ = [
 ]
 
 _PAGE_RE = re.compile(r"^pag\s*\d+", re.I)
+_FACE_RE = re.compile(r"^(portada|contraportada|frente|vuelta|reverso|interior)\b", re.I)
 _SUPPORTED_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".psd"})
 _FULL_COVER_RATIO = 0.75
 _THUMB_MAX_WIDTH = 360
@@ -48,6 +49,7 @@ _JSON_VERSION = 1
 
 _JSON_CACHE: dict[str, tuple] = {}
 _JSON_LOCK = threading.Lock()
+_STORE_LOCK = threading.Lock()
 _DOC_CACHE: dict[tuple, object] = {}
 _DOC_LOCK = threading.Lock()
 _THUMB_CACHE: dict[tuple, str] = {}
@@ -236,12 +238,24 @@ def _page_name(layer: dict) -> str:
     for part in parts:
         if _PAGE_RE.match(part):
             return part
+    for part in parts:
+        if _FACE_RE.match(part):
+            return part
     return parts[0] if parts else "(sin pagina)"
 
 
 def _page_sort_key(label):
     match = re.search(r"\d+", str(label or ""))
     return (0, int(match.group())) if match else (1, 0)
+
+
+def _same_page_label(a, b) -> bool:
+    """Compara etiquetas de pagina tolerando ceros ('Pag 03' vs 'Pag 3')."""
+    if str(a).strip().casefold() == str(b).strip().casefold():
+        return True
+    ma = re.search(r"\d+", str(a or ""))
+    mb = re.search(r"\d+", str(b or ""))
+    return bool(ma and mb and int(ma.group()) == int(mb.group()))
 
 
 def _bbox_dict(bbox) -> dict:
@@ -526,33 +540,33 @@ def detect_repeated_smart_objects(db_path: str, brand_code: str,
                     "name": str(layer.get("name") or (entry or {}).get("layer_name") or ""),
                     "width_px": width,
                     "height_px": height,
+                    # Espacio real del bbox: el maestro a resolucion completa. El
+                    # fondo compilado suele estar reducido (preview_scale), asi que
+                    # el recorte debe reescalarse contra estas medidas, no contra
+                    # el ancho del manifest.
+                    "doc_width": int(round(doc_w)) if doc_w > 0 else None,
+                    "doc_height": int(round(doc_h)) if doc_h > 0 else None,
                     "dpi": dpi or 300.0,
                     "external": _is_external(entry, so),
                     "linked_filename": str((entry or {}).get("linked_filename")
                                            or (so or {}).get("linked_filename") or ""),
-                    "linked_path_hint": str((entry or {}).get("linked_full_path")
-                                            or (entry or {}).get("linked_rel_path") or ""),
                     "_source": source,
                     "_entry": entry or {},
                 })
 
-        uuid_counts: dict[str, int] = {}
-        for occ in occurrences:
-            if occ["smart_object_id"]:
-                uuid_counts[occ["smart_object_id"]] = uuid_counts.get(
-                    occ["smart_object_id"], 0) + 1
-
         grouped: dict[str, list[dict]] = {}
         for occ in occurrences:
-            name_norm = _norm(occ["name"])
-            if occ["smart_object_id"] and uuid_counts.get(occ["smart_object_id"], 0) >= 2:
-                key = "uuid:%s" % occ["smart_object_id"]
-            else:
-                key = "shape:%s|%dx%d" % (
-                    name_norm or "smart object",
-                    int(round(occ["width_px"] / 4.0)) * 4,
-                    int(round(occ["height_px"] / 4.0)) * 4,
-                )
+            # Agrupa por nombre + tamano (no por UUID): el mismo bloque repetido
+            # suele tener UUID distinto en cada maestro y partirse en dos
+            # tarjetas confundia al reemplazar. El archivo enlazado desempata
+            # bloques homonimos que en realidad son arte distinto.
+            key = "shape:%s|%dx%d" % (
+                _norm(occ["name"]) or "smart object",
+                int(round(occ["width_px"] / 4.0)) * 4,
+                int(round(occ["height_px"] / 4.0)) * 4,
+            )
+            if occ["external"] and occ["linked_filename"]:
+                key += "|" + (_norm(occ["linked_filename"]) or "externo")
             grouped.setdefault(key, []).append(occ)
 
         dirs = [os.path.dirname(source) for source in inspected_cache]
@@ -598,7 +612,6 @@ def detect_repeated_smart_objects(db_path: str, brand_code: str,
                 "source": source_kind,
                 "status": status,
                 "linked_filename": first["linked_filename"] if external_items else "",
-                "linked_path_hint": first["linked_path_hint"] if external_items else "",
                 "width_px": int(width),
                 "height_px": int(height),
                 "width_mm": round(width / dpi * 25.4, 2),
@@ -615,6 +628,8 @@ def detect_repeated_smart_objects(db_path: str, brand_code: str,
                     "layer_path": item["layer_path"],
                     "bbox": item["bbox"],
                     "smart_object_id": item["smart_object_id"],
+                    "doc_width": item["doc_width"],
+                    "doc_height": item["doc_height"],
                 } for item in items],
             })
         groups_out.sort(key=lambda g: (
@@ -642,6 +657,14 @@ def _clean_occurrence(occ: dict) -> dict:
         layer_index = int(occ.get("layer_index"))
     except (TypeError, ValueError):
         layer_index = None
+
+    def _dim(value):
+        try:
+            number = int(round(float(value)))
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
     return {
         "template_id": template_id,
         "page_name": str(occ.get("page_name") or ""),
@@ -649,6 +672,8 @@ def _clean_occurrence(occ: dict) -> dict:
         "layer_path": str(occ.get("layer_path") or ""),
         "bbox": _bbox_dict(occ.get("bbox")),
         "smart_object_id": str(occ.get("smart_object_id") or ""),
+        "doc_width": _dim(occ.get("doc_width")),
+        "doc_height": _dim(occ.get("doc_height")),
     }
 
 
@@ -670,23 +695,29 @@ def save_smart_object_replacement(workspace_dir: str, brand_code: str, group_key
     brand = _safe_component(brand_code)
     dest = os.path.join(workspace, "so_replacements", brand, _group_filename(group_key))
     rel_path = "so_replacements/%s/%s" % (brand, os.path.basename(dest))
+    cleaned = [_clean_occurrence(occ) for occ in (occurrences or [])
+               if isinstance(occ, dict)]
+    if not cleaned:
+        return {"ok": False,
+                "error": "El bloque no tiene ubicaciones para reemplazar."}
     try:
-        safety.assert_safe_write_path(dest, [workspace])
-        _atomic_write_png(normalized, dest)
-        json_path = _json_path(workspace, brand_code)
-        payload = {}
-        if os.path.isfile(json_path):
-            try:
-                payload = _read_json_cached(json_path)
-            except (OSError, ValueError):
-                payload = {}
-        groups = payload.get("groups")
-        if not isinstance(groups, dict):
-            groups = {}
-        cleaned = [_clean_occurrence(occ) for occ in (occurrences or [])
-                   if isinstance(occ, dict)]
-        groups[str(group_key)] = {"rel_path": rel_path, "occurrences": cleaned}
-        _atomic_write_json(json_path, {"version": _JSON_VERSION, "groups": groups})
+        # Serializa el ciclo read-modify-write del JSON: dos reemplazos
+        # simultaneos (dos tarjetas) no pueden pisarse la entrada.
+        with _STORE_LOCK:
+            safety.assert_safe_write_path(dest, [workspace])
+            _atomic_write_png(normalized, dest)
+            json_path = _json_path(workspace, brand_code)
+            payload = {}
+            if os.path.isfile(json_path):
+                try:
+                    payload = _read_json_cached(json_path)
+                except (OSError, ValueError):
+                    payload = {}
+            groups = payload.get("groups")
+            if not isinstance(groups, dict):
+                groups = {}
+            groups[str(group_key)] = {"rel_path": rel_path, "occurrences": cleaned}
+            _atomic_write_json(json_path, {"version": _JSON_VERSION, "groups": groups})
     except safety.SafetyViolationError as exc:
         return {"ok": False, "error": str(exc)}
     except OSError as exc:
@@ -702,21 +733,22 @@ def restore_smart_object_replacement(workspace_dir: str, brand_code: str,
     json_path = _json_path(workspace, brand_code)
     removed = False
     try:
-        entry = {}
-        if os.path.isfile(json_path):
-            data = _read_json_cached(json_path)
-            groups = data.get("groups")
-            if isinstance(groups, dict) and str(group_key) in groups:
-                entry = groups.pop(str(group_key)) or {}
-                _atomic_write_json(json_path, {"version": _JSON_VERSION, "groups": groups})
-                removed = True
-        rel_path = str((entry or {}).get("rel_path") or "")
-        if rel_path:
-            image_path = os.path.join(workspace, rel_path.replace("/", os.sep))
-            if os.path.isfile(image_path):
-                safety.assert_safe_delete_path(image_path, workspace)
-                os.remove(image_path)
-                removed = True
+        with _STORE_LOCK:
+            entry = {}
+            if os.path.isfile(json_path):
+                data = _read_json_cached(json_path)
+                groups = data.get("groups")
+                if isinstance(groups, dict) and str(group_key) in groups:
+                    entry = groups.pop(str(group_key)) or {}
+                    _atomic_write_json(json_path, {"version": _JSON_VERSION, "groups": groups})
+                    removed = True
+            rel_path = str((entry or {}).get("rel_path") or "")
+            if rel_path:
+                image_path = os.path.join(workspace, rel_path.replace("/", os.sep))
+                if os.path.isfile(image_path):
+                    safety.assert_safe_delete_path(image_path, workspace)
+                    os.remove(image_path)
+                    removed = True
     except safety.SafetyViolationError as exc:
         return {"ok": False, "error": str(exc)}
     except (OSError, ValueError) as exc:
@@ -743,7 +775,6 @@ def load_page_so_replacements(workspace_dir: str | None, brand_code: str | None,
         wanted_template = int(template_id)
     except (TypeError, ValueError):
         wanted_template = None
-    wanted_page = str(page_name or "").strip().casefold()
     workspace = os.path.abspath(str(workspace_dir))
     out = []
     for group_key, entry in groups.items():
@@ -764,7 +795,7 @@ def load_page_so_replacements(workspace_dir: str | None, brand_code: str | None,
                 occ_template = None
             if wanted_template is not None and occ_template != wanted_template:
                 continue
-            if str(occ.get("page_name") or "").strip().casefold() != wanted_page:
+            if not _same_page_label(occ.get("page_name"), page_name):
                 continue
             out.append({
                 "group_key": group_key,
@@ -772,6 +803,8 @@ def load_page_so_replacements(workspace_dir: str | None, brand_code: str | None,
                 "layer_index": occ.get("layer_index"),
                 "layer_path": str(occ.get("layer_path") or ""),
                 "bbox": occ.get("bbox") or {},
+                "doc_width": occ.get("doc_width"),
+                "doc_height": occ.get("doc_height"),
             })
     return out
 
@@ -836,6 +869,12 @@ def paste_smart_object_replacements(arr: np.ndarray, replacements: list[dict] | 
     ``arr`` puede ser RGB ``(H,W,3)`` o CMYK ``(H,W,4)`` uint8. Devuelve los
     rectangulos ``(y0,y1,x0,x1)`` tocados. Un archivo corrupto o faltante se
     ignora sin romper el render y sin tocar un solo pixel fuera del bbox.
+
+    ``canvas_width/height`` son el espacio del bbox cuando el reemplazo no trae
+    ``doc_width/doc_height``. Los reemplazos guardados por deteccion SIEMPRE los
+    traen (espacio del maestro a resolucion completa): el fondo compilado puede
+    estar reducido y el bbox debe reescalarse contra el maestro, no contra el
+    manifest.
     """
     if not replacements or arr is None or arr.ndim != 3:
         return []
@@ -847,7 +886,12 @@ def paste_smart_object_replacements(arr: np.ndarray, replacements: list[dict] | 
     for rep in replacements:
         if not isinstance(rep, dict):
             continue
-        rect = _scaled_rect(rep.get("bbox") or {}, cw, ch, width, height)
+        try:
+            src_w = float(rep.get("doc_width") or 0.0) or cw
+            src_h = float(rep.get("doc_height") or 0.0) or ch
+        except (TypeError, ValueError):
+            src_w, src_h = cw, ch
+        rect = _scaled_rect(rep.get("bbox") or {}, src_w, src_h, width, height)
         if rect is None:
             continue
         path = rep.get("image_path") or rep.get("path") or ""

@@ -2464,10 +2464,11 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
             _CACHE.put_canvas(canvas_key, {"rgb": rgb_arr, "texts": current_texts,
                                           "rects": layer_rects})
         sampler = None
-        if so_replacements:
+        if so_replacements and not show_original:
             # El fondo compilado ya trae el bloque viejo: el reemplazo lo cubre
             # dentro de su bbox (cero pixeles fuera). Copia para no contaminar
-            # los arrays sRGB cacheados del fondo.
+            # los arrays sRGB cacheados del fondo. "Ver original" muestra el
+            # maestro intacto, sin el arte reemplazado.
             from autocarta.smart_object_blocks import paste_smart_object_replacements
             rgb_arr = rgb_arr.copy()
             paste_smart_object_replacements(
