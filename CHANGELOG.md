@@ -9,6 +9,19 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.18.1 — 2026-12-06 · Estrés masivo de 33 cartas: fin al encogimiento en MVP, precios desaparecidos en `pag 18` y `MemoryError` en `.psb` de 65 MP
+
+- **Exportador 0-PSD sin encogimiento ni desaparición (`exporter/standalone_exporter.py`, `exporter/template_compiler.py`, `blueprint/validator.py`, `tests/test_exporter_fit_and_wrap_fixes.py`):**
+  - Espacios finales invisibles (`'$102' + 59 espacios` en `Bebidas pag 18`) ya se ignoran al medir ancho y calibrar `center_dx`/`right_dx` (antes `fit_ratio = 0.118` y `center_dx = +489.8 px`).
+  - Capas *Area Text* (`shape_type = 1`) mantienen word-wrap aunque tengan `baseline_deltas`, y el auto-ajuste `fit_ratio` se aplica por línea editada en vez de encoger la capa entera (`Comidas Inglés Pares` y `Desayunos UP Impares` pasaron de `0.25–0.52` → `1.000`).
+  - `export_from_manifest` ahora reenvía `shape_type` y `box_bounds` (evitando que textos de punto como `+$25 HAZ TU CAFÉ LECHERO` se doblaran en 2 líneas).
+  - `_format_amount` cuantiza a centavos con `Decimal` para evitar ruido de flotante (`121.53999999999999`).
+- **Compilación nativa por franjas para `.psb` de 65 megapíxeles (`exporter/native_compositor.py`, `exporter/template_compiler.py`, `tests/test_native_compositor_banded_ram.py`):**
+  - Renderizado por franjas de 512 filas para páginas full-res > 12 MP + conversión `_to_out` in-place, ajustes/degradados/máscaras y calibración `dmax` por franjas.
+  - Pico de RAM en `Carta Comidas 2027 UP (Impares)` (2.5 GB, 9750×6750, 3 grupos aislados anidados) bajó de **~8–9.5 GB (crash `MemoryError`) a 2.3 GB** con paridad byte a byte (`max_abs_diff = 0`).
+
+---
+
 ## 1.18.0 — 2026-12-06 · Motor de extracción auditado en 52 cartas reales (0 precios perdidos, 0 recortes fantasma, 0 sin nombre) y mejoras en modal Nuevo proyecto
 
 - **Recuperación de precios visibles y recorte real de cajas Area Text (`blueprint/matcher.py`, `onboarding.py`):** cada slot guarda su `price_y` real separado del `title_y` para `_slot_is_hidden_overflow`, recuperando los 4 precios visibles `$59` de Chilacos Pag 4 (UP/UG/Zacatlán) y ocultando limpiamente los 37 precios recortados fuera de caja *Area Text* de Photoshop en Hospitales y San Pedro (0 precios visibles perdidos y 0 precios ocultos filtrados en 52 cartas reales / 240 páginas).

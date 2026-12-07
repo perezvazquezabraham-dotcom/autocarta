@@ -184,7 +184,11 @@ def _format_amount(new_price, original_amount: str) -> str:
         return f"{d:.{places}f}"
     if d == d.to_integral_value():
         return str(int(d))
-    return str(d)
+    # Sin decimales en el original pero el precio nuevo no es entero: cuantiza a
+    # centavos para que el ruido de un float (121.53999999999999) nunca llegue al
+    # token del precio (121.54).
+    cents = d.quantize(Decimal("0.01"))
+    return format(cents, "f").rstrip("0").rstrip(".")
 
 
 def plan_updates(blueprint: dict, db_prices: dict, inspect_result: dict) -> dict:

@@ -801,7 +801,15 @@ def _stroke_params(layer: dict, size_ratio: float = 1.0) -> dict | None:
 
 def _line_advance(piece: str, ls: int, sr: list, pr: list,
                   scale: float, size_ratio: float) -> tuple[float, float]:
-    """Avance y tamano maximo de un fragmento, sin construir mascaras."""
+    """Avance y tamano maximo de un fragmento, sin construir mascaras.
+
+    Los espacios al final no pintan tinta: jamas cuentan como avance visible
+    (un precio ``'$102' + 59 espacios`` mide solo ``'$102'``). ``ls`` no cambia:
+    los indices globales de style/paragraph runs siguen exactos.
+    """
+    piece = piece.rstrip(" \t")
+    if not piece:
+        return 0.0, 0.0
     _chars, adv, max_size, _just = _line_layout(piece, ls, sr, pr, scale, size_ratio)
     return adv, max_size
 
@@ -846,9 +854,10 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
     """Lineas visuales (con word-wrap) y sus avances/tamanos reales."""
     out = []
     for i, raw_line in enumerate(lines):
-        # En capas sin calibrar (wrap=True), ignorar espacios al final como Photoshop
-        # para no partir renglones con relleno de espacios ni crear renglones fantasma.
-        line = raw_line.rstrip(" \t") if wrap else raw_line
+        # Los espacios al final no pintan: se ignoran para medir y para envolver
+        # (un relleno de 59 espacios no debe crear renglones fantasma ni encoger
+        # la capa). ``ls`` conserva el offset exacto de cada renglon.
+        line = raw_line.rstrip(" \t")
         if not line:
             continue
         ls = offsets[i]
@@ -866,14 +875,38 @@ def _visual_lines(lines: list, offsets: list, sr: list, pr: list,
     return out
 
 
+def _limit_rendered_hard_lines(vlines: list, rendered_lines) -> list:
+    """Recorta a los primeros N renglones DUROS visibles, sin partir wrap.
+
+    ``rendered_lines`` lo mide la calibracion sobre el raster del maestro: cuenta
+    renglones con tinta, no piezas de word-wrap. Cortar por pieza
+    (``vlines[:rendered_lines]``) decapitaba la 2a/3a linea de un parrafo
+    envuelto y podia tirar precios reales.
+    """
+    if not rendered_lines:
+        return vlines
+    limit = int(rendered_lines)
+    kept, seen = [], []
+    for v in vlines:
+        li = v.get("line", 0)
+        if li not in seen:
+            if len(seen) >= limit:
+                break
+            seen.append(li)
+        kept.append(v)
+    return kept
+
+
 def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
                             scale: float, size_ratio: float, box_w: float,
-                            wrap: bool, edited: bool, rendered_lines=None):
+                            wrap: bool, edited: bool, rendered_lines=None,
+                            original_text: str | None = None):
     try:
         cache_key = (
             tuple(lines), tuple(offsets), _layout_runs_key(sr, pr),
             round(float(scale), 6), round(float(size_ratio), 6),
             round(float(box_w), 6), bool(wrap), bool(edited), rendered_lines,
+            original_text,
         )
     except (TypeError, ValueError):
         cache_key = None
@@ -883,21 +916,42 @@ def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
         if cached is not None:
             return cached
     vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w, wrap)
-    if rendered_lines:
-        vlines = vlines[:int(rendered_lines)]
+    vlines = _limit_rendered_hard_lines(vlines, rendered_lines)
     if not edited or box_w <= 0 or not vlines:
         result = (1.0, vlines)
     else:
-        max_adv = max(float(v["adv"]) for v in vlines)
-        if max_adv <= box_w * 1.02:
-            result = (1.0, vlines)
-        else:
-            fit_ratio = min(1.0, (box_w * 0.96) / max_adv)
-            fitted = _visual_lines(lines, offsets, sr, pr, scale,
-                                   size_ratio * fit_ratio, box_w, wrap)
-            if rendered_lines:
-                fitted = fitted[:int(rendered_lines)]
-            result = (fit_ratio, fitted)
+        orig_lines = original_text.split("\r") if original_text is not None else None
+        orig_offsets = []
+        if orig_lines is not None:
+            pos = 0
+            for ln in orig_lines:
+                orig_offsets.append(pos)
+                pos += len(ln) + 1
+        fit_ratio = 1.0
+        for v in vlines:
+            adv = float(v["adv"])
+            frac = 1.0
+            if adv > box_w * 1.02:
+                li = int(v.get("line", 0))
+                orig_adv = 0.0
+                unchanged = False
+                if orig_lines is not None and 0 <= li < len(orig_lines):
+                    orig_line = orig_lines[li].rstrip(" \t")
+                    new_line = (lines[li].rstrip(" \t") if li < len(lines) else "")
+                    unchanged = orig_line == new_line
+                    if orig_line:
+                        orig_adv = _line_advance(
+                            orig_line, orig_offsets[li], sr, pr, scale, size_ratio)[0]
+                # Nunca encoger por una linea intacta. En Area Text la caja es
+                # un marco real: si el maestro ya la desbordaba, tampoco se
+                # encoge. En Point Text se conserva el fit historico al bbox.
+                limit = (max(box_w * 1.02, orig_adv * 1.02) if wrap
+                         else box_w * 1.02)
+                if not unchanged and adv > limit:
+                    frac = max(0.05, min(1.0, (box_w * 0.96) / adv))
+            v["fit"] = frac
+            fit_ratio = min(fit_ratio, frac)
+        result = (fit_ratio, vlines) if fit_ratio < 1.0 else (1.0, vlines)
     if cache_key is not None:
         with _EXPORT_LOCK:
             if len(_VISUAL_LINES_CACHE) >= _VISUAL_LINES_MAX:
@@ -944,39 +998,78 @@ def _assign_baselines(vlines: list, sr: list, y0: float, scale: float,
                       offsets=None, bbox=None, pr=None) -> list:
     baselines = []
     acc = y0
-    use_deltas = bool(deltas) and len(deltas) == len(vlines) - 1
+    # 1) Match exacto: deltas calibrados 1:1 contra estas mismas lineas visuales.
+    visual_deltas = bool(deltas) and len(deltas) == len(vlines) - 1
+    # 2) Area Text envuelto: la calibracion conto renglones DUROS (o bandas del
+    #    raster original sin wrap). Se mapea cada delta al primer renglon visual
+    #    de su renglon duro, y las piezas extra del wrap avanzan con su leading.
+    hard_map = None
+    if deltas and not visual_deltas and lines is not None:
+        hard_order = []
+        for v in vlines:
+            li = v.get("line", 0)
+            if not hard_order or hard_order[-1] != li:
+                hard_order.append(li)
+        if len(deltas) == len(hard_order) - 1:
+            hard_map = {hard_order[0]: y0}
+            b = y0
+            for k, d in enumerate(deltas):
+                b += float(d)
+                hard_map[hard_order[k + 1]] = b
     bsh0 = 0.0
-    if not use_deltas and vlines:
+    if not visual_deltas and hard_map is None and vlines:
         r0 = _run_at(sr, vlines[0]["ls"] + max(0, len(vlines[0]["text"]) - 1))
-        bsh0 = float(r0.get("baseline_shift") or 0.0) * size_ratio * scale
+        bsh0 = (float(r0.get("baseline_shift") or 0.0) * size_ratio
+                * float(vlines[0].get("fit") or 1.0) * scale)
+    extra = 0.0
+    line_start = None
+    prev_line = None
     for idx, vline in enumerate(vlines):
-        if use_deltas:
+        li = vline.get("line", idx)
+        v_ratio = size_ratio * float(vline.get("fit") or 1.0)
+        if visual_deltas:
             baselines.append(acc)
+        elif hard_map is not None:
+            if li != prev_line:
+                if prev_line is not None and line_start is not None:
+                    # El wrap de un parrafo empuja hacia abajo a los siguientes,
+                    # como el reflow real de Photoshop.
+                    extra += baselines[-1] - line_start
+                b = hard_map.get(li, (baselines[-1] if baselines else y0)) + extra
+                line_start = b
+            else:
+                b = baselines[-1] + _line_step(vline, sr, scale, v_ratio)
+            baselines.append(b)
         else:
             r_cur = _run_at(sr, vline["ls"] + max(0, len(vline["text"]) - 1))
-            bsh = float(r_cur.get("baseline_shift") or 0.0) * size_ratio * scale
+            bsh = float(r_cur.get("baseline_shift") or 0.0) * v_ratio * scale
             baselines.append(acc - (bsh - bsh0))
         if idx + 1 >= len(vlines):
+            prev_line = li
             continue
-        if use_deltas:
+        if visual_deltas:
             acc += float(deltas[idx])
-            continue
-        li_a = vline.get("line", idx)
-        li_b = vlines[idx + 1].get("line", idx + 1)
-        if pr and offsets is not None and li_b > li_a:
-            for p_idx in range(li_a, li_b):
-                if p_idx + 1 < len(offsets):
-                    rp_prev = _run_at(pr, offsets[p_idx])
-                    rp_next = _run_at(pr, offsets[p_idx + 1])
-                    sa = float(rp_prev.get("space_after") or 0.0) * size_ratio * scale
-                    sb = float(rp_next.get("space_before") or 0.0) * size_ratio * scale
-                    acc += sa + sb
-        if lines is not None and offsets is not None and li_b > li_a + 1:
-            for k in range(li_a + 1, li_b):
-                acc += _line_step({"text": "", "ls": offsets[k], "line": k},
-                                  sr, scale, size_ratio)
-        acc += _line_step(vlines[idx + 1], sr, scale, size_ratio)
-    if not use_deltas and bbox and len(vlines) >= 2:
+        elif hard_map is not None:
+            pass
+        else:
+            li_a = vline.get("line", idx)
+            li_b = vlines[idx + 1].get("line", idx + 1)
+            if pr and offsets is not None and li_b > li_a:
+                for p_idx in range(li_a, li_b):
+                    if p_idx + 1 < len(offsets):
+                        rp_prev = _run_at(pr, offsets[p_idx])
+                        rp_next = _run_at(pr, offsets[p_idx + 1])
+                        sa = float(rp_prev.get("space_after") or 0.0) * size_ratio * scale
+                        sb = float(rp_next.get("space_before") or 0.0) * size_ratio * scale
+                        acc += sa + sb
+            if lines is not None and offsets is not None and li_b > li_a + 1:
+                for k in range(li_a + 1, li_b):
+                    acc += _line_step({"text": "", "ls": offsets[k], "line": k},
+                                      sr, scale, size_ratio)
+            acc += _line_step(vlines[idx + 1], sr, scale,
+                              size_ratio * float(vlines[idx + 1].get("fit") or 1.0))
+        prev_line = li
+    if not visual_deltas and hard_map is None and bbox and len(vlines) >= 2:
         bb_bottom = bbox.get("bottom")
         bb_top = bbox.get("top")
         last_size = float(vlines[-1].get("max_size") or 0.0)
@@ -1141,24 +1234,26 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     allow_wrap = layer.get("shape_type") != 0
     fit_ratio, vlines = _fit_layer_visual_lines(
         lines, offsets, sr, pr, scale, size_ratio, box_w,
-        wrap=(not deltas) and allow_wrap,
+        wrap=allow_wrap,
         edited=text != layer["original_text"],
         rendered_lines=rendered_lines,
+        original_text=layer["original_text"],
     )
     effective_size_ratio = size_ratio * fit_ratio
     if not vlines:
         return []
     first = vlines[0]
     first_run = _run_at(sr, first["ls"])
-    first_size = float(first_run["font_size"]) * effective_size_ratio * scale
+    first_ratio = float(first.get("fit") or 1.0)
+    first_size = float(first_run["font_size"]) * size_ratio * first_ratio * scale
     first_dy = cal.get("first_baseline_dy")
     if first_dy is None:
         first_dy = _fallback_first_dy([lines[first["line"]]],
                                       [offsets[first["line"]]], 0, sr, pr,
-                                      scale, effective_size_ratio, first_size, ty, bb,
+                                      scale, size_ratio * first_ratio, first_size, ty, bb,
                                       leading_empty=first["line"] > 0)
     y0 = ty + float(first_dy)
-    baselines = _assign_baselines(vlines, sr, y0, scale, effective_size_ratio, deltas,
+    baselines = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
                                   lines=lines, offsets=offsets, bbox=bb, pr=pr)
     line_dx = cal.get("line_dx_offsets") or {}
     line_dy = cal.get("line_dy_offsets") or {}
@@ -1227,8 +1322,9 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
     else:
         rendered = []
         for idx, vline in enumerate(vlines):
+            v_ratio = size_ratio * float(vline.get("fit") or 1.0)
             chars, adv, max_size, just = _line_layout(
-                vline["text"], vline["ls"], sr, pr, scale, effective_size_ratio)
+                vline["text"], vline["ls"], sr, pr, scale, v_ratio)
             mask, segments, adv, baseline_y, pad_x, boxes = _line_masks(chars, max_size)
             anchor = cal.get("anchor") or just
             if anchor == "center":
@@ -1247,7 +1343,11 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                              "baseline_y": baseline_y, "pad_x": pad_x,
                              "boxes": boxes, "chars": chars})
         if fit_ratio < 1.0:
-            _contain_fitted_ink(rendered, bb)
+            # Solo se reposicionan/recortan las lineas realmente encogidas: una
+            # linea intacta que ya desbordaba el bbox no debe perder tinta.
+            _contain_fitted_ink(
+                [r for r in rendered
+                 if float(vlines[r["i"]].get("fit") or 1.0) < 1.0], bb)
         if plan_key is not None:
             origin_x = rendered[0]["x_pen"]
             origin_y = rendered[0]["y"]
@@ -2529,24 +2629,25 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
         box_w = _layer_box_width(layer, scale, size_ratio)
         fit_ratio, vlines = _fit_layer_visual_lines(
             lines, offsets, sr, pr, scale, size_ratio, box_w,
-            wrap=(not deltas) and layer.get("shape_type") != 0,
+            wrap=layer.get("shape_type") != 0,
             edited=text != layer["original_text"],
             rendered_lines=rendered_lines,
+            original_text=layer["original_text"],
         )
-        effective_size_ratio = size_ratio * fit_ratio
         if not vlines:
             return None
         first = vlines[0]
         first_run = _run_at(sr, first["ls"])
-        font_px = float(first_run["font_size"]) * effective_size_ratio * scale
+        first_ratio = float(first.get("fit") or 1.0)
+        font_px = float(first_run["font_size"]) * size_ratio * first_ratio * scale
         first_dy = cal.get("first_baseline_dy")
         if first_dy is None:
             first_dy = _fallback_first_dy([lines[first["line"]]],
                                           [offsets[first["line"]]], 0, sr, pr,
-                                          scale, effective_size_ratio, font_px, ty, bb,
+                                          scale, size_ratio * first_ratio, font_px, ty, bb,
                                           leading_empty=first["line"] > 0)
         y0 = ty + float(first_dy)
-        ys = _assign_baselines(vlines, sr, y0, scale, effective_size_ratio, deltas,
+        ys = _assign_baselines(vlines, sr, y0, scale, size_ratio, deltas,
                                lines=lines, offsets=offsets, bbox=bb, pr=pr)
         line_dy = cal.get("line_dy_offsets") or {}
         if line_dy:
@@ -2554,7 +2655,11 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                 y + float(line_dy.get(vlines[k]["line"], line_dy.get(str(vlines[k]["line"]), 0)) or 0)
                 for k, y in enumerate(ys)
             ]
-        return {"baselines": {vlines[k]["line"]: ys[k] for k in range(len(vlines))},
+        baselines: dict = {}
+        for k, y in enumerate(ys):
+            # El primer renglon visual de cada renglon duro es su baseline real.
+            baselines.setdefault(vlines[k]["line"], y)
+        return {"baselines": baselines,
                 "font_px": font_px, "y0": y0, "fit_ratio": fit_ratio}
     except Exception:
         return None
@@ -3054,6 +3159,8 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                  "style_runs": copy.deepcopy(L.get("style_runs") or []),
                  "paragraph_runs": copy.deepcopy(L.get("paragraph_runs") or []),
                  "effects": copy.deepcopy(L.get("effects")),
+                 "shape_type": L.get("shape_type"),
+                 "box_bounds": copy.deepcopy(L.get("box_bounds")),
                  "composite_inpaint": bool(
                      L.get("composite_inpaint")
                      or manifest.get("generated_by") == "autocarta.onboarding"

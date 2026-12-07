@@ -294,7 +294,8 @@ def _load_cmyk(path: str):
         im.load()
         if im.mode != "CMYK":
             raise ValueError("no CMYK: %s (%s)" % (path, im.mode))
-        return np.asarray(im).copy()
+        # np.array copia una sola vez; asarray().copy() duplicaba el buffer completo.
+        return np.array(im)
 
 
 def _row_bands(on_rows, expected: int) -> list:
@@ -323,7 +324,7 @@ def _text_lines(text: str):
     for ln in lines:
         offsets.append(pos)
         pos += len(ln) + 1
-    return lines, offsets, [i for i, ln in enumerate(lines) if ln]
+    return lines, offsets, [i for i, ln in enumerate(lines) if ln.strip()]
 
 
 def _calib_runs(layer: dict):
@@ -343,7 +344,10 @@ def _line_ink_metrics(line: str, ls: int, sr: list, pr: list,
     del glifo), relativas a la baseline y al origen del lapiz."""
     import numpy as np
     from autocarta.exporter import standalone_exporter as SE
-    chars, _adv, max_size, just = SE._line_layout(line, ls, sr, pr, scale, size_ratio)
+    # Espacios finales invisibles no tienen tinta y no deben inflar `adv`
+    # ni corromper `center_dx`/`right_dx` (p. ej. "$102" + 59 espacios en pag 18).
+    vis_line = line.rstrip(" \t")
+    chars, _adv, max_size, just = SE._line_layout(vis_line, ls, sr, pr, scale, size_ratio)
     mask, _seg, adv, baseline_y, pad_x, _boxes = SE._line_masks(chars, max_size)
     ink = mask > 0.5
     rows = np.nonzero(ink.any(axis=1))[0]
@@ -388,6 +392,22 @@ def _fit_size_ratio(line: str, ls: int, sr: list, pr: list, scale: float,
     return round(ratio, 4), cur
 
 
+def _diff_max_channel(orig, bg):
+    """``max_canal |orig - bg|`` por franjas: evita el diff CMYK completo en RAM."""
+    import numpy as np
+    h, w = orig.shape[:2]
+    dmax = np.empty((h, w), dtype=np.uint8)
+    for y0 in range(0, h, 512):
+        y1 = min(h, y0 + 512)
+        o = orig[y0:y1].astype(np.int16)
+        b = bg[y0:y1].astype(np.int16)
+        np.subtract(o, b, out=o)
+        np.abs(o, out=o)
+        dmax[y0:y1] = o.max(axis=2)
+        del o, b
+    return dmax
+
+
 def calibrate_layer_baselines(orig_cmyk: str, bg_cmyk: str, price_layers: list,
                               threshold: int = 24) -> dict:
     """Auto-calibra TODA capa de precio activa (1..N lineas) contra el raster real.
@@ -420,9 +440,8 @@ def calibrate_layer_baselines(orig_cmyk: str, bg_cmyk: str, price_layers: list,
         return {}
     if orig.shape != bg.shape:
         return {}
-    diff = np.maximum(orig, bg) - np.minimum(orig, bg)
-    dmax = diff.max(axis=2)
-    del diff
+    dmax = _diff_max_channel(orig, bg)
+    del orig, bg
     out = {}
     pad = 2
     for L in price_layers or []:
@@ -724,6 +743,7 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
         NC.save_cmyk_tiff(
             bg_arr, bg_path, color_mode=doc.color_mode, dpi=doc.dpi, icc_profile=doc.icc_profile
         )
+        del bg_arr
         compiled_pages.append({"name": name, "slug": slug, "background": bg_path})
 
         if orig_arr is not None:
@@ -731,6 +751,7 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
             NC.save_cmyk_tiff(
                 orig_arr, orig_path, color_mode=doc.color_mode, dpi=doc.dpi, icc_profile=doc.icc_profile
             )
+            del orig_arr
             if not keep_originals:
                 temp_orig_paths.append(orig_path)
 
