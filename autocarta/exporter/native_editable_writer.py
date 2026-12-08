@@ -128,12 +128,39 @@ def _patch_run_length_array_in_section(eng: bytes, section_marker: bytes,
     sec_pos = eng.find(section_marker)
     if sec_pos < 0:
         return eng
+    # Acota la busqueda al diccionario de la seccion (<< ... >> balanceado):
+    # sin esto, una seccion SIN RunLengthArray parcheaba la de su hermana.
+    sec_end = len(eng)
+    dict_open = eng.find(b"<<", sec_pos + len(section_marker))
+    if dict_open >= 0:
+        depth = 0
+        i = dict_open
+        while i < len(eng):
+            if eng[i:i + 1] == b"(":
+                try:
+                    _span_start, i = _find_ps_string_span(eng, i)
+                    continue
+                except ValueError:
+                    break
+            tok = eng[i:i + 2]
+            if tok == b"<<":
+                depth += 1
+                i += 2
+                continue
+            if tok == b">>":
+                depth -= 1
+                i += 2
+                if depth == 0:
+                    sec_end = i
+                    break
+                continue
+            i += 1
     arr_key = b"/RunLengthArray"
-    arr_pos = eng.find(arr_key, sec_pos)
+    arr_pos = eng.find(arr_key, sec_pos, sec_end)
     if arr_pos < 0:
         return eng
-    lb = eng.find(b"[", arr_pos)
-    rb = eng.find(b"]", lb + 1) if lb >= 0 else -1
+    lb = eng.find(b"[", arr_pos, sec_end)
+    rb = eng.find(b"]", lb + 1, sec_end) if lb >= 0 else -1
     if lb < 0 or rb < 0:
         return eng
     nums = [int(x) for x in re.findall(rb"\d+", eng[lb + 1:rb])]
@@ -654,144 +681,240 @@ def patch_editable_file(
     doc_h = int(insp_src.get("height") or 0)
     doc_color_mode = str(insp_src.get("color_mode") or "CMYK")
 
-    if ext in (".tif", ".tiff"):
-        fsize = os.path.getsize(src_path)
-        with open(src_path, "rb") as sf:
-            tags, e_tif, bigtiff = INSP.read_tiff_ifd0(sf)
-            if 37724 not in tags:
-                raise ValueError("El TIFF no contiene ImageSourceData (tag 37724)")
-            _typ, isd_cnt, isd_off = tags[37724]
-            isd_end = isd_off + isd_cnt
-            rev, start, wide = INSP.detect_isd_reversal(sf, isd_off, isd_cnt)
-            fe = "<" if rev else ">"
-            blocks = INSP.walk_8bim_blocks(sf, start, isd_end, rev, fe)
-            layer_key = next((k for k in ("Layr", "Lr16", "Lr32") if k in blocks), None)
-            if not layer_key:
-                raise ValueError("ImageSourceData no contiene bloque Layr/Lr16/Lr32")
-            layr_off, layr_len = blocks[layer_key]
-            psb = layer_key in ("Lr16", "Lr32") or bool(wide)
-
-            new_hdr, old_hdr_end, new_layr_len, ch_plan = _patch_layr_header(
-                sf, layr_off, layr_len, psb, fe, rev, edits_by_layer,
-                layer_metas=layer_metas, doc_w=doc_w, doc_h=doc_h,
-                color_mode=doc_color_mode,
-            )
-            tag_entry_pos, _, _ = _find_ifd0_tag_entry_offset(sf, 37724)
-
-            # Ordena los bloques de ISD por offset para reconstruir ISD por streaming
-            ordered_blocks = sorted(blocks.items(), key=lambda kv: kv[1][0])
-            at_eof = (fsize - isd_end) <= 16
-
-            with open(tmp_path, "wb") as df:
-                if at_eof:
-                    _stream_copy_range(sf, df, 0, isd_off)
-                    new_isd_off = isd_off
-                else:
-                    _stream_copy_range(sf, df, 0, fsize)
-                    pad_eof = (4 - (fsize % 4)) % 4
-                    if pad_eof:
-                        df.write(b"\x00" * pad_eof)
-                    new_isd_off = df.tell()
-
-                _stream_copy_range(sf, df, isd_off, start - isd_off)
-
-                for bkey, (boff, blen) in ordered_blocks:
-                    if bkey == "Txt2":
-                        continue
-                    hdr_sz = 12
-                    is_long = False
-                    for cand_sz in (12, 16):
-                        if boff - cand_sz < start:
-                            continue
-                        sf.seek(boff - cand_sz)
-                        s_raw = sf.read(4)
-                        k_raw = sf.read(4)
-                        s_dec = (s_raw[::-1] if rev else s_raw).decode("latin1")
-                        k_dec = (k_raw[::-1] if rev else k_raw).decode("latin1")
-                        if s_dec in ("8BIM", "8B64") and k_dec == bkey:
-                            hdr_sz = cand_sz
-                            is_long = (cand_sz == 16)
-                            break
-                    sig_key_off = boff - hdr_sz
-                    sf.seek(sig_key_off)
-                    sig_raw = sf.read(4)
-                    key_raw = sf.read(4)
-
-                    if bkey == layer_key:
-                        df.write(sig_raw)
-                        df.write(key_raw)
-                        df.write(struct.pack(fe + ("Q" if is_long else "I"), new_layr_len))
-                        df.write(new_hdr)
-                        _write_channels_streaming(sf, df, ch_plan, boff + blen)
-                        written_len = new_layr_len
-                    else:
-                        df.write(sig_raw)
-                        df.write(key_raw)
-                        df.write(struct.pack(fe + ("Q" if is_long else "I"), blen))
-                        _stream_copy_range(sf, df, boff, blen)
-                        written_len = blen
-                    pad4 = (4 - (written_len % 4)) % 4
-                    if pad4:
-                        df.write(b"\x00" * pad4)
-
-                new_isd_end = df.tell()
-                new_isd_cnt = new_isd_end - new_isd_off
-                if not bigtiff and new_isd_end >= 0xFFFFFFFF:
-                    raise ValueError("El TIFF resultante supera 4 GB (requiere BigTIFF)")
-
-                if bigtiff:
-                    df.seek(tag_entry_pos + 4)
-                    df.write(struct.pack(e_tif + "QQ", new_isd_cnt, new_isd_off))
-                else:
-                    df.seek(tag_entry_pos + 4)
-                    df.write(struct.pack(e_tif + "II", new_isd_cnt, new_isd_off))
-
-    elif ext in (".psd", ".psb"):
-        psb = (ext == ".psb")
-        fsize = os.path.getsize(src_path)
-        with open(src_path, "rb") as sf:
-            hdr = sf.read(26)
-            cm_len = struct.unpack(">I", sf.read(4))[0]
-            sf.seek(cm_len, 1)
-            ir_len = struct.unpack(">I", sf.read(4))[0]
-            sf.seek(ir_len, 1)
-            lm_len_pos = sf.tell()
-            lm_len = struct.unpack(">Q" if psb else ">I", sf.read(8 if psb else 4))[0]
-            lm_start = sf.tell()
-            li_len_pos = sf.tell()
-            li_len = struct.unpack(">Q" if psb else ">I", sf.read(8 if psb else 4))[0]
-            li_start = sf.tell()
-            li_end = li_start + li_len
-
-            new_hdr, old_hdr_end, new_li_len, ch_plan = _patch_layr_header(
-                sf, li_start, li_len, psb, ">", False, edits_by_layer,
-                layer_metas=layer_metas, doc_w=doc_w, doc_h=doc_h,
-                color_mode=doc_color_mode,
-            )
-            pad2 = new_li_len % 2
-            new_li_padded = new_li_len + pad2
-            delta_li = new_li_padded - li_len
-            new_lm_len = lm_len + delta_li
-
-            with open(tmp_path, "wb") as df:
-                _stream_copy_range(sf, df, 0, lm_len_pos)
-                df.write(struct.pack(">Q" if psb else ">I", new_lm_len))
-                df.write(struct.pack(">Q" if psb else ">I", new_li_padded))
-                df.write(new_hdr)
-                _write_channels_streaming(sf, df, ch_plan, li_end)
-                if pad2:
-                    df.write(b"\x00")
-                _stream_copy_range(sf, df, li_end, fsize - li_end)
-    else:
-        raise ValueError(f"Formato no soportado para editable nativo: {ext}")
-
-    os.replace(tmp_path, dst_path)
-
     verify_info = None
-    if verify:
-        verify_info = INSP.inspect_file(dst_path)
-        if verify_info.get("errors"):
-            raise RuntimeError(f"Verificacion post-parche fallo: {verify_info['errors']}")
+    try:
+        if ext in (".tif", ".tiff"):
+            fsize = os.path.getsize(src_path)
+            with open(src_path, "rb") as sf:
+                tags, e_tif, bigtiff = INSP.read_tiff_ifd0(sf)
+                if 37724 not in tags:
+                    raise ValueError("El TIFF no contiene ImageSourceData (tag 37724)")
+                _typ, isd_cnt, isd_off = tags[37724]
+                isd_end = isd_off + isd_cnt
+                rev, start, wide = INSP.detect_isd_reversal(sf, isd_off, isd_cnt)
+                fe = "<" if rev else ">"
+                blocks = INSP.walk_8bim_blocks(sf, start, isd_end, rev, fe)
+                layer_key = next((k for k in ("Layr", "Lr16", "Lr32") if k in blocks), None)
+                if not layer_key:
+                    raise ValueError("ImageSourceData no contiene bloque Layr/Lr16/Lr32")
+                layr_off, layr_len = blocks[layer_key]
+                psb = layer_key in ("Lr16", "Lr32") or bool(wide)
+
+                new_hdr, old_hdr_end, new_layr_len, ch_plan = _patch_layr_header(
+                    sf, layr_off, layr_len, psb, fe, rev, edits_by_layer,
+                    layer_metas=layer_metas, doc_w=doc_w, doc_h=doc_h,
+                    color_mode=doc_color_mode,
+                )
+                tag_entry_pos, _, _ = _find_ifd0_tag_entry_offset(sf, 37724)
+
+                # Ordena los bloques de ISD por offset para reconstruir ISD por streaming
+                ordered_blocks = sorted(blocks.items(), key=lambda kv: kv[1][0])
+                at_eof = (fsize - isd_end) <= 16
+
+                with open(tmp_path, "wb") as df:
+                    if at_eof:
+                        _stream_copy_range(sf, df, 0, isd_off)
+                        new_isd_off = isd_off
+                    else:
+                        _stream_copy_range(sf, df, 0, fsize)
+                        pad_eof = (4 - (fsize % 4)) % 4
+                        if pad_eof:
+                            df.write(b"\x00" * pad_eof)
+                        new_isd_off = df.tell()
+
+                    _stream_copy_range(sf, df, isd_off, start - isd_off)
+
+                    for bkey, (boff, blen) in ordered_blocks:
+                        if bkey == "Txt2":
+                            continue
+                        hdr_sz = 12
+                        is_long = False
+                        for cand_sz in (12, 16):
+                            if boff - cand_sz < start:
+                                continue
+                            sf.seek(boff - cand_sz)
+                            s_raw = sf.read(4)
+                            k_raw = sf.read(4)
+                            s_dec = (s_raw[::-1] if rev else s_raw).decode("latin1")
+                            k_dec = (k_raw[::-1] if rev else k_raw).decode("latin1")
+                            if s_dec in ("8BIM", "8B64") and k_dec == bkey:
+                                hdr_sz = cand_sz
+                                is_long = (cand_sz == 16)
+                                break
+                        sig_key_off = boff - hdr_sz
+                        sf.seek(sig_key_off)
+                        sig_raw = sf.read(4)
+                        key_raw = sf.read(4)
+
+                        if bkey == layer_key:
+                            df.write(sig_raw)
+                            df.write(key_raw)
+                            df.write(struct.pack(fe + ("Q" if is_long else "I"), new_layr_len))
+                            df.write(new_hdr)
+                            _write_channels_streaming(sf, df, ch_plan, boff + blen)
+                            written_len = new_layr_len
+                        else:
+                            df.write(sig_raw)
+                            df.write(key_raw)
+                            df.write(struct.pack(fe + ("Q" if is_long else "I"), blen))
+                            _stream_copy_range(sf, df, boff, blen)
+                            written_len = blen
+                        pad4 = (4 - (written_len % 4)) % 4
+                        if pad4:
+                            df.write(b"\x00" * pad4)
+
+                    new_isd_end = df.tell()
+                    new_isd_cnt = new_isd_end - new_isd_off
+                    if not bigtiff and new_isd_end >= 0xFFFFFFFF:
+                        raise ValueError("El TIFF resultante supera 4 GB (requiere BigTIFF)")
+
+                    if bigtiff:
+                        df.seek(tag_entry_pos + 4)
+                        df.write(struct.pack(e_tif + "QQ", new_isd_cnt, new_isd_off))
+                    else:
+                        df.seek(tag_entry_pos + 4)
+                        df.write(struct.pack(e_tif + "II", new_isd_cnt, new_isd_off))
+
+        elif ext in (".psd", ".psb"):
+            psb = (ext == ".psb")
+            fsize = os.path.getsize(src_path)
+            with open(src_path, "rb") as sf:
+                hdr = sf.read(26)
+                cm_len = struct.unpack(">I", sf.read(4))[0]
+                sf.seek(cm_len, 1)
+                ir_len = struct.unpack(">I", sf.read(4))[0]
+                sf.seek(ir_len, 1)
+                lm_len_pos = sf.tell()
+                lm_len = struct.unpack(">Q" if psb else ">I", sf.read(8 if psb else 4))[0]
+                lm_start = sf.tell()
+                li_len_pos = sf.tell()
+                li_len = struct.unpack(">Q" if psb else ">I", sf.read(8 if psb else 4))[0]
+                li_start = sf.tell()
+                li_end = li_start + li_len
+
+                new_hdr, old_hdr_end, new_li_len, ch_plan = _patch_layr_header(
+                    sf, li_start, li_len, psb, ">", False, edits_by_layer,
+                    layer_metas=layer_metas, doc_w=doc_w, doc_h=doc_h,
+                    color_mode=doc_color_mode,
+                )
+                pad2 = new_li_len % 2
+                new_li_padded = new_li_len + pad2
+                delta_li = new_li_padded - li_len
+                new_lm_len = lm_len + delta_li
+                lm_end = lm_start + lm_len
+
+                # Escanea (solo cabeceras) Global Layer Mask + Additional Layer
+                # Information para retirar Txt2 sin tocar el resto del LMInfo.
+                # Ante cualquier inconsistencia degrada a copia verbatim.
+                add_start = None
+                add_blocks: list[tuple[int, int, bytes]] = []
+                stripped_txt2 = 0
+                scan_ok = lm_end <= fsize and li_end < lm_end
+                if scan_ok:
+                    if li_end + 4 > lm_end:
+                        scan_ok = False
+                    else:
+                        sf.seek(li_end)
+                        glm_len = struct.unpack(">I", sf.read(4))[0]
+                        glm_data_end = li_end + 4 + glm_len
+                        if glm_data_end >= lm_end:
+                            scan_ok = False
+                        else:
+                            pos = None
+                            for pp in range(5):
+                                cand = glm_data_end + pp
+                                if cand == lm_end:
+                                    pos = cand
+                                    break
+                                if cand + 4 <= lm_end:
+                                    sf.seek(cand)
+                                    if sf.read(4) in (b"8BIM", b"8B64"):
+                                        pos = cand
+                                        break
+                            if pos is None:
+                                scan_ok = False
+                            else:
+                                add_start = pos
+                                while pos < lm_end:
+                                    if pos + 12 > lm_end:
+                                        scan_ok = False
+                                        break
+                                    sf.seek(pos)
+                                    sig = sf.read(4)
+                                    key = sf.read(4)
+                                    if sig not in (b"8BIM", b"8B64"):
+                                        scan_ok = False
+                                        break
+                                    is_long = psb and key in INSP.PSD_LONG_KEYS
+                                    len_sz = 8 if is_long else 4
+                                    if pos + 8 + len_sz > lm_end:
+                                        scan_ok = False
+                                        break
+                                    data_len = struct.unpack(
+                                        ">Q" if is_long else ">I", sf.read(len_sz))[0]
+                                    data_end = pos + 8 + len_sz + data_len
+                                    if data_end > lm_end:
+                                        scan_ok = False
+                                        break
+                                    end_pos = None
+                                    for pp in range(5):
+                                        cand = data_end + pp
+                                        if cand == lm_end:
+                                            end_pos = cand
+                                            break
+                                        if cand + 4 <= lm_end:
+                                            sf.seek(cand)
+                                            if sf.read(4) in (b"8BIM", b"8B64"):
+                                                end_pos = cand
+                                                break
+                                    if end_pos is None:
+                                        scan_ok = False
+                                        break
+                                    add_blocks.append((pos, end_pos, key))
+                                    if key == b"Txt2":
+                                        stripped_txt2 += end_pos - pos
+                                    pos = end_pos
+                                if scan_ok and pos != lm_end:
+                                    scan_ok = False
+                if not scan_ok:
+                    add_start = None
+                    add_blocks = []
+                    stripped_txt2 = 0
+                new_lm_len -= stripped_txt2
+
+                with open(tmp_path, "wb") as df:
+                    _stream_copy_range(sf, df, 0, lm_len_pos)
+                    df.write(struct.pack(">Q" if psb else ">I", new_lm_len))
+                    df.write(struct.pack(">Q" if psb else ">I", new_li_padded))
+                    df.write(new_hdr)
+                    _write_channels_streaming(sf, df, ch_plan, li_end)
+                    if pad2:
+                        df.write(b"\x00")
+                    if add_start is not None:
+                        if add_start > li_end:
+                            _stream_copy_range(sf, df, li_end, add_start - li_end)
+                        for blk_start, blk_end, blk_key in add_blocks:
+                            if blk_key == b"Txt2":
+                                continue
+                            _stream_copy_range(sf, df, blk_start, blk_end - blk_start)
+                        if lm_end < fsize:
+                            _stream_copy_range(sf, df, lm_end, fsize - lm_end)
+                    else:
+                        _stream_copy_range(sf, df, li_end, fsize - li_end)
+        else:
+            raise ValueError(f"Formato no soportado para editable nativo: {ext}")
+
+        if verify:
+            verify_info = INSP.inspect_file(tmp_path)
+            if verify_info.get("errors"):
+                raise RuntimeError(f"Verificacion post-parche fallo: {verify_info['errors']}")
+        os.replace(tmp_path, dst_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return {
         "ok": True,
         "path": dst_path,

@@ -25,6 +25,8 @@ import copy
 import hashlib
 import io
 import json
+import logging
+import math
 import os
 import re
 import sqlite3
@@ -80,6 +82,7 @@ _RENDER_PLAN_CACHE: dict[tuple, tuple] = {}
 _RENDER_PLAN_MAX = 128
 _SEG_BBOX_CACHE: dict[int, tuple[weakref.ReferenceType, tuple | None]] = {}
 _RENDER_DIRTY_TLS = threading.local()
+logger = logging.getLogger(__name__)
 
 # Un precio (`$ 103`, `+ $ 229`, `IND $128 / PAQ $197`) es atomico: nunca
 # partir el simbolo del numero.
@@ -516,7 +519,8 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
                 x += kern * h_scale
         fill = _fill_color_to_cmyk(run.get("fill_color") or {})
         chars.append({"ch": ch, "font": font, "adv": adv, "fill": fill,
-                      "run": run.get("index", 0), "gi": gi})
+                      "run": run.get("index", 0), "gi": gi,
+                      "h_scale": float(h_scale)})
         x += adv
         prev_ch, prev_font, prev_h, prev_g_len = ch, font, h_scale, g_len
         if size > max_size:
@@ -566,6 +570,7 @@ def _line_masks_unlocked(chars: list, max_size: float):
     try:
         mkey = (
             tuple((c["ch"], id(c["font"]), round(float(c["adv"]), 4),
+                   round(float(c.get("h_scale") or 1.0), 4),
                    tuple(float(v) for v in c["fill"]), c["run"]) for c in chars),
             round(float(max_size), 4),
         )
@@ -595,12 +600,20 @@ def _line_masks_unlocked(chars: list, max_size: float):
     boxes = []
     x = 0.0
     for c in chars:
-        gkey = (id(c["font"]), c["ch"])
+        h_scale = float(c.get("h_scale") or 1.0)
+        h_key = round(h_scale, 4)
+        gkey = (id(c["font"]), c["ch"], h_key)
         gm = _GLYPH_MASK_CACHE.get(gkey)
         if gm is None:
             core, off = c["font"].getmask2(c["ch"], mode="L", anchor="ls")
             m = Image.frombytes("L", core.size, bytes(core))
-            gm = (m, off, core.size)
+            if abs(h_scale - 1.0) > 0.01 and m.width > 0 and m.height > 0:
+                new_w = max(1, int(round(m.width * h_scale)))
+                m = m.resize((new_w, m.height), Image.Resampling.LANCZOS)
+                off = (int(round(off[0] * h_scale)), off[1])
+            gm = (m, off, m.size)
+            if len(_GLYPH_MASK_CACHE) > 20000:
+                _GLYPH_MASK_CACHE.clear()
             _GLYPH_MASK_CACHE[gkey] = gm
         else:
             m, off, _cs = gm
@@ -717,12 +730,16 @@ def _adapt_color_for_arr(cmyk4: np.ndarray, n_ch: int) -> np.ndarray:
 def _shadow_layer_margin(layer: dict) -> int:
     """Margen de DropShadow sin asumir que ``blur`` es ``{"value": ...}``."""
     blur = 0.0
+    dist = 0.0
     for eff in (layer.get("effects") or {}).get("effects", []):
         if eff.get("key") == "DrSh" and eff.get("enabled"):
-            blur = _fx_num((eff.get("params") or {}).get("blur"), 0.0)
-    if blur <= 0:
-        return 20
-    return max(20, int(blur * 1.5) + 20)
+            params = eff.get("params") or {}
+            blur = _fx_num(params.get("blur"), 0.0)
+            dist = max(dist, _fx_num(params.get("Dstn"), 0.0))
+    margin = 20 if blur <= 0 else max(20, int(blur * 1.5) + 20)
+    if dist > 0:
+        margin += int(math.ceil(dist))
+    return margin
 
 
 def _shadow_params(layer: dict, cal: dict) -> dict | None:
@@ -744,6 +761,23 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
         layer_scale = 1.0
     blur_scale = layer_scale if (0.05 <= layer_scale < 0.999) else 1.0
     blur_eff = blur * blur_scale
+    # Desplazamiento Photoshop: dx=-cos(ang)*dist, dy=sin(ang)*dist (misma
+    # convencion que native_compositor); ang = global si uglg, si no lagl.
+    dist = _fx_num(p.get("Dstn"), 0.0) * blur_scale
+    dx = dy = 0.0
+    if dist > 0:
+        global_ang = _fx_num(fx.get("global_angle", fx.get("gblA", 120.0)), 120.0)
+        use_global = p.get("uglg", True)
+        if isinstance(use_global, dict):
+            use_global = use_global.get("value", True)
+        ang = global_ang if use_global else _fx_num(p.get("lagl"), global_ang)
+        rad = math.radians(ang)
+        dx = -math.cos(rad) * dist
+        dy = math.sin(rad) * dist
+    if sc.get("dx") is not None:
+        dx = _fx_num(sc.get("dx"), dx)
+    if sc.get("dy") is not None:
+        dy = _fx_num(sc.get("dy"), dy)
     md = p.get("Md") or p.get("blend_mode")
     if isinstance(md, dict):
         md = md.get("value")
@@ -783,6 +817,8 @@ def _shadow_params(layer: dict, cal: dict) -> dict | None:
         "sigma_px": float(sc.get("sigma_px", max(1.0, blur_eff * 0.19))),
         "color_cmyk": np.array(color, dtype=np.float64),
         "blend": sc.get("blend") or ("multiply" if md in ("Mltp", "Multiply") else "normal"),
+        "dx": float(dx),
+        "dy": float(dy),
     }
 
 
@@ -1461,6 +1497,13 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
                 spread = cv2.dilate((alpha * 255).astype(np.uint8), kern).astype(np.float64) / 255.0
                 a = sc["opacity"] * cv2.GaussianBlur(spread, (0, 0), sc["sigma_px"])
+                sdx = float(sc.get("dx", 0.0) or 0.0)
+                sdy = float(sc.get("dy", 0.0) or 0.0)
+                if abs(sdx) > 1e-3 or abs(sdy) > 1e-3:
+                    shift_m = np.float32([[1, 0, sdx], [0, 1, sdy]])
+                    a = cv2.warpAffine(a, shift_m, (a.shape[1], a.shape[0]),
+                                       borderMode=cv2.BORDER_CONSTANT,
+                                       borderValue=0.0)
                 if fit_ratio < 1.0:
                     cx0 = max(0, int(np.ceil(bb["left"])) - l0)
                     cx1 = max(cx0, min(a.shape[1], int(np.ceil(bb["right"])) - l0))
@@ -1469,7 +1512,13 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
                 reg = region.astype(np.float64)
                 shadow_color = _adapt_color_for_arr(sc["color_cmyk"], region.shape[2])
                 if sc["blend"] == "multiply":
-                    blended = reg * (shadow_color / 255.0)
+                    if region.shape[2] == 4:
+                        # CMYK: 0=papel blanco, 255=100% tinta; Multiply = screen
+                        # en espacio de tinta (si no, la sombra desaparece en
+                        # papel blanco y borra C/M/Y a blanco sobre color).
+                        blended = 255.0 - (255.0 - reg) * (255.0 - shadow_color) / 255.0
+                    else:
+                        blended = reg * (shadow_color / 255.0)
                 else:
                     blended = np.broadcast_to(shadow_color, reg.shape)
                 region[:] = np.clip(reg * (1 - a[..., None]) + blended * a[..., None],
@@ -3198,8 +3247,9 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
         pfixes = portion_edit.load_portion_text_fixes(db_path, tpl.get("id"))
         if pfixes:
             plan = merge_text_fixes_into_plan(plan, inspect_result, pfixes)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("No se pudieron cargar porciones editadas para template %s: %s",
+                       tpl.get("id"), exc)
     ready_by_index = {u["layer_index"]: u for u in plan["ready_updates"]}
     font_overrides = _load_font_overrides_cached(db_path)
 

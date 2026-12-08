@@ -275,6 +275,39 @@ class TestDependencyLock(unittest.TestCase):
             f"Dependencias prohibidas en entrega/requirements: {forbidden_found}",
         )
 
+    def test_build_portable_psf_core_packages_match_pyproject(self):
+        """BUG-11: el portable PSF clava las mismas versiones core que pyproject.toml."""
+        tree = ast.parse(
+            (PKG_ROOT / "scripts" / "build_portable_psf.py").read_text(encoding="utf-8"))
+        packages = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "PACKAGES" for t in node.targets):
+                packages = ast.literal_eval(node.value)
+                break
+        self.assertIsNotNone(packages, "build_portable_psf.py no define PACKAGES")
+
+        def _name_version(spec: str) -> tuple[str, str]:
+            name, _, ver = spec.partition("==")
+            return name.strip().lower(), ver.strip()
+
+        portable = {_name_version(s) for s in packages}
+        portable_by_name = dict(portable)
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        expected = {_name_version(s) for s in pyproject["project"]["dependencies"]}
+        # El portable usa la variante headless de opencv-python; PyMuPDF <-> pymupdf
+        # ya coinciden tras normalizar el nombre a minusculas.
+        expected_by_name = {}
+        for name, ver in expected:
+            expected_by_name["opencv-python-headless" if name == "opencv-python" else name] = ver
+        self.assertEqual(len(expected_by_name), 6, "se esperaban 6 dependencias core")
+        for name, ver in sorted(expected_by_name.items()):
+            self.assertEqual(
+                portable_by_name.get(name), ver,
+                f"build_portable_psf.py PACKAGES: {name}=={portable_by_name.get(name)!r} "
+                f"!= pyproject.toml {name}=={ver!r}",
+            )
+
 
 _FORBIDDEN_PORT_MODULES = frozenset({
     "socket",

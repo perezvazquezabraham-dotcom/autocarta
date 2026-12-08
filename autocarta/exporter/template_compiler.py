@@ -1178,6 +1178,8 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
         })
 
     compiled = 0
+    doc = None
+    new_scale = None
     if todo:
         doc = NC.open_layered_document(source_file)
         new_scale = _preview_scale_for(doc, max_dim)
@@ -1218,6 +1220,29 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
             for j in todo:
                 _apply_raster_anchors(j["page"], doc, _rf)
 
+    # Raiz del manifest: escala/dimensiones de la vista previa y del maestro,
+    # para que export_formats detecte previews reducidas sin abrir paginas.
+    first_bg: dict = {}
+    for _page in manifest.get("pages") or []:
+        _bi = _page.get("background_info") if isinstance(_page, dict) else None
+        if isinstance(_bi, dict) and _bi:
+            first_bg = _bi
+            break
+    eff_scale = float(new_scale) if new_scale else float(
+        first_bg.get("preview_scale") or manifest.get("preview_scale") or 0.0)
+    if eff_scale > 0:
+        manifest["preview_scale"] = round(float(eff_scale), 6)
+    if int(first_bg.get("width") or 0) > 0:
+        manifest["width"] = int(first_bg.get("width") or 0)
+    if int(first_bg.get("height") or 0) > 0:
+        manifest["height"] = int(first_bg.get("height") or 0)
+    if doc is not None:
+        if int(getattr(doc, "width", 0) or 0) > 0:
+            manifest["source_width"] = int(doc.width)
+        if int(getattr(doc, "height", 0) or 0) > 0:
+            manifest["source_height"] = int(doc.height)
+        if float(getattr(doc, "dpi", 0) or 0) > 0:
+            manifest["source_dpi"] = float(doc.dpi)
     _maybe_finish_preview(manifest)
     manifest["generated_by"] = "autocarta.exporter.native_compositor"
     manifest["preview_only"] = True

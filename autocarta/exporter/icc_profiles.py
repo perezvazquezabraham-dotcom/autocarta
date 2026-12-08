@@ -81,12 +81,17 @@ _CURATED_LIST_CACHE: tuple[tuple | None, list[dict] | None] = (None, None)
 _DISCOVER_CACHE: tuple[tuple | None, list[dict] | None] = (None, None)
 _REF_LOOKUP_CACHE: dict[tuple, tuple[bytes, str]] = {}
 
-# cmsFLAGS_NOCACHE (0x0040) desactiva el cache de 1 pixel mutable en LittleCMS2;
-# no sustituye _CMS_APPLY_LOCK: una transform compartida nunca se aplica en paralelo.
+# cmsFLAGS_NOCACHE (0x0040) desactiva el cache de 1 pixel mutable en LittleCMS2.
+# Una transform compartida externa solo se aplica bajo _CMS_APPLY_LOCK; las
+# transforms por hilo (_get_thread_xform) nunca se comparten entre hilos.
 _CMS_FLAGS_NOCACHE = 0x0040
 _CMS_WORKERS = min(8, max(1, os.cpu_count() or 4))
 _CMS_POOL = ThreadPoolExecutor(max_workers=_CMS_WORKERS, thread_name_prefix="autocarta-cms")
 _CMS_PARALLEL_MIN_PIXELS = 400_000
+# Cache de transforms por hilo (OPT-01): cada worker aplica su propia instancia.
+_CMS_THREAD_LOCAL = threading.local()
+_CMS_THREAD_XFORM_MAX = 64
+_CMS_BUILD_LOCK = threading.Lock()
 
 # Registro LRU en memoria para handoff instantaneo (0 disco) entre onboarding y exporter
 _MEM_BG_CACHE: dict[str, dict] = {}
@@ -123,6 +128,94 @@ def _get_srgb_profile() -> ImageCms.ImageCmsProfile:
         if _SRGB_PROFILE is None:
             _SRGB_PROFILE = ImageCms.createProfile("sRGB")
         return _SRGB_PROFILE
+
+
+def _get_global_xform(cache_key, build_fn):
+    """Cache global compartido (legado): ESA instancia solo se aplica con lock."""
+    with _ICC_LOCK:
+        xform = _CMS_TRANSFORM_CACHE.get(cache_key)
+        if xform is not None:
+            return xform
+    with _CMS_BUILD_LOCK:
+        with _ICC_LOCK:
+            xform = _CMS_TRANSFORM_CACHE.get(cache_key)
+            if xform is not None:
+                return xform
+        xform = build_fn()
+        with _ICC_LOCK:
+            _CMS_TRANSFORM_CACHE[cache_key] = xform
+        return xform
+
+
+def _get_thread_xform(cache_key, build_fn):
+    """Transform propia del hilo actual (LRU acotado); segura en paralelo sin lock."""
+    cache = getattr(_CMS_THREAD_LOCAL, "xform_cache", None)
+    if cache is None:
+        cache = {}
+        _CMS_THREAD_LOCAL.xform_cache = cache
+    xform = cache.pop(cache_key, None)
+    if xform is not None:
+        cache[cache_key] = xform
+        return xform
+    with _CMS_BUILD_LOCK:
+        xform = build_fn()
+    cache[cache_key] = xform
+    while len(cache) > _CMS_THREAD_XFORM_MAX:
+        cache.pop(next(iter(cache)))
+    return xform
+
+
+def _cmyk_to_cmyk_spec(src_icc: bytes, dst_icc: bytes, intent: int, flags: int):
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    key = ("CMYK->CMYK", _profile_digest(src_icc), _profile_digest(dst_icc),
+           int(intent), eff_flags)
+
+    def build() -> ImageCms.ImageCmsTransform:
+        return ImageCms.buildTransform(
+            _get_cms_profile(src_icc), _get_cms_profile(dst_icc), "CMYK", "CMYK",
+            renderingIntent=intent, flags=eff_flags)
+
+    return key, build
+
+
+def _cmyk_to_srgb_spec(src_icc: bytes, intent: int, flags: int):
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    key = ("CMYK->RGB", _profile_digest(src_icc), int(intent), eff_flags)
+
+    def build() -> ImageCms.ImageCmsTransform:
+        return ImageCms.buildTransform(
+            _get_cms_profile(src_icc), _get_srgb_profile(), "CMYK", "RGB",
+            renderingIntent=intent, flags=eff_flags)
+
+    return key, build
+
+
+def _rgb_to_cmyk_spec(src_icc: bytes | None, dst_icc: bytes, intent: int, flags: int):
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    src_key = _profile_digest(src_icc) if src_icc else ("sRGB_builtin",)
+    key = ("RGB->CMYK", src_key, _profile_digest(dst_icc), int(intent), eff_flags)
+
+    def build() -> ImageCms.ImageCmsTransform:
+        return ImageCms.buildTransform(
+            _get_cms_profile(src_icc) if src_icc else _get_srgb_profile(),
+            _get_cms_profile(dst_icc), "RGB", "CMYK",
+            renderingIntent=intent, flags=eff_flags)
+
+    return key, build
+
+
+def _rgb_to_srgb_spec(src_icc: bytes | None, intent: int, flags: int):
+    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
+    src_key = _profile_digest(src_icc) if src_icc else ("sRGB_builtin",)
+    key = ("RGB->RGB", src_key, int(intent), eff_flags)
+
+    def build() -> ImageCms.ImageCmsTransform:
+        return ImageCms.buildTransformFromOpenProfiles(
+            _get_cms_profile(src_icc) if src_icc else _get_srgb_profile(),
+            _get_srgb_profile(), "RGB", "RGB",
+            renderingIntent=intent, flags=eff_flags)
+
+    return key, build
 
 
 def get_srgb_icc_bytes() -> bytes:
@@ -217,19 +310,8 @@ def _get_cmyk_to_cmyk_transform(
     intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
     flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
 ) -> ImageCms.ImageCmsTransform:
-    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
-    key = ("CMYK->CMYK", _profile_digest(src_icc), _profile_digest(dst_icc), int(intent), eff_flags)
-    with _ICC_LOCK:
-        xform = _CMS_TRANSFORM_CACHE.get(key)
-        if xform is None:
-            src_prof = _get_cms_profile(src_icc)
-            dst_prof = _get_cms_profile(dst_icc)
-            xform = ImageCms.buildTransform(
-                src_prof, dst_prof, "CMYK", "CMYK",
-                renderingIntent=intent, flags=eff_flags,
-            )
-            _CMS_TRANSFORM_CACHE[key] = xform
-        return xform
+    key, build = _cmyk_to_cmyk_spec(src_icc, dst_icc, intent, flags)
+    return _get_global_xform(key, build)
 
 
 def _get_cmyk_to_srgb_transform(
@@ -237,19 +319,8 @@ def _get_cmyk_to_srgb_transform(
     intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
     flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
 ) -> ImageCms.ImageCmsTransform:
-    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
-    key = ("CMYK->RGB", _profile_digest(src_icc), int(intent), eff_flags)
-    with _ICC_LOCK:
-        xform = _CMS_TRANSFORM_CACHE.get(key)
-        if xform is None:
-            src_prof = _get_cms_profile(src_icc)
-            dst_prof = _get_srgb_profile()
-            xform = ImageCms.buildTransform(
-                src_prof, dst_prof, "CMYK", "RGB",
-                renderingIntent=intent, flags=eff_flags,
-            )
-            _CMS_TRANSFORM_CACHE[key] = xform
-        return xform
+    key, build = _cmyk_to_srgb_spec(src_icc, intent, flags)
+    return _get_global_xform(key, build)
 
 
 def icc_color_space(icc: bytes | None) -> str:
@@ -269,20 +340,8 @@ def _get_rgb_to_cmyk_transform(
     intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC,
     flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
 ) -> ImageCms.ImageCmsTransform:
-    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
-    src_key = _profile_digest(src_icc) if src_icc else ("sRGB_builtin",)
-    key = ("RGB->CMYK", src_key, _profile_digest(dst_icc), int(intent), eff_flags)
-    with _ICC_LOCK:
-        xform = _CMS_TRANSFORM_CACHE.get(key)
-        if xform is None:
-            src_prof = _get_cms_profile(src_icc) if src_icc else _get_srgb_profile()
-            dst_prof = _get_cms_profile(dst_icc)
-            xform = ImageCms.buildTransform(
-                src_prof, dst_prof, "RGB", "CMYK",
-                renderingIntent=intent, flags=eff_flags,
-            )
-            _CMS_TRANSFORM_CACHE[key] = xform
-        return xform
+    key, build = _rgb_to_cmyk_spec(src_icc, dst_icc, intent, flags)
+    return _get_global_xform(key, build)
 
 
 def _get_rgb_to_srgb_transform(
@@ -291,20 +350,8 @@ def _get_rgb_to_srgb_transform(
     flags: int = ImageCms.Flags.BLACKPOINTCOMPENSATION,
 ) -> ImageCms.ImageCmsTransform:
     """RGB->sRGB directo (sin pasar por CMYK); ``src_icc`` None equivale a sRGB."""
-    eff_flags = int(flags) | _CMS_FLAGS_NOCACHE
-    src_key = _profile_digest(src_icc) if src_icc else ("sRGB_builtin",)
-    key = ("RGB->RGB", src_key, int(intent), eff_flags)
-    with _ICC_LOCK:
-        xform = _CMS_TRANSFORM_CACHE.get(key)
-        if xform is None:
-            src_prof = _get_cms_profile(src_icc) if src_icc else _get_srgb_profile()
-            dst_prof = _get_srgb_profile()
-            xform = ImageCms.buildTransformFromOpenProfiles(
-                src_prof, dst_prof, "RGB", "RGB",
-                renderingIntent=intent, flags=eff_flags,
-            )
-            _CMS_TRANSFORM_CACHE[key] = xform
-        return xform
+    key, build = _rgb_to_srgb_spec(src_icc, intent, flags)
+    return _get_global_xform(key, build)
 
 
 def _has_traversal(ref: str) -> bool:
@@ -584,16 +631,37 @@ def _apply_cms_locked(xform: ImageCms.ImageCmsTransform,
         xform.transform.apply(source.getim(), target.getim())
 
 
-def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransform,
-                               in_mode: str = "CMYK") -> np.ndarray:
-    """Aplica un ImageCmsTransform sobre un numpy array (multi-hilo si es grande)."""
+def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransform | None,
+                               in_mode: str = "CMYK", *, cache_key=None,
+                               build_fn=None) -> np.ndarray:
+    """Aplica un transform sobre un numpy array (multi-hilo si es grande).
+
+    Con ``cache_key``/``build_fn`` cada hilo aplica su propia transform sin
+    lock; sin ellos se usa la transform compartida bajo ``_CMS_APPLY_LOCK``.
+    """
+    use_thread_local = cache_key is not None and build_fn is not None
+    if (cache_key is None) != (build_fn is None):
+        raise ValueError("cache_key y build_fn deben venir juntos")
+    if not use_thread_local and xform is None:
+        raise ValueError("se requiere xform o cache_key/build_fn")
     h, w = arr.shape[:2]
-    out_mode = xform.output_mode
+    if use_thread_local:
+        out_mode = _get_thread_xform(cache_key, build_fn).output_mode
+    else:
+        out_mode = xform.output_mode
     out_ch = 4 if out_mode == "CMYK" else 3
+
+    def _apply_one(sub_im: Image.Image, out_im: Image.Image) -> None:
+        if use_thread_local:
+            _get_thread_xform(cache_key, build_fn).transform.apply(
+                sub_im.getim(), out_im.getim())
+        else:
+            _apply_cms_locked(xform, sub_im, out_im)
+
     if h * w < _CMS_PARALLEL_MIN_PIXELS or _CMS_WORKERS <= 1 or h < _CMS_WORKERS * 2:
         sub_im = Image.fromarray(arr, mode=in_mode)
         out_im = Image.new(out_mode, (w, h))
-        _apply_cms_locked(xform, sub_im, out_im)
+        _apply_one(sub_im, out_im)
         return np.asarray(out_im)
 
     step = (h + _CMS_WORKERS - 1) // _CMS_WORKERS
@@ -604,26 +672,46 @@ def _apply_cms_transform_array(arr: np.ndarray, xform: ImageCms.ImageCmsTransfor
         y0, y1 = bounds
         sub_im = Image.fromarray(arr[y0:y1], mode=in_mode)
         out_im = Image.new(out_mode, (w, y1 - y0))
-        _apply_cms_locked(xform, sub_im, out_im)
+        _apply_one(sub_im, out_im)
         out_arr[y0:y1] = np.asarray(out_im)
 
     list(_CMS_POOL.map(_run_strip, slices))
     return out_arr
 
 
-def _apply_cms_transform(im: Image.Image, xform: ImageCms.ImageCmsTransform,
-                         in_place: bool = False) -> Image.Image:
-    """Aplica un ImageCmsTransform en C evitando re-serializar output_profile.tobytes()."""
+def _apply_cms_transform(im: Image.Image, xform: ImageCms.ImageCmsTransform | None,
+                         in_place: bool = False, *, cache_key=None,
+                         build_fn=None) -> Image.Image:
+    """Aplica un transform en C evitando re-serializar output_profile.tobytes()."""
+    use_thread_local = cache_key is not None and build_fn is not None
+    if (cache_key is None) != (build_fn is None):
+        raise ValueError("cache_key y build_fn deben venir juntos")
+    if not use_thread_local and xform is None:
+        raise ValueError("se requiere xform o cache_key/build_fn")
     im.load()
     w, h = im.size
+    if use_thread_local:
+        out_mode = _get_thread_xform(cache_key, build_fn).output_mode
+    else:
+        out_mode = xform.output_mode
+
+    def _apply_one(source: Image.Image, target: Image.Image) -> None:
+        if use_thread_local:
+            _get_thread_xform(cache_key, build_fn).transform.apply(
+                source.getim(), target.getim())
+        else:
+            _apply_cms_locked(xform, source, target)
+
     if w * h >= _CMS_PARALLEL_MIN_PIXELS and _CMS_WORKERS > 1 and h >= _CMS_WORKERS * 2:
-        arr_out = _apply_cms_transform_array(np.asarray(im), xform, in_mode=im.mode)
-        return Image.fromarray(arr_out, mode=xform.output_mode)
-    if in_place and im.mode == xform.output_mode:
-        _apply_cms_locked(xform, im, im)
+        arr_out = _apply_cms_transform_array(
+            np.asarray(im), xform, in_mode=im.mode,
+            cache_key=cache_key, build_fn=build_fn)
+        return Image.fromarray(arr_out, mode=out_mode)
+    if in_place and im.mode == out_mode:
+        _apply_one(im, im)
         return im
-    out = Image.new(xform.output_mode, im.size)
-    _apply_cms_locked(xform, im, out)
+    out = Image.new(out_mode, im.size)
+    _apply_one(im, out)
     return out
 
 
@@ -632,21 +720,21 @@ def convert_cmyk_array(cmyk_arr: np.ndarray, src_icc: bytes, dst_icc: bytes,
     """Convierte un array CMYK uint8 al perfil destino (sin copia si src == dst)."""
     if same_profile(src_icc, dst_icc):
         return cmyk_arr
-    xform = _get_cmyk_to_cmyk_transform(
+    key, build = _cmyk_to_cmyk_spec(
         src_icc, dst_icc, intent=intent,
-        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
-    )
-    return _apply_cms_transform_array(cmyk_arr, xform, in_mode="CMYK")
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION)
+    return _apply_cms_transform_array(
+        cmyk_arr, None, in_mode="CMYK", cache_key=key, build_fn=build)
 
 
 def cmyk_array_to_srgb_array(cmyk_arr: np.ndarray, src_icc: bytes,
                              intent: int = ImageCms.Intent.RELATIVE_COLORIMETRIC) -> np.ndarray:
     """Convierte un array CMYK uint8 a sRGB uint8 con LittleCMS2 multi-hilo."""
-    xform = _get_cmyk_to_srgb_transform(
+    key, build = _cmyk_to_srgb_spec(
         src_icc, intent=intent,
-        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
-    )
-    return _apply_cms_transform_array(cmyk_arr, xform, in_mode="CMYK")
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION)
+    return _apply_cms_transform_array(
+        cmyk_arr, None, in_mode="CMYK", cache_key=key, build_fn=build)
 
 
 def convert_cmyk_profile(img_cmyk: Image.Image, src_icc: bytes, dst_icc: bytes,
@@ -659,11 +747,10 @@ def convert_cmyk_profile(img_cmyk: Image.Image, src_icc: bytes, dst_icc: bytes,
         out.info = dict(img_cmyk.info)
         out.info["icc_profile"] = bytes(src_icc)
         return out
-    xform = _get_cmyk_to_cmyk_transform(
+    key, build = _cmyk_to_cmyk_spec(
         src_icc, dst_icc, intent=intent,
-        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
-    )
-    out = _apply_cms_transform(img_cmyk, xform, in_place=False)
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION)
+    out = _apply_cms_transform(img_cmyk, None, in_place=False, cache_key=key, build_fn=build)
     out.info["icc_profile"] = bytes(dst_icc)
     out.info["dpi"] = img_cmyk.info.get("dpi", (300.0, 300.0))
     return out
@@ -671,12 +758,11 @@ def convert_cmyk_profile(img_cmyk: Image.Image, src_icc: bytes, dst_icc: bytes,
 
 def cmyk_to_srgb(img_cmyk: Image.Image, src_icc: bytes) -> Image.Image:
     """Vista previa JPG fiel en pantalla (sRGB via LittleCMS2 + BPC)."""
-    xform = _get_cmyk_to_srgb_transform(
+    key, build = _cmyk_to_srgb_spec(
         src_icc,
         intent=ImageCms.Intent.RELATIVE_COLORIMETRIC,
-        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
-    )
-    out = _apply_cms_transform(img_cmyk, xform, in_place=False)
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION)
+    out = _apply_cms_transform(img_cmyk, None, in_place=False, cache_key=key, build_fn=build)
     out.info["icc_profile"] = get_srgb_icc_bytes()
     out.info["dpi"] = img_cmyk.info.get("dpi", (300.0, 300.0))
     return out
@@ -695,11 +781,10 @@ def rgb_to_cmyk(
         eff_dst = bytes(dst_icc)
     else:
         eff_dst, _ = load_icc_bytes("Coated FOGRA39")
-    xform = _get_rgb_to_cmyk_transform(
+    key, build = _rgb_to_cmyk_spec(
         eff_src, eff_dst, intent=intent,
-        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION,
-    )
-    out = _apply_cms_transform(rgb, xform, in_place=False)
+        flags=ImageCms.Flags.BLACKPOINTCOMPENSATION)
+    out = _apply_cms_transform(rgb, None, in_place=False, cache_key=key, build_fn=build)
     out.info["icc_profile"] = eff_dst
     out.info["dpi"] = img_rgb.info.get("dpi", (300.0, 300.0))
     return out, eff_dst
@@ -734,16 +819,21 @@ def rgb_patch_to_srgb_array(
     arr = np.asarray(rgb_arr, dtype=np.uint8)
     src_ok = bool(src_icc) and icc_color_space(src_icc) == "RGB"
     if target_cmyk_icc is not None and icc_color_space(target_cmyk_icc) == "CMYK":
+        key, build = _rgb_to_cmyk_spec(
+            src_icc if src_ok else None, target_cmyk_icc,
+            ImageCms.Intent.RELATIVE_COLORIMETRIC,
+            ImageCms.Flags.BLACKPOINTCOMPENSATION)
         cmyk = _apply_cms_transform_array(
-            arr,
-            _get_rgb_to_cmyk_transform(src_icc if src_ok else None, target_cmyk_icc),
-            in_mode="RGB",
-        )
+            arr, None, in_mode="RGB", cache_key=key, build_fn=build)
+        key, build = _cmyk_to_srgb_spec(
+            target_cmyk_icc, ImageCms.Intent.RELATIVE_COLORIMETRIC,
+            ImageCms.Flags.BLACKPOINTCOMPENSATION)
         return _apply_cms_transform_array(
-            cmyk, _get_cmyk_to_srgb_transform(target_cmyk_icc), in_mode="CMYK",
-        )
+            cmyk, None, in_mode="CMYK", cache_key=key, build_fn=build)
     if src_ok and not same_profile(src_icc, get_srgb_icc_bytes()):
+        key, build = _rgb_to_srgb_spec(
+            src_icc, ImageCms.Intent.RELATIVE_COLORIMETRIC,
+            ImageCms.Flags.BLACKPOINTCOMPENSATION)
         return _apply_cms_transform_array(
-            arr, _get_rgb_to_srgb_transform(src_icc), in_mode="RGB",
-        )
+            arr, None, in_mode="RGB", cache_key=key, build_fn=build)
     return arr

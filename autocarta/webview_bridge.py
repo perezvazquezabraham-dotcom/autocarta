@@ -5306,6 +5306,14 @@ class AutoCartaBridge:
                         data.get("generated_by") == "autocarta.exporter.native_compositor"
                         and float(data.get("preview_scale") or 1.0) < 0.999
                     )
+                    or bool(data.get("preview_only"))
+                    or any(
+                        isinstance(p, dict) and (
+                            float((p.get("background_info") or {}).get("preview_scale") or 1.0) < 0.999
+                            or float((p.get("background_info") or {}).get("dpi") or 300.0) < 250.0
+                        )
+                        for p in (data.get("pages") or [])
+                    )
                 )
                 if needs_fullres and not want_editable:
                     master = workspace.resolve_template_path(

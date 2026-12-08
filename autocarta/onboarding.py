@@ -2672,9 +2672,25 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
     preview_w = int(manifest.get("width") or 0)
     preview_h = int(manifest.get("height") or 0)
     preview_scale = float(manifest.get("preview_scale") or 0.0)
+    first_bg_source_dpi = 0.0
+    if preview_w <= 0 or preview_h <= 0 or preview_scale <= 0:
+        # Manifests compilados solo depositan escala/dimensiones por pagina.
+        for _page in manifest.get("pages") or []:
+            _bi = _page.get("background_info") if isinstance(_page, dict) else None
+            if not isinstance(_bi, dict):
+                continue
+            if preview_w <= 0:
+                preview_w = int(_bi.get("width") or 0)
+            if preview_h <= 0:
+                preview_h = int(_bi.get("height") or 0)
+            if preview_scale <= 0:
+                preview_scale = float(_bi.get("preview_scale") or 0.0)
+            first_bg_source_dpi = float(_bi.get("source_dpi") or 0.0)
+            if preview_w > 0 and preview_h > 0 and preview_scale > 0:
+                break
     if preview_w <= 0 or preview_h <= 0 or preview_scale <= 0:
         return None
-    source_dpi = float(manifest.get("source_dpi") or 0.0)
+    source_dpi = float(manifest.get("source_dpi") or first_bg_source_dpi or 0.0)
     if source_dpi < 50.0:
         source_dpi = 300.0
     full_w = int(manifest.get("source_width") or 0) or int(round(preview_w / preview_scale))
@@ -2728,7 +2744,8 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             except Exception:
                 pass
 
-    def _page_info(page, bg_name, fw, fh, p_preview_w, p_preview_h, bg_key: str | None = None):
+    def _page_info(page, bg_name, fw, fh, p_preview_w, p_preview_h, bg_key: str | None = None,
+                   color_mode: str | None = None):
         page["background"] = bg_name
         page["background_path"] = os.path.join(work_dir, bg_name)
         page["background_exists"] = True
@@ -2736,7 +2753,8 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             page["_bg_key"] = bg_key
         bi = page.get("background_info") if isinstance(page.get("background_info"), dict) else {}
         bi.update({"width": int(fw), "height": int(fh), "dpi": round(full_dpi, 2),
-                   "color_mode": "CMYK", "source_dpi": round(full_dpi, 2),
+                   "color_mode": str(color_mode or bi.get("color_mode") or "CMYK"),
+                   "source_dpi": round(full_dpi, 2),
                    "preview_scale": 1.0})
         if icc_name:
             bi["icc_profile_name"] = icc_name
@@ -2831,6 +2849,7 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
                 page, bg_name, fw, fh,
                 int(bi.get("width") or preview_w),
                 int(bi.get("height") or preview_h),
+                color_mode=doc.color_mode,
             )
         full["width"] = last_w
         full["height"] = last_h

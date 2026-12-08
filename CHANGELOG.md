@@ -9,6 +9,19 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.20.0 — 2026-12-07 · Paquete 2 de auditoría externa: multihilo ICC real, sombra Multiplicar CMYK, texto condensado, blindaje 300 DPI, Txt2 en PSB y paridad de versiones
+
+- **Multihilo real en LittleCMS2 (`exporter/icc_profiles.py`, `tests/test_v1200_icc_multithread.py`):** cada hilo del pool ahora mantiene su propia caché acotada (`threading.local()`, LRU 64) de `ImageCmsTransform`, eliminando el candado global `_CMS_APPLY_LOCK` durante la aplicación en paralelo en los 4 conversores (`CMYK↔CMYK`, `CMYK→sRGB`, `RGB→CMYK`, `RGB→sRGB`) con paridad bit a bit verificada.
+- **Sombra paralela CMYK y texto condensado (`exporter/standalone_exporter.py`, `preview_engine.py`, `tests/test_v1200_shadow_and_hscale.py`):**
+  - Corregida la fórmula *Multiplicar* de `DropShadow` en polaridad de tinta CMYK (`0=blanco`, `255=tinta`) para oscurecer fondos en lugar de borrarlos, leyendo y aplicando además `Dstn` y `Angl`/`uglg`/`lagl` con expansión automática de margen y escalado de `dx/dy` en vista previa.
+  - Escalado horizontal real de bitmaps de glifos (`Horizontal Scale != 1.0`, LANCZOS) con caché diferenciada en exportación y vista previa, evitando dígitos encimados.
+  - Los errores al cargar `portion_edits` ahora registran `logger.warning` en lugar de silenciarse.
+- **Editable nativo y blindaje 300 DPI (`exporter/native_editable_writer.py`, `exporter/template_compiler.py`, `onboarding.py`, `webview_bridge.py`, `tests/test_v1200_native_and_versions.py`):**
+  - `_patch_run_length_array_in_section` acota su búsqueda al bloque `<< >>` balanceado de la sección (evitando parchear `/StyleRun` dos veces).
+  - La rama `.psd`/`.psb` ahora elimina el caché global `Txt2` de *Additional Layer Information* ajustando `lm_len`, y valida el temporal con `inspect_file` **antes** de `os.replace` (dejando el destino intacto si falla).
+  - `compile_template_preview_native_fast` sincroniza `preview_scale`/dimensiones raíz, `export_formats` dispara recompilación 300 DPI también por `preview_only` o escala/DPI de página, `build_fullres_export_manifest` infiere metadatos de página si faltan en raíz y preserva `color_mode` real en maestros RGB.
+- **Paridad de versiones dev vs portable (`scripts/build_portable_psf.py`, `tests/test_repo_invariants.py`):** alineadas las 6 dependencias core (`Pillow==12.2.0`, `numpy==2.4.6`, `opencv-python-headless==4.13.0.92`, `openpyxl==3.1.5`, `pypdf==6.13.0`, `pymupdf==1.27.2.3`) con `pyproject.toml` y blindadas en `TestDependencyLock`.
+
 ## 1.19.1 — 2026-12-07 · Paquete 1 de auditoría externa: Photoshop abierto sin bloqueo, Rehacer seguro, limpieza de caché +5 GB, reconexión .psb/.ai y blindaje de parcheador/Excel
 
 - **Exportar editable con Photoshop abierto (`webview_bridge.py`, `tests/test_render_engine_selection.py`, `tests/test_v1191_paquete1_backend.py`):** eliminado el candado viejo que impedía usar `keep_open=True` cuando Photoshop ya estaba abierto (conservando el bloqueo seguro solo para compilación multipágina sin `keep_open`).

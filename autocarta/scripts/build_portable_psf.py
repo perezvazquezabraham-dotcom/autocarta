@@ -72,11 +72,11 @@ SRC_COMPILED = os.path.join(REPO, "out", "phase5", "compiled_all")
 SRC_ICC = os.path.join(REPO, "autocarta", "assets", "icc")
 
 PACKAGES = [
-    "Pillow==13.0.0",
-    "numpy==2.5.5",
-    "opencv-python-headless==5.1.0.95",
+    "Pillow==12.2.0",
+    "numpy==2.4.6",
+    "opencv-python-headless==4.13.0.92",
     "openpyxl==3.1.5",
-    "pypdf==7.1.1",
+    "pypdf==6.13.0",
     "pymupdf==1.27.2.3",
     "pywebview==6.2.1",
     "pythonnet==3.2.1",

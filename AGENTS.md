@@ -33,16 +33,14 @@ El dueño paga cada llamada. Elige el modelo más barato que resuelva la tarea.
 
 | Tarea | Modelo | Motivo |
 |---|---|---|
-| **Arquitectura, bugs difíciles y diagnósticos profundos** | **`opencode-go/subq-savant-1.4-free` (`max`)** | **Gratis por tiempo limitado.** Nivel senior en arquitectura, RAM, compositor y causa raíz; **lento** (25–50 min, a veces hace cola en tareas chicas — no usarlo para cambios pequeños de <30 líneas) |
-| **Día a día, velocidad, UI, pruebas y lotes paralelos** | **`opencode-go/deepseek-v4.1-flash` (`max`)** | **Sin limitaciones de uso** (hay cuota OpenCode Go por aprovechar en pocos días). Mucho más rápido y muy sólido para implementación, UI, pruebas y barridos masivos |
+| **Primera opción general (arquitectura, binarios, render, UI, pruebas y lotes paralelos)** | **`opencode/tinsel-alpha-free` (`max`)** | **Gratis por tiempo limitado y prácticamente ilimitado.** Combina rapidez (3–5 min) con nivel senior real en binarios PSD/PSB, colorimetría CMYK/ICC, arquitectura, UI y pruebas |
+| **Respaldo rápido, UI, pruebas y lotes paralelos** | **`opencode-go/deepseek-v4.1-flash` (`max`)** | **Sin limitaciones de uso en OpenCode Go** (cuota por aprovechar). Muy rápido y sólido como respaldo si Tinsel no está disponible o se satura |
+| **Segundo par de ojos en arquitectura/bugs difíciles** | **`opencode-go/subq-savant-1.4-free` (`max`)** | **Gratis por tiempo limitado.** Nivel senior en arquitectura, RAM, compositor y causa raíz; **lento** (25–50 min, a veces hace cola en tareas chicas — usarlo solo si Tinsel no está disponible o para segunda opinión) |
 | Alternativa gratis rápida | `opencode-go/hy4-flash-free` / `opencode-go/beam-free` | Ediciones mecánicas, renombres, formato, docs |
 | Arquitectura atascada de pago | Preguntar antes | `deepseek-v4-pro`, `kimi-k3.1-pro` — solo con autorización explícita |
 | Orquestar y decidir | Lo elige el dueño | No lo cambies por iniciativa propia |
 
-**Ojo con el prefijo del proveedor.** Escribe siempre `opencode-go/...`, nunca `opencode/...`.
-El proveedor interno `opencode` factura a una cuenta sin saldo y el request falla con
-*"Insufficient balance … billed to OpenCode Models credits"*. Si ves ese error, es que se
-cayó al proveedor equivocado, no que falte dinero.
+**Ojo con el prefijo del proveedor.** Para los modelos de OpenCode Go escribe siempre `opencode-go/...`, nunca `opencode/...` — el proveedor `opencode` en modelos de pago factura a una cuenta sin saldo (*"Insufficient balance … billed to OpenCode Models credits"*). **Única excepción gratuita verificada:** **`opencode/tinsel-alpha-free`**, que vive en `opencode/` y es 100 % gratis por tiempo limitado.
 
 **Prohibido sin autorización explícita:**
 
@@ -50,7 +48,7 @@ cayó al proveedor equivocado, no que falte dinero.
 - **Subagentes con Hydrogen o Neon**: consumen la cuota que el dueño necesita para orquestar.
 - **`hermes-local/qwen4-max`**: devuelve 429 y tarda minutos; no está disponible hoy.
 
-**Subagentes:** elegir según tarea — **`opencode-go/subq-savant-1.4-free`** (`variant: "max"`, gratis por tiempo limitado) para arquitectura/bugs profundos/diagnósticos complejos, y **`opencode-go/deepseek-v4.1-flash`** (`variant: "max"`, sin límite en OpenCode Go) para velocidad, UI, pruebas, auditorías y lotes en paralelo. Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
+**Subagentes:** usar por defecto **`opencode/tinsel-alpha-free`** (`variant: "max"`, gratis por tiempo limitado y prácticamente ilimitado) para arquitectura, binarios/compositor/ICC, UI, pruebas, auditorías y lotes en paralelo. Respaldos en OpenCode Go: **`opencode-go/deepseek-v4.1-flash`** (`variant: "max"`, sin límite en OpenCode Go) para velocidad/lotes, y **`opencode-go/subq-savant-1.4-free`** (`variant: "max"`, gratis temporal, lento 25–50 min) si hace falta segundo diagnóstico profundo. Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 
 ## 9. Entrega, versiones y respaldos
 

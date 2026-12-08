@@ -87,6 +87,7 @@ def _cached_line_masks(chars: list, max_size: float):
                     c["ch"],
                     id(c["font"]),
                     round(float(c["adv"]), 3),
+                    round(float(c.get("h_scale") or 1.0), 4),
                     tuple(float(v) for v in c["fill"]),
                     c["run"],
                 )
@@ -168,7 +169,9 @@ def _preview_shadow_margin(layer: dict) -> int:
     shadow = SE._shadow_params(SE._norm_layer(layer), layer.get("calibration") or {})
     if shadow is None:
         return _ORIG_SHADOW_MARGIN(layer)
-    return int(np.ceil(shadow["spread_px"] + 4.0 * shadow["sigma_px"])) + 4
+    offset = max(abs(float(shadow.get("dx", 0.0) or 0.0)),
+                 abs(float(shadow.get("dy", 0.0) or 0.0)))
+    return int(np.ceil(shadow["spread_px"] + 4.0 * shadow["sigma_px"] + offset)) + 4
 
 
 SE._shadow_layer_margin = _preview_shadow_margin
@@ -774,7 +777,7 @@ def _scale_calibration(cal: dict, f: float) -> dict:
             out[key] = [float(v) * f for v in value]
         elif key == "drop_shadow" and isinstance(value, dict):
             shadow = dict(value)
-            for k in ("spread_px", "sigma_px"):
+            for k in ("spread_px", "sigma_px", "dx", "dy"):
                 if shadow.get(k) is not None:
                     shadow[k] = float(shadow[k]) * f
             out[key] = shadow
