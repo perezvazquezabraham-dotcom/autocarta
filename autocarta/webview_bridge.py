@@ -102,6 +102,57 @@ def _external_cache_dir(workspace_dir: str, name: str):
     return None
 
 
+def _dir_size_bytes(path: str) -> int:
+    total = 0
+    for base, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    return total
+
+
+def _prune_fullres_cache(cache_base: str, max_bytes: int = 1_500_000_000,
+                         keep_dir: str | None = None) -> dict:
+    """LRU de ``fullres_v3``: borra las subcarpetas más viejas hasta caber."""
+    import shutil
+
+    base = os.path.realpath(str(cache_base or ""))
+    if not base or not os.path.isdir(base):
+        return {"ok": True, "removed_dirs": 0, "freed_bytes": 0, "total_bytes": 0}
+    keep = os.path.normcase(os.path.realpath(keep_dir)) if keep_dir else ""
+    base_key = os.path.normcase(base)
+    entries, total = [], 0
+    for name in os.listdir(base):
+        path = os.path.join(base, name)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        real = os.path.normcase(os.path.realpath(path))
+        if os.path.dirname(real) != base_key:
+            continue
+        size = _dir_size_bytes(path)
+        total += size
+        if keep and real == keep:
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0.0
+        entries.append((mtime, path, size))
+    removed = freed = 0
+    for _mtime, path, size in sorted(entries):
+        if total <= int(max_bytes):
+            break
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.isdir(path):
+            removed += 1
+            freed += size
+            total -= size
+    return {"ok": True, "removed_dirs": removed, "freed_bytes": freed,
+            "total_bytes": total}
+
+
 def _sqlite_readonly(path: str):
     from pathlib import Path
 
@@ -128,6 +179,8 @@ def _friendly_error(exc: Exception) -> str:
     if isinstance(exc, KeyError):
         return "Faltan datos obligatorios para completar la operación."
     if isinstance(exc, sqlite3.IntegrityError):
+        if "foreign key" in str(exc).lower():
+            return "Referencia de datos inconsistente al guardar en la base de datos."
         return "Conflicto de datos duplicados al guardar en la base de datos."
     if isinstance(exc, (sqlite3.OperationalError, sqlite3.ProgrammingError)):
         return "Error al acceder a la base de datos local. Inténtalo de nuevo."
@@ -168,6 +221,11 @@ def _links_locked(func):
 def _norm(text) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKD", str(text or ""))
                    if not unicodedata.combining(ch)).casefold().strip()
+
+
+def _canonical_product_name(value) -> str:
+    """Nombre canónico normalizado (sin acentos, minúsculas, espacios colapsados)."""
+    return " ".join(_norm(value).split())
 
 
 def _overflow_block_message(item: dict) -> str:
@@ -2106,24 +2164,29 @@ class AutoCartaBridge:
         cleaned = str(new_name or "").strip()
         if not cleaned:
             return {"ok": False, "error": "El nombre del platillo no puede estar vacío"}
+        new_canonical = _canonical_product_name(cleaned) or cleaned
         repo = self._repo()
         try:
             conn = repo.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(
-                    "SELECT id, display_name FROM products WHERE id=?", (int(product_id),)
+                    "SELECT id, display_name, canonical_name FROM products WHERE id=?",
+                    (int(product_id),),
                 ).fetchone()
                 if row is None:
                     conn.rollback()
                     return {"ok": False, "error": f"Platillo inexistente: {product_id}"}
                 old_name = row["display_name"]
+                old_canonical = row["canonical_name"]
                 batch_id = repo.create_batch(
                     "rename", f"Renombrar platillo: {old_name} → {cleaned}",
-                    {"product_id": int(product_id), "old_name": old_name, "new_name": cleaned})
+                    {"product_id": int(product_id), "old_name": old_name,
+                     "old_canonical": old_canonical,
+                     "new_name": cleaned, "new_canonical": new_canonical})
                 conn.execute(
                     "UPDATE products SET display_name=?, canonical_name=?, updated_at=datetime('now') WHERE id=?",
-                    (cleaned, cleaned, int(product_id)),
+                    (cleaned, new_canonical, int(product_id)),
                 )
                 conn.commit()
             except Exception:
@@ -3078,9 +3141,11 @@ class AutoCartaBridge:
                         meta = {}
                     pid = int(meta.get("product_id"))
                     old_name = meta.get("old_name")
+                    old_canonical = meta.get("old_canonical") or _canonical_product_name(old_name) or old_name
                     conn.execute(
                         "UPDATE products SET display_name=?, canonical_name=?,"
-                        " updated_at=datetime('now') WHERE id=?", (old_name, old_name, pid))
+                        " updated_at=datetime('now') WHERE id=?",
+                        (old_name, old_canonical, pid))
                     repo.create_batch("rollback", f"Rollback del batch {batch_id}",
                                       {"rolled_back_batch_id": batch_id, "kind": "rename",
                                        "product_id": pid, "old_name": old_name,
@@ -3138,12 +3203,18 @@ class AutoCartaBridge:
                     meta = json.loads(row["metadata_json"] or "{}")
                 except (ValueError, TypeError):
                     meta = {}
+                deleted_products_by_id = {
+                    int(p["id"]): p for p in (meta.get("deleted_products") or [])
+                    if isinstance(p, dict) and p.get("id") is not None
+                }
                 if row["source_type"] == "rename":
                     pid = int(meta.get("product_id"))
                     new_name = meta.get("new_name")
+                    new_canonical = meta.get("new_canonical") or _canonical_product_name(new_name) or new_name
                     cur = conn.execute(
                         "UPDATE products SET display_name=?, canonical_name=?,"
-                        " updated_at=datetime('now') WHERE id=?", (new_name, new_name, pid))
+                        " updated_at=datetime('now') WHERE id=?",
+                        (new_name, new_canonical, pid))
                     if cur.rowcount == 0:
                         conn.rollback()
                         return {"ok": False, "error": f"Platillo inexistente: {pid}"}
@@ -3191,6 +3262,7 @@ class AutoCartaBridge:
                     if not after:
                         continue
                     pid = entry["product_price_id"]
+                    prod_id = after.get("product_id")
                     exists = conn.execute(
                         "SELECT id FROM product_prices WHERE id=?", (pid,)).fetchone()
                     if exists:
@@ -3206,6 +3278,13 @@ class AutoCartaBridge:
                              after.get("active_in_variant"),
                              after.get("updated_at") or utcnow_iso(), pid))
                     else:
+                        if prod_id is not None and conn.execute(
+                                "SELECT 1 FROM products WHERE id=?", (prod_id,)).fetchone() is None:
+                            prod_row = deleted_products_by_id.get(int(prod_id))
+                            if prod_row is not None:
+                                # El Undo borró el platillo recién creado: se
+                                # reinserta tal cual antes de sus precios (FK).
+                                _insert_snapshot_row(conn, "products", prod_row)
                         conn.execute(
                             "INSERT INTO product_prices(id,product_id,variant_id,price_label,"
                             "current_price,raw_excel_price,final_price,cost_amount,cost_pct,"
@@ -3217,7 +3296,6 @@ class AutoCartaBridge:
                              after["cost_amount"], after["cost_pct"],
                              after["increment_pct"], after["active_in_variant"],
                              after["updated_at"]))
-                    prod_id = after.get("product_id")
                     if prod_id is not None:
                         if int(after.get("active_in_variant") or 0) == 1:
                             conn.execute(
@@ -4617,8 +4695,10 @@ class AutoCartaBridge:
         ps_running = bool(eng_st["photoshop_running"])
         engines_used: list[str] = []
         engines_by_template: dict[str, str] = {}
-        needs_photoshop = bool(want_editable)
-        if not needs_photoshop:
+        # El editable puede exportarse con Photoshop abierto (keep_open); la
+        # compilación de fondos multipágina sí exige cerrar la sesión.
+        needs_photoshop_compile = False
+        if not want_editable:
             for trow in tpl_rows:
                 try:
                     _p, _man = self._find_manifest(int(trow["id"]))
@@ -4626,8 +4706,14 @@ class AutoCartaBridge:
                     _p, _man = None, None
                 if (_p and _man and _man.get("generated_by") == "autocarta.onboarding"
                         and len(_man.get("pages") or []) > 1):
-                    needs_photoshop = True
+                    needs_photoshop_compile = True
                     break
+        needs_photoshop = bool(want_editable or needs_photoshop_compile)
+        try:
+            ps_accepts_keep_open = "keep_open" in inspect.signature(
+                PE.export_updated_tiff).parameters
+        except (TypeError, ValueError):
+            ps_accepts_keep_open = False
 
         def _engine_summary() -> dict:
             if "photoshop" in engines_used:
@@ -4654,7 +4740,8 @@ class AutoCartaBridge:
                 "El motor seleccionado es Photoshop pero no se detectó ninguna instalación "
                 "(ni portátil). Ubica Photoshop.exe en Ajustes o cambia el motor a "
                 "'Sin Photoshop'.")
-        if needs_photoshop and ps_running:
+        if needs_photoshop and ps_running and not (
+                want_editable and ps_available and ps_accepts_keep_open):
             if render_pref == "photoshop":
                 return _engine_block(
                     "El motor seleccionado es Photoshop y está abierto. Cierra Photoshop "
@@ -4752,7 +4839,7 @@ class AutoCartaBridge:
         if want_editable:
             if (eng_st["effective_engine"] == "photoshop"
                     and eng_st["photoshop_available"]
-                    and not eng_st["photoshop_running"]):
+                    and (not eng_st["photoshop_running"] or ps_accepts_keep_open)):
                 use_photoshop_editable = True
                 from autocarta.engines import photoshop_bridge as _pb
                 _pb.set_configured_photoshop_exe(eng_st["photoshop_exe"])
@@ -4764,6 +4851,10 @@ class AutoCartaBridge:
                 warnings.append(
                     "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
                 )
+        if use_photoshop_editable and eng_st["photoshop_running"]:
+            warnings.append(
+                "Photoshop está abierto: se exportó el editable sin cerrar tu sesión (keep_open)."
+            )
         if not use_photoshop_editable and (raw_text_fixes or raw_dish_removals):
             export_tids = {str(int(r["id"])) for r in tpl_rows}
 
@@ -4951,20 +5042,16 @@ class AutoCartaBridge:
         ps_total = 0
         ps_seen = 0
         was_ps_open = False
-        ps_accepts_keep_open = False
         if use_photoshop_editable:
             for _trow in tpl_rows:
                 if workspace.resolve_template_path(
                         _trow, self._settings().get("masters_root")).get("exists"):
                     ps_total += 1
             from autocarta.engines import photoshop_bridge as _ps_bridge
-            was_ps_open = bool(getattr(
+            # keep_open se garantiza siempre que Photoshop ya estaba abierto,
+            # aunque el sondeo falle justo ahora.
+            was_ps_open = bool(ps_running or getattr(
                 _ps_bridge, "is_photoshop_running", lambda: False)())
-            try:
-                ps_accepts_keep_open = "keep_open" in inspect.signature(
-                    PE.export_updated_tiff).parameters
-            except (TypeError, ValueError):
-                ps_accepts_keep_open = False
         try:
             for trow in tpl_rows:
                 tid = int(trow["id"])
@@ -5253,6 +5340,13 @@ class AutoCartaBridge:
                         except Exception as exc:
                             warnings.append("%s: exportación 300 DPI no disponible (%s)"
                                             % (trow["name"], exc))
+                        if fullres_is_persistent:
+                            try:
+                                _prune_fullres_cache(os.path.dirname(fullres_dir),
+                                                     keep_dir=fullres_dir)
+                            except Exception:
+                                logger.debug("No se pudo podar la caché fullres_v3",
+                                             exc_info=True)
                 export_manifest_data = fullres_manifest or data
                 if fullres_dir and not fullres_is_persistent:
                     fullres_dirs.append(fullres_dir)
@@ -6263,6 +6357,169 @@ class AutoCartaBridge:
         return {r[0] for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
 
+    @staticmethod
+    def _inside_root(path, root) -> bool:
+        try:
+            real = os.path.normcase(os.path.realpath(str(path)))
+            base = os.path.normcase(os.path.realpath(str(root)))
+            return bool(real) and real != base and os.path.commonpath([real, base]) == base
+        except (OSError, ValueError):
+            return False
+
+    def _fullres_cache_root(self) -> str:
+        import tempfile as _tf
+
+        return os.path.join(os.environ.get("LOCALAPPDATA") or _tf.gettempdir(),
+                            "AutoCarta", "cache", "fullres_v3")
+
+    def _compiled_dir_candidates(self, template_ids) -> list[str]:
+        """Carpetas compiled/ que usan esas plantillas (manifiesto y slug)."""
+        out: list[str] = []
+        repo = self._read_repo()
+        try:
+            for tid in template_ids or []:
+                row = repo.conn.execute(
+                    "SELECT id, name, variant_id, metadata_json FROM templates WHERE id=?",
+                    (int(tid),)).fetchone()
+                if row is None:
+                    continue
+                try:
+                    path, _man = self._find_manifest(int(tid), repo=repo, row=row)
+                except Exception:
+                    path = None
+                if path:
+                    out.append(os.path.dirname(path))
+                out.append(os.path.join(self.compiled_root, _slug(row["name"])))
+        except Exception:
+            logger.debug("No se pudieron reunir carpetas compiladas candidatas", exc_info=True)
+        finally:
+            repo.close()
+        return out
+
+    def _referenced_compiled_dirs(self) -> set[str]:
+        """Carpetas compiled/ que alguna plantilla de la BD sigue usando."""
+        refs: set[str] = set()
+        repo = self._read_repo()
+        try:
+            rows = [dict(r) for r in repo.conn.execute(
+                "SELECT id, name, variant_id, metadata_json FROM templates")]
+        finally:
+            repo.close()
+        for row in rows:
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            raw = str((meta or {}).get("compiled_manifest") or "").strip() \
+                if isinstance(meta, dict) else ""
+            if raw:
+                base = raw if os.path.isabs(raw) else os.path.join(self.compiled_root, raw)
+                refs.add(os.path.normcase(os.path.realpath(
+                    os.path.dirname(os.path.abspath(base)))))
+            try:
+                path, _man = self._find_manifest(int(row["id"]), row=row)
+            except Exception:
+                path = None
+            if path:
+                refs.add(os.path.normcase(os.path.realpath(os.path.dirname(path))))
+            refs.add(os.path.normcase(os.path.realpath(
+                os.path.join(self.compiled_root, _slug(row["name"])))))
+        return refs
+
+    def _delete_orphan_compiled_dirs(self, candidates) -> int:
+        """Borra solo carpetas candidatas que ya nadie referencia (nunca las activas)."""
+        import shutil as _shutil
+
+        if not candidates:
+            return 0
+        try:
+            referenced = self._referenced_compiled_dirs()
+        except Exception:
+            logger.debug("No se pudo verificar qué compiled/ siguen activos", exc_info=True)
+            return 0
+        removed = 0
+        for candidate in candidates:
+            if not candidate or not os.path.isdir(candidate):
+                continue
+            if not self._inside_root(candidate, self.compiled_root):
+                continue
+            real = os.path.normcase(os.path.realpath(candidate))
+            if real in referenced or any(ref.startswith(real + os.sep) for ref in referenced):
+                continue
+            _shutil.rmtree(candidate, ignore_errors=True)
+            if not os.path.isdir(candidate):
+                removed += 1
+        return removed
+
+    def _orphan_compiled_dirs(self) -> list[str]:
+        """Subcarpetas de compiled/ sin plantilla que las use (respeta carpetas padre)."""
+        root = self.compiled_root
+        if not os.path.isdir(root):
+            return []
+        referenced = self._referenced_compiled_dirs()
+        orphans = []
+        for name in sorted(os.listdir(root)):
+            path = os.path.join(root, name)
+            if not os.path.isdir(path) or not self._inside_root(path, root):
+                continue
+            real = os.path.normcase(os.path.realpath(path))
+            if real in referenced or any(ref.startswith(real + os.sep) for ref in referenced):
+                continue
+            orphans.append(path)
+        return orphans
+
+    @_guard
+    def get_cache_stats(self) -> dict:
+        """Tamaño de lo que se puede liberar sin tocar cartas activas."""
+        orphan_dirs = self._orphan_compiled_dirs()
+        orphan_bytes = sum(_dir_size_bytes(path) for path in orphan_dirs)
+        cache_root = self._fullres_cache_root()
+        fullres_dirs = []
+        if os.path.isdir(cache_root):
+            fullres_dirs = [os.path.join(cache_root, name)
+                            for name in sorted(os.listdir(cache_root))
+                            if os.path.isdir(os.path.join(cache_root, name))]
+        fullres_bytes = sum(_dir_size_bytes(path) for path in fullres_dirs)
+        mb = lambda value: round(value / (1024.0 * 1024.0), 2)
+        total = orphan_bytes + fullres_bytes
+        return {"ok": True,
+                "orphan_compiled_count": len(orphan_dirs),
+                "orphan_compiled_bytes": orphan_bytes,
+                "orphan_compiled_mb": mb(orphan_bytes),
+                "fullres_cache_count": len(fullres_dirs),
+                "fullres_cache_bytes": fullres_bytes,
+                "fullres_cache_mb": mb(fullres_bytes),
+                "total_reclaimable_bytes": total,
+                "total_reclaimable_mb": mb(total)}
+
+    @_guard
+    def cleanup_caches(self) -> dict:
+        """Libera compiled/ huérfanos y la caché fullres_v3; jamás cartas activas."""
+        import shutil as _shutil
+
+        removed_compiled = freed = 0
+        for path in self._orphan_compiled_dirs():
+            size = _dir_size_bytes(path)
+            _shutil.rmtree(path, ignore_errors=True)
+            if not os.path.isdir(path):
+                removed_compiled += 1
+                freed += size
+        removed_fullres = 0
+        cache_root = self._fullres_cache_root()
+        if os.path.isdir(cache_root):
+            for name in sorted(os.listdir(cache_root)):
+                path = os.path.join(cache_root, name)
+                if not os.path.isdir(path):
+                    continue
+                size = _dir_size_bytes(path)
+                _shutil.rmtree(path, ignore_errors=True)
+                if not os.path.isdir(path):
+                    removed_fullres += 1
+                    freed += size
+        return {"ok": True, "removed_compiled_dirs": removed_compiled,
+                "removed_fullres_dirs": removed_fullres, "freed_bytes": freed,
+                "freed_mb": round(freed / (1024.0 * 1024.0), 2)}
+
     def _delete_template_rows(self, conn, template_id: int, remove_orphaned_products: bool = True) -> tuple[int, int, str] | None:
         row = conn.execute("SELECT id, name, brand_id, menu_type FROM templates WHERE id=?",
                            (template_id,)).fetchone()
@@ -6275,6 +6532,9 @@ class AutoCartaBridge:
                          (template_id,))
         if "export_records" in tables:
             conn.execute("DELETE FROM export_records WHERE template_id=?",
+                         (template_id,))
+        if "portion_edits" in tables:
+            conn.execute("DELETE FROM portion_edits WHERE template_id=?",
                          (template_id,))
         product_ids = [int(r[0]) for r in conn.execute(
             "SELECT DISTINCT product_id FROM blueprint_slots"
@@ -6324,6 +6584,9 @@ class AutoCartaBridge:
                              " IN (%s)" % marks, template_ids)
             if "export_records" in tables:
                 conn.execute("DELETE FROM export_records WHERE template_id"
+                             " IN (%s)" % marks, template_ids)
+            if "portion_edits" in tables:
+                conn.execute("DELETE FROM portion_edits WHERE template_id"
                              " IN (%s)" % marks, template_ids)
             conn.execute("DELETE FROM blueprint_slots WHERE template_id"
                          " IN (%s)" % marks, template_ids)
@@ -6379,6 +6642,8 @@ class AutoCartaBridge:
         """Elimina una carta y, opcionalmente, sus platillos huerfanos."""
         template_id = int(template_id)
         backup_path = self._backup_db("pre_delete_template")
+        # Reunir antes de borrar: después ya no hay fila de la plantilla.
+        compiled_candidates = self._compiled_dir_candidates([template_id])
         repo = self._repo()
         try:
             conn = repo.conn
@@ -6397,6 +6662,11 @@ class AutoCartaBridge:
                 template_id=template_id,
                 remove_orphaned_products=remove_orphaned_products,
             )
+            try:
+                self._delete_orphan_compiled_dirs(compiled_candidates)
+            except Exception:
+                logger.debug("No se pudieron limpiar carpetas compiladas huérfanas",
+                             exc_info=True)
             return {"ok": True, "deleted_template_id": template_id,
                     "template_name": template_name,
                     "deleted_slots": int(deleted_slots),
@@ -6409,6 +6679,20 @@ class AutoCartaBridge:
     def delete_brand(self, brand_code: str) -> dict:
         """Elimina una marca completa (cartas, precios, platillos y variantes)."""
         backup_path = self._backup_db("pre_delete_brand")
+        compiled_candidates: list[str] = []
+        try:
+            _prepo = self._read_repo()
+            try:
+                _pbrand = self._brand(_prepo, brand_code)
+                _ptids = [int(r["id"]) for r in _prepo.conn.execute(
+                    "SELECT id FROM templates WHERE brand_id=?",
+                    (_pbrand["id"],))] if _pbrand is not None else []
+            finally:
+                _prepo.close()
+            compiled_candidates = self._compiled_dir_candidates(_ptids)
+        except Exception:
+            logger.debug("No se pudieron reunir carpetas de la marca a borrar",
+                         exc_info=True)
         repo = self._repo()
         try:
             conn = repo.conn
@@ -6426,6 +6710,11 @@ class AutoCartaBridge:
                 conn.rollback()
                 raise
             self._sync_checkpoint_deletion(brand_id=brand_id)
+            try:
+                self._delete_orphan_compiled_dirs(compiled_candidates)
+            except Exception:
+                logger.debug("No se pudieron limpiar carpetas compiladas huérfanas",
+                             exc_info=True)
             # Quitar marca eliminada de la lista local de proyectos recientes
             try:
                 existing = self._settings().get("recent_projects")

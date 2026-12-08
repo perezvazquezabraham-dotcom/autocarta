@@ -193,7 +193,95 @@ def test_export_blocks_explicit_photoshop_without_install(tmp_path, monkeypatch)
     assert "Photoshop" in res["error"]
 
 
-def test_export_blocks_explicit_photoshop_when_running(tmp_path, monkeypatch):
+def _fake_keep_open_export(captured):
+    def _fake(source_tif, db_path, template_id, out_dir, keep_open=None, **kwargs):
+        captured["keep_open"] = keep_open
+        os.makedirs(out_dir, exist_ok=True)
+        editable = os.path.join(out_dir, "editable.tif")
+        with open(editable, "wb") as fh:
+            fh.write(b"II*\x00")
+        return {"ok": True, "editable_tiff": editable}
+
+    return _fake
+
+
+def test_export_photoshop_editable_keeps_open_when_running(tmp_path, monkeypatch):
+    """Photoshop abierto ya no bloquea el TIF editable: se exporta con keep_open."""
+    bridge, tid, ws = _make_bridge(tmp_path)
+    _fake_portable_exe(ws)
+    bridge.set_photoshop_exe(str(ws / "PhotoshopPortable" / "Photoshop.exe"))
+    bridge.set_render_engine("photoshop")
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [1234])
+    _run_doctor_ok(monkeypatch)
+    captured = {}
+    monkeypatch.setattr("autocarta.exporter.photoshop_exporter.export_updated_tiff",
+                        _fake_keep_open_export(captured))
+
+    res = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": False, "pdf_cmyk": False, "tif_editable": True},
+        output_dir=str(tmp_path / "salida_ps"))
+    assert res["ok"] is True, res
+    assert captured.get("keep_open") is True, captured
+    assert "Cierra Photoshop" not in (res.get("error") or "")
+    assert any("keep_open" in w for w in res["warnings"]), res["warnings"]
+
+
+def test_export_auto_photoshop_editable_keeps_open_when_running(tmp_path, monkeypatch):
+    """Con motor auto y Photoshop abierto, el editable sale con keep_open."""
+    bridge, tid, ws = _make_bridge(tmp_path)
+    _fake_portable_exe(ws)
+    bridge.set_photoshop_exe(str(ws / "PhotoshopPortable" / "Photoshop.exe"))
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [1234])
+    _run_doctor_ok(monkeypatch)
+    captured = {}
+    monkeypatch.setattr("autocarta.exporter.photoshop_exporter.export_updated_tiff",
+                        _fake_keep_open_export(captured))
+
+    res = bridge.export_formats(
+        [tid], "General",
+        formats={"jpg": False, "pdf_cmyk": False, "tif_editable": True},
+        output_dir=str(tmp_path / "salida_auto"))
+    assert res["ok"] is True, res
+    assert captured.get("keep_open") is True, captured
+    assert "Cierra Photoshop" not in (res.get("error") or "")
+
+
+def test_export_blocks_multipage_compile_when_photoshop_running(tmp_path, monkeypatch):
+    """Compilar fondos multipágina sigue exigiendo cerrar Photoshop."""
+    bridge, tid, ws = _make_bridge(tmp_path)
+    _fake_portable_exe(ws)
+    bridge.set_photoshop_exe(str(ws / "PhotoshopPortable" / "Photoshop.exe"))
+    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [1234])
+    _run_doctor_ok(monkeypatch)
+    manifest = {
+        "generated_by": "autocarta.onboarding", "dpi": 300.0,
+        "template": {"id": tid, "name": "Carta Test"},
+        "pages": [{"name": "Pag 1", "slug": "pag_1"},
+                  {"name": "Pag 2", "slug": "pag_2"}],
+    }
+    with open(os.path.join(str(ws / "compiled" / "carta_test"), "manifest.json"),
+              "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh)
+    repo = CatalogRepository(bridge.db_path)
+    try:
+        repo.conn.execute(
+            "UPDATE templates SET metadata_json=? WHERE id=?",
+            (json.dumps({"compiled_manifest": "carta_test/manifest.json"}), tid))
+        repo.conn.commit()
+    finally:
+        repo.close()
+
+    res = bridge.export_formats(
+        [tid], "General", formats={"jpg": True, "pdf_cmyk": False})
+    assert res["ok"] is False, res
+    assert res["blocked"] is True, res
+    assert res["engine_used"] == "none", res
+    assert "Cierra Photoshop" in res["error"]
+
+
+def test_export_blocks_editable_when_exporter_lacks_keep_open(tmp_path, monkeypatch):
+    """Exportador viejo (sin ``keep_open``) conserva el bloqueo seguro."""
     bridge, tid, ws = _make_bridge(tmp_path)
     _fake_portable_exe(ws)
     bridge.set_photoshop_exe(str(ws / "PhotoshopPortable" / "Photoshop.exe"))
@@ -201,27 +289,17 @@ def test_export_blocks_explicit_photoshop_when_running(tmp_path, monkeypatch):
     monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [1234])
     _run_doctor_ok(monkeypatch)
 
+    def _legacy(source_tif, db_path, template_id, out_dir, **kwargs):
+        return {"ok": True, "editable_tiff": ""}
+
+    monkeypatch.setattr("autocarta.exporter.photoshop_exporter.export_updated_tiff",
+                        _legacy)
     res = bridge.export_formats(
-        [tid], "General", formats={"jpg": True, "tif_editable": True})
-    assert res["ok"] is False, res
-    assert res["blocked"] is True, res
-    assert res["engine_used"] == "none", res
-    assert "Cierra Photoshop" in res["error"]
-
-
-def test_export_auto_blocks_when_photoshop_running_and_needed(tmp_path, monkeypatch):
-    bridge, tid, ws = _make_bridge(tmp_path)
-    _fake_portable_exe(ws)
-    bridge.set_photoshop_exe(str(ws / "PhotoshopPortable" / "Photoshop.exe"))
-    monkeypatch.setattr("autocarta.engines.ps_dialogs.ps_pids", lambda: [1234])
-    _run_doctor_ok(monkeypatch)
-
-    res = bridge.export_formats(
-        [tid], "General", formats={"jpg": True, "tif_editable": True})
+        [tid], "General",
+        formats={"jpg": False, "pdf_cmyk": False, "tif_editable": True})
     assert res["ok"] is False, res
     assert res["blocked"] is True, res
     assert "Cierra Photoshop" in res["error"]
-    assert "Sin Photoshop" in res["error"]
 
 
 def _inspected(width, height):

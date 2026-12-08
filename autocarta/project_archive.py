@@ -109,6 +109,50 @@ def _placeholders(values) -> str:
     return ",".join("?" for _ in values)
 
 
+def _slug_dir(name) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(name or "")).strip("_").lower() or "import"
+
+
+def _inside_root(path, root) -> bool:
+    try:
+        real = os.path.normcase(os.path.realpath(str(path)))
+        base = os.path.normcase(os.path.realpath(str(root)))
+        return bool(real) and real != base and os.path.commonpath([real, base]) == base
+    except (OSError, ValueError):
+        return False
+
+
+def _manifest_dir(raw, compiled_root) -> str | None:
+    """Carpeta real del paquete compilado referido por ``compiled_manifest``."""
+    raw = str(raw or "").strip()
+    if not raw or not compiled_root:
+        return None
+    base = raw if os.path.isabs(raw) else os.path.join(str(compiled_root), raw)
+    return os.path.dirname(os.path.abspath(base))
+
+
+def _remove_stale_compiled(compiled_root, old_dirs, rel_map) -> int:
+    """Borra paquetes de la marca sobrescrita que el archivo no repuso."""
+    root = os.path.abspath(str(compiled_root)) if compiled_root else ""
+    if not root or not old_dirs:
+        return 0
+    new_dirs = {
+        os.path.normcase(os.path.realpath(os.path.join(root, os.path.dirname(rel))))
+        for rel in (rel_map or {}).values()
+    }
+    removed = 0
+    for old in sorted(old_dirs, key=len):
+        if not old or not os.path.isdir(old) or not _inside_root(old, root):
+            continue
+        real = os.path.normcase(os.path.realpath(old))
+        if real in new_dirs or any(new.startswith(real + os.sep) for new in new_dirs):
+            continue
+        shutil.rmtree(old, ignore_errors=True)
+        if not os.path.isdir(old):
+            removed += 1
+    return removed
+
+
 def _manifest_template_id(manifest) -> int | None:
     if not isinstance(manifest, dict):
         return None
@@ -400,7 +444,7 @@ def _extract_compiled(zf, names, compiled_root, base_name, template_map,
     if not root:
         return {}
     os.makedirs(root, exist_ok=True)
-    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", base_name).strip("_").lower() or "import"
+    slug = _slug_dir(base_name)
     candidate, n = slug, 2
     while os.path.exists(os.path.join(root, candidate)):
         candidate = "%s_%d" % (slug, n)
@@ -557,12 +601,32 @@ def import_project_archive(db_path: str, compiled_root: str, archive_path: str,
             ensure_links_table(conn)
             old_code, old_name = str(brand_in["code"]), str(brand_in.get("name") or "")
             cache: dict[str, list[str]] = {}
+            old_compiled_dirs: set[str] = set()
+            rel_map: dict[int, str] = {}
             conn.execute("BEGIN IMMEDIATE")
             try:
                 # Dentro de la transacción para cerrar la ventana TOCTOU con overwrite.
                 existing = _one(conn, "SELECT * FROM brands WHERE LOWER(code)=LOWER(?)",
                                 (old_code,))
                 if existing and overwrite:
+                    tables = _table_names(conn)
+                    old_tids = [int(r["id"]) for r in conn.execute(
+                        "SELECT id FROM templates WHERE brand_id=?", (existing["id"],))]
+                    if old_tids and "portion_edits" in tables:
+                        conn.execute("DELETE FROM portion_edits WHERE template_id IN (%s)"
+                                     % _placeholders(old_tids), old_tids)
+                    for trow in conn.execute(
+                            "SELECT metadata_json FROM templates WHERE brand_id=?",
+                            (existing["id"],)):
+                        manifest_dir = _manifest_dir(
+                            _as_dict(trow["metadata_json"]).get("compiled_manifest"),
+                            compiled_root)
+                        if manifest_dir:
+                            old_compiled_dirs.add(manifest_dir)
+                    if compiled_root:
+                        old_compiled_dirs.add(os.path.join(
+                            os.path.abspath(str(compiled_root)),
+                            _slug_dir(existing.get("code") or old_code)))
                     conn.execute("DELETE FROM price_history WHERE product_price_id IN "
                                  "(SELECT pp.id FROM product_prices pp "
                                  "JOIN products p ON p.id=pp.product_id WHERE p.brand_id=?)",
@@ -670,6 +734,10 @@ def import_project_archive(db_path: str, compiled_root: str, archive_path: str,
                     conn.execute("UPDATE change_batches SET metadata_json=? WHERE id=?",
                                  (_dump(meta), batch_map[row["id"]]))
                 conn.commit()
+                try:
+                    _remove_stale_compiled(compiled_root, old_compiled_dirs, rel_map)
+                except Exception:
+                    pass
             except Exception:
                 conn.rollback()
                 raise

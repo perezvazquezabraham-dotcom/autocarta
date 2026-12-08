@@ -43,7 +43,7 @@ DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
 # Token de ruta Windows completa (segmentos con caracteres validos de nombre).
 _PATH_TOKEN_RE = re.compile(
     r"[A-Za-z]:[\\/](?:[^\\/:*?\"<>|\r\n]+[\\/])*[^\\/:*?\"<>|\r\n]*")
-_MASTER_EXTS = {".tif", ".tiff", ".psd"}
+_MASTER_EXTS = {".tif", ".tiff", ".psd", ".psb", ".ai"}
 
 
 def _basename(path) -> str:
@@ -148,7 +148,7 @@ def resolve_template_path(template_row, masters_root=None) -> dict:
 def rebind_masters_folder(db_path, masters_root, workspace_dir=None) -> dict:
     """Re-vincula las plantillas contra una carpeta local de maestros.
 
-    Escanea ``masters_root`` recursivamente (.tif/.tiff/.psd), casa por
+    Escanea ``masters_root`` recursivamente (.tif/.tiff/.psd/.psb/.ai), casa por
     ``file_name`` (case-insensitive) y guarda ``rel_path`` (relativo, con
     ``/``) en SQLite. ``masters_root`` se guarda en el ``config.json`` de la
     PC (workspace), NUNCA en la BD distribuible.

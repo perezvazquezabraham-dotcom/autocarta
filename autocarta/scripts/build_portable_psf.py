@@ -865,6 +865,43 @@ def create_deterministic_zip(source_dir, zip_path, expected_stem=None) -> str:
 
 _LOCAL_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]|(?<!\\)\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._ -]+|(?<![A-Za-z0-9])/(?:Users|home)/")
+# Tokens que _LOCAL_PATH_RE deja vivos (UNC y /Users|/home) sin tocar JSON.
+# Se cortan en espacios y delimitadores para no tragarse texto vecino.
+_DRIVE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|,;)\]}]*")
+_UNC_TOKEN_RE = re.compile(r"\\\\[^\s\"'<>|,;)\]}]+")
+_UNIX_HOME_TOKEN_RE = re.compile(r"/(?:Users|home)/[^\s\"'<>|,;)\]}]*")
+
+
+def _scrub_local_paths_text(text: str) -> str:
+    out = _DRIVE_TOKEN_RE.sub(lambda m: workspace._basename(m.group(0)), text)
+    out = _UNC_TOKEN_RE.sub(lambda m: workspace._basename(m.group(0)), out)
+    return _UNIX_HOME_TOKEN_RE.sub(lambda m: workspace._basename(m.group(0)), out)
+
+
+def _scrub_json_value(obj):
+    """Igual que workspace._scrub_obj pero tambien limpia UNC y /Users|/home."""
+    if isinstance(obj, dict):
+        return {k: _scrub_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_json_value(v) for v in obj]
+    if isinstance(obj, str):
+        return _scrub_local_paths_text(obj)
+    return obj
+
+
+def _scrub_db_text(value: str) -> str:
+    """Limpia una columna TEXT conservando la estructura JSON si la habia."""
+    try:
+        parsed = json.loads(value)
+    except (ValueError, TypeError):
+        # Texto plano: primero tokens con limites sanos (evita que una ruta se
+        # coma a la siguiente) y luego la pasada JSON-aware de workspace.
+        return workspace._scrub_text_value(_scrub_local_paths_text(value))
+    if isinstance(parsed, (dict, list, str)):
+        clean = _scrub_json_value(parsed)
+        if clean != parsed:
+            return json.dumps(clean, ensure_ascii=False)
+    return value
 
 
 def _scrub_sqlite_local_paths(db_path) -> int:
@@ -880,11 +917,15 @@ def _scrub_sqlite_local_paths(db_path) -> int:
             for row in conn.execute("SELECT rowid, * FROM %s" % quoted).fetchall():
                 rowid = row[0]
                 for col, val in zip(cols, row[1:]):
-                    if isinstance(val, str) and _LOCAL_PATH_RE.search(val):
-                        col_quoted = '"%s"' % col.replace('"', '""')
-                        conn.execute("UPDATE %s SET %s='' WHERE rowid=?"
-                                     % (quoted, col_quoted), (rowid,))
-                        scrubbed += 1
+                    if not isinstance(val, str):
+                        continue
+                    new_val = _scrub_db_text(val)
+                    if new_val == val:
+                        continue
+                    col_quoted = '"%s"' % col.replace('"', '""')
+                    conn.execute("UPDATE %s SET %s=? WHERE rowid=?"
+                                 % (quoted, col_quoted), (new_val, rowid))
+                    scrubbed += 1
         conn.commit()
         conn.execute("VACUUM")
     finally:

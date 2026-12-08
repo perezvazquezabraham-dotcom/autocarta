@@ -302,6 +302,7 @@ class CatalogRepository:
                     raise RollbackConflictError(conflicts)
             rb_id = self.create_batch("rollback", f"Rollback del batch {batch_id}",
                                       {"rolled_back_batch_id": batch_id})
+            deleted_products = []
             for h in entries:
                 before = json.loads(h["before_state"]) if h["before_state"] else None
                 after = json.loads(h["after_state"]) if h["after_state"] else None
@@ -313,7 +314,14 @@ class CatalogRepository:
                             "SELECT COUNT(*) c FROM product_prices WHERE product_id=?",
                             (after["product_id"],)).fetchone()["c"]
                         if left == 0:
+                            # Guardar la fila completa: el Redo recrea el platillo
+                            # antes de reinsertar sus precios (FK product_prices).
+                            prod_row = self.conn.execute(
+                                "SELECT * FROM products WHERE id=?",
+                                (after["product_id"],)).fetchone()
                             self.conn.execute("DELETE FROM products WHERE id=?", (after["product_id"],))
+                            if prod_row is not None:
+                                deleted_products.append(dict(prod_row))
                     rev_type = "removed"
                 else:
                     exists = self.conn.execute(
@@ -345,6 +353,20 @@ class CatalogRepository:
                         )
                 self.record_history(rb_id, pid, after, before, rev_type,
                                     product_created=bool(h["product_created"]))
+            if deleted_products:
+                batch_row = self.conn.execute(
+                    "SELECT metadata_json FROM change_batches WHERE id=?",
+                    (batch_id,)).fetchone()
+                try:
+                    batch_meta = json.loads(batch_row["metadata_json"] or "{}") if batch_row else {}
+                except (TypeError, ValueError):
+                    batch_meta = {}
+                if not isinstance(batch_meta, dict):
+                    batch_meta = {}
+                batch_meta["deleted_products"] = deleted_products
+                self.conn.execute(
+                    "UPDATE change_batches SET metadata_json=? WHERE id=?",
+                    (json.dumps(batch_meta, ensure_ascii=False, default=str), batch_id))
             self.conn.execute("UPDATE change_batches SET rolled_back_at=? WHERE id=?", (_now(), batch_id))
             self.conn.commit()
         except Exception:

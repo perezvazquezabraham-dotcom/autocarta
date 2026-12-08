@@ -96,31 +96,40 @@ goto backup_app
 echo AVISO: pythonw.exe esta abierto. Cierra AutoCarta si esta en uso.
 
 :backup_app
-echo [1/3] Respaldando app\ actual en backups\app_prev\ ...
+echo [1/4] Respaldando app\ actual en backups\app_prev\ ...
 rd /s /q "%TARGET%\backups\app_prev" 2>nul
 robocopy "%TARGET%\app" "%TARGET%\backups\app_prev" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 goto fail_backup
 
-echo [2/3] Copiando AutoCarta __PATCH_VERSION__ ...
-rd /s /q "%TARGET%\app" 2>nul
-if exist "%TARGET%\app" goto fail_locked
-robocopy "%PATCH_DIR%app" "%TARGET%\app" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 goto fail_restore
+echo [2/4] Preparando AutoCarta __PATCH_VERSION__ en app_new\ ...
+rd /s /q "%TARGET%\app_new" 2>nul
+if exist "%TARGET%\app_new" goto fail_stage
+robocopy "%PATCH_DIR%app" "%TARGET%\app_new" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto fail_stage
 
 if not exist "%TARGET%\backups\app_prev\autocarta\assets\icc" goto restore_icc_done
-robocopy "%TARGET%\backups\app_prev\autocarta\assets\icc" "%TARGET%\app\autocarta\assets\icc" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 goto fail_restore
+robocopy "%TARGET%\backups\app_prev\autocarta\assets\icc" "%TARGET%\app_new\autocarta\assets\icc" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto fail_stage
 :restore_icc_done
 
 if not exist "%PATCH_DIR%assets\icc" goto patch_icc_done
 echo Actualizando perfiles ICC ...
 robocopy "%PATCH_DIR%assets\icc" "%TARGET%\assets\icc" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 goto fail_restore
-robocopy "%PATCH_DIR%assets\icc" "%TARGET%\app\autocarta\assets\icc" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
-if errorlevel 8 goto fail_restore
+if errorlevel 8 goto fail_stage
+robocopy "%PATCH_DIR%assets\icc" "%TARGET%\app_new\autocarta\assets\icc" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if errorlevel 8 goto fail_stage
 :patch_icc_done
 
-echo [3/3] Actualizando VERSION.txt ...
+echo [3/4] Reemplazando app\ sin borrar la version en uso ...
+rd /s /q "%TARGET%\app_old" 2>nul
+ren "%TARGET%\app" app_old 2>nul
+if exist "%TARGET%\app" goto fail_locked
+if not exist "%TARGET%\app_old" goto fail_restore
+ren "%TARGET%\app_new" app 2>nul
+if not exist "%TARGET%\app" goto fail_restore
+rd /s /q "%TARGET%\app_old" 2>nul
+
+echo [4/4] Actualizando VERSION.txt ...
 copy /Y "%PATCH_DIR%VERSION.txt" "%TARGET%\VERSION.txt" >nul
 if errorlevel 1 goto fail_version
 
@@ -155,11 +164,19 @@ goto fail
 echo ERROR: no pude respaldar app\ (puede estar abierta o sin permisos).
 goto fail
 :fail_locked
+rd /s /q "%TARGET%\app_new" 2>nul
 echo ERROR: no pude reemplazar app\. Cierra AutoCarta y vuelve a intentar.
+echo Tu instalacion actual quedo intacta.
+goto fail
+:fail_stage
+rd /s /q "%TARGET%\app_new" 2>nul
+echo ERROR: no pude preparar la copia nueva. app\ quedo intacta.
 goto fail
 :fail_restore
-echo ERROR: fallo la copia. Restaurando el respaldo...
-robocopy "%TARGET%\backups\app_prev" "%TARGET%\app" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+if not exist "%TARGET%\app" if exist "%TARGET%\app_old" ren "%TARGET%\app_old" app 2>nul
+if not exist "%TARGET%\app" robocopy "%TARGET%\backups\app_prev" "%TARGET%\app" /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+rd /s /q "%TARGET%\app_new" 2>nul
+echo ERROR: fallo el cambio de app\. Restaurando la version anterior...
 echo La version anterior quedo restaurada.
 goto fail
 :fail_version

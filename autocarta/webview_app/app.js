@@ -10732,8 +10732,13 @@
           openBtn.addEventListener("click", () => api("open_folder", res.out_dir));
         }
         toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
-        state.approvedTextFixes = [];
-        state.approvedDishRemovals = [];
+        // Un JPG/PDF rápido no aplica los arreglos del Revisor: no los borres sin confirmar.
+        if (Array.isArray(res.text_fixes_applied) && res.text_fixes_applied.length > 0) {
+          state.approvedTextFixes = [];
+        }
+        if (Number(res.dish_removals_applied) > 0) {
+          state.approvedDishRemovals = [];
+        }
         syncExportTextFixesNote();
         renderAuditBadges();
       } else {
@@ -10778,6 +10783,21 @@
       $("doctorReportBox").textContent = res.error || "No se pudo ejecutar el diagnóstico.";
       return;
     }
+    const cacheRes = await api("get_cache_stats");
+    if (seq !== doctorSeq) return;
+    const cache = cacheRes && cacheRes.ok !== false ? cacheRes : {};
+    const reclaimableMb = Number(cache.total_reclaimable_mb) || 0;
+    let cacheText = "Limpio (0 MB)";
+    if (reclaimableMb > 0.05) {
+      const sizeText = reclaimableMb >= 1024
+        ? `${(reclaimableMb / 1024).toFixed(2)} GB`
+        : `${reclaimableMb.toFixed(1)} MB`;
+      const orphanCount = Number(cache.orphan_compiled_count) || 0;
+      const parts = [];
+      if (orphanCount > 0) parts.push(`${orphanCount} ${orphanCount === 1 ? "carpeta vieja" : "carpetas viejas"}`);
+      parts.push("caché 300 DPI");
+      cacheText = `${sizeText} (${parts.join(" + ")})`;
+    }
     const errs = res.errors || [];
     const warns = res.warnings || [];
     const checks = res.checks || [];
@@ -10803,6 +10823,7 @@
       <div class="doctor-summary-row"><span>Espacio en disco</span><strong>${escapeHtml(diskText)}</strong></div>
       <div class="doctor-summary-row"><span>Fuentes</span><strong>${escapeHtml(fontsText)}</strong></div>
       <div class="doctor-summary-row"><span>Cartas vinculadas</span><strong>${escapeHtml(cardsText)}</strong></div>
+      <div class="doctor-summary-row"><span>Caché recuperable</span><strong>${escapeHtml(cacheText)}</strong></div>
       ${allClear ? "" : `<p class="muted-note" style="margin:8px 0 0">Si algo no se ve bien, guarda una copia de seguridad y comparte el reporte de soporte.</p>`}
     `;
   }
@@ -14049,6 +14070,28 @@
       if (res.ok) toast(`Reporte de soporte guardado: ${res.zip}`);
       else toast(res.error || "No se pudo exportar el reporte", true);
     });
+    if ($("btnCleanupCache")) {
+      $("btnCleanupCache").addEventListener("click", async () => {
+        const btn = $("btnCleanupCache");
+        btn.disabled = true;
+        try {
+          const res = await api("cleanup_caches");
+          if (!res || res.ok === false) {
+            toast((res && res.error) || "No se pudo liberar la caché", true);
+            return;
+          }
+          const freedMb = Number(res.freed_mb) || 0;
+          toast(freedMb > 0.05
+            ? `Caché liberada: ${freedMb.toFixed(1)} MB`
+            : "No había caché antiguo por limpiar");
+          await openDoctorModal();
+        } catch (err) {
+          toast("No se pudo liberar la caché", true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
 
     // ---------- Licenciamiento offline por clave ----------
     if ($("btnLicenseBadge")) $("btnLicenseBadge").addEventListener("click", () => openLicenseModal(true));

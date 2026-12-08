@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.19.1 — 2026-12-07 · Paquete 1 de auditoría externa: Photoshop abierto sin bloqueo, Rehacer seguro, limpieza de caché +5 GB, reconexión .psb/.ai y blindaje de parcheador/Excel
+
+- **Exportar editable con Photoshop abierto (`webview_bridge.py`, `tests/test_render_engine_selection.py`, `tests/test_v1191_paquete1_backend.py`):** eliminado el candado viejo que impedía usar `keep_open=True` cuando Photoshop ya estaba abierto (conservando el bloqueo seguro solo para compilación multipágina sin `keep_open`).
+- **Rehacer sin errores (`db/repository.py`, `webview_bridge.py`):** al deshacer un alta de producto se guarda el snapshot de `products` para que Rehacer (`Ctrl+Y`) lo recree sin `FOREIGN KEY constraint failed`; `_friendly_error` distingue errores de llave foránea de duplicados; `rename_product` + Deshacer/Rehacer conservan `canonical_name` normalizado sin acentos ni mayúsculas.
+- **Revisor de carta persistente (`webview_app/app.js`, `tests/test_v1191_paquete1_ui.py`):** exportar un JPG/PDF rápido ya no borra las correcciones de texto ni las bajas aprobadas del Revisor hasta que el backend confirme que se aplicaron.
+- **Limpieza automática y botón de caché (`webview_bridge.py`, `project_archive.py`, `webview_app/index.html`, `webview_app/app.js`):** borrar plantillas/marcas o sobrescribir al importar `.autocarta` elimina `portion_edits` y carpetas huérfanas de `compiled/`; la caché `fullres_v3` aplica tope LRU de 1.5 GB; Diagnóstico muestra caché recuperable e incluye botón **Liberar caché antiguo**.
+- **Utilidades y empaquetado (`workspace.py`, `excel_sync.py`, `scripts/build_patch_update.py`, `scripts/build_portable_psf.py`, `tests/test_v1191_paquete1_utils.py`):** `rebind_masters_folder` reconoce `.psb` y `.ai`; `_parse_generic` no inventa precios desde otras columnas cuando existe columna de precio; `Actualizar_AutoCarta.cmd` hace intercambio atómico `app_new -> app_old -> app` sin destruir `app\` si está bloqueada; `_scrub_sqlite_local_paths` limpia solo rutas dentro de JSON sin vaciar la columna.
+
 ## 1.19.0 — 2026-12-07 · Blindaje completo de estrés nivel 2: precios de 4 dígitos, hojas oscuras, Excel con errores, deshacer/rehacer rápido, Revisor de carta, JSX de oficina y 0 costuras en franjas 300 DPI
 
 - **Compositor 300 DPI sin costuras en franjas de 512 filas (`exporter/native_compositor.py`, `tests/test_native_compositor_banded_ram.py`):** corregido el trazo vectorial cerrado (`vstk`) que dibujaba costuras horizontales de 8–10 px cada 512 filas en páginas oscuras con marco (`Bebidas Pag 15`), además del origen vertical en rellenos/overlays de degradado vectorial (`GrFl`) y el margen de franja para efectos internos (`IrSh`, `IrGl`, `ebbl`); verificado con `max_diff = 0` en 9 páginas reales y pico < 2.5 GB en `.psb` de 65 MP.

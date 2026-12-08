@@ -294,10 +294,15 @@ def _parse_generic(rows):
         name = clean_text(cells[name_col]) if name_col < len(cells) else None
         if not name:
             continue
-        price = _as_price(cells[price_col]) if price_col is not None and \
-            price_col < len(cells) else None
-        if price is None:
-            price = next((p for p in (_as_price(c) for c in cells) if p is not None), None)
+        price = None
+        if price_col is not None:
+            # Columna de precio explicita: una celda vacia = fila sin precio.
+            if price_col < len(cells):
+                price = _as_price(cells[price_col])
+        else:
+            # Sin columna reconocible se busca un precio en cualquier celda.
+            price = next((p for p in (_as_price(c) for c in cells)
+                          if p is not None), None)
         if price is None:
             continue
         products.append(_product(name, None, "", price, idx + 1))
