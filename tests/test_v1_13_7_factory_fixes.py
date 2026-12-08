@@ -135,6 +135,7 @@ def test_app_js_hides_export_progress_box_on_error():
     with open(app_js, "r", encoding="utf-8") as fh:
         src = fh.read()
     idx = src.index("async function runExport()")
-    snippet = src[idx:idx + 9500]
+    end_idx = src.index("\n  async function openDoctorModal()", idx)
+    snippet = src[idx:end_idx]
     assert '$("exportProgressBox").hidden = true;' in snippet
     assert "} catch (err) {" in snippet

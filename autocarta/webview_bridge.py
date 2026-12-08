@@ -757,6 +757,10 @@ class AutoCartaBridge:
         self._bg_compile_locks = {}
         self._bg_compile_inflight = set()
         self._import_progress = {"active": False, "current": 0, "total": 0, "file": "", "message": ""}
+        self._export_progress_lock = threading.Lock()
+        self._export_cancel_event = threading.Event()
+        self._export_progress: dict = {"active": False, "percent": 0, "message": "",
+                                       "current": 0, "total": 0, "cancelled": False}
         self._thumb_cache = {}
         self._page_link_cache = {}
         self._stale_bg_skipped = set()
@@ -4577,12 +4581,60 @@ class AutoCartaBridge:
                 pass
         return masters
 
+    # ------------------------------------------------------------------ #
+    # Progreso real y cancelacion segura de exportacion (UX-01)           #
+    # ------------------------------------------------------------------ #
+    def _set_export_progress(self, active: bool, percent: int, message: str,
+                             current: int = 0, total: int = 0,
+                             cancelled: bool = False) -> None:
+        with self._export_progress_lock:
+            self._export_progress = {
+                "active": bool(active), "percent": int(percent),
+                "message": str(message), "current": int(current),
+                "total": int(total), "cancelled": bool(cancelled)}
+
+    @_guard
+    def get_export_progress(self) -> dict:
+        with self._export_progress_lock:
+            return {"ok": True, **dict(self._export_progress)}
+
+    @_guard
+    def cancel_export(self) -> dict:
+        self._export_cancel_event.set()
+        with self._export_progress_lock:
+            if self._export_progress.get("active"):
+                self._export_progress["cancelled"] = True
+                self._export_progress["message"] = "Cancelando exportación…"
+        return {"ok": True, "cancelling": True}
+
     @_guard
     def export_formats(self, template_ids, category_code: str,
                        formats: dict | None = None,
                        icc_profile: str = "Coated FOGRA39",
                        output_dir: str | None = None,
                        output_file: str | None = None) -> dict:
+        """Exporta con progreso real y cancelacion segura.
+
+        El cuerpo vive en ``_export_formats_impl``; este envoltorio limpia la
+        señal de cancelacion al entrar y garantiza en ``finally`` que el
+        progreso nunca quede en ``active=True`` (conservando el ultimo
+        percent/mensaje/cancelled legible para la UI).
+        """
+        self._export_cancel_event.clear()
+        try:
+            return self._export_formats_impl(
+                template_ids, category_code, formats=formats,
+                icc_profile=icc_profile, output_dir=output_dir,
+                output_file=output_file)
+        finally:
+            with self._export_progress_lock:
+                self._export_progress["active"] = False
+
+    def _export_formats_impl(self, template_ids, category_code: str,
+                             formats: dict | None = None,
+                             icc_profile: str = "Coated FOGRA39",
+                             output_dir: str | None = None,
+                             output_file: str | None = None) -> dict:
         import inspect
         import shutil
 
@@ -4682,6 +4734,9 @@ class AutoCartaBridge:
         if len(brand_codes) > 1:
             warnings.append("Las plantillas pertenecen a marcas distintas: %s"
                             % ", ".join(brand_codes))
+
+        total_tpls = len(tpl_rows)
+        self._set_export_progress(True, 5, "Preparando exportación…", 0, total_tpls)
 
         try:
             doc = doctor.run_doctor(self.workspace_dir, db_path=self.db_path)
@@ -4875,6 +4930,8 @@ class AutoCartaBridge:
                     "Tienes %s del Revisor aprobadas que solo se aplican al exportar "
                     "TIF editable (Photoshop); en PDF/JPG 0-PSD no se aplicaron."
                     % " y ".join(partes))
+        self._set_export_progress(True, 10, "Verificando archivos y fuentes…",
+                                  0, total_tpls)
         missing_fonts = self._collect_missing_fonts(
             tpl_rows, wanted_set or None,
             photoshop_exe=eng_st.get("photoshop_exe") if use_photoshop_editable else None)
@@ -4969,6 +5026,21 @@ class AutoCartaBridge:
         prepared = []
         fullres_dirs = []
 
+        def _export_cancelled_result(current: int = 0) -> dict:
+            # Cancelacion segura: se borra lo temporal y NO se toca el destino.
+            shutil.rmtree(staging, ignore_errors=True)
+            for _fd in fullres_dirs:
+                shutil.rmtree(_fd, ignore_errors=True)
+            self._set_export_progress(False, 0, "Exportación cancelada",
+                                      current, total_tpls, cancelled=True)
+            return {"ok": False, "cancelled": True,
+                    "error": "Exportación cancelada por el usuario.",
+                    "errors": ["Exportación cancelada por el usuario."],
+                    "warnings": warnings, "out_dir": None, "files": [],
+                    "qa_ok": False,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "doctor": doc, **_engine_summary()}
+
         def _clone(value):
             return json.loads(json.dumps(value))
 
@@ -5053,7 +5125,14 @@ class AutoCartaBridge:
             was_ps_open = bool(ps_running or getattr(
                 _ps_bridge, "is_photoshop_running", lambda: False)())
         try:
-            for trow in tpl_rows:
+            for idx, trow in enumerate(tpl_rows):
+                if self._export_cancel_event.is_set():
+                    return _export_cancelled_result(idx)
+                _pct = 15 + (65 * idx // total_tpls if total_tpls else 0)
+                self._set_export_progress(
+                    True, _pct,
+                    "Carta %d de %d · %s…" % (idx + 1, total_tpls, trow["name"]),
+                    idx + 1, total_tpls)
                 tid = int(trow["id"])
                 tpl_fixes = [f for f in raw_text_fixes
                              if isinstance(f, dict)
@@ -5362,6 +5441,10 @@ class AutoCartaBridge:
                                  "data": export_manifest_data, "base_out": base_out,
                                  "fullres_dir": None if fullres_is_persistent else fullres_dir})
 
+            if self._export_cancel_event.is_set():
+                return _export_cancelled_result(total_tpls)
+            self._set_export_progress(True, 82, "Generando archivos de salida…",
+                                      total_tpls, total_tpls)
             if odd_even_mode == "interleave":
                 groups, order = {}, []
                 for item in prepared:
@@ -5436,6 +5519,10 @@ class AutoCartaBridge:
                     "errors": errors, "warnings": warnings, "doctor": doc,
                     **_engine_summary()}
 
+        if self._export_cancel_event.is_set():
+            return _export_cancelled_result(total_tpls)
+        self._set_export_progress(True, 88, "Verificando calidad de salida…",
+                                  total_tpls, total_tpls)
         qa_ok, qa_errors = True, []
         for entry in reports:
             _engine = entry[0]
@@ -5507,6 +5594,12 @@ class AutoCartaBridge:
             except Exception as exc:
                 warnings.append("Resumen_Cambios.xlsx no generado: %s" % exc)
 
+        # Ultimo checkpoint: si cancelaron aqui, no se mueve ni se sobrescribe
+        # ningun archivo final; todo quedo solo en `staging`.
+        if self._export_cancel_event.is_set():
+            return _export_cancelled_result(total_tpls)
+        self._set_export_progress(True, 95, "Guardando archivos finales…",
+                                  total_tpls, total_tpls)
         moved_dirs = set()
         if no_timestamp:
             staging_abs = os.path.abspath(staging)
@@ -5637,6 +5730,11 @@ class AutoCartaBridge:
             self._session_dirty = False
             self._snapshot_session_start()
 
+        self._set_export_progress(
+            False, 100,
+            "Exportación completada" if ok_final
+            else "Exportación finalizada con errores",
+            total_tpls, total_tpls)
         return {"ok": ok_final, "out_dir": out_dir, "files": file_list,
                 "qa_ok": qa_ok, "opened_folder": opened_folder,
                 "error": None if ok_final else "; ".join(errors),
@@ -5814,6 +5912,65 @@ class AutoCartaBridge:
         result["brand_code"] = brand_code_out
         result["category_code"] = category_code_out
         return result
+
+    def _resolve_brand_row(self, repo, brand_code: str | None = None):
+        """Marca por codigo (mismo patron que ``run_card_audit``) o la primera."""
+        brand = self._brand(repo, brand_code) if brand_code else None
+        if brand is None:
+            brand = repo.conn.execute(
+                "SELECT * FROM brands ORDER BY id LIMIT 1").fetchone()
+        return brand
+
+    @_guard
+    def list_brand_dictionary(self, brand_code: str | None = None) -> dict:
+        from autocarta import card_audit
+
+        repo = self._repo()
+        try:
+            brand = self._resolve_brand_row(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "Todavía no hay ninguna marca creada."}
+            brand_id, code = int(brand["id"]), brand["code"]
+        finally:
+            repo.close()
+        items = card_audit.list_brand_dictionary(self.db_path, brand_id) or []
+        return {"ok": True, "brand_code": code, "items": items,
+                "words": [i["word"] for i in items]}
+
+    @_guard
+    def add_brand_dictionary_word(self, brand_code: str | None, word: str) -> dict:
+        from autocarta import card_audit
+
+        repo = self._repo()
+        try:
+            brand = self._resolve_brand_row(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "Todavía no hay ninguna marca creada."}
+            brand_id, code = int(brand["id"]), brand["code"]
+        finally:
+            repo.close()
+        res = card_audit.add_brand_dictionary_word(
+            self.db_path, brand_id, word) or {}
+        if res.get("ok"):
+            self._audit_cache().clear()
+        return {**res, "brand_code": code}
+
+    @_guard
+    def remove_brand_dictionary_word(self, brand_code: str | None, word: str) -> dict:
+        from autocarta import card_audit
+
+        repo = self._repo()
+        try:
+            brand = self._resolve_brand_row(repo, brand_code)
+            if brand is None:
+                return {"ok": False, "error": "Todavía no hay ninguna marca creada."}
+            brand_id, code = int(brand["id"]), brand["code"]
+        finally:
+            repo.close()
+        res = card_audit.remove_brand_dictionary_word(
+            self.db_path, brand_id, word) or {}
+        self._audit_cache().clear()
+        return {**res, "brand_code": code}
 
     @_guard
     def list_removable_dishes(self, brand_code: str | None = None,

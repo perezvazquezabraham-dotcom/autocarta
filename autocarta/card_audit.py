@@ -24,18 +24,21 @@ import json
 import os
 import re
 import sqlite3
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 
 from .bilingual_glossary import bilingual_similarity
 from .blueprint.matcher import (core_tokens, name_similarity, normalize_name,
                                 strip_accents)
 from .blueprint.visibility import is_layer_active_in_page
+from .spellcheck import _strip_accents as _spell_strip_accents
+from .spellcheck import check_dish_name
 
 # --------------------------------------------------------------------------- #
 # Texto crudo de una capa                                                      #
 # --------------------------------------------------------------------------- #
 _UNIT_GLUED_RE = re.compile(
-    r"\b(\d+(?:[.,]\d+)?)(g|gr|ml|lt|kg|oz|pz|pza|pzas)\b", re.IGNORECASE)
+    r"\b(\d+(?:[.,]\d+)?)(g|grs|gr|ml|lt|kg|oz|pzas|pza|pz)\b", re.IGNORECASE)
 _DOUBLE_SPACE_RE = re.compile(r" {2,}")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r" +([,.;:])")
 _LOREM_RE = re.compile(r"lorem\s+ipsum", re.IGNORECASE)
@@ -83,6 +86,71 @@ _MESSAGES = {
     "placeholder_text": "Texto de relleno (lorem ipsum) en la carta.",
     "missing_period": "Descripción sin punto final.",
 }
+
+
+# --------------------------------------------------------------------------- #
+# Diccionario de marca (palabras aceptadas siempre, por marca)                 #
+# --------------------------------------------------------------------------- #
+def ensure_brand_dictionary_table(conn) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS brand_dictionary ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "brand_id INTEGER NOT NULL, word TEXT NOT NULL, "
+        "norm_word TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "UNIQUE(brand_id, norm_word))")
+    conn.commit()
+
+
+def list_brand_dictionary(db_path: str, brand_id: int) -> list[dict]:
+    conn = sqlite3.connect(db_path)
+    try:
+        ensure_brand_dictionary_table(conn)
+        cur = conn.execute(
+            "SELECT id, word, norm_word, created_at FROM brand_dictionary "
+            "WHERE brand_id=? ORDER BY norm_word, word, id", (brand_id,))
+        return [{"id": int(r[0]), "word": r[1], "norm_word": r[2],
+                 "created_at": r[3]} for r in cur.fetchall()]
+    except sqlite3.OperationalError:
+        # Base de solo lectura o tabla aun inexistente: sin diccionario.
+        return []
+    finally:
+        conn.close()
+
+
+def add_brand_dictionary_word(db_path: str, brand_id: int, word: str) -> dict:
+    cleaned = str(word or "").strip()
+    if not cleaned:
+        return {"ok": False, "error": "La palabra no puede estar vacía"}
+    norm = _spell_strip_accents(cleaned.lower())
+    conn = sqlite3.connect(db_path)
+    try:
+        ensure_brand_dictionary_table(conn)
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO brand_dictionary"
+            "(brand_id, word, norm_word, created_at) VALUES(?,?,?,?)",
+            (brand_id, cleaned, norm,
+             datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        conn.commit()
+        return {"ok": True, "word": cleaned, "norm_word": norm,
+                "added": bool(cur.rowcount and cur.rowcount > 0)}
+    finally:
+        conn.close()
+
+
+def remove_brand_dictionary_word(db_path: str, brand_id: int, word: str) -> dict:
+    cleaned = str(word or "").strip()
+    norm = _spell_strip_accents(cleaned.lower())
+    conn = sqlite3.connect(db_path)
+    try:
+        ensure_brand_dictionary_table(conn)
+        cur = conn.execute(
+            "DELETE FROM brand_dictionary WHERE brand_id=? "
+            "AND (norm_word=? OR LOWER(word)=?)",
+            (brand_id, norm, cleaned.lower()))
+        conn.commit()
+        return {"ok": True, "removed": int(cur.rowcount or 0)}
+    finally:
+        conn.close()
 
 
 def _raw_text(layer: dict) -> str:
@@ -235,21 +303,50 @@ def _missing_period_candidates(lines: list) -> list:
 
 
 def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str,
-                      page_size: tuple[float, float] = (0.0, 0.0)) -> list:
+                      page_size: tuple[float, float] = (0.0, 0.0),
+                      extra_vocab=None, catalog_vocab=None) -> list:
     found = []
+    extra_norm = set()
+    for _entry in extra_vocab or ():
+        _cleaned = str(_entry or "").strip()
+        if not _cleaned:
+            continue
+        extra_norm.add(_spell_strip_accents(_cleaned.lower()))
+        for _tok in re.findall(r"[^\W\d_]+", _cleaned.lower()):
+            extra_norm.add(_spell_strip_accents(_tok))
+    typo_spans = []
 
     for m in _UNIT_GLUED_RE.finditer(raw):
+        # BUG-24: "5G"/"4G" (Wi-Fi) no es unidad pegada. Solo se marca la
+        # "g" minuscula (250g) o la "G" mayuscula con numero de varios
+        # digitos (250G); las unidades de varias letras van siempre.
+        if m.group(2).lower() == "g" and m.group(2).isupper():
+            if len(re.sub(r"\D", "", m.group(1))) < 2:
+                continue
         found.append(_finding(
             "unit_glued", "warning", layer, raw, m.start(), m.end(),
             m.group(0), f"{m.group(1)} {m.group(2)}", True,
             template_id, template_name, page_size=page_size))
 
     for offset, line in _line_spans(raw):
-        if "$" in line or line.lstrip().startswith("..."):
+        if line.lstrip().startswith("..."):
             continue
+        price_at = line.find("$")
         for m in _DOUBLE_SPACE_RE.finditer(line):
             if line[m.end():m.end() + 1] == "\t":
                 continue
+            if price_at >= 0:
+                # BUG-24: con precio solo se marca el doble espacio
+                # accidental (exacto 2) entre palabras antes del "$";
+                # el relleno de columna (3+ espacios o espacios pegados
+                # al "$") es alineacion deliberada y no se marca.
+                if m.end() > price_at or (m.end() - m.start()) != 2:
+                    continue
+                if m.start() == 0 or line[m.start() - 1].isspace():
+                    continue
+                _nxt = line[m.end():m.end() + 1]
+                if not _nxt or _nxt.isspace() or _nxt == "$":
+                    continue
             found.append(_finding(
                 "double_space", "warning", layer, raw,
                 offset + m.start(), offset + m.end(), m.group(0), " ", True,
@@ -266,14 +363,55 @@ def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str,
 
     for m in _TYPO_RE.finditer(raw):
         src = m.group(0)
+        if _spell_strip_accents(src.lower()) in extra_norm:
+            continue
         repl = _TYPOS.get(src.lower())
         if not repl:
             continue
-        found.append(_finding(
+        _finding_typo = _finding(
             "typo", "warning", layer, raw, m.start(), m.end(),
             src, _match_case(src, repl), True, template_id, template_name,
             f"Posible error de dedo: '{src}' -> '{_match_case(src, repl)}'.",
-            page_size=page_size))
+            page_size=page_size)
+        _finding_typo["word"] = src
+        found.append(_finding_typo)
+        typo_spans.append((m.start(), m.end()))
+
+    # Segunda pasada: corrector gastronomico (spellcheck.py). Solo typos de
+    # alta precision; los avisos de acento se omiten para no llenar titulos
+    # en mayusculas sin acentuar.
+    for offset, line in _line_spans(raw):
+        if not line.strip():
+            continue
+        try:
+            _checked = check_dish_name(
+                line, extra_vocab=extra_vocab, catalog_vocab=catalog_vocab)
+        except Exception:
+            continue
+        for _flag in _checked.get("flags") or []:
+            if _flag.get("severity") != "typo":
+                continue
+            _word = _flag.get("word") or ""
+            _suggestions = _flag.get("suggestions") or []
+            _suggestion = _suggestions[0] if _suggestions else None
+            if not _word or not _suggestion:
+                continue
+            if _spell_strip_accents(_word.lower()) in extra_norm:
+                continue
+            _start = offset + int(_flag.get("start") or 0)
+            _end = offset + int(_flag.get("end") or 0)
+            if raw[_start:_end] != _word:
+                continue
+            if any(not (_end <= _ts or _start >= _te)
+                   for _ts, _te in typo_spans):
+                continue
+            _finding_spell = _finding(
+                "typo", "warning", layer, raw, _start, _end,
+                _word, _suggestion, True, template_id, template_name,
+                f"Posible error de dedo: '{_word}' -> '{_suggestion}'.",
+                page_size=page_size)
+            _finding_spell["word"] = _word
+            found.append(_finding_spell)
 
     m = _LOREM_RE.search(raw)
     if m:
@@ -292,7 +430,8 @@ def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str,
 
 
 def audit_template_texts(inspect_result: dict, template_id: int | None = None,
-                         template_name: str = "") -> list:
+                         template_name: str = "",
+                         extra_vocab=None, catalog_vocab=None) -> list:
     """Hallazgos de texto en capas de texto activas de una inspección."""
     inspect_result = inspect_result or {}
     groups = inspect_result.get("groups")
@@ -308,7 +447,8 @@ def audit_template_texts(inspect_result: dict, template_id: int | None = None,
         if not raw:
             continue
         findings.extend(_scan_layer_texts(
-            layer, raw, template_id, template_name, page_size))
+            layer, raw, template_id, template_name, page_size,
+            extra_vocab=extra_vocab, catalog_vocab=catalog_vocab))
     findings.sort(key=lambda f: (f.get("layer_index") or 0, f["start"], f["kind"]))
     return findings
 
@@ -546,7 +686,7 @@ def _line_span_at(raw: str, pos: int) -> tuple[int, str]:
 
 
 def _gather_texts(inspect_by_template, compiled_root, templates, slots,
-                  template_ids):
+                  template_ids, extra_vocab=None, catalog_vocab=None):
     """Devuelve (unidades de carta, hallazgos de texto, contexto de asociación)."""
     units = _CardUnits()
     issues = []
@@ -599,7 +739,9 @@ def _gather_texts(inspect_by_template, compiled_root, templates, slots,
         name = names.get(tid) or (data.get("template") or {}).get("name") or ""
         if "layers" in data:
             layers = data.get("layers") or []
-            issues.extend(audit_template_texts(data, tid, name))
+            issues.extend(audit_template_texts(
+                data, tid, name, extra_vocab=extra_vocab,
+                catalog_vocab=catalog_vocab))
             width = _positive_float(data.get("width"))
             height = _positive_float(data.get("height"))
             if width and height:
@@ -623,7 +765,8 @@ def _gather_texts(inspect_by_template, compiled_root, templates, slots,
                     adapted.setdefault("_page_height", page.get("height"))
                     layers.append(adapted)
             issues.extend(audit_template_texts(
-                {"layers": layers, "groups": []}, tid, name))
+                {"layers": layers, "groups": []}, tid, name,
+                extra_vocab=extra_vocab, catalog_vocab=catalog_vocab))
         for layer in layers:
             _remember_layer(tid, layer)
             if not is_layer_active_in_page(layer, data.get("groups")):
@@ -844,8 +987,21 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
     catalog_price = _catalog_prices(prices)
     catalog_price_by_label = _catalog_prices_by_label(prices)
     template_names = {t["id"]: t.get("name") or "" for t in templates}
+    try:
+        dictionary_entries = list_brand_dictionary(db_path, brand_id)
+    except Exception:
+        dictionary_entries = []
+    dictionary_words = [d["word"] for d in dictionary_entries if d.get("word")]
+    # El catalogo va como catalog_vocab (spellcheck lo usa solo para sugerir,
+    # no para aceptar palabras): un typo ya presente en el Excel no se esconde.
+    # Como extra_vocab solo va el diccionario de marca, aceptado a proposito.
+    catalog_vocab = [
+        p.get("display_name") or p.get("canonical_name") or ""
+        for p in products if p.get("is_active", 1)]
+    catalog_vocab = [name for name in catalog_vocab if name] or None
     units, text_issues, audit_context = _gather_texts(
-        inspect_by_template, compiled_root, templates, slots, template_ids)
+        inspect_by_template, compiled_root, templates, slots, template_ids,
+        extra_vocab=dictionary_words, catalog_vocab=catalog_vocab)
 
     active = [p for p in products if p.get("is_active", 1)]
     product_names = {
@@ -992,6 +1148,7 @@ def audit_catalog_vs_cards(db_path: str, brand_id: int, variant_id: int,
         "extra_in_cards": returned_extra,
         "price_risks": price_risks,
         "text_issues": text_issues,
+        "dictionary_words": dictionary_words,
     }
 
 

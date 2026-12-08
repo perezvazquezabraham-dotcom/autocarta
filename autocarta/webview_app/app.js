@@ -6897,8 +6897,14 @@
     })();
   }
 
+  function activeBrandId() {
+    const rawId = state.activeBrand ? state.activeBrand.id : null;
+    const numId = Number(rawId);
+    return rawId !== null && rawId !== undefined && rawId !== "" && Number.isFinite(numId) ? numId : null;
+  }
+
   async function runUndo() {
-    const res = await api("undo_last_batch");
+    const res = await api("undo_last_batch", activeBrandId());
     if (res.ok && res.rolled_back) {
       toast(`Lote #${res.rolled_back} revertido`);
       await refreshActiveContext();
@@ -6909,7 +6915,7 @@
   }
 
   async function runRedo() {
-    const res = await api("redo_last_batch");
+    const res = await api("redo_last_batch", activeBrandId());
     if (res.ok && res.redone) {
       toast(`Lote #${res.redone} rehecho`);
       await refreshActiveContext();
@@ -9872,10 +9878,29 @@
     </div>`;
   }
 
+  function auditDictWordOf(item) {
+    return String(auditPick(item, ["word"]) || auditPick(item, ["old", "before", "original", "current", "texto_actual"]) || "").trim();
+  }
+
+  function auditDictionaryBarHtml(report) {
+    const words = report && Array.isArray(report.dictionary_words) ? report.dictionary_words : [];
+    if (!words.length) return "";
+    const chips = words.map((entry) => {
+      const word = entry && typeof entry === "object"
+        ? String(auditPick(entry, ["word", "norm_word"]) || "").trim()
+        : String(entry ?? "").trim();
+      if (!word) return "";
+      return `<span class="audit-tag" style="display:inline-flex;align-items:center;gap:4px;">${escapeHtml(word)}<button type="button" data-audit-dict-remove="${escapeHtml(word)}" title="Quitar del diccionario de esta marca" aria-label="Quitar ${escapeHtml(word)} del diccionario" style="border:0;background:none;cursor:pointer;padding:0 2px;font:inherit;color:inherit;line-height:1;">×</button></span>`;
+    }).filter(Boolean).join("");
+    if (!chips) return "";
+    return `<div class="audit-bulk-bar audit-dict-bar" style="justify-content:flex-start;align-items:center;"><span class="muted-note">Palabras aceptadas de esta marca:</span>${chips}</div>`;
+  }
+
   function renderAuditText(report) {
     const issues = Array.isArray(report.text_issues) ? report.text_issues : [];
+    const dictionaryBar = auditDictionaryBarHtml(report);
     if (!issues.length) {
-      return `<div class="audit-empty">No encontramos errores de dedo ni textos pegados. ¡Todo se lee bien!</div>`;
+      return `${dictionaryBar}<div class="audit-empty">No encontramos errores de dedo ni textos pegados. ¡Todo se lee bien!</div>`;
     }
     const autoCount = issues.filter((item) => auditIsAutoFix(item)).length;
     const items = issues.map((item, idx) => {
@@ -9885,7 +9910,12 @@
       const canEdit = oldText !== null;
       const currentNew = auditCustomText.has(idx) ? auditCustomText.get(idx) : (newText ?? oldText ?? "");
       const jump = auditJumpButton("text", idx, item);
-      const actions = `${jump}${canEdit ? `<button type="button" class="audit-edit-btn" data-audit-edit-idx="${idx}">Editar a mano</button>` : ""}`;
+      const dictWord = auditDictWordOf(item);
+      const isTypo = String(auditPick(item, ["kind", "tipo"]) || "").toLowerCase() === "typo";
+      const dictBtn = dictWord && (isTypo || auditPick(item, ["word"]) !== null)
+        ? `<button type="button" class="audit-edit-btn audit-dict-btn" data-audit-dict-word="${escapeHtml(dictWord)}" title="Guardar en el diccionario de esta marca para no marcarlo de nuevo">Aceptar siempre</button>`
+        : "";
+      const actions = `${jump}${dictBtn}${canEdit ? `<button type="button" class="audit-edit-btn" data-audit-edit-idx="${idx}">Editar a mano</button>` : ""}`;
       const editor = canEdit ? `
         <div class="audit-custom-wrap" ${auditCustomText.has(idx) ? "" : "hidden"}>
           <input type="text" class="audit-custom-input" data-audit-custom-idx="${idx}" value="${escapeHtml(currentNew)}" placeholder="Escribe exactamente cómo quieres que diga…" />
@@ -9917,7 +9947,7 @@
           </div>
         </label>`;
     });
-    return `${autoCount ? auditBulkBarHtml() : ""}<div class="audit-list">${items.join("")}</div>`;
+    return `${dictionaryBar}${autoCount ? auditBulkBarHtml() : ""}<div class="audit-list">${items.join("")}</div>`;
   }
 
   function renderAuditDiff(report) {
@@ -10399,7 +10429,52 @@
     renderAudit();
   }
 
-  function onAuditActionClick(e) {
+  async function onAuditActionClick(e) {
+    const dictRemove = e.target.closest("[data-audit-dict-remove]");
+    if (dictRemove) {
+      e.preventDefault();
+      const word = dictRemove.dataset.auditDictRemove || "";
+      const brandCode = state.activeBrand ? state.activeBrand.code : null;
+      if (!brandCode || !word) return;
+      const res = await api("remove_brand_dictionary_word", brandCode, word);
+      if (res && res.ok) {
+        toast(`«${word}» quitada del diccionario de la marca`);
+        runAudit();
+      } else {
+        toast((res && res.error) || "No se pudo quitar la palabra del diccionario", true);
+      }
+      return;
+    }
+    const dictAdd = e.target.closest("[data-audit-dict-word]");
+    if (dictAdd) {
+      e.preventDefault();
+      const word = dictAdd.dataset.auditDictWord || "";
+      const brandCode = state.activeBrand ? state.activeBrand.code : null;
+      if (!brandCode || !word) return;
+      const res = await api("add_brand_dictionary_word", brandCode, word);
+      if (res && res.ok) {
+        const report = state.lastAuditReport || {};
+        const issues = Array.isArray(report.text_issues) ? report.text_issues : [];
+        issues.forEach((item, idx) => {
+          if (auditDictWordOf(item).toLowerCase() === word.trim().toLowerCase()) {
+            auditSelected.delete(idx);
+            auditCustomText.delete(idx);
+          }
+        });
+        if (Array.isArray(state.approvedTextFixes)) {
+          state.approvedTextFixes = state.approvedTextFixes.filter(
+            (fix) => auditDictWordOf(fix).toLowerCase() !== word.trim().toLowerCase()
+          );
+        }
+        syncExportTextFixesNote();
+        renderAuditBadges();
+        toast(`«${word}» agregada al diccionario de la marca`);
+        runAudit();
+      } else {
+        toast((res && res.error) || "No se pudo guardar la palabra en el diccionario", true);
+      }
+      return;
+    }
     const bulk = e.target.closest("[data-audit-bulk]");
     if (bulk) {
       e.preventDefault();
@@ -10658,12 +10733,35 @@
       }
     }
 
+    let exportProgressTimer = null;
     setExportBusy(true);
     try {
       $("exportProgressBox").hidden = false;
       $("exportResultBox").hidden = true;
-      $("exportProgressFill").style.width = "45%";
-      $("exportProgressText").textContent = "Exportando archivos con paridad visual verificada…";
+      $("exportProgressFill").style.width = "5%";
+      $("exportProgressText").textContent = "Preparando exportación…";
+      const btnCancelExport = $("btnCancelExport");
+      if (btnCancelExport) {
+        btnCancelExport.hidden = false;
+        btnCancelExport.disabled = false;
+      }
+      let progressTicking = false;
+      exportProgressTimer = setInterval(async () => {
+        if (progressTicking) return;
+        progressTicking = true;
+        try {
+          const p = await api("get_export_progress");
+          if (!p || p.ok === false) return;
+          const rawPct = Number(p.pct ?? p.percent ?? p.progress_pct ?? p.progress);
+          const pct = Number.isFinite(rawPct) ? Math.min(99, Math.max(5, rawPct)) : 5;
+          $("exportProgressFill").style.width = `${pct}%`;
+          $("exportProgressText").textContent = p.message || "Exportando…";
+        } catch (_e) {
+          // La exportación sigue su curso aunque falle una lectura de avance.
+        } finally {
+          progressTicking = false;
+        }
+      }, 350);
 
       const formatsPayload = {
         jpg: wantJpg,
@@ -10703,11 +10801,15 @@
         icc
       );
 
-      $("exportProgressFill").style.width = "100%";
-
       const box = $("exportResultBox");
       box.hidden = false;
-      if (res && res.ok) {
+      if (res && res.cancelled) {
+        $("exportProgressBox").hidden = true;
+        $("exportProgressFill").style.width = "0%";
+        box.innerHTML = `<strong>Exportación cancelada</strong><br/><span class="muted-note">No se modificaron archivos previos.</span>`;
+        toast("Exportación cancelada");
+      } else if (res && res.ok) {
+        $("exportProgressFill").style.width = "100%";
         $("exportProgressText").textContent = `Completado en ${res.elapsed_s || 0}s`;
         const forcedFonts = res.font_fallback_forced
           ? ((Array.isArray(res.missing_fonts) && res.missing_fonts.length)
@@ -10763,6 +10865,12 @@
       }
       toast("No se pudo completar la exportación", true);
     } finally {
+      if (exportProgressTimer) {
+        clearInterval(exportProgressTimer);
+        exportProgressTimer = null;
+      }
+      const btnCancelExportDone = $("btnCancelExport");
+      if (btnCancelExportDone) btnCancelExportDone.hidden = true;
       setExportBusy(false);
       refreshExportGateAfterRun();
     }
@@ -13664,6 +13772,16 @@
 
     $("btnUndo").addEventListener("click", runUndo);
     $("btnRedo").addEventListener("click", runRedo);
+
+    if ($("btnCancelExport")) {
+      $("btnCancelExport").addEventListener("click", async () => {
+        const btn = $("btnCancelExport");
+        if (btn) btn.disabled = true;
+        const text = $("exportProgressText");
+        if (text) text.textContent = "Cancelando exportación…";
+        await api("cancel_export");
+      });
+    }
 
     const focusFormulaOperator = (prefix, suffix = "") => {
       const input = $("formulaInput");

@@ -9,6 +9,17 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.21.0 — 2026-12-07 · Paquete 3 de auditoría externa: Revisor de carta 2.0 con diccionario por marca, progreso real + botón Cancelar en exportación y Deshacer/Rehacer por marca en UI
+
+- **Revisor de carta 2.0 (`card_audit.py`, `bilingual_glossary.py`, `webview_bridge.py`, `webview_app/app.js`, `tests/test_v1210_revisor_2.py`):**
+  - Conectado `spellcheck.py` (diccionario gastronómico offline + Damerau-Levenshtein) dentro de `card_audit.py` para detectar errores de dedo reales más allá de los 22 typos fijos, sin generar ruido de acentos en encabezados en mayúsculas.
+  - Nuevo **diccionario por marca** en SQLite (`brand_dictionary`) con botón **Aceptar siempre** en cada hallazgo del Revisor y barra de palabras aceptadas con borrado `×` (invalidando automáticamente la caché de auditoría).
+  - Corregido `BUG-24`: `5G`/`4G` ya no se marca como unidad de gramos pegada, el doble espacio ahora también se revisa antes de `$` (sin falsos positivos en espacios de alineación) y `bilingual_glossary.py` normaliza `pina colada` y `hot cake`.
+- **Progreso real y botón Cancelar (`webview_bridge.py`, `webview_app/index.html`, `webview_app/app.js`, `tests/test_v1210_export_progress_and_cancel.py`, `tests/test_v1210_paquete3_ui.py`):**
+  - Reemplazada la barra fija al 45 % por progreso real paso a paso (`get_export_progress`) sondeado cada 350 ms durante `export_formats`.
+  - Nuevo botón **Cancelar** (`cancel_export`) con 4 puntos de corte seguros que limpian `staging`/temporales sin tocar archivos previamente exportados.
+- **Deshacer/Rehacer aislado por marca en UI (`webview_app/app.js`):** `Ctrl+Z` y `Ctrl+Y` ahora envían `brand_id` de la marca activa para nunca revertir cambios de otra marca.
+
 ## 1.20.0 — 2026-12-07 · Paquete 2 de auditoría externa: multihilo ICC real, sombra Multiplicar CMYK, texto condensado, blindaje 300 DPI, Txt2 en PSB y paridad de versiones
 
 - **Multihilo real en LittleCMS2 (`exporter/icc_profiles.py`, `tests/test_v1200_icc_multithread.py`):** cada hilo del pool ahora mantiene su propia caché acotada (`threading.local()`, LRU 64) de `ImageCmsTransform`, eliminando el candado global `_CMS_APPLY_LOCK` durante la aplicación en paralelo en los 4 conversores (`CMYK↔CMYK`, `CMYK→sRGB`, `RGB→CMYK`, `RGB→sRGB`) con paridad bit a bit verificada.

@@ -653,9 +653,12 @@
           </div><!-- /export-risk-zone -->
 
           <div id="exportProgressBox" class="progress-box" hidden>
-          <div class="progress-bar"><div class="progress-fill" id="exportProgressFill"></div></div>
-          <p id="exportProgressText">Generando archivos…</p>
-        </div>
+            <div class="progress-bar"><div class="progress-fill" id="exportProgressFill"></div></div>
+            <div class="progress-meta-row" style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px;">
+              <p id="exportProgressText" style="margin:0;">Generando archivos…</p>
+              <button type="button" id="btnCancelExport" class="secondary-btn" hidden>Cancelar</button>
+            </div>
+          </div>
 
         <div id="exportResultBox" class="result-box" hidden></div>
         </div><!-- /export-controls-col -->
