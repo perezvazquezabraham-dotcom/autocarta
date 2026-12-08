@@ -9,6 +9,25 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.23.0 — 2026-12-07 · Licencia comercial v3 (Nivel A): claves Ed25519 ligadas por equipo (`AC3`), anti-bypass en código compilado, Modo Demo sandbox con marca de agua y blindaje de auditoría adversarial
+
+- **Licenciamiento comercial v3 y código por equipo (`licensing.py`, `_build_flags.py`, `ed25519_verify.py`, `scripts/keygen_private.py`, `tests/test_v1230_licensing_v3.py`):**
+  - Nuevo identificador de equipo de 8 dígitos hex (`get_machine_code()` / `XXXX-XXXX`) derivado en solo lectura de `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` + serial del volumen `C:\` (sin escribir al Registro).
+  - Nuevo formato de claves firmadas Ed25519 **`AC3-<TIER>-<YYYYMMDD>-<MACH8>-<ID4>-<SIG103>`** ligadas a un equipo específico (con estado `wrong_machine` si se intenta usar en otra PC, soporte explícito de `ANY00000` solo cuando se pide y compatibilidad total con claves `AC2`).
+  - **Anti-bypass compilado:** doble candado en compilación comercial (`_build_flags.REQUIRE_LICENSE = True` + `_BAKED_REQUIRE_LICENSE = True` parcheado en `licensing.py` antes de compilar a bytecode), con detección *fail-closed* si se borra `_build_flags.pyc` o se intenta sombrear con un `.py` suelto; ni `AUTOCARTA_REQUIRE_LICENSE=0` ni borrar `.license_required` desactivan la licencia en builds comerciales.
+  - **Criptografía y reloj sombra endurecidos:** validación Base32 canónica en firmas `AC2`/`AC3`, rechazo de puntos de orden pequeño (`8·P == identidad`) y denominadores degenerados en `ed25519_verify.py`, reloj sombra monotónico duplicado en `data/.ac_clock.dat` + `%LOCALAPPDATA%\AutoCarta\.ac_clock.dat` con escrituras independientes tolerantes a fallos y persistente tras desactivar licencia.
+  - `keygen_private.py` migrado a firmador Ed25519 RFC 8032 en Python puro (verificado byte a byte contra `cryptography`), con `--generate-keypair`, `--machine`, rechazo estricto de `machine_code` vacío y advertencia en bancos `ANY00000`.
+- **Frontera Sandbox Demo, marca de agua y defensa en profundidad (`webview_bridge.py`, `exporter/standalone_exporter.py`, `cli_export.py`, `tests/test_v1230_license_gate_and_packaging.py`):**
+  - **Modo Demo coherente (sandbox):** el prospecto puede importar su carta, editar precios, revisar y previsualizar libremente; al exportar JPG/PDF en Modo Demo el servidor aplica marca diagonal `"DEMO · AUTOCARTA"` (CMYK y RGB, separada en `_RENDERED_PAGE_CACHE`), bloquea TIFF editable y omite `Resumen_Cambios.xlsx` y compilación inline con Photoshop.
+  - **13 endpoints estrictos con `@_require_license`** sin excepción Demo para toda salida de datos y acciones destructivas (`export_project_file`, `import_project_file`, `export_excel_from_catalog`, `backup_workspace_zip`, `save/restore/delete_named_snapshot`, `delete_brand/template/product/price_option/category`, `cleanup_caches`).
+  - **Defensa en el motor y CLI:** `_write_page` aplica marca Demo también en TIFF plano; `standalone_exporter.export_from_manifest` fuerza `demo_watermark=True` si el workspace requiere licencia inactiva; `cli_export.py` bloquea `export-fast`, `export-photoshop` y `compile` con código de salida `2` y `license_required: true`.
+- **Modal de licencia en interfaz (`webview_app/index.html`, `webview_app/app.js`, `tests/test_v1230_licensing_ui.py`):**
+  - Bloque **Código de este equipo** con botón **Copiar**, placeholder `AC3-...`, insignia **Modo Demo** y botón **Probar en modo Demo**; bloqueo de editable TIF en Demo con aviso.
+  - Endurecimiento de cierre de modal (`canCloseModal` respeta `state.demoMode` en ESC/clic fuera, `closeModal` impide cierre programático si está bloqueado, `escapeHtml` escapa `'`, `days_left` forzado numérico y `applyLicenseState` no falla en abierto).
+- **Empaquetado comercial limpio y Cython opcional (`scripts/build_portable_psf.py`, `scripts/update_local_app.py`):**
+  - `copy_app` excluye `scripts/` y `keygen_private.py`, parchea `_BAKED_REQUIRE_LICENSE` + `_build_flags.py` y ejecuta `_verify_packaged_app()` (falla si quedan `.py`, `scripts/` o secretos `*.b64`/`*keygen*`); `AutoCarta.cmd` limpia `AUTOCARTA_REQUIRE_LICENSE`; `SMOKE_PY` importa `licensing`, `webview_bridge` y `standalone_exporter`.
+  - Bandera opcional `--compile-pyd` en `build_portable_psf.py` con verificación de versión ABI contra `runtime\python.exe` y mensaje claro cuando falta Cython/Build Tools. `update_local_app.py` mantiene `REQUIRE_LICENSE = False` en la copia local y filtra archivos raíz en `app/` para no arrastrar `sitecustomize.py` ni `.license_required`.
+
 ## 1.22.0 — 2026-12-07 · Paquete 4 de auditoría externa: turbo de compositor 65 MP (máscaras/ZIP lineal/caché compartida), arranque paralelo real, watchdog ctypes sin tasklist, doctor rápido y tope RAM 512 MB
 
 - **Compositor nativo 65 MP (`exporter/native_compositor.py`, `onboarding.py`, `tests/test_v1220_compositor_speed.py`):**

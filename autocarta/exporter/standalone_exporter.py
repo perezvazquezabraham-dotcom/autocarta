@@ -37,6 +37,7 @@ import weakref
 from urllib.parse import quote
 import zlib
 from collections import OrderedDict
+import dataclasses
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -2072,6 +2073,65 @@ def build_cmyk_pdf(path: str, pages: list, iccs: list,
             "page_info": infos, "streams": out_streams}
 
 
+def _apply_demo_watermark(arr: np.ndarray) -> np.ndarray:
+    """Marca de agua diagonal ``DEMO · AUTOCARTA`` (nunca rompe la exportacion).
+
+    CMYK (0=papel blanco, 255=tinta): mezcla hacia una tinta magenta/gris
+    apagada; RGB: hacia un gris rojizo apagado. Alpha ~28%: visible sobre
+    paginas claras y oscuras sin tapar el contenido. Devuelve una copia.
+    """
+    src = np.asarray(arr)
+    if src.size == 0 or src.ndim < 2:
+        return np.array(src, copy=True)
+    if src.ndim == 2:
+        out = np.clip(src, 0, 255).astype(np.uint8, copy=True).reshape(
+            src.shape[0], src.shape[1], 1)
+        target = np.array([128.0], dtype=np.float32)
+    else:
+        channels = int(src.shape[-1])
+        if channels == 4:
+            target = np.array([15.0, 110.0, 0.0, 75.0], dtype=np.float32)
+        elif channels == 3:
+            target = np.array([190.0, 90.0, 90.0], dtype=np.float32)
+        elif channels == 1:
+            target = np.array([128.0], dtype=np.float32)
+        else:
+            return np.array(src, copy=True)
+        out = np.clip(src, 0, 255).astype(np.uint8, copy=True)
+    h, w = int(out.shape[0]), int(out.shape[1])
+    if h == 0 or w == 0:
+        return out.reshape(src.shape) if src.ndim == 2 else out
+    text = "DEMO \u00b7 AUTOCARTA"
+    font_size = int(max(14, min(90, max(24, w // 14))))
+    try:
+        font = ImageFont.load_default(size=font_size)
+    except TypeError:
+        font = ImageFont.load_default()
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    try:
+        bbox = probe.textbbox((0, 0), text, font=font)
+    except Exception:
+        bbox = probe.textbbox((0, 0), text)
+    pad = max(6, font_size // 3)
+    tile_w = max(1, int(bbox[2] - bbox[0]) + 2 * pad)
+    tile_h = max(1, int(bbox[3] - bbox[1]) + 2 * pad)
+    tile = Image.new("L", (tile_w, tile_h), 0)
+    ImageDraw.Draw(tile).text(
+        (pad - bbox[0], pad - bbox[1]), text, fill=255, font=font)
+    rotated = tile.rotate(30, expand=True, fillcolor=0)
+    mask = Image.new("L", (w, h), 0)
+    mask.paste(rotated, ((w - rotated.width) // 2, (h - rotated.height) // 2), rotated)
+    step_x = max(20, rotated.width * 3 // 4)
+    step_y = max(20, rotated.height * 3 // 2)
+    for yy in range(-rotated.height, h, step_y):
+        for xx in range(-rotated.width, w, step_x):
+            mask.paste(rotated, (xx, yy), rotated)
+    alpha = (np.asarray(mask, dtype=np.float32) / 255.0 * 0.28)[..., None]
+    blended = out.astype(np.float32) * (1.0 - alpha) + target * alpha
+    result = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    return result.reshape(src.shape) if src.ndim == 2 else result
+
+
 @dataclass
 class ExportOptions:
     export_review_jpg: bool = True
@@ -2089,6 +2149,7 @@ class ExportOptions:
     preserve_page_order: bool = False
     write_report_json: bool = True
     pdf_options: dict | None = None
+    demo_watermark: bool = False
 
 
 @dataclass
@@ -2286,8 +2347,10 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             round(ratio, 6),
             dst_digest,
             bool(opts.ascii_arrow),
+            # Una pagina Demo NUNCA comparte cache con una licenciada.
+            bool(opts.demo_watermark),
             # Un render con fuente de respaldo (Arial) NUNCA puede compartir entrada
-            # de cache con un export estricto de imprenta: se etiqueta el modo.
+            # de cache con un export estricto de imprenta: se etiqueta el modo al final.
             fallback_mode,
         )
         return (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
@@ -2586,7 +2649,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
 
         if opts.export_flat_tiff:
             t = time.perf_counter()
-            final_im = Image.fromarray(prepared["arr_final"], mode="CMYK")
+            tiff_arr = (_apply_demo_watermark(prepared["arr_final"])
+                        if opts.demo_watermark else prepared["arr_final"])
+            final_im = Image.fromarray(tiff_arr, mode="CMYK")
             final_im.info["icc_profile"] = prepared["icc_final"]
             final_im.info["dpi"] = (prepared["dpi"], prepared["dpi"])
             p = os.path.join(out, tag + "_CMYK.tif")
@@ -2600,7 +2665,10 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         rgb = None
         if opts.export_review_jpg or opts.highlight_changes:
             t = time.perf_counter()
-            rgb = Image.fromarray(prepared["rgb_arr"], mode="RGB")
+            rgb_src = prepared["rgb_arr"]
+            if opts.demo_watermark:
+                rgb_src = _apply_demo_watermark(rgb_src)
+            rgb = Image.fromarray(rgb_src, mode="RGB")
             rgb.info["icc_profile"] = srgb_icc_bytes
             rgb.info["dpi"] = (prepared["dpi"], prepared["dpi"])
             if opts.export_review_jpg:
@@ -2659,7 +2727,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             low_dpi_values.add(source_dpi)
 
         if opts.export_print_pdf:
-            pdf_pages.append((arr_final, dpi))
+            pdf_arr = (_apply_demo_watermark(arr_final)
+                       if opts.demo_watermark else arr_final)
+            pdf_pages.append((pdf_arr, dpi))
             pdf_iccs.append(icc_final)
             pdf_streams.append(p_entry.get("pdf_stream"))
             pdf_page_entries.append(p_entry)
@@ -3262,6 +3332,25 @@ def _calibration_after_edit(cal: dict) -> dict:
     return merged
 
 
+def _enforce_license_on_options(db_path: str | None, opts: ExportOptions) -> ExportOptions:
+    """Defensa en profundidad: en un build con licencia obligatoria y sin
+    licencia activa, fuerza la marca Demo aunque el llamador pida limpio.
+
+    En desarrollo (``is_license_required`` False) devuelve ``opts`` intacto.
+    """
+    from .. import licensing
+    ws = None
+    if db_path:
+        abs_db = os.path.abspath(str(db_path))
+        if os.path.basename(os.path.dirname(abs_db)).lower() == "data":
+            ws = os.path.dirname(os.path.dirname(abs_db))
+    if licensing.is_license_required(ws):
+        st = licensing.get_license_status(ws)
+        if not st.get("active") and not opts.demo_watermark:
+            return dataclasses.replace(opts, demo_watermark=True)
+    return opts
+
+
 def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
                          options: ExportOptions | None = None) -> ExportReport:
     """Exportacion rapida 0% Photoshop desde el ``manifest.json`` compilado.
@@ -3283,6 +3372,10 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     Cada ``StyleRun`` conserva su ``FillColor`` CMYK exacto por pagina
     (letra blanca en ``Pag 2 SOPAS``, oscura en ``Pag 3 ENSALADAS``, etc.).
     """
+    if options is not None:
+        options = _enforce_license_on_options(db_path, options)
+    else:
+        options = _enforce_license_on_options(db_path, ExportOptions(ascii_arrow=True))
     if isinstance(manifest_path, dict):
         manifest = manifest_path
     else:

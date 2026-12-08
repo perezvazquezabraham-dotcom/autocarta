@@ -45,6 +45,7 @@
     roundingRule: "psychological_mvc",
     isImporting: false,
     isExporting: false,
+    demoMode: false, // Licencias v3: sin clave activa, JPG/PDF salen con marca de agua
 
     // Data loaded for current brand + menu
     previewRows: [],
@@ -833,7 +834,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // ---------- Branding & Theme ----------
@@ -7330,7 +7332,7 @@
   function canCloseModal(modal) {
     if (!modal) return false;
     const licLocked = modal.id === "licenseGateModal"
-      && state.license && state.license.required && !state.license.active;
+      && state.license && state.license.required && !state.license.active && !state.demoMode;
     return !licLocked
       && !(state.isImporting && modal.id === "importModal")
       && !(state.isExporting && modal.id === "exportModal")
@@ -7357,6 +7359,7 @@
   function closeModal(id) {
     const modal = $(id);
     if (!modal) return;
+    if (id === "licenseGateModal" && !canCloseModal(modal)) return;
     if (id === "unifyVariantsModal") closeUnifyTargetPicker();
     modal._closeToken = (modal._closeToken || 0) + 1;
     modal.hidden = true;
@@ -10661,6 +10664,11 @@
       toast("Selecciona al menos un formato (JPG, PDF o TIF)", true);
       return;
     }
+    if (state.demoMode && state.license && state.license.required && !state.license.active && wantTif) {
+      toast("El archivo editable requiere licencia activa. Desmarca TIF editable o activa tu clave.", true);
+      openLicenseModal(true);
+      return;
+    }
     if (unresolvedSpellingCount() > 0 && !$("expConfirmSpelling").checked) {
       toast("Confirma la exportación con avisos de ortografía o corrige las palabras marcadas.", true);
       return;
@@ -10786,6 +10794,9 @@
         flat_output: true,
         open_folder: openFolder,
       };
+      if (state.demoMode && state.license && state.license.required && !state.license.active) {
+        formatsPayload.demo_mode = true;
+      }
       if (state.approvedTextFixes.length) {
         formatsPayload.text_fixes = state.approvedTextFixes.map((fix) => ({ ...fix }));
       }
@@ -14218,6 +14229,24 @@
     if ($("btnLicenseCloseTop")) $("btnLicenseCloseTop").addEventListener("click", closeLicenseModalIfAllowed);
     if ($("btnLicenseActivate")) $("btnLicenseActivate").addEventListener("click", submitLicenseKey);
     if ($("btnLicenseDeactivate")) $("btnLicenseDeactivate").addEventListener("click", deactivateLicenseKey);
+    if ($("btnCopyMachineCode")) $("btnCopyMachineCode").addEventListener("click", async () => {
+      const input = $("licenseMachineCode");
+      const code = input ? input.value : "";
+      if (!code) return;
+      try {
+        await navigator.clipboard.writeText(code);
+      } catch (_e) {
+        input.select();
+        document.execCommand("copy");
+      }
+      toast("Código de equipo copiado");
+    });
+    if ($("btnLicenseDemo")) $("btnLicenseDemo").addEventListener("click", () => {
+      state.demoMode = true;
+      closeModal("licenseGateModal");
+      applyLicenseState(state.license);
+      toast("Modo Demo activo: las exportaciones JPG/PDF llevarán marca de agua");
+    });
     if ($("licenseKeyInput")) {
       $("licenseKeyInput").addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
@@ -14229,6 +14258,7 @@
   }
 
   function formatLicenseBadge(lic) {
+    if (lic && lic.required && !lic.active && state.demoMode) return "Modo Demo";
     if (!lic || !lic.licensed) return "Sin activar";
     if (lic.permanent) return "Licencia permanente";
     const tier = lic.tier_label || "Licencia";
@@ -14239,8 +14269,15 @@
   }
 
   function applyLicenseState(lic) {
-    if (!lic || typeof lic !== "object") return;
+    if (!lic || typeof lic !== "object" || Array.isArray(lic)) {
+      // Payload inválido: no borrar el bloqueo vigente ni cerrar el modal.
+      if (state.license && state.license.required && !state.license.active && !state.demoMode) {
+        openLicenseModal(false);
+      }
+      return;
+    }
     state.license = lic;
+    if (lic.active) state.demoMode = false;
     const showBadge = !!(lic.required || lic.licensed);
     const label = formatLicenseBadge(lic);
     if ($("btnLicenseBadge")) {
@@ -14251,13 +14288,13 @@
       $("btnLicenseHome").hidden = !showBadge;
       $("btnLicenseHome").textContent = label;
     }
-    if (lic.required && !lic.active) {
+    if (lic.required && !lic.active && !state.demoMode) {
       openLicenseModal(false);
     }
   }
 
   function closeLicenseModalIfAllowed() {
-    if (state.license && state.license.required && !state.license.active) return;
+    if (state.license && state.license.required && !state.license.active && !state.demoMode) return;
     closeModal("licenseGateModal");
   }
 
@@ -14269,6 +14306,11 @@
     const infoEl = $("licenseActiveInfo");
     const errEl = $("licenseErrorBox");
     const input = $("licenseKeyInput");
+    const machineCode = lic.machine_code_display || lic.machine_code || "";
+    const machineBox = $("licenseMachineBox");
+    const machineInput = $("licenseMachineCode");
+    if (machineInput) machineInput.value = machineCode;
+    if (machineBox) machineBox.hidden = !machineCode;
 
     if (titleEl) {
       titleEl.textContent = locked
@@ -14284,7 +14326,7 @@
       if (lic.licensed) {
         const expText = lic.permanent
           ? "Sin fecha de vencimiento (permanente)"
-          : `Vence el ${escapeHtml(lic.expires_at || "—")} (${lic.days_left ?? 0} días restantes)`;
+          : `Vence el ${escapeHtml(lic.expires_at || "—")} (${Number(lic.days_left) || 0} días restantes)`;
         infoEl.innerHTML =
           `<div><strong>Estado:</strong> ${escapeHtml(lic.tier_label || "Activa")}</div>`
           + `<div><strong>Clave:</strong> <code>${escapeHtml(lic.masked_key || "")}</code></div>`
@@ -14303,8 +14345,10 @@
         errEl.textContent = "";
       }
     }
-    if ($("btnLicenseClose")) $("btnLicenseClose").hidden = locked;
-    if ($("btnLicenseCloseTop")) $("btnLicenseCloseTop").hidden = locked;
+    // En Modo Demo el modal sí se puede cerrar (ya no bloquea el estudio).
+    if ($("btnLicenseClose")) $("btnLicenseClose").hidden = locked && !state.demoMode;
+    if ($("btnLicenseCloseTop")) $("btnLicenseCloseTop").hidden = locked && !state.demoMode;
+    if ($("btnLicenseDemo")) $("btnLicenseDemo").hidden = !(locked && !state.demoMode);
     if ($("btnLicenseDeactivate")) $("btnLicenseDeactivate").hidden = !lic.licensed;
     if (input) {
       input.value = "";

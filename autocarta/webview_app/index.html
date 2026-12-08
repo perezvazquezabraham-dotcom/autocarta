@@ -1245,13 +1245,27 @@
       </div>
       <div class="modal-body">
         <div id="licenseActiveInfo" class="license-active-info" hidden></div>
+        <div id="licenseMachineBox" class="form-block" hidden>
+          <label class="form-label" for="licenseMachineCode">Código de este equipo (compártelo para pedir tu clave)</label>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input
+              type="text"
+              id="licenseMachineCode"
+              class="modal-input"
+              readonly
+              value=""
+              style="font-family:monospace;font-weight:700;letter-spacing:0.08em;"
+            />
+            <button type="button" id="btnCopyMachineCode" class="secondary-btn">Copiar</button>
+          </div>
+        </div>
         <div class="form-block">
           <label class="form-label" for="licenseKeyInput">Clave de acceso</label>
           <input
             type="text"
             id="licenseKeyInput"
             class="modal-input license-key-input"
-            placeholder="AC-EVAL-20261207-A1B2-9F3E7C10D4B2"
+            placeholder="AC3-FULL-20271231-A1B2C3D4-XXXX-..."
             autocomplete="off"
             spellcheck="false"
           />
@@ -1261,6 +1275,7 @@
       <div class="modal-foot license-gate-foot">
         <button type="button" id="btnLicenseDeactivate" class="secondary-btn is-danger-outline" hidden>Cambiar clave</button>
         <span class="font-replace-foot-spacer"></span>
+        <button type="button" id="btnLicenseDemo" class="secondary-btn" hidden>Probar en modo Demo</button>
         <button type="button" id="btnLicenseClose" class="secondary-btn" hidden>Cerrar</button>
         <button type="button" id="btnLicenseActivate" class="primary-btn">Activar licencia</button>
       </div>

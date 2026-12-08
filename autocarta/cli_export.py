@@ -35,7 +35,24 @@ def _print_json(data: dict) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=1, default=str))
 
 
+def _check_cli_license(db_path: str | None) -> dict | None:
+    from . import licensing
+    ws = None
+    if db_path:
+        abs_db = os.path.abspath(str(db_path))
+        if os.path.basename(os.path.dirname(abs_db)).lower() == "data":
+            ws = os.path.dirname(os.path.dirname(abs_db))
+    if licensing.is_license_required(ws) and not licensing.get_license_status(ws).get("active"):
+        return {"ok": False, "license_required": True,
+                "error": "AutoCarta requiere una licencia activa para exportar por CLI."}
+    return None
+
+
 def cmd_export_fast(args) -> int:
+    blocked = _check_cli_license(args.db)
+    if blocked is not None:
+        _print_json(blocked)
+        return 2
     from .exporter import standalone_exporter as SE
     from .exporter import post_validator as PV
     target = None if args.icc == "original" else args.icc
@@ -69,6 +86,10 @@ def cmd_export_fast(args) -> int:
 
 
 def cmd_export_photoshop(args) -> int:
+    blocked = _check_cli_license(args.db)
+    if blocked is not None:
+        _print_json(blocked)
+        return 2
     from .blueprint.store import BlueprintStore
     from .exporter.photoshop_exporter import export_updated_tiff
     store = BlueprintStore(args.db)
@@ -91,6 +112,10 @@ def cmd_export_photoshop(args) -> int:
 
 
 def cmd_compile(args) -> int:
+    blocked = _check_cli_license(args.db)
+    if blocked is not None:
+        _print_json(blocked)
+        return 2
     from .blueprint.store import BlueprintStore
     from .exporter import template_compiler as TC
     store = BlueprintStore(args.db)

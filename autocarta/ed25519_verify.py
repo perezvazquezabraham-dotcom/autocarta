@@ -58,8 +58,12 @@ def _add(p1: tuple[int, int], p2: tuple[int, int]) -> tuple[int, int]:
     x1, y1 = p1
     x2, y2 = p2
     t = _D * x1 * x2 * y1 * y2 % _P
-    x3 = (x1 * y2 + x2 * y1) * _inv(1 + t) % _P
-    y3 = (y1 * y2 + x1 * x2) * _inv(1 - t) % _P
+    d1 = (1 + t) % _P
+    d2 = (1 - t) % _P
+    if d1 == 0 or d2 == 0:
+        raise ValueError("degenerate point addition")
+    x3 = (x1 * y2 + x2 * y1) * _inv(d1) % _P
+    y3 = (y1 * y2 + x1 * x2) * _inv(d2) % _P
     return x3, y3
 
 
@@ -79,6 +83,10 @@ def _encode_point(point: tuple[int, int]) -> bytes:
     return (y | ((x & 1) << 255)).to_bytes(32, "little")
 
 
+def _is_small_order(pt: tuple[int, int]) -> bool:
+    return _mul(8, pt) == (0, 1)
+
+
 def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     """Devuelve True solo si la firma es válida para el mensaje y la llave pública."""
     try:
@@ -91,6 +99,8 @@ def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
         a_point = _decode_point(public_key)
         r_point = _decode_point(r_bytes)
         if a_point is None or r_point is None:
+            return False
+        if _is_small_order(a_point) or _is_small_order(r_point):
             return False
         h = int.from_bytes(
             hashlib.sha512(r_bytes + public_key + message).digest(), "little"

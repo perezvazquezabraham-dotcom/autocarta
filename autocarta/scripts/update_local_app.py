@@ -27,8 +27,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
 IGNORE = shutil.ignore_patterns(
-    "__pycache__", "*.pyc", "ui", "keygen_private.py", "build_portable.py",
-    "generate_mvc_2027_delivery.py")
+    "__pycache__", "*.pyc", "ui", "scripts", "keygen_private.py",
+    "build_portable.py", "generate_mvc_2027_delivery.py")
 
 _COMPILE_BYTECODE_PY = '''
 import compileall
@@ -97,6 +97,39 @@ def _count_files(root: str) -> int:
     return sum(len(files) for _base, _dirs, files in os.walk(root))
 
 
+_APP_ROOT_DENY = frozenset({"sitecustomize.py", "usercustomize.py", ".license_required"})
+_APP_ROOT_ALLOW_PY = frozenset({"webview_boot.py"})
+
+
+def _should_preserve_app_root(name: str, is_dir: bool) -> bool:
+    """True solo para archivos legitimos de la raiz de app/ (arranque/assets)."""
+    low = str(name).lower()
+    if low in _APP_ROOT_DENY or low == "__pycache__":
+        return False
+    if is_dir:
+        return True
+    if low.endswith(".pyc"):
+        return False
+    if low.endswith(".py"):
+        return low in _APP_ROOT_ALLOW_PY
+    return True
+
+
+def _patch_local_licensing(licensing_py: str) -> None:
+    """Copia local sin activacion: _BAKED_REQUIRE_LICENSE = False (si existe)."""
+    if not os.path.isfile(licensing_py):
+        return
+    with open(licensing_py, encoding="utf-8") as fh:
+        src = fh.read()
+    if "_BAKED_REQUIRE_LICENSE = True" in src:
+        src = src.replace("_BAKED_REQUIRE_LICENSE = True",
+                          "_BAKED_REQUIRE_LICENSE = False", 1)
+    elif "_BAKED_REQUIRE_LICENSE = False" not in src:
+        raise RuntimeError("Sin bandera _BAKED_REQUIRE_LICENSE en %s" % licensing_py)
+    with open(licensing_py, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(src)
+
+
 def update_local_app(target: str, repo_root: str | None = None,
                      python_exe: str | None = None) -> dict:
     started = time.time()
@@ -114,19 +147,28 @@ def update_local_app(target: str, repo_root: str | None = None,
             shutil.rmtree(stale)
     os.makedirs(app_new)
 
-    # Conserva arranque y cualquier asset extra que viva en app/ (p. ej.
-    # webview_boot.py); solo el paquete autocarta/ se reemplaza.
+    # Conserva arranque y assets conocidos que vivan en app/ (p. ej.
+    # webview_boot.py, .ico/.png); el paquete autocarta/ se reemplaza.
+    # NUNCA se copia a ciegas: sitecustomize.py (sombra de arranque),
+    # .license_required (fuerza modo comercial) ni .py ajenos se descartan.
     for name in os.listdir(app):
         if name == "autocarta":
             continue
         src = os.path.join(app, name)
         dst = os.path.join(app_new, name)
-        if os.path.isdir(src):
-            shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        else:
-            shutil.copy2(src, dst)
+        if _should_preserve_app_root(name, os.path.isdir(src)):
+            if os.path.isdir(src):
+                shutil.copytree(src, dst,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            else:
+                shutil.copy2(src, dst)
     shutil.copytree(os.path.join(repo, "autocarta"),
                     os.path.join(app_new, "autocarta"), ignore=IGNORE)
+    # Copia local de desarrollo: la app del dueño abre sin activacion.
+    with open(os.path.join(app_new, "autocarta", "_build_flags.py"), "w",
+              encoding="utf-8", newline="\n") as fh:
+        fh.write("REQUIRE_LICENSE = False\n")
+    _patch_local_licensing(os.path.join(app_new, "autocarta", "licensing.py"))
 
     removed = _compile_bytecode_only(py_exe, os.path.join(app_new, "autocarta"), target)
 

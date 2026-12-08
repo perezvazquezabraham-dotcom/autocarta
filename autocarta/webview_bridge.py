@@ -210,6 +210,22 @@ def _guard(func):
     return wrapper
 
 
+def _require_license(func):
+    """Frontera Sandbox Demo: sin licencia activa solo se permite el trabajo
+    local (editar precios, importar el diseño propio, auditoría/preview y
+    exportar JPG/PDF con marca). Todo lo que saca datos limpios de la app
+    (proyecto, Excel, ZIP, snapshot exportable) o destruye trabajo
+    (borrados, restauraciones, limpieza) exige licencia activa, sin bypass.
+    """
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        gate = self._check_license_gate()
+        if gate is not None:
+            return gate
+        return func(self, *args, **kwargs)
+    return wrapper
+
+
 def _links_locked(func):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
@@ -2261,6 +2277,7 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
+    @_require_license
     def delete_product(self, product_id: int) -> dict:
         """Baja física y auditable de un platillo y todo su historial de precios."""
         pid = int(product_id)
@@ -2298,6 +2315,7 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
+    @_require_license
     def delete_price_option(self, product_id: int, price_label: str) -> dict:
         """Baja de una sola opción de precio (p. ej. ``opcion_2``), sin tocar el platillo."""
         pid = int(product_id)
@@ -2429,6 +2447,7 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
+    @_require_license
     def delete_category(self, brand_code: str, category_code: str) -> dict:
         """Baja de una columna de precios preservando las plantillas de la marca."""
         repo = self._repo()
@@ -4638,9 +4657,15 @@ class AutoCartaBridge:
         import inspect
         import shutil
 
+        demo_requested = bool((formats or {}).get("demo_mode"))
+        want_editable_early = bool((formats or {}).get("tif_editable", False))
+        demo_watermark = False
         gate = self._check_license_gate()
         if gate is not None:
-            return gate
+            if demo_requested and not want_editable_early:
+                demo_watermark = True
+            else:
+                return gate
         from autocarta.exporter import photoshop_exporter as PE
         from autocarta.exporter import post_validator as PV
         from autocarta.exporter import standalone_exporter as SE
@@ -4731,6 +4756,10 @@ class AutoCartaBridge:
             repo.close()
 
         warnings = []
+        if demo_watermark:
+            warnings.append(
+                "Modo Demo: exportación generada con marca de agua. "
+                "Activa tu licencia para exportar sin marca.")
         if len(brand_codes) > 1:
             warnings.append("Las plantillas pertenecen a marcas distintas: %s"
                             % ", ".join(brand_codes))
@@ -5070,6 +5099,8 @@ class AutoCartaBridge:
                 opts_kwargs["pdf_options"] = dict(pdf_options)
             if "force_missing_fonts" in _opt_params:
                 opts_kwargs["force_missing_fonts"] = font_fallback_forced
+            if "demo_watermark" in _opt_params:
+                opts_kwargs["demo_watermark"] = demo_watermark
             if user_output:
                 try:
                     if "write_report_json" in inspect.signature(SE.ExportOptions).parameters:
@@ -5322,7 +5353,8 @@ class AutoCartaBridge:
                 if uncompiled_multipage:
                     if (eng_st["effective_engine"] == "photoshop"
                             and eng_st["photoshop_available"]
-                            and not eng_st["photoshop_running"]):
+                            and not eng_st["photoshop_running"]
+                            and not demo_watermark):
                         master_ps = workspace.resolve_template_path(
                             trow, self._settings().get("masters_root"))
                         if master_ps.get("exists"):
@@ -5581,7 +5613,7 @@ class AutoCartaBridge:
                     "errors": errors, "warnings": warnings, "doctor": doc,
                     **_engine_summary()}
 
-        if want_changes_xlsx and brand is not None:
+        if want_changes_xlsx and brand is not None and not demo_watermark:
             try:
                 from autocarta import onboarding as _onb
                 xlsx_path = os.path.join(staging, "Resumen_Cambios.xlsx")
@@ -5737,6 +5769,7 @@ class AutoCartaBridge:
             total_tpls, total_tpls)
         return {"ok": ok_final, "out_dir": out_dir, "files": file_list,
                 "qa_ok": qa_ok, "opened_folder": opened_folder,
+                "demo_mode": demo_watermark,
                 "error": None if ok_final else "; ".join(errors),
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
@@ -6316,6 +6349,7 @@ class AutoCartaBridge:
         return {"ok": True, "count": len(items), "items": items}
 
     @_guard
+    @_require_license
     def save_named_snapshot(self, name: str, note: str = "") -> dict:
         import uuid
 
@@ -6378,6 +6412,7 @@ class AutoCartaBridge:
         return {"ok": True, "discarded": bool(discard_changes)}
 
     @_guard
+    @_require_license
     def restore_named_snapshot(self, snapshot_id: str) -> dict:
         sid = str(snapshot_id or "").strip()
         items = self._load_snapshots_index()
@@ -6407,6 +6442,7 @@ class AutoCartaBridge:
         return {"ok": True, "restored": match, "backup_path": backup_path}
 
     @_guard
+    @_require_license
     def delete_named_snapshot(self, snapshot_id: str) -> dict:
         sid = str(snapshot_id or "").strip()
         items = self._load_snapshots_index()
@@ -6658,6 +6694,7 @@ class AutoCartaBridge:
                 "total_reclaimable_mb": mb(total)}
 
     @_guard
+    @_require_license
     def cleanup_caches(self) -> dict:
         """Libera compiled/ huérfanos y la caché fullres_v3; jamás cartas activas."""
         import shutil as _shutil
@@ -6803,6 +6840,7 @@ class AutoCartaBridge:
                 conn.close()
 
     @_guard
+    @_require_license
     def delete_template(self, template_id: int, remove_orphaned_products: bool = True) -> dict:
         """Elimina una carta y, opcionalmente, sus platillos huerfanos."""
         template_id = int(template_id)
@@ -6841,6 +6879,7 @@ class AutoCartaBridge:
             repo.close()
 
     @_guard
+    @_require_license
     def delete_brand(self, brand_code: str) -> dict:
         """Elimina una marca completa (cartas, precios, platillos y variantes)."""
         backup_path = self._backup_db("pre_delete_brand")
@@ -7025,6 +7064,7 @@ class AutoCartaBridge:
         return {"ok": True, "zip": result["zip"], "entries": result["entries"]}
 
     @_guard
+    @_require_license
     def backup_workspace_zip(self) -> dict:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out = os.path.join(self.workspace_dir, "backups",
@@ -7295,6 +7335,7 @@ class AutoCartaBridge:
         return {"ok": True, "path": res.get("path")}
 
     @_guard
+    @_require_license
     def export_project_file(self, brand_code: str, dest_path: str | None = None) -> dict:
         """Exporta una marca a un ``.autocarta`` portable (por defecto en exports/)."""
         if not str(dest_path or "").strip():
@@ -7303,6 +7344,7 @@ class AutoCartaBridge:
             self.db_path, self.compiled_root, str(brand_code), str(dest_path))
 
     @_guard
+    @_require_license
     def import_project_file(self, archive_path: str) -> dict:
         """Importa un ``.autocarta`` y lo coloca primero en proyectos recientes."""
         result = project_archive.import_project_archive(
@@ -7776,9 +7818,6 @@ class AutoCartaBridge:
     def import_new_design_file(self, file_path: str, brand_name: str | None = None,
                                category_name: str | None = None,
                                menu_type: str | None = None) -> dict:
-        gate = self._check_license_gate()
-        if gate is not None:
-            return gate
         from autocarta import onboarding
         return onboarding.import_new_design_file(
             file_path, self.db_path,
@@ -8184,6 +8223,7 @@ class AutoCartaBridge:
         }
 
     @_guard
+    @_require_license
     def export_excel_from_catalog(self, brand_code: str, menu: str | None = None) -> dict:
         from autocarta import onboarding
         os.makedirs(self.exports_root, exist_ok=True)

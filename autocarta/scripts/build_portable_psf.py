@@ -96,6 +96,15 @@ FORBIDDEN_SITE_PACKAGES = (
     "psutil",
     "google",
 )
+CYTHON_CORE_MODULES = (
+    "licensing.py",
+    "ed25519_verify.py",
+    "_build_flags.py",
+    "webview_bridge.py",
+    os.path.join("exporter", "standalone_exporter.py"),
+    os.path.join("exporter", "native_compositor.py"),
+)
+
 PIP_CROSS = ["--python-version", "3.12", "--implementation", "cp",
              "--abi", "cp312", "--platform", "win_amd64", "--only-binary=:all:"]
 # Paquetes 100% Python puro: se sirven desde python312_libs.zip (menos archivos
@@ -340,7 +349,9 @@ if __name__ == "__main__":
 
 SMOKE_PY = '''import importlib, json, sys
 mods, failed = {}, []
-for name in ("autocarta", "PIL", "cv2", "fitz", "openpyxl", "pypdf", "numpy", "webview"):
+for name in ("autocarta", "autocarta.licensing", "autocarta.webview_bridge",
+             "autocarta.exporter.standalone_exporter",
+             "PIL", "cv2", "fitz", "openpyxl", "pypdf", "numpy", "webview"):
     try:
         m = importlib.import_module(name)
         mods[name] = str(getattr(m, "__version__", "ok"))
@@ -738,6 +749,179 @@ def _compile_bytecode_only(package_dir, py_exe=None) -> int:
     return removed
 
 
+_CYTHON_BUILD_PY = '''
+import os
+import sys
+from setuptools import Extension, setup
+from Cython.Build import cythonize
+
+package_dir = os.path.abspath(sys.argv[1])
+pkg_name = os.path.basename(package_dir)
+exts = []
+for rel in sys.argv[2:]:
+    src = os.path.join(pkg_name, rel)
+    mod = pkg_name + "." + rel[:-3].replace(os.sep, ".")
+    exts.append(Extension(mod, [src]))
+setup(name="autocarta-core",
+      ext_modules=cythonize(exts, language_level=3),
+      script_args=["build_ext", "--inplace"])
+'''
+
+
+def _has_msvc_build_tools() -> bool:
+    base = os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files",
+                        "Microsoft Visual Studio")
+    try:
+        for ver in os.listdir(base):
+            for edition in os.listdir(os.path.join(base, ver)):
+                if os.path.isfile(os.path.join(
+                        base, ver, edition, "VC", "Auxiliary", "Build",
+                        "vcvars64.bat")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _probe_python_version(py_exe):
+    """(major, minor) de un interprete, o None si no se puede ejecutar."""
+    try:
+        proc = _run([py_exe, "-c",
+                     "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                    capture=True)
+        parts = proc.stdout.strip().split()
+        return (int(parts[0]), int(parts[1]))
+    except Exception:
+        return None
+
+
+def _infer_runtime_version(runtime_dir):
+    """(major, minor) inferido del nombre de la DLL/zip del runtime, o None."""
+    try:
+        names = os.listdir(runtime_dir)
+    except OSError:
+        return None
+    for name in names:
+        m = re.match(r"python(\d)(\d+)\.(?:dll|zip|_pth)$|python(\d)(\d+)\._pth$",
+                     name.lower())
+        if m:
+            groups = [g for g in m.groups() if g is not None]
+            return (int(groups[0]), int(groups[1]))
+    return None
+
+
+def _check_pyd_abi(package_dir, py_exe) -> None:
+    """Falla si el runtime embebido no es el mismo Python que compila los .pyd."""
+    package_dir = os.path.abspath(str(package_dir))
+    candidates = [
+        os.path.join(package_dir, "runtime", "python.exe"),
+        os.path.join(package_dir, "..", "..", "runtime", "python.exe"),
+    ]
+    runtime_exe = next((c for c in candidates if os.path.isfile(c)), None)
+    if not runtime_exe:
+        return
+    runtime_dir = os.path.dirname(os.path.abspath(runtime_exe))
+    runtime_ver = _probe_python_version(runtime_exe) or _infer_runtime_version(runtime_dir)
+    host_ver = _probe_python_version(py_exe)
+    if host_ver is None:
+        host_ver = (sys.version_info[0], sys.version_info[1])
+    if runtime_ver is not None and host_ver != runtime_ver:
+        raise RuntimeError(
+            "Incompatibilidad ABI: el runtime embebido es Python %d.%d pero los "
+            ".pyd se compilan con Python %d.%d (%s). Los .pyd cp%d%d NO cargan "
+            "en un runtime %d.%d. Compila con el mismo Python del runtime "
+            "o reextrae el runtime correcto antes de empaquetar."
+            % (runtime_ver[0], runtime_ver[1], host_ver[0], host_ver[1], py_exe,
+               host_ver[0], host_ver[1], runtime_ver[0], runtime_ver[1]))
+
+
+def _compile_core_pyd(package_dir, py_exe=None) -> list:
+    """Compila el nucleo a .pyd con Cython (opcional; sin Cython no rompe nada)."""
+    package_dir = os.path.abspath(str(package_dir))
+    parent = os.path.dirname(package_dir)
+    py_exe = py_exe or sys.executable
+    _check_pyd_abi(package_dir, py_exe)
+    try:
+        cython_spec = importlib.util.find_spec("Cython")
+    except (ImportError, ValueError, AttributeError):
+        cython_spec = None
+    has_compiler = bool(shutil.which("cl") or shutil.which("gcc")
+                        or shutil.which("cc") or _has_msvc_build_tools())
+    if cython_spec is None or not has_compiler:
+        raise RuntimeError(
+            "No se puede compilar a .pyd: falta Cython y/o un compilador C. "
+            "Instala con: \"%s\" -m pip install cython setuptools wheel "
+            "e instala Microsoft C++ Build Tools (Visual Studio Build Tools, "
+            "carga de trabajo 'Desarrollo de escritorio con C++'), "
+            "luego reintenta el build." % py_exe)
+    missing = [rel for rel in CYTHON_CORE_MODULES
+               if not os.path.isfile(os.path.join(package_dir, rel))]
+    if missing:
+        raise RuntimeError("Faltan modulos core para compilar a .pyd: %s"
+                           % ", ".join(missing))
+    _run([py_exe, "-c", _CYTHON_BUILD_PY, package_dir, *CYTHON_CORE_MODULES],
+         cwd=parent, capture=True)
+    pyd_files = []
+    for rel in CYTHON_CORE_MODULES:
+        src = os.path.join(package_dir, rel)
+        base = src[:-3]
+        stem = os.path.basename(base)
+        mod_dir = os.path.dirname(src)
+        for fn in sorted(os.listdir(mod_dir)):
+            if fn.startswith(stem + ".") and fn.endswith(".pyd"):
+                pyd_files.append(os.path.join(mod_dir, fn))
+        for stale in (src, base + ".c", base + ".pyc"):
+            if os.path.isfile(stale):
+                os.remove(stale)
+        cache_dir = os.path.join(mod_dir, "__pycache__")
+        if os.path.isdir(cache_dir):
+            for fn in os.listdir(cache_dir):
+                if fn.startswith(stem + "."):
+                    os.remove(os.path.join(cache_dir, fn))
+    shutil.rmtree(os.path.join(parent, "build"), ignore_errors=True)
+    for fn in os.listdir(parent):
+        if fn.endswith(".egg-info"):
+            stale = os.path.join(parent, fn)
+            if os.path.isdir(stale):
+                shutil.rmtree(stale, ignore_errors=True)
+            elif os.path.isfile(stale):
+                os.remove(stale)
+    pkg_name = os.path.basename(package_dir)
+    mod_names = [pkg_name + "." + rel[:-3].replace(os.sep, ".")
+                 for rel in CYTHON_CORE_MODULES]
+    verify_py = "import %s; print('pyd-ok')" % ", ".join(mod_names)
+    _run([py_exe, "-c", verify_py], cwd=parent, capture=True)
+    return pyd_files
+
+
+def _verify_packaged_app(dst_pkg, require_license, bytecode_only) -> None:
+    """Verifica que el paquete copiado no lleve basura ni secretos."""
+    dst_pkg = os.path.abspath(str(dst_pkg))
+    if os.path.isdir(os.path.join(dst_pkg, "scripts")):
+        raise RuntimeError("El paquete incluye scripts/ de desarrollo: %s"
+                           % os.path.join(dst_pkg, "scripts"))
+    if bytecode_only:
+        py_left = [os.path.join(base, fn)
+                   for base, _dirs, files in os.walk(dst_pkg)
+                   for fn in files if fn.lower().endswith(".py")]
+        if py_left:
+            raise RuntimeError(
+                "bytecode_only=True pero quedan archivos .py en el paquete: %s"
+                % ", ".join(sorted(py_left)[:5]))
+    if not any(os.path.isfile(os.path.join(dst_pkg, "_build_flags" + ext))
+               for ext in (".py", ".pyc", ".pyd")):
+        raise RuntimeError("Falta _build_flags (.py/.pyc/.pyd) en el paquete: %s"
+                           % dst_pkg)
+    secrets_found = [os.path.join(base, fn)
+                     for base, _dirs, files in os.walk(dst_pkg)
+                     for fn in files
+                     if fn.lower().endswith(".b64") or "keygen" in fn.lower()]
+    if secrets_found:
+        raise RuntimeError(
+            "Archivos con aspecto de secreto en el paquete: %s"
+            % ", ".join(sorted(secrets_found)[:5]))
+
+
 def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=True):
     dst = os.path.join(target_dir, "app", "autocarta")
     if os.path.exists(dst):
@@ -746,8 +930,8 @@ def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=T
     shutil.copytree(
         os.path.join(REPO, "autocarta"), dst,
         ignore=shutil.ignore_patterns(
-            "__pycache__", "*.pyc", "ui", "keygen_private.py", "build_portable.py",
-            "generate_mvc_2027_delivery.py"),
+            "__pycache__", "*.pyc", "ui", "scripts", "keygen_private.py",
+            "build_portable.py", "generate_mvc_2027_delivery.py"),
     )
     with open(os.path.join(target_dir, "app", "webview_boot.py"), "w",
               encoding="utf-8") as fh:
@@ -758,6 +942,23 @@ def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=T
             fh.write("1\n")
     elif os.path.exists(sentinel):
         os.remove(sentinel)
+    # Bandera en codigo (ademas del centinela): viaja antes de compilar.
+    with open(os.path.join(dst, "_build_flags.py"), "w",
+              encoding="utf-8", newline="\n") as fh:
+        fh.write("REQUIRE_LICENSE = %s\n" % ("True" if require_license else "False"))
+    # Bandera horneada en licensing.py: parchear ANTES de compilar a bytecode.
+    licensing_py = os.path.join(dst, "licensing.py")
+    if os.path.isfile(licensing_py):
+        with open(licensing_py, encoding="utf-8") as fh:
+            licensing_src = fh.read()
+        marker = "_BAKED_REQUIRE_LICENSE = False"
+        if marker not in licensing_src:
+            raise RuntimeError(
+                "No se encontro %r en %s; no se puede hornear la bandera "
+                "anti-bypass" % (marker, licensing_py))
+        baked = "_BAKED_REQUIRE_LICENSE = %s" % ("True" if require_license else "False")
+        with open(licensing_py, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(licensing_src.replace(marker, baked, 1))
     if bytecode_only:
         py_exe = None
         if runtime_dir:
@@ -767,12 +968,14 @@ def copy_app(target_dir, runtime_dir=None, require_license=True, bytecode_only=T
         removed = _compile_bytecode_only(dst, py_exe=py_exe)
         print("Bytecode-only aplicado: %d archivos .py compilados a .pyc y retirados" % removed,
               flush=True)
+    _verify_packaged_app(dst, require_license, bytecode_only)
 
 
 def write_launchers(target_dir):
     with open(os.path.join(target_dir, "AutoCarta.cmd"), "w",
               encoding="utf-8", newline="") as fh:
         fh.write('@echo off\r\n'
+                 'set "AUTOCARTA_REQUIRE_LICENSE="\r\n'
                  'start "" "%~dp0runtime\\pythonw.exe" -m autocarta.desktop_main'
                  ' --workspace "%~dp0." %*\r\n')
     with open(os.path.join(target_dir, "README.txt"), "w", encoding="utf-8") as fh:
@@ -995,7 +1198,8 @@ def _write_distribution_data(target_dir, clean_day0) -> dict:
 
 
 def build_portable(target_dir=TARGET_DIR, output_dir=DEFAULT_OUTPUT_DIR,
-                   build_date=None, skip_download=False, clean_day0=None) -> dict:
+                   build_date=None, skip_download=False, clean_day0=None,
+                   compile_pyd=False) -> dict:
     print("=== AutoCarta Portable PSF build (Python %s embeddable, 0 PyInstaller) ==="
           % PY_VERSION, flush=True)
     version = _read_version()
@@ -1023,7 +1227,16 @@ def build_portable(target_dir=TARGET_DIR, output_dir=DEFAULT_OUTPUT_DIR,
         packed = pack_pure_python_libs(runtime)
         print("site-packages optimizado: %d archivos retirados, %d en %s"
               % (stripped, packed, PURE_PYTHON_LIBS_ZIP), flush=True)
-        copy_app(staging, runtime_dir=runtime, require_license=True, bytecode_only=True)
+        copy_app(staging, runtime_dir=runtime, require_license=True,
+                 bytecode_only=not compile_pyd)
+        if compile_pyd:
+            _compile_core_pyd(os.path.join(staging, "app", "autocarta"),
+                              py_exe=sys.executable)
+            removed_pyc = _compile_bytecode_only(
+                os.path.join(staging, "app", "autocarta"),
+                py_exe=os.path.join(runtime, "python.exe"))
+            print("Bytecode-only aplicado: %d archivos .py compilados a .pyc y retirados"
+                  % removed_pyc, flush=True)
         db_report = _write_distribution_data(staging, clean_day0)
         print("BD sanitizada: %s" % db_report, flush=True)
         if not clean_day0 and os.path.isdir(SRC_COMPILED):
@@ -1085,10 +1298,14 @@ def main(argv=None) -> int:
                         help="usar solo el runtime y los wheels ya cacheados")
     parser.add_argument("--clean-day0", action="store_true",
                         help="crear una BD vacía con el esquema actual")
+    parser.add_argument("--compile-pyd", action="store_true",
+                        help="compilar el nucleo (licencias/exportacion) a .pyd "
+                             "con Cython; requiere Cython y Microsoft C++ Build Tools")
     args = parser.parse_args(argv)
     summary = build_portable(
         target_dir=args.target_dir, output_dir=args.output_dir,
         build_date=args.build_date, skip_download=args.skip_download,
+        compile_pyd=args.compile_pyd,
         clean_day0=True if args.clean_day0 else None)
     print(json.dumps(summary, ensure_ascii=False, indent=1))
     return 0
