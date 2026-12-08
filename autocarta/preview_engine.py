@@ -81,11 +81,12 @@ def _cached_line_masks(chars: list, max_size: float):
     if object_cached is not None and object_cached[0] is chars:
         return object_cached[1]
     try:
+        fk = getattr(SE, "_font_cache_key", None)
         key = (
             tuple(
                 (
                     c["ch"],
-                    id(c["font"]),
+                    fk(c["font"]) if fk is not None else id(c["font"]),
                     round(float(c["adv"]), 3),
                     round(float(c.get("h_scale") or 1.0), 4),
                     tuple(float(v) for v in c["fill"]),

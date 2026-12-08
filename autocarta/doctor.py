@@ -15,6 +15,7 @@ escrituras son el log y el zip dentro del workspace o la ruta pedida.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import platform
@@ -23,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +32,8 @@ from pathlib import Path
 from . import workspace
 from .logging_setup import setup_logging
 
-__all__ = ["run_doctor", "export_diagnostic_zip", "WEBVIEW2_CLIENT_KEY"]
+__all__ = ["run_doctor", "clear_doctor_cache", "export_diagnostic_zip",
+           "WEBVIEW2_CLIENT_KEY"]
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WEBVIEW2_CLIENT_KEY = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
@@ -40,6 +43,15 @@ _AUTHENTICODE_CACHE: dict[tuple[str, int], tuple[str, str]] = {}
 _MANIFEST_LOCK = threading.RLock()
 _MANIFEST_FILES: dict[str, tuple] = {}
 _MANIFEST_INDEX: dict[str, tuple] = {}
+_DOCTOR_CACHE_TTL_S = 30.0
+_DOCTOR_CACHE: dict[tuple, tuple[float, dict]] = {}
+_DOCTOR_CACHE_LOCK = threading.Lock()
+
+
+def clear_doctor_cache() -> None:
+    """Limpia la cache TTL de run_doctor (util para pruebas y tras cambios)."""
+    with _DOCTOR_CACHE_LOCK:
+        _DOCTOR_CACHE.clear()
 
 
 def _check(name, status, detail, **data):
@@ -137,7 +149,7 @@ def _check_sqlite(workspace_dir, db_path, masters_root):
     except sqlite3.Error as exc:
         return _check("sqlite_db", "error", "BD ilegible: %r" % exc, db_path=db_path)
     try:
-        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        integrity = conn.execute("PRAGMA quick_check").fetchone()[0]
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         cols = {r[1] for r in conn.execute("PRAGMA table_info(templates)")}
         wanted = [c for c in ("id", "name", "file_path", "file_name", "rel_path") if c in cols]
@@ -153,7 +165,7 @@ def _check_sqlite(workspace_dir, db_path, masters_root):
         missing = len(links) - linked
         problems = []
         if integrity != "ok":
-            problems.append("integrity_check=%s" % integrity)
+            problems.append("quick_check=%s" % integrity)
         if version < 2:
             problems.append("esquema v%d (se migrara a v2 al abrir)" % version)
         if missing:
@@ -489,10 +501,54 @@ def _check_psf_runtime(workspace_dir, fast: bool = False):
     return _check("psf_runtime_signature", "ok" if ok else "error", detail, signatures=results)
 
 
-def run_doctor(workspace_dir, db_path=None, settings=None, fast: bool = False) -> dict:
+def _stat_key(path) -> tuple[int, int]:
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return 0, 0
+
+
+def _doctor_cache_key(ws, db_path, settings, fast):
+    abs_ws = os.path.abspath(str(ws))
+    if db_path and str(db_path) != ":memory:":
+        abs_db = os.path.abspath(str(db_path))
+    elif db_path:
+        abs_db = ":memory:"
+    else:
+        abs_db = os.path.abspath(
+            workspace.find_workspace_db(abs_ws)
+            or os.path.join(abs_ws, "data", "autocarta.sqlite"))
+    db_mtime_ns, db_size = _stat_key(abs_db)
+    config_path = os.path.join(abs_ws, "config.json")
+    cfg_mtime_ns, cfg_size = _stat_key(config_path)
+    compiled_mtime_ns, _compiled_size = _stat_key(os.path.join(abs_ws, "compiled"))
+    if isinstance(settings, dict):
+        settings_key = json.dumps(settings, sort_keys=True, default=str)
+    elif settings is None:
+        settings_key = None
+    else:
+        settings_key = repr(settings)
+    return (abs_ws, abs_db, db_mtime_ns, db_size, cfg_mtime_ns, cfg_size,
+            compiled_mtime_ns, bool(fast), settings_key)
+
+
+def run_doctor(workspace_dir, db_path=None, settings=None, fast: bool = False,
+               force: bool = False) -> dict:
     """Pre-flight del workspace portable. Con ``fast=True`` evita subprocesos
-    lentos (PowerShell/tasklist/escaneo total de fuentes) al arrancar la app."""
+    lentos (PowerShell/tasklist/escaneo total de fuentes) al arrancar la app.
+
+    Cache TTL de 30 s por (workspace, BD, config, modo): una escritura en la
+    BD o en ``config.json`` cambia mtime/tamano y el resultado se recalcula
+    de inmediato. ``force=True`` salta la lectura de cache (pero lo refresca).
+    """
     ws = os.path.abspath(str(workspace_dir))
+    cache_key = _doctor_cache_key(ws, db_path, settings, fast)
+    if not force:
+        with _DOCTOR_CACHE_LOCK:
+            entry = _DOCTOR_CACHE.get(cache_key)
+            if entry is not None and entry[0] > time.monotonic():
+                return copy.deepcopy(entry[1])
     cfg = _load_config(ws, settings)
     masters_root = cfg.get("masters_root") or None
     checks = [
@@ -512,8 +568,16 @@ def run_doctor(workspace_dir, db_path=None, settings=None, fast: bool = False) -
     counts = {}
     for c in checks:
         counts[c["status"]] = counts.get(c["status"], 0) + 1
-    return {"ok": not errors, "generated_at": _now(), "workspace": ws,
-            "checks": checks, "errors": errors, "warnings": warnings, "counts": counts}
+    report = {"ok": not errors, "generated_at": _now(), "workspace": ws,
+              "checks": checks, "errors": errors, "warnings": warnings,
+              "counts": counts}
+    with _DOCTOR_CACHE_LOCK:
+        now = time.monotonic()
+        for stale in [k for k, (exp, _rep) in _DOCTOR_CACHE.items() if exp <= now]:
+            _DOCTOR_CACHE.pop(stale, None)
+        _DOCTOR_CACHE[cache_key] = (now + _DOCTOR_CACHE_TTL_S,
+                                     copy.deepcopy(report))
+    return report
 
 
 def export_diagnostic_zip(workspace_dir, out_zip, db_path=None, settings=None) -> dict:

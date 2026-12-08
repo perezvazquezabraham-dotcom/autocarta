@@ -21,7 +21,9 @@ import math
 import os
 import re
 import struct
+import threading
 import zlib
+from collections import OrderedDict, deque
 from functools import lru_cache
 from typing import Any
 
@@ -33,7 +35,12 @@ from autocarta.inspector import tiff_psd_inspector as INSP
 
 Image.MAX_IMAGE_PIXELS = None
 
+# Version del compositor nativo de fondos (compartida con onboarding/bridge
+# sin forzar el import pesado de onboarding+openpyxl en la primera vista previa).
+COMPOSITOR_VERSION = 2
+
 __all__ = [
+    "COMPOSITOR_VERSION",
     "LayeredDocument",
     "open_layered_document",
     "render_page_native",
@@ -1522,6 +1529,62 @@ def _apply_adjustment_band(
 
 
 # ---------------------------------------------------------------------------
+# Streaming ZIP (comp 2/3): un descompresor por canal durante un render en bandas
+# Sin esto, cada banda reiniciaba ``zlib.decompressobj()`` desde la fila 0
+# (20x-40x de descompresion redundante en documentos de 65 MP).
+# ---------------------------------------------------------------------------
+
+_zip_tls = threading.local()
+_ZIP_RING_ROWS = 96
+_ZIP_RING_MAX_BYTES = 16 * 1024 * 1024
+
+
+class _ZipChannelStream:
+    __slots__ = ("dobj", "buf", "next_row", "comp_pos", "rem",
+                 "ring", "ring_bytes", "rows_decoded")
+
+    def __init__(self, comp_pos: int, rem: int):
+        self.reset(comp_pos, rem)
+
+    def reset(self, comp_pos: int, rem: int) -> None:
+        self.dobj = zlib.decompressobj()
+        self.buf = bytearray()
+        self.next_row = 0
+        self.comp_pos = comp_pos
+        self.rem = rem
+        self.ring: deque = deque()
+        self.ring_bytes = 0
+        self.rows_decoded = 0
+
+
+class _ZipStreamPool:
+    """Streams ZIP secuenciales por canal, acotados a un ``_render_banded``.
+
+    Se instala en un thread-local (las firmas existentes no cambian) y se
+    limpia al terminar el render por bandas: cero fugas de memoria.
+    """
+
+    def __init__(self):
+        self.streams: dict = {}
+        self.stats = {"streams_created": 0, "resets": 0, "rows_decoded": 0}
+
+    def get(self, key, comp_pos: int, rem: int) -> _ZipChannelStream:
+        st = self.streams.get(key)
+        if st is None:
+            st = _ZipChannelStream(comp_pos, rem)
+            self.streams[key] = st
+            self.stats["streams_created"] += 1
+        return st
+
+    def reset_stream(self, st: _ZipChannelStream, comp_pos: int, rem: int) -> None:
+        st.reset(comp_pos, rem)
+        self.stats["resets"] += 1
+
+    def close(self) -> None:
+        self.streams.clear()
+
+
+# ---------------------------------------------------------------------------
 # Lector streaming de documento por capas (TIFF / BigTIFF / PSD / PSB)
 # ---------------------------------------------------------------------------
 
@@ -1954,38 +2017,92 @@ class LayeredDocument:
 
         if comp in (2, 3):  # ZIP / ZIP + prediccion horizontal en streaming
             row_bytes = w * bpx
-            rem = length - 2
-            dobj = zlib.decompressobj()
             out = np.zeros((rh, rw), dtype=np.uint8)
-            buf = bytearray()
-            cur_row = 0
-            while cur_row < ry1 and (rem > 0 or dobj.unconsumed_tail):
-                if dobj.unconsumed_tail:
-                    raw_in = dobj.unconsumed_tail
+
+            def _row_into(rb: bytes, out_row: int) -> None:
+                if self.bps == 16:
+                    row_arr = np.frombuffer(rb, dtype=">u2").copy()
+                    if comp == 3:
+                        row_arr = np.cumsum(row_arr.astype(np.uint32), dtype=np.uint32).astype(np.uint16)
+                    out[out_row, :] = (row_arr[rx0:rx1] >> 8).astype(np.uint8)
                 else:
-                    take = min(524_288, rem)
-                    raw_in = f.read(take)
-                    rem -= len(raw_in)
+                    row_arr = np.frombuffer(rb, dtype=np.uint8).copy()
+                    if comp == 3:
+                        row_arr = (np.cumsum(row_arr.astype(np.uint16)) & 0xFF).astype(np.uint8)
+                    out[out_row, :] = row_arr[rx0:rx1]
+
+            pool = getattr(_zip_tls, "pool", None)
+            if pool is None:
+                rem = length - 2
+                dobj = zlib.decompressobj()
+                buf = bytearray()
+                cur_row = 0
+                while cur_row < ry1 and (rem > 0 or dobj.unconsumed_tail):
+                    if dobj.unconsumed_tail:
+                        raw_in = dobj.unconsumed_tail
+                    else:
+                        take = min(524_288, rem)
+                        raw_in = f.read(take)
+                        rem -= len(raw_in)
+                        if not raw_in:
+                            break
+                    piece = dobj.decompress(raw_in, max(row_bytes * 16, 1_048_576))
+                    if piece:
+                        buf.extend(piece)
+                    while len(buf) >= row_bytes and cur_row < ry1:
+                        if cur_row >= ry0:
+                            _row_into(bytes(buf[:row_bytes]), cur_row - ry0)
+                        del buf[:row_bytes]
+                        cur_row += 1
+                return out
+
+            # Con pool activo (render en bandas): reanudar el stream del canal
+            # en vez de descomprimir desde la fila 0 en cada banda.
+            key = (id(f), off, length, w, h, comp, self.bps)
+            st = pool.get(key, off + 2, length - 2)
+            if ry0 < st.next_row - len(st.ring):
+                # Acceso no monotonico anterior al anillo: reiniciar limpio
+                # (mismo resultado bit a bit, solo que mas lento).
+                pool.reset_stream(st, off + 2, length - 2)
+            for ridx, rbytes in st.ring:
+                if ry0 <= ridx < ry1:
+                    _row_into(rbytes, ridx - ry0)
+            cur_row = st.next_row
+            while cur_row < ry1:
+                # Primero drenar filas completas que ya quedaron en el buffer
+                # de la llamada anterior (el stream puede ir por delante).
+                while len(st.buf) >= row_bytes and cur_row < ry1:
+                    rb = bytes(st.buf[:row_bytes])
+                    del st.buf[:row_bytes]
+                    st.ring.append((cur_row, rb))
+                    st.ring_bytes += len(rb)
+                    while len(st.ring) > 1 and (
+                        len(st.ring) > _ZIP_RING_ROWS
+                        or st.ring_bytes > _ZIP_RING_MAX_BYTES
+                    ):
+                        _old_idx, old_rb = st.ring.popleft()
+                        st.ring_bytes -= len(old_rb)
+                    if cur_row >= ry0:
+                        _row_into(rb, cur_row - ry0)
+                    cur_row += 1
+                    st.next_row = cur_row
+                    st.rows_decoded += 1
+                    pool.stats["rows_decoded"] += 1
+                if cur_row >= ry1 or not (st.rem > 0 or st.dobj.unconsumed_tail):
+                    break
+                if st.dobj.unconsumed_tail:
+                    raw_in = st.dobj.unconsumed_tail
+                else:
+                    f.seek(st.comp_pos)
+                    raw_in = f.read(min(524_288, st.rem))
+                    st.rem -= len(raw_in)
+                    st.comp_pos += len(raw_in)
                     if not raw_in:
                         break
-                piece = dobj.decompress(raw_in, max(row_bytes * 16, 1_048_576))
+                piece = st.dobj.decompress(raw_in, max(row_bytes * 16, 1_048_576))
                 if piece:
-                    buf.extend(piece)
-                while len(buf) >= row_bytes and cur_row < ry1:
-                    if cur_row >= ry0:
-                        rb = bytes(buf[:row_bytes])
-                        if self.bps == 16:
-                            row_arr = np.frombuffer(rb, dtype=">u2").copy()
-                            if comp == 3:
-                                row_arr = np.cumsum(row_arr.astype(np.uint32), dtype=np.uint32).astype(np.uint16)
-                            out[cur_row - ry0, :] = (row_arr[rx0:rx1] >> 8).astype(np.uint8)
-                        else:
-                            row_arr = np.frombuffer(rb, dtype=np.uint8).copy()
-                            if comp == 3:
-                                row_arr = (np.cumsum(row_arr.astype(np.uint16)) & 0xFF).astype(np.uint8)
-                            out[cur_row - ry0, :] = row_arr[rx0:rx1]
-                    del buf[:row_bytes]
-                    cur_row += 1
+                    st.buf.extend(piece)
+            st.next_row = cur_row
             return out
 
         # Compresion desconocida: fallback seguro
@@ -2159,6 +2276,105 @@ def _downscale_layer_roi(
         col_s = col_s[..., None]
     alpha_s = cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_AREA)
     return col_s.astype(np.float32, copy=False), alpha_s.astype(np.float32, copy=False), s_top, s_left
+
+
+class _PreviewLayerCache:
+    """Cache acotada y thread-safe de pixeles preview de capas compartidas.
+
+    Acotada por entradas y por bytes totales; se crea solo dentro de una
+    llamada a ``render_pages_preview_parallel`` y se limpia al salir.
+    Guarda copias para que el compositor pueda mutar su copia sin envenenar
+    lo cacheado para las demas paginas.
+    """
+
+    def __init__(self, max_items: int = 64, max_bytes: int = 256 * 1024 * 1024):
+        self.max_items = max(1, int(max_items))
+        self.max_bytes = max(1, int(max_bytes))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict = OrderedDict()
+        self._key_locks: dict = {}
+        self._bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._key_locks.clear()
+            self._bytes = 0
+
+    @staticmethod
+    def _copy_built(built):
+        col, alpha, top, left = built
+        return col.copy(), alpha.copy(), top, left
+
+    def get(self, key):
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            return self._copy_built(item)
+
+    def put(self, key, built) -> None:
+        if built is None:
+            return
+        stored = self._copy_built(built)
+        nbytes = stored[0].nbytes + stored[1].nbytes
+        if nbytes > self.max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._bytes -= old[0].nbytes + old[1].nbytes
+            self._entries[key] = stored
+            self._bytes += nbytes
+            while len(self._entries) > self.max_items or self._bytes > self.max_bytes:
+                _k, evicted = self._entries.popitem(last=False)
+                self._bytes -= evicted[0].nbytes + evicted[1].nbytes
+
+    def _lock_for(self, key) -> threading.Lock:
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def get_or_build(self, key, builder):
+        hit = self.get(key)
+        if hit is not None:
+            return hit
+        # Evita la estampida: solo un hilo decodifica esta clave a la vez.
+        with self._lock_for(key):
+            hit = self.get(key)
+            if hit is not None:
+                return hit
+            with self._lock:
+                self.misses += 1
+            built = builder()
+            if built is not None:
+                self.put(key, built)
+            return built
+
+
+def _build_layer_pixels_maybe_cached(
+    f, doc, rec, scale, clip_rows, preview_cache, cacheable_indices,
+):
+    if (
+        preview_cache is None
+        or cacheable_indices is None
+        or scale >= 0.9999
+        or clip_rows is not None
+        or rec.get("index") not in cacheable_indices
+    ):
+        return _build_layer_pixels(f, doc, rec, scale=scale, clip_rows=clip_rows)
+    key = (rec["index"], round(float(scale), 6))
+    return preview_cache.get_or_build(
+        key,
+        lambda: _build_layer_pixels(f, doc, rec, scale=scale, clip_rows=clip_rows),
+    )
 
 
 def _build_layer_pixels(
@@ -2554,6 +2770,82 @@ def _build_layer_pixels(
     return col, alpha, s_top, s_left
 
 
+def _build_preview_mask_for_node(
+    f, doc: LayeredDocument, rec: dict, scale: float,
+    has_rm: bool, has_vm: bool, vm: dict | None,
+) -> np.ndarray:
+    """Mascara de grupo/ajuste a escala preview sin buffer de resolucion completa.
+
+    Mismo patron ya usado en ``_build_layer_pixels`` para mascaras raster en
+    preview: ``default_color`` (invertido si aplica) en todo el lienzo preview
+    y solo el bbox propio de la mascara redimensionado a sus coordenadas
+    escaladas. La mascara vectorial se rasteriza directamente a ``(tw, th)``
+    porque los knots de Photoshop estan normalizados a ``[0..1]``.
+    """
+    tw = max(1, int(round(doc.width * scale)))
+    th = max(1, int(round(doc.height * scale)))
+    m = np.ones((th, tw), dtype=np.float32)
+    if has_rm:
+        minfo = rec.get("mask") or {}
+        use_real = (-3 in rec["channel_offsets"] and minfo.get("real") is not None)
+        m_desc = minfo["real"] if use_real else minfo
+        cid = -3 if use_real else -2
+        if not m_desc.get("disabled"):
+            default_val = (
+                (1.0 - m_desc["default_color"] / 255.0)
+                if m_desc.get("invert")
+                else (m_desc["default_color"] / 255.0)
+            )
+            m[...] = default_val
+            mh = m_desc["bottom"] - m_desc["top"]
+            mw = m_desc["right"] - m_desc["left"]
+            if mh > 0 and mw > 0 and cid in rec["channel_offsets"]:
+                y0 = max(0, m_desc["top"])
+                x0 = max(0, m_desc["left"])
+                y1 = min(doc.height, m_desc["bottom"])
+                x1 = min(doc.width, m_desc["right"])
+                if y1 > y0 and x1 > x0:
+                    m_u8 = doc.read_channel_cropped(
+                        f, rec, cid, mh, mw,
+                        y0 - m_desc["top"], y1 - m_desc["top"],
+                        x0 - m_desc["left"], x1 - m_desc["left"],
+                    )
+                    if m_u8 is not None:
+                        sy0 = max(0, min(th, int(round(y0 * scale))))
+                        sx0 = max(0, min(tw, int(round(x0 * scale))))
+                        sy1 = min(th, max(sy0 + 1, int(round(y1 * scale))))
+                        sx1 = min(tw, max(sx0 + 1, int(round(x1 * scale))))
+                        if sy1 > sy0 and sx1 > sx0:
+                            m_res = cv2.resize(
+                                m_u8, (sx1 - sx0, sy1 - sy0),
+                                interpolation=cv2.INTER_AREA,
+                            )
+                            mf = np.multiply(m_res, np.float32(1.0 / 255.0), dtype=np.float32)
+                            del m_res
+                            if m_desc.get("invert"):
+                                mf = 1.0 - mf
+                            m[sy0:sy1, sx0:sx1] = mf
+                            del mf
+                        del m_u8
+    if has_vm and not (-3 in rec["channel_offsets"] and (rec.get("mask") or {}).get("real")):
+        va, (vt, vl, vb, vr) = rasterize_vector_mask(vm, tw, th)
+        if va.size == 0:
+            m[...] = 0.0
+        else:
+            if vt > 0:
+                m[:vt] = 0.0
+            if vb < th:
+                m[vb:] = 0.0
+            if vl > 0:
+                m[:, :vl] = 0.0
+            if vr < tw:
+                m[:, vr:] = 0.0
+            if vb > vt and vr > vl:
+                m[vt:vb, vl:vr] *= va
+        del va
+    return m
+
+
 def _build_full_mask_for_node(
     f, doc: LayeredDocument, rec: dict, scale: float = 1.0,
     clip_rows: tuple[int, int] | None = None,
@@ -2577,6 +2869,8 @@ def _build_full_mask_for_node(
         y0, y1 = 0, doc.height
     if y1 <= y0:
         return None
+    if scale < 0.9999 and clip_rows is None:
+        return _build_preview_mask_for_node(f, doc, rec, scale, has_rm, has_vm, vm)
     m = np.ones((y1 - y0, doc.width), dtype=np.float32)
     if has_rm:
         m = _apply_raster_mask_to_alpha(f, doc, rec, m, y0, 0)
@@ -2646,6 +2940,8 @@ def _render_children(
     rec_by_index: dict[int, dict],
     scale: float = 1.0,
     origin_y: int = 0,
+    preview_cache: _PreviewLayerCache | None = None,
+    cacheable_indices: set[int] | None = None,
 ) -> None:
     """Compone una lista de nodos (bottom-to-top) respetando clipping masks y grupos.
 
@@ -2697,6 +2993,7 @@ def _render_children(
                 _render_children(
                     f, doc, node["children"], canvas_c, canvas_a,
                     skip_layer_indices, rec_by_index, scale=scale, origin_y=origin_y,
+                    preview_cache=preview_cache, cacheable_indices=cacheable_indices,
                 )
             else:
                 # Grupo aislado (o Pass Through con opacidad/mascara/efectos)
@@ -2714,6 +3011,7 @@ def _render_children(
                 _render_children(
                     f, doc, node["children"], sub_c, sub_a,
                     skip_layer_indices, rec_by_index, scale=scale, origin_y=sy0,
+                    preview_cache=preview_cache, cacheable_indices=cacheable_indices,
                 )
                 if g_mask is not None:
                     sub_a *= g_mask
@@ -2752,7 +3050,8 @@ def _render_children(
             apply_adjustment_to_canvas(canvas_c, canvas_a, rec["adjustment"], adj_mask, op, rec["blend_mode"])
             continue
 
-        built = _build_layer_pixels(f, doc, rec, scale=scale, clip_rows=clip)
+        built = _build_layer_pixels_maybe_cached(
+            f, doc, rec, scale, clip, preview_cache, cacheable_indices)
         if built is None:
             continue
         col, alpha, top, left = built
@@ -2772,9 +3071,10 @@ def _render_children(
                     # Ajuste recortado a la capa base
                     apply_adjustment_to_canvas(clip_c, clip_a, crec["adjustment"], None, c_op, crec["blend_mode"])
                     continue
-                cbuilt = _build_layer_pixels(
-                    f, doc, crec, scale=scale,
-                    clip_rows=None if clip is None else (top, top + bh),
+                cbuilt = _build_layer_pixels_maybe_cached(
+                    f, doc, crec, scale,
+                    None if clip is None else (top, top + bh),
+                    preview_cache, cacheable_indices,
                 )
                 if cbuilt is None:
                     continue
@@ -2960,6 +3260,8 @@ def render_page_bg_and_orig_native(
     also_render_orig: bool = True,
     max_dim: int | None = None,
     collect_garbage: bool = True,
+    preview_cache: "_PreviewLayerCache | None" = None,
+    cacheable_layer_indices: set[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Renderiza el fondo limpio (ocultando precios) y opcionalmente ``orig`` en una pasada.
 
@@ -3013,19 +3315,27 @@ def render_page_bg_and_orig_native(
         return u8
 
     def _render_banded(f, nodes, skip_idx: set[int], out: np.ndarray) -> None:
-        # shortcut: un canal con compresion ZIP se descomprime desde la fila 0 en
-        # cada banda (CPU O(bandas^2), la RAM sigue acotada); si aparece un maestro
-        # ZIP de 65 MP lento, cachear el canal decodificado en disco.
-        for y0 in range(0, h, _BAND_ROWS):
-            y1 = min(h, y0 + _BAND_ROWS)
-            canvas_c = np.ones((y1 - y0, w, n_ch), dtype=np.float32)
-            canvas_a = np.ones((y1 - y0, w), dtype=np.float32)
-            _render_children(
-                f, doc, nodes, canvas_c, canvas_a, skip_idx, rec_by_index,
-                scale=1.0, origin_y=y0,
-            )
-            _to_out(canvas_c, out, y0)
-            del canvas_c, canvas_a
+        # Los canales ZIP (comp 2/3) conservan su descompresor entre bandas
+        # (pool por render via thread-local): O(N) en vez de O(bandas^2).
+        pool = _ZipStreamPool()
+        _zip_tls.pool = pool
+        try:
+            for y0 in range(0, h, _BAND_ROWS):
+                y1 = min(h, y0 + _BAND_ROWS)
+                canvas_c = np.ones((y1 - y0, w, n_ch), dtype=np.float32)
+                canvas_a = np.ones((y1 - y0, w), dtype=np.float32)
+                _render_children(
+                    f, doc, nodes, canvas_c, canvas_a, skip_idx, rec_by_index,
+                    scale=1.0, origin_y=y0,
+                    preview_cache=preview_cache,
+                    cacheable_indices=cacheable_layer_indices,
+                )
+                _to_out(canvas_c, out, y0)
+                del canvas_c, canvas_a
+        finally:
+            if getattr(_zip_tls, "pool", None) is pool:
+                _zip_tls.pool = None
+            pool.close()
 
     with open(doc.path, "rb") as f:
         if banded:
@@ -3038,14 +3348,22 @@ def render_page_bg_and_orig_native(
         else:
             canvas_c = np.ones((ch, cw, n_ch), dtype=np.float32)
             canvas_a = np.ones((ch, cw), dtype=np.float32)
-            _render_children(f, doc, nodes, canvas_c, canvas_a, skip, rec_by_index, scale=scale)
+            _render_children(
+                f, doc, nodes, canvas_c, canvas_a, skip, rec_by_index, scale=scale,
+                preview_cache=preview_cache,
+                cacheable_indices=cacheable_layer_indices,
+            )
             bg_out = _to_out(canvas_c)
             orig_out = None
             if also_render_orig and skip:
                 # Recorrer de nuevo el arbol conserva grupos, clipping y orden real de capas.
                 canvas_c = np.ones((ch, cw, n_ch), dtype=np.float32)
                 canvas_a = np.ones((ch, cw), dtype=np.float32)
-                _render_children(f, doc, nodes, canvas_c, canvas_a, set(), rec_by_index, scale=scale)
+                _render_children(
+                    f, doc, nodes, canvas_c, canvas_a, set(), rec_by_index, scale=scale,
+                    preview_cache=preview_cache,
+                    cacheable_indices=cacheable_layer_indices,
+                )
                 orig_out = _to_out(canvas_c)
             del canvas_c, canvas_a
     if collect_garbage:
@@ -3080,6 +3398,31 @@ def render_pages_preview_parallel(
     workers = int(max_workers) if max_workers else 4
     workers = max(1, min(workers, os.cpu_count() or 2, len(page_jobs)))
 
+    # Capas raiz fuera de grupos de pagina (fondos/marcos/logos compartidos):
+    # a escala preview se decodifican/escalan una sola vez entre todas las
+    # paginas de esta llamada. Cache acotada y scoped a esta llamada.
+    preview_cache = _PreviewLayerCache() if len(page_jobs) >= 2 else None
+    cacheable_indices: set[int] | None = None
+    if preview_cache is not None:
+        pages_norm = {str(p).strip().casefold() for p in pages if str(p).strip()}
+        cacheable_indices = set()
+
+        def _collect_shared(node: dict) -> None:
+            if node.get("kind") == "group":
+                if str(node.get("name") or "").strip().casefold() in pages_norm:
+                    return
+                for ch in node.get("children") or []:
+                    _collect_shared(ch)
+                return
+            if _PAGE_LAYER_RE.match(str(node.get("name") or "").strip()):
+                return
+            idx = node.get("index")
+            if isinstance(idx, int):
+                cacheable_indices.add(idx)
+
+        for _ch in (doc.tree or {}).get("children") or []:
+            _collect_shared(_ch)
+
     def _render_one(job: dict) -> tuple[str, np.ndarray]:
         page_name = job.get("page_name")
         if page_name is not None:
@@ -3092,17 +3435,23 @@ def render_pages_preview_parallel(
             also_render_orig=False,
             max_dim=max_dim,
             collect_garbage=False,
+            preview_cache=preview_cache,
+            cacheable_layer_indices=cacheable_indices,
         )
         key = job.get("key") or job.get("slug") or page_name or ""
         return key, bg_arr
 
-    if workers == 1:
-        rendered = [_render_one(job) for job in page_jobs]
-    else:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="autocarta-render") as ex:
-            futures = [ex.submit(_render_one, job) for job in page_jobs]
-            rendered = [fu.result() for fu in futures]
+    try:
+        if workers == 1:
+            rendered = [_render_one(job) for job in page_jobs]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="autocarta-render") as ex:
+                futures = [ex.submit(_render_one, job) for job in page_jobs]
+                rendered = [fu.result() for fu in futures]
+    finally:
+        if preview_cache is not None:
+            preview_cache.clear()
     return doc, dict(rendered)
 
 

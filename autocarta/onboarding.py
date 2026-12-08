@@ -1061,7 +1061,7 @@ def _write_manifest_atomic(path: str, data: dict) -> None:
 
 # Version del compositor nativo de fondos. Un manifest/pagina con version menor
 # se recompila al abrir la vista previa (aislamiento de paginas + ICC actuales).
-COMPOSITOR_VERSION = 2
+from .exporter.native_compositor import COMPOSITOR_VERSION
 
 
 def stamp_compositor_version(manifest_path: str, page_slug: str | None = None) -> bool:
@@ -2654,6 +2654,22 @@ def _cache_fullres_export_manifest(full: dict, work_dir: str, source_mtime_ns: i
     return full
 
 
+def _fullres_export_workers(width: int, height: int, n_jobs: int,
+                            cpu_count: int | None = None) -> int:
+    """Workers para el export 300 DPI: en documentos grandes, pocos hilos.
+
+    Cada hilo aloca buffers float de resolucion completa (cientos de MB en
+    maestros de 25+ MP); 4 en paralelo disparan el pico de RAM.
+    """
+    workers = min(4, cpu_count or os.cpu_count() or 2, max(1, int(n_jobs)))
+    pixels = int(width or 0) * int(height or 0)
+    if pixels >= 25_000_000:
+        return 1
+    if pixels >= 15_000_000:
+        return min(workers, 2)
+    return workers
+
+
 def build_fullres_export_manifest(manifest: dict, master_path: str,
                                   work_dir: str, max_dim: int | None = None,
                                   fast_jpg: bool = False) -> dict | None:
@@ -2832,7 +2848,7 @@ def build_fullres_export_manifest(manifest: dict, master_path: str,
             return idx, bg_name, fw, fh
 
         jobs = list(enumerate(pages))
-        workers = min(4, os.cpu_count() or 2, len(jobs))
+        workers = _fullres_export_workers(doc.width, doc.height, len(jobs))
         if workers > 1:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=workers,

@@ -72,8 +72,6 @@ def launch_webview_app(
         name="autocarta-startup-edge",
         daemon=True,
     ).start()
-    if not edge_ready.wait(timeout=10):
-        raise RuntimeError("No se pudo preparar Edge WebView2 para iniciar AutoCarta")
     from autocarta import branding
     from autocarta.webview_bridge import AutoCartaBridge
 
@@ -104,6 +102,8 @@ def launch_webview_app(
         daemon=True,
     ).start()
 
+    if not edge_ready.wait(timeout=10):
+        raise RuntimeError("No se pudo preparar Edge WebView2 para iniciar AutoCarta")
     window = webview.create_window(
         win_title,
         url=index_url(),

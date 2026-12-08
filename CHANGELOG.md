@@ -9,6 +9,23 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.22.0 — 2026-12-07 · Paquete 4 de auditoría externa: turbo de compositor 65 MP (máscaras/ZIP lineal/caché compartida), arranque paralelo real, watchdog ctypes sin tasklist, doctor rápido y tope RAM 512 MB
+
+- **Compositor nativo 65 MP (`exporter/native_compositor.py`, `onboarding.py`, `tests/test_v1220_compositor_speed.py`):**
+  - Las máscaras vectoriales y raster de grupo en vista previa ahora se construyen directo a tamaño `(th, tw)` sin reservar buffers de 65 MP (~37x menos RAM y CPU).
+  - Descompresión ZIP lineal $O(N)$ en modo bandas 300 DPI (`_ZipStreamPool` con anillo de 96 filas y reseteo seguro, paridad bit a bit verificada en `comp=2` y `comp=3`).
+  - Caché temporal acotada (`_PreviewLayerCache`, máx. 64 entradas / 256 MB) para capas de fondo compartidas entre páginas en `render_pages_preview_parallel`, limpiada siempre al terminar.
+  - Tope de hilos concurrentes en recompilación 300 DPI (`_fullres_export_workers`: 1 hilo en ≥25 MP, máx. 2 en ≥15 MP) para acotar el pico de RAM.
+- **Arranque, watchdog Win32 y diagnóstico (`webview_app/__init__.py`, `desktop_main.py`, `engines/ps_dialogs.py`, `engines/illustrator_bridge.py`, `doctor.py`, `tests/test_v1220_startup_watchdog_doctor.py`, `tests/test_illustrator_bridge.py`):**
+  - Paralelismo real en arranque: WebView2 se precalienta mientras se importa e inicializa `AutoCartaBridge` y `branding`.
+  - `register_autocarta_association` lee HKCU antes de escribir (0 escrituras al Registro si las claves ya coinciden).
+  - `ps_pids()` e `illustrator_pids()` usan `CreateToolhelp32Snapshot` vía Win32 `ctypes` (0 subprocesos `tasklist.exe` = cero ruido a antivirus); `find_illustrator_exe()` filtra solo unidades locales fijas sin `glob` recursivo `**`.
+  - `doctor.py` cambia a `PRAGMA quick_check` e incorpora caché TTL de 30 s invalidada automáticamente al cambiar BD, `config.json` o `compiled/`.
+- **Memoria acotada y validador rápido (`exporter/standalone_exporter.py`, `exporter/post_validator.py`, `preview_engine.py`, `exporter/template_compiler.py`, `tests/test_v1220_ram_and_validator.py`):**
+  - `_RENDERED_PAGE_CACHE` ahora es un `OrderedDict` LRU con presupuesto real de 512 MB (evitando retener varios GB en sesiones largas); cachés de fuentes por hilo (`threading.local()`, máx. 256) y cachés de glifos acotados y seguros bajo concurrencia (con clave descriptiva `_font_cache_key` compartida entre hilos también en `preview_engine.py`).
+  - `validate_tiff_cmyk` valida cabeceras, modo, DPI, ICC y rangos de strips/tiles contra el tamaño de archivo sin decodificar 260 MB de píxeles con `im.load()`.
+  - Hallazgos atrapados por la Fábrica QA Visual: `_rescale_price_layers` ahora escala también `calibration` (`baseline_deltas`, `first_baseline_dy`, `rerender`, `drop_shadow`) al recompilar vistas previas, y `template_compiler.py` estampa `compositor_version` (compartido en `native_compositor.py` sin importar `openpyxl` en la primera vista previa, bajando el primer preview frío de 2.25 s → 0.27 s).
+
 ## 1.21.0 — 2026-12-07 · Paquete 3 de auditoría externa: Revisor de carta 2.0 con diccionario por marca, progreso real + botón Cancelar en exportación y Deshacer/Rehacer por marca en UI
 
 - **Revisor de carta 2.0 (`card_audit.py`, `bilingual_glossary.py`, `webview_bridge.py`, `webview_app/app.js`, `tests/test_v1210_revisor_2.py`):**

@@ -147,18 +147,22 @@ def test_find_illustrator_exe_is_discovery_only(monkeypatch):
     )
 
 
-def test_illustrator_pids_uses_tasklist_and_is_read_only(monkeypatch):
-    calls: list[list[str]] = []
+def test_illustrator_pids_uses_ctypes_and_is_read_only(monkeypatch):
+    from autocarta.engines import ps_dialogs
 
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(
-            cmd, 0, "Illustrator.exe      1234 Console                    1     90,456 K\n", ""
-        )
+    calls: list[str] = []
 
-    monkeypatch.setattr(IB.subprocess, "run", fake_run)
+    def fail_subprocess(*_args, **_kwargs):
+        raise AssertionError("illustrator_pids no debe lanzar subprocesos como tasklist")
+
+    def fake_find(exe_name: str):
+        calls.append(exe_name)
+        return [1234]
+
+    monkeypatch.setattr(IB.subprocess, "run", fail_subprocess)
+    monkeypatch.setattr(ps_dialogs, "find_pids_by_exe", fake_find)
     assert IB.illustrator_pids() == [1234]
-    assert calls == [["tasklist"]]
+    assert calls == ["illustrator.exe"]
 
 
 def test_illustrator_pids_live_never_kills():

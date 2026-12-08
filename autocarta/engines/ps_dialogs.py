@@ -1,5 +1,6 @@
 """Cierra dialogos modales conocidos de Photoshop (solo los seguros)."""
 import ctypes
+import sys
 from ctypes import wintypes
 
 u = ctypes.windll.user32
@@ -51,13 +52,59 @@ def _cls(hwnd):
     return buf.value
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def find_pids_by_exe(exe_name: str) -> list[int]:
+    """PIDs por nombre de .exe via Toolhelp32 de Win32 (0 subprocesos)."""
+    if sys.platform != "win32" or not exe_name:
+        return []
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.Process32FirstW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = kernel32.Process32FirstW.argtypes
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+            return []
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            target = str(exe_name).casefold()
+            pids: list[int] = []
+            ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.casefold() == target:
+                    pids.append(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+            return pids
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(snapshot))
+    except Exception:  # noqa: BLE001 - diagnostico: sin procesos ante cualquier fallo
+        return []
+
+
 def ps_pids():
-    import subprocess
-    tl = subprocess.run(["tasklist"], capture_output=True, text=True,
-                        encoding="cp850", errors="replace",
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-    return [int(l.split()[1]) for l in tl.splitlines()
-            if l.lower().startswith("photoshop.exe")]
+    try:
+        return find_pids_by_exe("photoshop.exe")
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def dismiss_safe_dialogs(verbose=False):

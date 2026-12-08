@@ -36,6 +36,7 @@ import time
 import weakref
 from urllib.parse import quote
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -59,17 +60,27 @@ _PAGE_EXPORT_WORKERS = min(4, max(1, os.cpu_count() or 2))
 _EXPORT_POOL = ThreadPoolExecutor(max_workers=_EXPORT_WORKERS, thread_name_prefix="autocarta-export")
 _TEXT_RENDER_LOCK = threading.Lock()
 
+# Las fuentes viven por hilo (_FONT_TLS): un FreeTypeFont compartido entre
+# los workers no es seguro. _FONT_CACHE queda como legado limpiable por
+# _installed(); _FONT_CACHE_GEN invalida los cache por hilo al reescanear.
 _FONT_CACHE: dict = {}
+_FONT_CACHE_GEN = 0
+_FONT_CACHE_MAX_PER_THREAD = 256
+_FONT_TLS = threading.local()
 _INSTALLED_FONTS: dict | None = None
 _INSTALLED_FONTS_ID: int | None = None
 _RESOLVED_FONT_CACHE: dict[str, str] = {}
 _MISSING_FONT_CACHE: set[str] = set()
 _FALLBACK_FONT_PATH: str | None = None
 
-_GLYPH_ADV_CACHE: dict[tuple, float] = {}
-_GLYPH_KERN_CACHE: dict[tuple, float] = {}
-_GLYPH_MASK_CACHE: dict[tuple, tuple] = {}
-_FILL_ARRAY_CACHE: dict[tuple, np.ndarray] = {}
+_GLYPH_ADV_CACHE: OrderedDict = OrderedDict()
+_GLYPH_ADV_MAX = 20_000
+_GLYPH_KERN_CACHE: OrderedDict = OrderedDict()
+_GLYPH_KERN_MAX = 20_000
+_GLYPH_MASK_CACHE: OrderedDict = OrderedDict()
+_GLYPH_MASK_MAX = 20_000
+_FILL_ARRAY_CACHE: OrderedDict = OrderedDict()
+_FILL_ARRAY_MAX = 2_048
 _LINE_MASKS_CACHE: dict[tuple, tuple] = {}
 _LINE_MASKS_MAX = 1024
 _LINE_LAYOUT_CACHE: dict[tuple, dict] = {}
@@ -83,6 +94,52 @@ _RENDER_PLAN_MAX = 128
 _SEG_BBOX_CACHE: dict[int, tuple[weakref.ReferenceType, tuple | None]] = {}
 _RENDER_DIRTY_TLS = threading.local()
 logger = logging.getLogger(__name__)
+
+
+def _estimate_cache_entry_bytes(obj, _seen=None) -> int:
+    """Bytes retenidos por arrays/bytes dentro de `obj` (sin doble conteo)."""
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        return 0
+    if isinstance(obj, np.ndarray):
+        _seen.add(oid)
+        return int(obj.nbytes)
+    if isinstance(obj, (bytes, bytearray)):
+        _seen.add(oid)
+        return len(obj)
+    if isinstance(obj, dict):
+        _seen.add(oid)
+        return sum(_estimate_cache_entry_bytes(v, _seen) for v in obj.values())
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        _seen.add(oid)
+        return sum(_estimate_cache_entry_bytes(v, _seen) for v in obj)
+    return 0
+
+
+def _font_glyph_key(font) -> tuple:
+    # id() solo no basta: al liberarse una fuente su id se reutiliza en otro
+    # hilo, asi que la clave lleva la identidad descriptiva de la cara.
+    return (id(font), getattr(font, "path", None), getattr(font, "size", None),
+            getattr(font, "_autocarta_axes", None))
+
+
+def _cache_get(cache, key):
+    with _EXPORT_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _cache_put(cache, key, value, max_entries):
+    with _EXPORT_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+    return value
 
 # Un precio (`$ 103`, `+ $ 229`, `IND $128 / PAQ $197`) es atomico: nunca
 # partir el simbolo del numero.
@@ -126,9 +183,43 @@ def _is_atomic_price_line(line: str) -> bool:
     return True
 
 
-_RENDERED_PAGE_CACHE: dict[tuple, dict] = {}
-_RENDERED_PAGE_MAX = 16
+_RENDERED_PAGE_CACHE: OrderedDict = OrderedDict()
+_RENDERED_PAGE_CACHE_MAX = 16
+_RENDERED_PAGE_MAX = _RENDERED_PAGE_CACHE_MAX
+_RENDERED_PAGE_CACHE_MAX_BYTES = 512 * 1024 * 1024
 _FONT_OVERRIDES_CACHE: dict[tuple, dict] = {}
+
+
+def _rendered_page_cache_total_bytes() -> int:
+    # Un solo `seen` para todo el cache: el bg_entry compartido entre paginas
+    # cuenta una sola vez (es la RAM real retenida).
+    seen: set = set()
+    return sum(_estimate_cache_entry_bytes(entry, seen)
+               for entry in _RENDERED_PAGE_CACHE.values())
+
+
+def _get_rendered_page_cache(key):
+    with _EXPORT_LOCK:
+        entry = _RENDERED_PAGE_CACHE.get(key)
+        if entry is not None:
+            _RENDERED_PAGE_CACHE.move_to_end(key)
+        return entry
+
+
+def _put_rendered_page_cache(key, entry) -> bool:
+    # Una pagina sola sobre el presupuesto nunca se pincha en RAM.
+    if _estimate_cache_entry_bytes(entry) > _RENDERED_PAGE_CACHE_MAX_BYTES:
+        with _EXPORT_LOCK:
+            _RENDERED_PAGE_CACHE.pop(key, None)
+        return False
+    with _EXPORT_LOCK:
+        _RENDERED_PAGE_CACHE[key] = entry
+        _RENDERED_PAGE_CACHE.move_to_end(key)
+        while _RENDERED_PAGE_CACHE and (
+                len(_RENDERED_PAGE_CACHE) > _RENDERED_PAGE_CACHE_MAX
+                or _rendered_page_cache_total_bytes() > _RENDERED_PAGE_CACHE_MAX_BYTES):
+            _RENDERED_PAGE_CACHE.popitem(last=False)
+        return key in _RENDERED_PAGE_CACHE
 
 
 def invalidate_font_overrides_cache() -> None:
@@ -184,7 +275,7 @@ _RESOLVED_FONT_SPEC_CACHE: dict[str, tuple[str, tuple[float, ...] | None]] = {}
 
 
 def _installed() -> dict:
-    global _INSTALLED_FONTS, _INSTALLED_FONTS_SIG
+    global _INSTALLED_FONTS, _INSTALLED_FONTS_SIG, _FONT_CACHE_GEN
     sig = fonts_check.fast_fonts_signature()
     if _INSTALLED_FONTS is not None and _INSTALLED_FONTS_SIG == sig:
         return _INSTALLED_FONTS
@@ -198,6 +289,7 @@ def _installed() -> dict:
         _RESOLVED_FONT_SPEC_CACHE.clear()
         _MISSING_FONT_CACHE.clear()
         _FONT_CACHE.clear()
+        _FONT_CACHE_GEN += 1  # invalida los cache de fuentes por hilo
         return _INSTALLED_FONTS
 
 
@@ -291,17 +383,31 @@ _DEFAULT_RESOLVE_FONT_FOR_RENDER = _resolve_font_for_render
 
 
 def _font(path: str, size: float, variation_axes: tuple[float, ...] | list[float] | None = None) -> ImageFont.FreeTypeFont:
+    # Cache por hilo: dos workers nunca comparten el mismo FreeTypeFont.
     axes_key = tuple(variation_axes) if variation_axes else None
     key = (path, round(float(size), 2), axes_key)
-    f = _FONT_CACHE.get(key)
-    if f is None:
-        f = ImageFont.truetype(path, key[1])
-        if axes_key:
-            try:
-                f.set_variation_by_axes(list(axes_key))
-            except Exception:
-                pass
-        _FONT_CACHE[key] = f
+    cache = getattr(_FONT_TLS, "cache", None)
+    if cache is None or getattr(_FONT_TLS, "gen", None) != _FONT_CACHE_GEN:
+        cache = OrderedDict()
+        _FONT_TLS.cache = cache
+        _FONT_TLS.gen = _FONT_CACHE_GEN
+    f = cache.get(key)
+    if f is not None:
+        cache.move_to_end(key)
+        return f
+    f = ImageFont.truetype(path, key[1])
+    if axes_key:
+        try:
+            f.set_variation_by_axes(list(axes_key))
+        except Exception:
+            pass
+    try:
+        f._autocarta_axes = axes_key
+    except Exception:
+        pass
+    cache[key] = f
+    while len(cache) > _FONT_CACHE_MAX_PER_THREAD:
+        cache.popitem(last=False)
     return f
 
 
@@ -380,7 +486,7 @@ def _fill_color_to_cmyk(fill_color: dict) -> np.ndarray:
     ctype = (fill_color or {}).get("Type")
     vals = tuple(float(v) for v in raw[1:5])
     key = (ctype, vals)
-    cached = _FILL_ARRAY_CACHE.get(key)
+    cached = _cache_get(_FILL_ARRAY_CACHE, key)
     if cached is not None:
         return cached
     if len(vals) == 4:
@@ -403,7 +509,7 @@ def _fill_color_to_cmyk(fill_color: dict) -> np.ndarray:
         arr = np.array([0.0, 0.0, 0.0, float(k)], dtype=np.float64)
     else:
         arr = np.array([0.0, 0.0, 0.0, 255.0], dtype=np.float64)
-    _FILL_ARRAY_CACHE[key] = arr
+    _cache_put(_FILL_ARRAY_CACHE, key, arr, _FILL_ARRAY_MAX)
     return arr
 
 
@@ -500,20 +606,18 @@ def _line_layout_unlocked(line: str, ls: int, sr: list, pr: list,
                 raise
         font = _font(fpath, size, faxes)
         tracking = float(run.get("tracking") or 0) / 1000.0 * size
-        gkey = (id(font), ch)
-        g_len = _GLYPH_ADV_CACHE.get(gkey)
+        gkey = (_font_glyph_key(font), ch)
+        g_len = _cache_get(_GLYPH_ADV_CACHE, gkey)
         if g_len is None:
             g_len = font.getlength(ch)
-            _GLYPH_ADV_CACHE[gkey] = g_len
+            _cache_put(_GLYPH_ADV_CACHE, gkey, g_len, _GLYPH_ADV_MAX)
         adv = (g_len + tracking) * h_scale
         if prev_font is font and prev_h == h_scale:
-            kkey = (id(font), prev_ch, ch)
-            kern = _GLYPH_KERN_CACHE.get(kkey)
+            kkey = (_font_glyph_key(font), prev_ch, ch)
+            kern = _cache_get(_GLYPH_KERN_CACHE, kkey)
             if kern is None:
                 kern = font.getlength(prev_ch + ch) - prev_g_len - g_len
-                if len(_GLYPH_KERN_CACHE) > 20000:
-                    _GLYPH_KERN_CACHE.clear()
-                _GLYPH_KERN_CACHE[kkey] = kern
+                _cache_put(_GLYPH_KERN_CACHE, kkey, kern, _GLYPH_KERN_MAX)
             if kern:
                 chars[-1]["adv"] += kern * h_scale
                 x += kern * h_scale
@@ -569,7 +673,7 @@ def _seg_bbox(seg: np.ndarray) -> tuple[int, int, int, int] | None:
 def _line_masks_unlocked(chars: list, max_size: float):
     try:
         mkey = (
-            tuple((c["ch"], id(c["font"]), round(float(c["adv"]), 4),
+            tuple((c["ch"], _font_glyph_key(c["font"]), round(float(c["adv"]), 4),
                    round(float(c.get("h_scale") or 1.0), 4),
                    tuple(float(v) for v in c["fill"]), c["run"]) for c in chars),
             round(float(max_size), 4),
@@ -602,8 +706,8 @@ def _line_masks_unlocked(chars: list, max_size: float):
     for c in chars:
         h_scale = float(c.get("h_scale") or 1.0)
         h_key = round(h_scale, 4)
-        gkey = (id(c["font"]), c["ch"], h_key)
-        gm = _GLYPH_MASK_CACHE.get(gkey)
+        gkey = (_font_glyph_key(c["font"]), c["ch"], h_key)
+        gm = _cache_get(_GLYPH_MASK_CACHE, gkey)
         if gm is None:
             core, off = c["font"].getmask2(c["ch"], mode="L", anchor="ls")
             m = Image.frombytes("L", core.size, bytes(core))
@@ -612,9 +716,7 @@ def _line_masks_unlocked(chars: list, max_size: float):
                 m = m.resize((new_w, m.height), Image.Resampling.LANCZOS)
                 off = (int(round(off[0] * h_scale)), off[1])
             gm = (m, off, m.size)
-            if len(_GLYPH_MASK_CACHE) > 20000:
-                _GLYPH_MASK_CACHE.clear()
-            _GLYPH_MASK_CACHE[gkey] = gm
+            _cache_put(_GLYPH_MASK_CACHE, gkey, gm, _GLYPH_MASK_MAX)
         else:
             m, off, _cs = gm
         px = int(round(x + off[0])) + pad_x
@@ -2205,11 +2307,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
             tag = "%s_Pag_%02d" % (slug, num)
             (page_cache_key, bg_path, bg_key, in_mem_arr, in_mem_icc,
              inline_arr, use_in_mem_arr, layers, ratio) = identity
-            with _EXPORT_LOCK:
-                p_entry = _RENDERED_PAGE_CACHE.get(page_cache_key)
-                if p_entry is not None:
-                    _RENDERED_PAGE_CACHE.pop(page_cache_key, None)
-                    _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
+            p_entry = _get_rendered_page_cache(page_cache_key)
 
             if p_entry is not None:
                 if not allowed_font_fallback:
@@ -2398,10 +2496,7 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                     "used_fonts": tuple(sorted(_font_fallback_state().get("used") or ())),
                     "icc_assumed": bool(icc_assumed_page),
                 }
-                with _EXPORT_LOCK:
-                    while len(_RENDERED_PAGE_CACHE) >= _RENDERED_PAGE_MAX:
-                        _RENDERED_PAGE_CACHE.pop(next(iter(_RENDERED_PAGE_CACHE)), None)
-                    _RENDERED_PAGE_CACHE[page_cache_key] = p_entry
+                _put_rendered_page_cache(page_cache_key, p_entry)
 
             icc_final_name = icc_profiles.icc_name(icc_final)
             rgb_arr = None

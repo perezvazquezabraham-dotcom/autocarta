@@ -401,6 +401,24 @@ def register_autocarta_association(workspace_dir: str) -> bool:
         if not os.path.isfile(launcher):
             return False
         import winreg
+        desired = (
+            (r"Software\Classes\.autocarta", "AutoCarta.Project"),
+            (r"Software\Classes\AutoCarta.Project", "Proyecto AutoCarta"),
+            (r"Software\Classes\AutoCarta.Project\shell\open\command",
+             '"%s" "%%1"' % launcher),
+        )
+
+        def _already_matches(subkey, expected) -> bool:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0,
+                                    winreg.KEY_READ) as key:
+                    value, _kind = winreg.QueryValueEx(key, "")
+                return value == expected
+            except Exception:
+                return False
+
+        if all(_already_matches(subkey, expected) for subkey, expected in desired):
+            return True
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
                               r"Software\Classes\.autocarta") as key:
             winreg.SetValueEx(key, "", 0, winreg.REG_SZ, "AutoCarta.Project")

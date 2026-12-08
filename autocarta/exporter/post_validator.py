@@ -108,28 +108,58 @@ def _name_ok(name: str, expected: str | None) -> bool:
 
 def validate_tiff_cmyk(path: str, expected_dpi: float = 300.0,
                        expected_icc_contains: str | None = None) -> dict:
+    # Solo metadato de cabecera: jamas im.load(), que decodificaria cientos
+    # de MB de CMYK sin aportar nada a estas comprobaciones.
     errors = []
     info = {"path": path}
     try:
+        file_size = os.path.getsize(path)
         with Image.open(path) as im:
-            im.load()
+            mode = im.mode
+            bands = len(im.getbands())
+            dpi = im.info.get("dpi")
+            icc = im.info.get("icc_profile")
+            size = list(im.size)
+            if im.format == "TIFF":
+                tags = getattr(im, "tag_v2", None) or {}
+                has_offsets = False
+                for offset_tag, count_tag in ((273, 279), (324, 325)):
+                    if offset_tag not in tags:
+                        continue
+                    has_offsets = True
+                    offsets = tags.get(offset_tag) or ()
+                    counts = tags.get(count_tag) or ()
+                    if isinstance(offsets, (int, float)):
+                        offsets = (offsets,)
+                    if isinstance(counts, (int, float)):
+                        counts = (counts,)
+                    for off, cnt in zip(offsets, counts):
+                        if off < 0 or cnt < 0 or off + cnt > file_size:
+                            errors.append(
+                                "TIFF truncado: strip/tile fuera del archivo "
+                                "(offset=%s bytes=%s tamano=%s)" % (off, cnt, file_size))
+                            break
+                if not has_offsets:
+                    errors.append("TIFF sin offsets de strip/tile (tags 273/324)")
+            if not (size[0] > 0 and size[1] > 0):
+                errors.append("tamano invalido: %r" % (size,))
+        if file_size <= 0:
+            errors.append("archivo vacio")
     except Exception as e:
         return {"ok": False, "path": path, "errors": ["TIFF ilegible: %s" % e]}
-    info["mode"] = im.mode
-    info["bands"] = len(im.getbands())
-    if im.mode != "CMYK" or info["bands"] != 4:
-        errors.append("no es CMYK de 4 canales (mode=%s, bands=%d)" % (im.mode, info["bands"]))
-    dpi = im.info.get("dpi")
+    info["mode"] = mode
+    info["bands"] = bands
+    info["size"] = size
+    if mode != "CMYK" or bands != 4:
+        errors.append("no es CMYK de 4 canales (mode=%s, bands=%d)" % (mode, bands))
     info["dpi"] = [float(v) for v in dpi] if dpi else None
     if not dpi or any(abs(float(v) - expected_dpi) > 0.1 for v in dpi):
         errors.append("DPI incorrecto: %r (esperado %.1f ±0.1)" % (dpi, expected_dpi))
-    icc = im.info.get("icc_profile")
     info["icc_name"] = _icc_name(icc) if icc else None
     if not icc:
         errors.append("sin perfil ICC incrustado")
     elif not _name_ok(info["icc_name"], expected_icc_contains):
         errors.append("ICC %r no contiene %r" % (info["icc_name"], expected_icc_contains))
-    info["size"] = list(im.size)
     return {"ok": not errors, "errors": errors, **info}
 
 

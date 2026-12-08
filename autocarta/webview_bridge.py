@@ -1643,7 +1643,7 @@ class AutoCartaBridge:
         target = self._manifest_page(manifest, page_slug)
         if target is None:
             return False
-        from autocarta.onboarding import COMPOSITOR_VERSION
+        from autocarta.exporter.native_compositor import COMPOSITOR_VERSION
         version = (target.get("compositor_version")
                    or manifest.get("compositor_version") or 0)
         try:

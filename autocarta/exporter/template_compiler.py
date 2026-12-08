@@ -841,6 +841,29 @@ def _native_page_name(page: dict, doc, NC, roots: set, single_page: bool) -> str
     return page_name
 
 
+def _scale_calibration_dict(cal: dict, factor: float) -> dict:
+    """Escala las métricas en píxeles de ``calibration`` al nuevo ``preview_scale``."""
+    out = dict(cal)
+    for key in ("first_baseline_dy", "left_dx", "right_dx"):
+        if out.get(key) is not None:
+            out[key] = round(float(out[key]) * factor, 4)
+    if isinstance(out.get("baseline_deltas"), (list, tuple)):
+        out["baseline_deltas"] = [round(float(v) * factor, 4)
+                                  for v in out["baseline_deltas"]]
+    if isinstance(out.get("rerender"), dict):
+        rr = dict(out["rerender"])
+        if rr.get("first_baseline_dy") is not None:
+            rr["first_baseline_dy"] = round(float(rr["first_baseline_dy"]) * factor, 4)
+        out["rerender"] = rr
+    if isinstance(out.get("drop_shadow"), dict):
+        ds = dict(out["drop_shadow"])
+        for k in ("spread_px", "sigma_px", "dx", "dy"):
+            if ds.get(k) is not None:
+                ds[k] = round(float(ds[k]) * factor, 4)
+        out["drop_shadow"] = ds
+    return out
+
+
 def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float) -> list:
     old = float(old_scale or 1.0) or 1.0
     same_scale = abs(old - float(new_scale)) < 1e-9
@@ -865,6 +888,9 @@ def _rescale_price_layers(price_layers: list, old_scale: float, new_scale: float
                 # del transform (hypot(tr[0], tr[1])), igual que en onboarding.
                 pl["transform"] = [round(float(tr[i]) * factor, 6) for i in range(4)] + [
                     round(float(tr[i]) * factor, 4) for i in (4, 5)]
+            cal = pl.get("calibration")
+            if isinstance(cal, dict) and cal:
+                pl["calibration"] = _scale_calibration_dict(cal, factor)
         out.append(pl)
     return out
 
@@ -1003,6 +1029,9 @@ def _updated_page(page: dict, bg_name: str, bg_arr, doc, new_scale: float,
     page["background"] = bg_name
     page["background_exists"] = True
     page["shared_background"] = False
+    page["compositor_version"] = int(getattr(
+        __import__("autocarta.exporter.native_compositor", fromlist=["COMPOSITOR_VERSION"]),
+        "COMPOSITOR_VERSION", 2))
     page["background_info"] = {
         "width": int(bg_arr.shape[1]),
         "height": int(bg_arr.shape[0]),
@@ -1244,7 +1273,9 @@ def compile_template_preview_native_fast(source_file: str, blueprint: dict,
         if float(getattr(doc, "dpi", 0) or 0) > 0:
             manifest["source_dpi"] = float(doc.dpi)
     _maybe_finish_preview(manifest)
+    from autocarta.exporter.native_compositor import COMPOSITOR_VERSION
     manifest["generated_by"] = "autocarta.exporter.native_compositor"
+    manifest["compositor_version"] = COMPOSITOR_VERSION
     manifest["preview_only"] = True
     manifest.pop("preview_note", None)
     manifest_path = _write_manifest_atomic(manifest, out_compiled_dir)

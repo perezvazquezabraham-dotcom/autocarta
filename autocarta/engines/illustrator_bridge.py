@@ -7,8 +7,8 @@ Invariantes de seguridad (no negociables):
     ``SaveOptions.DONOTSAVECHANGES``. Los documentos ya abiertos por el usuario
     no se tocan. Las salidas siempre van a rutas NUEVAS (nunca sobre el .ai
     original).
-  * Las pruebas no lanzan la GUI: detectan Illustrator.exe con ``tasklist``
-    (igual que ``ps_dialogs.ps_pids``) y simulan el proceso externo.
+  * Las pruebas no lanzan la GUI: detectan Illustrator.exe con el snapshot
+    Win32 de procesos (``ps_dialogs.find_pids_by_exe``, igual que ``ps_pids``).
 """
 
 from __future__ import annotations
@@ -91,19 +91,34 @@ def find_illustrator_exe() -> str | None:
 
     roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")]
     roots += [r"C:\Program Files", r"C:\Program Files (x86)"]
+    try:
+        import ctypes as _ctypes
+        _drive_type = _ctypes.windll.kernel32.GetDriveTypeW
+    except Exception:  # noqa: BLE001 - no Windows
+        _drive_type = None
     for letter in string.ascii_uppercase:
         drive = letter + ":\\"
-        if os.path.isdir(drive):
+        if _drive_type is not None:
+            try:
+                is_fixed = _drive_type(drive) == 3  # DRIVE_FIXED
+            except Exception:  # noqa: BLE001
+                is_fixed = False
+        else:
+            is_fixed = os.path.isdir(drive)
+        if is_fixed:
             roots.append(os.path.join(drive, "Programas"))
     for root in roots:
         if not root or not os.path.isdir(root):
             continue
         for pattern in (
-            os.path.join(root, "Adobe", "Adobe Illustrator*", "**", "Illustrator.exe"),
-            os.path.join(root, "*", "Adobe Illustrator*", "**", "Illustrator.exe"),
-            os.path.join(root, "Adobe Illustrator*", "**", "Illustrator.exe"),
+            os.path.join(root, "Adobe", "Adobe Illustrator*", "Support Files",
+                         "Contents", "Windows", "Illustrator.exe"),
+            os.path.join(root, "Adobe Illustrator*", "Support Files",
+                         "Contents", "Windows", "Illustrator.exe"),
+            os.path.join(root, "*", "Adobe Illustrator*", "Support Files",
+                         "Contents", "Windows", "Illustrator.exe"),
         ):
-            found.extend(glob.glob(pattern, recursive=True))
+            found.extend(glob.glob(pattern))
 
     found = [p for p in found if os.path.isfile(p)]
     if not found:
@@ -118,13 +133,11 @@ def find_illustrator_exe() -> str | None:
 
 def illustrator_pids() -> list[int]:
     """PIDs de Illustrator.exe. Solo lectura: equivalente a ps_dialogs.ps_pids."""
-    tl = subprocess.run(
-        ["tasklist"], capture_output=True, text=True,
-        encoding="cp850", errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    ).stdout
-    return [int(line.split()[1]) for line in tl.splitlines()
-            if line.lower().startswith("illustrator.exe")]
+    try:
+        from autocarta.engines import ps_dialogs
+        return [int(pid) for pid in ps_dialogs.find_pids_by_exe("illustrator.exe")]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _cm(value: float) -> float:
