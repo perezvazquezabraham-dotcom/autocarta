@@ -3513,6 +3513,7 @@ body.is-resizing .sheet-table .row-resize-handle::after {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
   border-bottom: 1px solid var(--border-hairline);
 }
 .modal-title {
@@ -3543,6 +3544,7 @@ body.is-resizing .sheet-table .row-resize-handle::after {
   display: flex;
   gap: 4px;
   padding: 10px 22px 0;
+  flex-shrink: 0;
   border-bottom: 1px solid var(--border-hairline);
 }
 .mtab {
@@ -3559,6 +3561,8 @@ body.is-resizing .sheet-table .row-resize-handle::after {
 
 .modal-body {
   padding: 18px 22px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -3566,6 +3570,7 @@ body.is-resizing .sheet-table .row-resize-handle::after {
 }
 .modal-foot {
   padding: 14px 22px;
+  flex-shrink: 0;
   border-top: 1px solid var(--border-hairline);
   display: flex;
   justify-content: flex-end;
@@ -4335,6 +4340,8 @@ body.is-resizing .sheet-table .row-resize-handle::after {
 /* Responsivo para ventanas estrechas y escalas DPI de Windows 125% / 150% */
 @media (max-width: 1140px) {
   .shortcut-hint { display: none; }
+  .sheet-footer .sync-indicator,
+  .sheet-footer .currency-note { display: none; }
 }
 /* Mitad de pantalla (960px en 1080p): Hoja y Vista Previa lado a lado,
    con la previsualización estrecha para no tapar la columna de precios. */
@@ -4345,6 +4352,27 @@ body.is-resizing .sheet-table .row-resize-handle::after {
   .sheet-main-split.is-proof-open {
     grid-template-columns: minmax(0, 1fr) 1px min(var(--sheet-proof-width, 320px), 42vw);
   }
+  .sheet-grid-wrap {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+}
+@media (max-width: 980px) {
+  .topbar { padding: 0 14px; gap: 12px; }
+  .topbar-left { gap: 10px; }
+  .topbar-right { gap: 8px; }
+  body:not([data-view="home"]) .app-version-badge { display: none; }
+  .topbar-save-btn { padding: 0 10px; font-size: 12px; }
+  .brand-select-wrap { max-width: 170px; }
+  .sheet-footer { padding: 0 12px; gap: 8px; }
+  .sheet-footer .sheet-stats { display: none; }
+  .sheet-footer .sheet-filters {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .sheet-footer .sheet-filters::-webkit-scrollbar { display: none; }
 }
 /* Ventanas muy estrechas: cajón lateral compacto, nunca pantalla completa. */
 @media (max-width: 759px) {
@@ -4361,12 +4389,15 @@ body.is-resizing .sheet-table .row-resize-handle::after {
   }
 }
 @media (max-width: 820px) {
-  .topbar { padding: 0 12px; gap: 10px; }
-  .topbar-left { gap: 10px; }
+  .topbar { padding: 0 12px; gap: 8px; }
+  .topbar-left { gap: 8px; }
+  .topbar-right { gap: 6px; }
   .brand-wordmark { display: none; }
+  .brand-select-wrap { max-width: 135px; }
   .subbar { padding: 0 12px; }
   .spec-meta { display: none; }
   .seg-btn { padding: 0 10px; font-size: 11.5px; }
+  .seg-btn svg { display: none; }
 }
 
 body[data-reduced-motion="true"] *,
@@ -6209,21 +6240,24 @@ body[data-reduced-motion="true"] *::after {
   line-height: 1;
 }
 
-.audit-card { max-width: 720px; }
+.audit-card { max-width: 780px; }
 
 .audit-tabs {
   display: flex;
-  gap: 4px;
-  padding: 10px 22px 0;
+  gap: 2px;
+  padding: 10px 18px 0;
+  flex-shrink: 0;
   border-bottom: 1px solid var(--border-hairline);
   overflow-x: auto;
+  scrollbar-width: thin;
 }
 .audit-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 12px;
-  font-size: 12.5px;
+  flex-shrink: 0;
+  gap: 5px;
+  padding: 8px 10px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--ink-secondary);
   border-bottom: 2px solid transparent;

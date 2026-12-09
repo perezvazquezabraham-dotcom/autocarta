@@ -163,6 +163,27 @@ e u sinfonía paraíso súper francés clásica yucateca oaxaqueño oaxaqueña d
 campesino campesina granjero vaquero caballo maracuyá maracuya leña carbón montado
 montados florentino florentinos campestre rústico rústica
 azteca aztec gordita gorditas maya tolteca huasteca huasteco mixteca mixteco zapoteca zapoteco tlaxcalteca criollo criolla serrana tapatio tapatío tapatia tapatía costeño costeña regio regia sonorense chihuahuense
+cortesía consumo mesa mesas tazas descafeinado descafeinada descafeinados refill
+incluye incluyen incluido incluida incluidos incluidas acompañado acompañada acompañados acompañadas
+servido servida servidos servidas elegir elección opción opciones gusto cambio cambios
+persona personas disponibilidad sujeto sujeta horario horarios iva propina aplican restricciones
+mínimo mínima máximo máxima exclusivo exclusiva promoción promociones vigencia válido válida
+gratis gratuito gratuita calidad tostado tostada mezcla toque toques aroma cuerpo origen región
+preparado preparada hecho hecha momento día días tarde noche mañana semana solo únicamente
+también además entre sobre bajo hasta desde según cada cualquier alguno alguna algunos algunas
+ninguno ninguna puede pueden puedes pide pídelo prueba disfruta pregunta consulta solicita
+contiene alérgenos gluten lácteos ingredientes ingrediente descripción contenido calorías kcal
+tamaño tamaños favorito favoritos recomendado recomendada sugerencia edición limitada regular
+entera entero deslactosada deslactosado batida batido espolvoreado espolvoreada caramelizado
+caramelizada glaseado glaseada bañado bañada cubierto cubierta envuelto envuelta elaborado
+elaborada selección receta auténtico auténtica estilo tipo base capa capas gotas chorrito
+hojas ramita gajos cubos tiras láminas medallón medallones postre bebida alimento alimentos
+menú carta servicio atención cliente clientes comensal comensales barra cocina piedra vapor
+rompope mocachino moccachino caramel caramelo avellana avellanas amaretto agave splenda oscuro oscura
+semiamargo semiamarga betabel melón sandía kiwi durazno ciruela higo granada pistache pistaches
+chía linaza integral multigrano masa madre harina combo combos almuerzo merienda ave aves
+pavo pato dos tres cuatro cinco seis siete ocho nueve diez primera segunda tercera primero
+segundo tercero mitad triples sabor sabores temperatura
 """
 
 

@@ -5394,6 +5394,21 @@
     const cols = $("sheetTableCols");
     if (!cols) return;
     const keys = ["num", "dish", "locked", ...state.categories.map((cat) => `cat:${cat.code}`), "var"];
+    const defaultMinWidth = (key) => {
+      if (key === "num") return 52;
+      if (key === "dish") return 220;
+      if (key === "locked") return 112;
+      if (key === "var") return 96;
+      return 124;
+    };
+    const minTableWidth = keys.reduce((acc, key) => {
+      const custom = Number(state.sheetColWidths[key]);
+      return acc + (custom > 0 ? custom : defaultMinWidth(key));
+    }, 0);
+    const table = $("sheetTable");
+    if (table && table.style) {
+      table.style.minWidth = `${Math.round(minTableWidth)}px`;
+    }
     const signature = JSON.stringify(keys.map((key) => [key, Number(state.sheetColWidths[key]) || 0]));
     if (cols.dataset.signature === signature) return;
     cols.dataset.signature = signature;
@@ -5741,6 +5756,7 @@
         const col = sheetColumnElement(key);
         if (th) th.style.width = "";
         if (col) col.style.width = "";
+        if (typeof syncSheetColgroup === "function") syncSheetColgroup();
         saveSheetLayout();
         toast("Ancho de columna restaurado");
       });
@@ -5917,11 +5933,13 @@
     const onUp = () => {
       flush();
       cleanup();
+      if (typeof syncSheetColgroup === "function") syncSheetColgroup();
       saveSheetLayout();
     };
     const onCancel = () => {
       flush();
       cleanup();
+      if (typeof syncSheetColgroup === "function") syncSheetColgroup();
       saveSheetLayout();
     };
     document.body.classList.add("is-resizing");
@@ -9907,7 +9925,7 @@
     }
     const autoCount = issues.filter((item) => auditIsAutoFix(item)).length;
     const items = issues.map((item, idx) => {
-      const message = escapeHtml(auditTextMessage(item));
+      const message = auditTextMessage(item);
       const oldText = auditPick(item, ["old", "before", "original", "current", "texto_actual"]);
       const newText = auditPick(item, ["new", "after", "suggested", "fix", "replacement", "texto_corregido"]);
       const canEdit = oldText !== null;

@@ -9,6 +9,20 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.23.1 — 2026-12-08 · Correcciones del Revisor de carta (pestañas visibles, escape HTML simple, menos falsos positivos) y soporte real a media pantalla en laptops
+
+- **Revisor de carta (`webview_app/styles.css`, `webview_app/app.js`, `spellcheck.py`):**
+  - Pestañas del Revisor (`.audit-tabs` / `.audit-tab`) y encabezados/pies de modales (`.modal-head`, `.modal-tabs`, `.modal-foot`) blindados con `flex-shrink: 0` y `.modal-body` con `min-height: 0`: ya no se aplastan ni desaparecen cuando hay muchos hallazgos (incluso en 1200×800 y 1920×1080).
+  - Corregido el doble escape de HTML en los avisos del Revisor (`renderAuditText` escapaba dos veces `message`, mostrando `&#39;` y `&gt;` literales al usuario).
+  - Ampliado el vocabulario de prosa y hospitalidad en `spellcheck.py` (`cortesía`, `consumo`, `mesa`, `descafeinado`, `refill`, `incluye`, `acompañado`, `servido`, etc.) para eliminar falsos positivos peligrosos como `cortesía → cortes` y `consumo → consomé`.
+- **Trabajo a media pantalla en laptops (`webview_app/__init__.py`, `webview_app/app.js`, `webview_app/styles.css`):**
+  - Reducido `min_size` de ventana de `(1120, 700)` a `(680, 560)` para permitir acoplar AutoCarta a media pantalla (`Win + ←/→`) junto a Excel o un PDF en laptops 1366×768 y 1080p (con escala 100 %–150 %).
+  - `syncSheetColgroup` fija `minWidth` real en `.sheet-table` (garantizando mínimo 220px para `A · Platillo`): la columna de nombres de platillo ya no se aplasta ni desaparece a 760px con el panel de vista previa abierto ni con múltiples sucursales.
+  - Pie de Hoja (`.sheet-footer`) y barra superior (`.topbar`) adaptados a 680–1140px: oculta avisos secundarios para que los filtros y el zoom (`- 100% +`) nunca se recorten ni se truncuen.
+- **Importador de Excel tolerante a formatos reales (`excel/importer.py`, `tests/test_excel_dirty_corpus.py`):**
+  - `_as_price` ahora acepta formato europeo con o sin miles (`$1.250,00`, `$250,00`, `$99,50`) y monedas `MXN`/`USD`/`MN`/`M.N.` antes o después, incluso combinadas con `$` (`MXN $120`, `USD $18.50`), manteniendo el rechazo de gramajes, rangos, porcentajes y versiones (`1.23.1`).
+  - Corpus nuevo de pruebas de Excels sucios (44 casos: formatos de precio, fórmulas sin valor, encabezados repetidos, totales y multi-hoja).
+
 ## 1.23.0 — 2026-12-07 · Licencia comercial v3 (Nivel A): claves Ed25519 ligadas por equipo (`AC3`), anti-bypass en código compilado, Modo Demo sandbox con marca de agua y blindaje de auditoría adversarial
 
 - **Licenciamiento comercial v3 y código por equipo (`licensing.py`, `_build_flags.py`, `ed25519_verify.py`, `scripts/keygen_private.py`, `tests/test_v1230_licensing_v3.py`):**

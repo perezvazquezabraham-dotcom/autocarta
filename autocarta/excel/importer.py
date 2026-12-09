@@ -86,9 +86,9 @@ def canonical_name(value) -> str:
 
 
 _STR_PRICE_RE = re.compile(
-    r"^(?:(?:IND[ \t]+)?(?:(?:\+[ \t]*)?[$€])[ \t]*)?"
-    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    r"(?:[ \t]*(?:[$€]|MXN|IND\b))?$",
+    r"^(?:(?:IND[ \t]+)?(?:(?:\+[ \t]*)?(?:(?:MXN|USD|M\.?N\.?)[ \t]*)?[$€]|(?:MXN|USD|M\.?N\.?)[ \t]+)[ \t]*)?"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d+(?:[.,]\d{1,2})?|\d+\.\d+)"
+    r"(?:[ \t]*(?:[$€]|MXN|USD|M\.?N\.?|IND\b))?$",
     re.IGNORECASE,
 )
 
@@ -111,8 +111,21 @@ def _as_price(value):
         m = _STR_PRICE_RE.fullmatch(cleaned)
         if not m:
             return None
+        num = m.group("num")
+        if "," in num and "." in num:
+            if num.rfind(".") < num.rfind(","):
+                num = num.replace(".", "").replace(",", ".")  # europeo: 1.250,00
+            else:
+                num = num.replace(",", "")                    # miles US: 1,250.00
+        elif "," in num:
+            # Coma decimal europea (250,00 / 99,5) si hay 1-2 dígitos tras la única coma;
+            # si no, separador de miles US (1,250 / 1,250,000).
+            if num.count(",") == 1 and len(num.rsplit(",", 1)[1]) in (1, 2):
+                num = num.replace(",", ".")
+            else:
+                num = num.replace(",", "")
         try:
-            d = Decimal(m.group("num").replace(",", ""))
+            d = Decimal(num)
         except Exception:
             return None
     else:

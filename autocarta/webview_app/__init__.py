@@ -110,7 +110,7 @@ def launch_webview_app(
         js_api=bridge,
         width=1440,
         height=900,
-        min_size=(1120, 700),
+        min_size=(680, 560),
         background_color="#FBFAF7",
         text_select=True,
     )
