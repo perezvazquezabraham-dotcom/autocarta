@@ -184,6 +184,7 @@ semiamargo semiamarga betabel melón sandía kiwi durazno ciruela higo granada p
 chía linaza integral multigrano masa madre harina combo combos almuerzo merienda ave aves
 pavo pato dos tres cuatro cinco seis siete ocho nueve diez primera segunda tercera primero
 segundo tercero mitad triples sabor sabores temperatura
+refrito asadero morada picada picosita chícharo codillo macha vegetal cambray deshebrado deshebrada
 """
 
 
@@ -316,8 +317,10 @@ def _accepted_forms():
             forms.add(word[:-1] + "o")
             forms.add(word[:-1] + "os")
         stem = word[:-1] if word.endswith("s") else word
+        vstem = stem[:-1] if len(stem) >= 4 and stem[-1] in "aoe" else stem
         for suffix in ("ito", "ita", "itos", "itas", "cito", "cita", "citos", "citas"):
             forms.add(stem + suffix)
+            forms.add(vstem + suffix)
             forms.add(word + suffix)
     return frozenset(forms)
 

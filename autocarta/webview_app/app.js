@@ -2138,7 +2138,7 @@
           </div>
           <textarea class="global-text-editor" data-global-text-key="${key}" placeholder="Escribe el texto que debe aparecer en todas las páginas…">${escapeHtml(value)}</textarea>
           <div class="global-text-actions">
-            <button type="button" class="secondary-btn" data-global-text-apply="${key}">Aplicar en ${pageCount} páginas</button>
+            <button type="button" class="secondary-btn" data-global-text-apply="${key}">Aplicar en ${pageCount} ${pageCount === 1 ? "página" : "páginas"}</button>
             <button type="button" class="secondary-btn" data-global-text-restore="${key}" ${edited ? "" : "hidden"}>Restaurar</button>
           </div>
         </div>`;

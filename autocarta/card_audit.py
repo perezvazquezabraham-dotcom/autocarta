@@ -45,7 +45,8 @@ _LOREM_RE = re.compile(r"lorem\s+ipsum", re.IGNORECASE)
 _PUNCT_END = ".):?!,;…"
 _TRAILING_STOPWORDS = {
     "de", "con", "y", "o", "en", "a", "para", "del", "al", "la", "el",
-    "las", "los", "su", "sus",
+    "las", "los", "su", "sus", "mi", "mis", "tu", "tus",
+    "nuestro", "nuestra", "nuestros", "nuestras",
 }
 
 # Errores de dedo reales del español gastronómico (alta precisión).
@@ -334,6 +335,10 @@ def _scan_layer_texts(layer: dict, raw: str, template_id, template_name: str,
         price_at = line.find("$")
         for m in _DOUBLE_SPACE_RE.finditer(line):
             if line[m.end():m.end() + 1] == "\t":
+                continue
+            # Solo espacios dobles reales *dentro* de la prosa; ignora sangría,
+            # espacios invisibles al final de línea y líneas solo con espacios.
+            if not line[:m.start()].strip() or not line[m.end():].strip():
                 continue
             if price_at >= 0:
                 # BUG-24: con precio solo se marca el doble espacio

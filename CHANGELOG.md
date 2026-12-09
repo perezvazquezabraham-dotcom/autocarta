@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.23.2 — 2026-12-08 · Limpieza de falsos positivos reales del Revisor de carta, diminutivos en español, corpus Excel→Revisor y singular en Globales
+
+- **Corrector y Revisor de carta (`spellcheck.py`, `card_audit.py`):**
+  - Arreglado de raíz el generador de diminutivos en `_accepted_forms` (recorta vocal final `a/o/e` antes de `-ito/-ita/-itos/-itas` para aceptar `cebollitas`, `jarochita`, `tortillitas`, `tostaditas`, etc.) y agregadas 12 palabras reales de cartas mexicanas (`refrito`, `asadero`, `morada`, `picada`, `picosita`, `chícharo`, `codillo`, `macha`, `vegetal`, `cambray`, `deshebrado`, `deshebrada`), eliminando los 11 falsos positivos detectados en cartas reales (`chícharo → chicharrón`, `macha → matcha`, `refritos → fritos`, `morada → mora`, `codillo → caldillo`, `vegetales → vegetables`, etc.).
+  - `double_space` en `card_audit.py` ignora espacios invisibles al final de línea, sangría inicial y líneas solo con espacios (solo marca dobles espacios reales *dentro* de la prosa).
+  - `_TRAILING_STOPWORDS` incluye posesivos (`mi`, `mis`, `tu`, `tus`, `nuestro/a/s`) para evitar falsos `missing_period` en cortes de línea de nombres propios (`"el mole de Mi \rViejo Pueblito"`).
+- **UI Globales (`webview_app/app.js`):** botón de textos repetidos usa singular correcto (`Aplicar en 1 página` vs `Aplicar en N páginas`).
+- **Pruebas (`tests/test_excel_to_audit_corpus.py`, `tests/test_v1231_revisor_and_halfscreen.py`):** nuevo corpus de integración Excel sucio + multisucursal + fórmulas con/sin caché → `card_audit` (8 casos) y regresiones de falsos positivos reales.
+
 ## 1.23.1 — 2026-12-08 · Correcciones del Revisor de carta (pestañas visibles, escape HTML simple, menos falsos positivos) y soporte real a media pantalla en laptops
 
 - **Revisor de carta (`webview_app/styles.css`, `webview_app/app.js`, `spellcheck.py`):**

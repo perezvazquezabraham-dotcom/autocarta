@@ -112,3 +112,49 @@ def test_sheet_footer_and_topbar_have_half_screen_responsive_rules():
     assert ".sheet-footer .sheet-stats { display: none; }" in STYLES_CSS
     assert ".sheet-footer .sheet-filters {" in STYLES_CSS
     assert "overflow-x: auto;" in STYLES_CSS
+
+
+# --------------------------------------------------------------------------- #
+# 3) Regresiones v1.23.2: falsos positivos reales en cartas mexicanas,        #
+#    diminutivos, espacios invisibles al final de línea y plural en Globales  #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("phrase", [
+    "Frijoles refritos con queso, guacamole, nopal y cebollitas cambray.",
+    "Queso asadero (150 g), cebolla morada y cebolla picada.",
+    "Suave panza (200 g) picosita en caldillo.",
+    "Atún (75 g) acompañado de grano de elote, chícharo, mix de lechugas.",
+    "Pozole con codillo o pollo deshebrado y una jarochita.",
+    "Guacamole, salsa macha, pollo, tocino y vegetales.",
+    "Tortillitas recién hechas y tostaditas crujientes.",
+])
+def test_real_card_spanish_and_diminutives_have_no_false_positive_typos(phrase):
+    res = check_dish_name(phrase)
+    typos = [f for f in res["flags"] if f["severity"] == "typo"]
+    assert typos == [], f"Falsos positivos en {phrase!r}: {typos}"
+
+
+def test_card_audit_ignores_trailing_spaces_and_possessive_line_wrap():
+    raw = (
+        "Con crema batida y caramelo.  \r"
+        "   \r"
+        "Tortillas bañadas con nuestros tradicionales moles: rojo, verde y el mole de Mi \r"
+        "Viejo Pueblito."
+    )
+    inspect = {
+        "layers": [{
+            "index": 0,
+            "path": "Pag 1 / Comidas",
+            "name": "Comidas",
+            "visible": True,
+            "text": {"text": raw},
+        }],
+        "groups": [],
+    }
+    findings = audit_template_texts(inspect, template_id=1, template_name="Comidas")
+    assert [f for f in findings if f["kind"] == "double_space"] == []
+    assert [f for f in findings if f["kind"] == "missing_period"] == []
+
+
+def test_global_text_apply_button_uses_singular_for_one_page():
+    assert 'Aplicar en ${pageCount} ${pageCount === 1 ? "página" : "páginas"}' in APP_JS
+
