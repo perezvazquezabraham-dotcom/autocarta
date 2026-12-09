@@ -158,3 +158,15 @@ def test_card_audit_ignores_trailing_spaces_and_possessive_line_wrap():
 def test_global_text_apply_button_uses_singular_for_one_page():
     assert 'Aplicar en ${pageCount} ${pageCount === 1 ? "página" : "páginas"}' in APP_JS
 
+
+@pytest.mark.parametrize("bad_text", [
+    "Tortcita de jamón",
+    "Tortcitas",
+    "Amargitas",
+])
+def test_diminutive_rule_still_catches_real_typos(bad_text):
+    res = check_dish_name(bad_text)
+    typos = [f for f in res["flags"] if f["severity"] == "typo"]
+    assert typos, f"Debió marcar typo en {bad_text!r}"
+
+

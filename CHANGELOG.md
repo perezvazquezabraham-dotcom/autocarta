@@ -9,6 +9,12 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.23.4 — 2026-12-08 · Blindaje pre-empaquetado (diminutivos estrictos, mínimo en columna Platillo, aviso de bloqueo SQLite en Excel y singular en exportación)
+
+- **Corrector ortográfico (`spellcheck.py`):** restringida la regla de diminutivos con recorte de vocal a `-ito/-ita/-itos/-itas` (sin `-cito/-cita` ni raíces terminadas en `c`/`g`), conservando `cebollitas`/`jarochita`/`tortillitas` limpios mientras vuelve a atrapar typos reales como `Tortcita`, `Tortcitas` y `Amargitas`.
+- **Hoja y Exportar (`webview_app/app.js`):** `syncSheetColgroup` respeta el ancho mínimo base de la tabla aunque haya un ancho guardado estrecho, `startColumnResize` fija mínimo de `120px` en `A · Platillo` y el resumen de exportación usa singular correcto (`1 archivo` vs `N archivos`).
+- **Sincronización Excel (`excel_sync.py`):** distingue `sqlite3.OperationalError` por archivo bloqueado/ocupado con mensaje accionable («Otra ventana de AutoCarta está usando este archivo; ciérrala e inténtalo de nuevo.»).
+
 ## 1.23.3 — 2026-12-08 · Modal Exportar sin solape a media pantalla, aviso preventivo en Modo Demo, intercambio automático en Unificar y mensajes sin jerga técnica
 
 - **UI Exportar, Modo Demo y Unificar variantes (`webview_app/styles.css`, `webview_app/app.js`, `webview_app/index.html`):**

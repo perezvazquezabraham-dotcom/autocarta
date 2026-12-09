@@ -1335,6 +1335,12 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
             pass
         conn.close()
         logger.debug("No se pudieron aplicar los cambios de Excel: %s", exc)
+        if isinstance(exc, sqlite3.OperationalError) and any(
+            tok in str(exc).lower() for tok in ("locked", "busy")
+        ):
+            return {"ok": False, "error": (
+                "Otra ventana de AutoCarta está usando este archivo; "
+                "ciérrala e inténtalo de nuevo.")}
         return {"ok": False, "error": (
             "No se pudieron aplicar los cambios y no quedó nada guardado. "
             "Vuelve a comparar el Excel e inténtalo de nuevo.")}

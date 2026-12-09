@@ -317,11 +317,13 @@ def _accepted_forms():
             forms.add(word[:-1] + "o")
             forms.add(word[:-1] + "os")
         stem = word[:-1] if word.endswith("s") else word
-        vstem = stem[:-1] if len(stem) >= 4 and stem[-1] in "aoe" else stem
         for suffix in ("ito", "ita", "itos", "itas", "cito", "cita", "citos", "citas"):
             forms.add(stem + suffix)
-            forms.add(vstem + suffix)
             forms.add(word + suffix)
+        if len(stem) >= 4 and stem[-1] in "aoe" and stem[-2] not in "cg":
+            vstem = stem[:-1]
+            for suffix in ("ito", "ita", "itos", "itas"):
+                forms.add(vstem + suffix)
     return frozenset(forms)
 
 

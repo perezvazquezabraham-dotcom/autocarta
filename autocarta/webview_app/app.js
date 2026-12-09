@@ -5404,7 +5404,8 @@
     };
     const minTableWidth = keys.reduce((acc, key) => {
       const custom = Number(state.sheetColWidths[key]);
-      return acc + (custom > 0 ? custom : defaultMinWidth(key));
+      const baseMin = defaultMinWidth(key);
+      return acc + (custom > 0 ? Math.max(custom, baseMin) : baseMin);
     }, 0);
     const table = $("sheetTable");
     if (table && table.style) {
@@ -5907,7 +5908,7 @@
     if (!key || !th) return;
     const startX = e.clientX;
     const startW = th.getBoundingClientRect().width;
-    const minW = key === "num" ? 44 : 60;
+    const minW = key === "num" ? 44 : (key === "dish" ? 120 : 60);
     const maxW = key === "num" ? 140 : 520;
     const col = sheetColumnElement(key);
     let pendingW = startW;
@@ -10882,7 +10883,7 @@
           ? `<ul class="export-result-warnings">${saveWarnings.map((warn) => `<li>${escapeHtml(warn)}</li>`).join("")}</ul>`
           : "";
         box.innerHTML = `
-          <strong>Exportación lista (${(res.files || []).length} archivos)</strong><br/>
+          <strong>Exportación lista (${(res.files || []).length} ${(res.files || []).length === 1 ? "archivo" : "archivos"})</strong><br/>
           <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
           ${forcedNote}
           ${warningsNote}
