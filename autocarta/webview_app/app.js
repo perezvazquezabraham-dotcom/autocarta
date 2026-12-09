@@ -757,11 +757,11 @@
 
   async function api(method, ...args) {
     if (!hasBridge()) {
-      return { ok: false, error: "Sin conexión pywebview (modo solo lectura)." };
+      return { ok: false, code: "no_bridge", error: "Sin conexión con la aplicación. Por ahora solo puedes revisar; los cambios no se guardarán." };
     }
     const fn = window.pywebview.api[method];
     if (typeof fn !== "function") {
-      return { ok: false, error: `Método no disponible en puente: ${method}` };
+      return { ok: false, code: "method_unavailable", error: "Esa acción no está disponible en esta versión de AutoCarta." };
     }
     try {
       const res = await fn(...args);
@@ -777,7 +777,8 @@
       }
       return res;
     } catch (err) {
-      return { ok: false, error: String(err && err.message ? err.message : err) };
+      console.error(`Error al ejecutar ${method}:`, err);
+      return { ok: false, code: "bridge_error", error: "Algo salió mal al hacer eso. Inténtalo de nuevo y, si sigue, reinicia AutoCarta." };
     }
   }
 
@@ -1368,7 +1369,7 @@
         lbl.textContent = "Diagnóstico";
       } else if (doc.ok) {
         dot.classList.add("is-warn");
-        lbl.textContent = `${doc.warnings.length} aviso(s)`;
+        lbl.textContent = `${doc.warnings.length} ${doc.warnings.length === 1 ? "aviso" : "avisos"}`;
       } else {
         dot.classList.add("is-err");
         if (btn) btn.classList.add("has-alert");
@@ -1909,7 +1910,7 @@
     ]);
     if (seq !== contextSeq) return;
     let globalsRes = loadedGlobals;
-    if (!globalsRes || (!globalsRes.ok && /Método no disponible/.test(String(globalsRes.error || "")))) {
+    if (!globalsRes || (!globalsRes.ok && (globalsRes.code === "method_unavailable" || /no está disponible/i.test(String(globalsRes.error || ""))))) {
       const alt = await api("get_global_complements", state.activeBrand.code, state.activeCategory.code, state.activeMenu);
       if (alt && alt.ok) globalsRes = alt;
     }
@@ -2282,7 +2283,7 @@
       $("expPageFrom").max = "1";
       $("expPageTo").max = "1";
       $("expPageTo").value = "1";
-      $("expPageRangeHint").textContent = "Total: 0 página(s)";
+      $("expPageRangeHint").textContent = "Total: 0 páginas";
       renderPagePaginator();
       return;
     }
@@ -2311,7 +2312,7 @@
       $("expPageFrom").max = "1";
       $("expPageTo").max = "1";
       $("expPageTo").value = "1";
-      $("expPageRangeHint").textContent = "Total: 0 página(s)";
+      $("expPageRangeHint").textContent = "Total: 0 páginas";
       renderPagePaginator();
       return;
     }
@@ -2325,7 +2326,7 @@
       $("expPageFrom").max = String(state.pages.length || 1);
       $("expPageTo").max = String(state.pages.length || 1);
       $("expPageTo").value = String(state.pages.length || 1);
-      $("expPageRangeHint").textContent = `Total: ${state.pages.length} página(s)`;
+      $("expPageRangeHint").textContent = `Total: ${state.pages.length} ${state.pages.length === 1 ? "página" : "páginas"}`;
     }
     renderPagePaginator();
   }
@@ -2485,7 +2486,7 @@
     list.innerHTML = templates.map((t) => {
       const pages = t.compiled ? (t.compiled_pages || 0) : 0;
       const status = t.compiled
-        ? `${pages} página(s) · Vista previa lista`
+        ? `${pages} ${pages === 1 ? "página" : "páginas"} · Vista previa lista`
         : "Sin vista previa compilada";
       const menu = String(t.menu_type || "general");
       return `
@@ -6220,7 +6221,7 @@
     const refEnd = `${colLetter(2 + cMax)}${rMax + 1}`;
     const refText = refStart === refEnd ? refStart : `${refStart}:${refEnd}`;
     $("formulaRefBox").textContent = refText;
-    $("selectionSummaryInline").textContent = `${state.selectedCells.length} celda(s)`;
+    $("selectionSummaryInline").textContent = `${state.selectedCells.length} ${state.selectedCells.length === 1 ? "celda" : "celdas"}`;
 
     if (state.selectedCells.length === 1) {
       const val = parseNumeric(state.selectedCells[0].entry && state.selectedCells[0].entry.active_price);
@@ -6754,7 +6755,7 @@
       });
       if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
       $("formulaPreviewBadge").hidden = true;
-      toast(`Aplicado a ${cells.length} celda(s) en un solo lote`);
+      toast(`Aplicado a ${cells.length} ${cells.length === 1 ? "celda" : "celdas"} en un solo lote`);
       updateSheetSelectionVisuals();
       scheduleSheetProof(80, true);
       loadOverflowFlags();
@@ -6767,7 +6768,12 @@
         applyBulkItemsTo(cells, bulkRes.items);
         $("formulaPreviewBadge").hidden = true;
         const applied = bulkRes.applied != null ? bulkRes.applied : ids.length;
-        toast(`Aplicado a ${applied} celda(s) en un solo lote`);
+        const failed = Array.isArray(bulkRes.errors) ? bulkRes.errors.length : 0;
+        if (failed) {
+          toast(`Se aplicaron ${applied} ${applied === 1 ? "precio" : "precios"}, pero ${failed} ${failed === 1 ? "precio no se pudo aplicar" : "precios no se pudieron aplicar"}. Revisa los precios que quedaron sin cambio.`, true);
+        } else {
+          toast(`Aplicado a ${applied} ${applied === 1 ? "celda" : "celdas"} en un solo lote`);
+        }
         if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
         updateSheetSelectionVisuals();
         scheduleSheetProof(80, true);
@@ -6789,7 +6795,7 @@
     }
     if (okCount) {
       $("formulaPreviewBadge").hidden = true;
-      toast(`Aplicado a ${okCount} celda(s)`);
+      toast(`Aplicado a ${okCount} ${okCount === 1 ? "celda" : "celdas"}`);
       if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
       updateSheetSelectionVisuals();
       scheduleSheetProof(80, true);
@@ -6833,7 +6839,7 @@
       updateSheetSelectionVisuals();
       if (changed) scheduleSheetProof(180, true);
       loadOverflowFlags();
-      if (changed) toast(`Restauradas ${changed} celda(s) a su precio base`, false, "cell_reset");
+      if (changed) toast(changed === 1 ? "Restaurada 1 celda a su precio base" : `Restauradas ${changed} celdas a su precio base`, false, "cell_reset");
     });
   }
 
@@ -6891,7 +6897,7 @@
     const bridge = bridgeApi();
 
     const finish = (applied) => {
-      toast(`Rellenado hacia abajo en ${applied} celda(s)`, false, "fill_down");
+      toast(`Rellenado hacia abajo en ${applied} ${applied === 1 ? "celda" : "celdas"}`, false, "fill_down");
       renderSheetGrid();
       updateSheetSelectionVisuals();
       scheduleSheetProof(180, true);
@@ -6926,7 +6932,7 @@
   async function runUndo() {
     const res = await api("undo_last_batch", activeBrandId());
     if (res.ok && res.rolled_back) {
-      toast(`Lote #${res.rolled_back} revertido`);
+      toast("Cambio revertido");
       await refreshActiveContext();
       if (state.view === "sheet") scheduleSheetProof(180, true);
     } else {
@@ -6937,7 +6943,7 @@
   async function runRedo() {
     const res = await api("redo_last_batch", activeBrandId());
     if (res.ok && res.redone) {
-      toast(`Lote #${res.redone} rehecho`);
+      toast("Cambio rehecho");
       await refreshActiveContext();
       if (state.view === "sheet") scheduleSheetProof(180, true);
     } else {
@@ -7236,7 +7242,7 @@
     if (pending > 0) {
       box.hidden = false;
       const text = $("exportSpellWarningText");
-      if (text) text.textContent = `Hay ${pending} palabra(s) que podrían estar mal escritas.`;
+      if (text) text.textContent = pending === 1 ? "Hay 1 palabra que podría estar mal escrita." : `Hay ${pending} palabras que podrían estar mal escritas.`;
       if (chk) chk.checked = false;
     } else {
       box.hidden = true;
@@ -7701,6 +7707,18 @@
     const source = $("unifySourceSelect");
     const target = $("unifyTargetSelect");
     if (!source || !target) return;
+    // Si el usuario elige en un select la carta que ya está en el otro, se intercambian solos.
+    if (autoDetect !== true && source.value && source.value === target.value) {
+      const prevSource = state.unifyLastSource;
+      const prevTarget = state.unifyLastTarget;
+      if (prevSource && source.value !== prevSource) {
+        target.value = prevSource;
+      } else if (prevTarget && target.value !== prevTarget) {
+        source.value = prevTarget;
+      }
+    }
+    state.unifyLastSource = source.value || "";
+    state.unifyLastTarget = target.value || "";
     const seq = ++unifyVariantsSeq;
     state.unifyLoading = true;
     state.unifyVariants = null;
@@ -7728,6 +7746,8 @@
     if (res.target_variant && Array.from(target.options).some((o) => o.value === res.target_variant)) {
       target.value = res.target_variant;
     }
+    state.unifyLastSource = source.value || "";
+    state.unifyLastTarget = target.value || "";
     state.unifyVariants = {
       variants: Array.isArray(res.variants) ? res.variants : [],
       candidates: Array.isArray(res.candidates) ? res.candidates : [],
@@ -7763,6 +7783,8 @@
       : state.categories.find((cat) => cat.code !== sourceCode).code;
     source.value = sourceCode;
     target.value = targetCode;
+    state.unifyLastSource = source.value || "";
+    state.unifyLastTarget = target.value || "";
     openModal("unifyVariantsModal");
     loadUnifyVariantsPreview(true);
   }
@@ -7803,6 +7825,12 @@
     } finally {
       if (modal && !document.querySelector(".modal-backdrop:not([hidden])")) modal.hidden = false;
     }
+  }
+
+  function syncExportTifDemoNotice() {
+    const note = $("expTifDemoNotice");
+    if (!note) return;
+    note.hidden = !(state.demoMode && state.license && state.license.required && !state.license.active);
   }
 
   function setExportBusy(busy) {
@@ -8436,7 +8464,7 @@
       $("expPageRangeLabel").textContent = `Solo la página actual (${pageTag}) o un rango`;
     }
     if ($("expPageRangeHint")) {
-      $("expPageRangeHint").textContent = `Total: ${state.pages.length || 1} página(s)`;
+      $("expPageRangeHint").textContent = `Total: ${state.pages.length || 1} ${(state.pages.length || 1) === 1 ? "página" : "páginas"}`;
     }
     if ($("expBaseName")) $("expBaseName").value = suggestExportBaseName();
     syncExportGate();
@@ -8551,11 +8579,11 @@
     dot.hidden = missing === 0 && replaced === 0;
     dot.classList.toggle("is-warn", missing > 0);
     dot.title = missing > 0
-      ? `${missing} fuente(s) faltante(s) en este equipo`
-      : (replaced > 0 ? `${replaced} reemplazo(s) de fuente activo(s)` : "");
+      ? `${missing} ${missing === 1 ? "fuente faltante" : "fuentes faltantes"} en este equipo`
+      : (replaced > 0 ? `${replaced} ${replaced === 1 ? "reemplazo de fuente activo" : "reemplazos de fuente activos"}` : "");
     if (btn) {
       btn.title = missing > 0
-        ? `Faltan ${missing} fuente(s). Cambia fuentes de la carta por otras instaladas en tu PC`
+        ? (missing === 1 ? "Falta 1 fuente. Cambia fuentes de la carta por otras instaladas en tu PC" : `Faltan ${missing} fuentes. Cambia fuentes de la carta por otras instaladas en tu PC`)
         : "Cambiar fuentes de la carta por otras instaladas en tu PC";
     }
   }
@@ -8688,7 +8716,7 @@
       const empty = document.createElement("p");
       empty.className = "font-family-empty";
       empty.textContent = available.length
-        ? `La familia destino tiene ${available.length} estilo(s), pero ninguno coincide con la familia origen.`
+        ? `La familia destino tiene ${available.length} ${available.length === 1 ? "estilo" : "estilos"}, pero ninguno coincide con la familia origen.`
         : "Elige una familia de origen y una familia instalada destino.";
       box.appendChild(empty);
     }
@@ -8741,7 +8769,7 @@
       applied += 1;
     });
     renderFontReplaceTable();
-    if (applied) toast(`Preparado el reemplazo de ${applied} fuente(s). Revisa la tabla y aplica los cambios.`, false, "fonts_prepare");
+    if (applied) toast(`Preparado el reemplazo de ${applied} ${applied === 1 ? "fuente" : "fuentes"}. Revisa la tabla y aplica los cambios.`, false, "fonts_prepare");
   }
 
   function fontStyleLabel(styleKey, entry) {
@@ -9080,7 +9108,9 @@
 
   function notifyUnlinkedMasters(count) {
     if (!count) return;
-    toast(`Faltan ubicar ${count} archivo(s) maestro(s) .tif/.psd. Puedes exportar JPG/PDF ya mismo; para TIF en Photoshop usa "Ubicar carpeta de maestros…".`);
+    toast(count === 1
+      ? `Falta ubicar 1 archivo maestro .tif/.psd. Puedes exportar JPG/PDF ya mismo; para TIF en Photoshop usa "Ubicar carpeta de maestros…".`
+      : `Faltan ubicar ${count} archivos maestros .tif/.psd. Puedes exportar JPG/PDF ya mismo; para TIF en Photoshop usa "Ubicar carpeta de maestros…".`);
   }
 
   function renderExportRelinkNotice(count) {
@@ -9162,8 +9192,8 @@
         .slice(0, 3);
       const tip = reasons.length
         ? reasons.join(" · ")
-        : `${overflowCount} posible(s) desbordamiento(s) tipográfico(s)`;
-      badges.push(`<span class="preflight-badge is-warn" title="${escapeHtml(tip)}">${overflowCount} desborde(s)</span>`);
+        : (overflowCount === 1 ? "1 posible desbordamiento tipográfico" : `${overflowCount} posibles desbordamientos tipográficos`);
+      badges.push(`<span class="preflight-badge is-warn" title="${escapeHtml(tip)}">${overflowCount} ${overflowCount === 1 ? "desborde" : "desbordes"}</span>`);
     }
     const missingFonts = Array.isArray(res.missing_fonts) ? res.missing_fonts.filter(Boolean) : [];
     state.lastPreflightMissingFonts = missingFonts;
@@ -10664,12 +10694,12 @@
     renderAuditBadges();
     closeModal("auditModal");
     const parts = [];
-    if (picked.length) parts.push(`${picked.length} corrección(es) de texto`);
+    if (picked.length) parts.push(`${picked.length} ${picked.length === 1 ? "corrección de texto" : "correcciones de texto"}`);
     if (pickedDishes.length) {
       parts.push(`${pickedDishes.length} ${pickedDishes.length === 1 ? "platillo" : "platillos"} a quitar`);
     }
     toast(parts.length
-      ? `${parts.join(" y ")} guardado(s) para la próxima exportación`
+      ? `${parts.join(" y ")} ${parts.length === 1 ? "guardado" : "guardados"} para la próxima exportación`
       : "No hay cambios seleccionados");
   }
 
@@ -12228,7 +12258,7 @@
       );
       updateQuickApplyState();
       if (hasIssues) {
-        toast(`Se aplicaron ${Number(summary.changes) || 0} cambio(s). Revisa abajo qué quedó fuera.`, false);
+        toast(`Se aplicaron ${Number(summary.changes) || 0} ${(Number(summary.changes) || 0) === 1 ? "cambio" : "cambios"}. Revisa abajo qué quedó fuera.`, false);
         return; // deja leer el resumen dentro del modal
       }
       closeModal("importModal");
@@ -12252,7 +12282,7 @@
         .map((match) => match.display_name || match.name || `#${match.product_price_id}`)
         .filter(Boolean);
       const msg = unmatched.length
-        ? `${unmatched.length} platillo(s) sin coincidencia${names.length ? `: ${names.join(", ")}${unmatched.length > names.length ? "…" : ""}` : ""}`
+        ? `${unmatched.length} ${unmatched.length === 1 ? "platillo sin coincidencia" : "platillos sin coincidencia"}${names.length ? `: ${names.join(", ")}${unmatched.length > names.length ? "…" : ""}` : ""}`
         : ((res && res.error) || "No se encontraron precios para actualizar");
       toast(msg, true);
       updateQuickApplyState();
@@ -12263,7 +12293,7 @@
       const names = unmatched.slice(0, 5)
         .map((match) => match.display_name || match.name || `#${match.product_price_id}`)
         .filter(Boolean);
-      toast(`${quickToast} · ${matches.length} actualizado(s); ${unmatched.length} sin coincidencia${names.length ? `: ${names.join(", ")}${unmatched.length > names.length ? "…" : ""}` : ""}`, true);
+      toast(`${quickToast} · ${matches.length} ${matches.length === 1 ? "actualizado" : "actualizados"}; ${unmatched.length} sin coincidencia${names.length ? `: ${names.join(", ")}${unmatched.length > names.length ? "…" : ""}` : ""}`, true);
     } else {
       toast(quickToast);
     }
@@ -12402,7 +12432,7 @@
       } else if (row.structure === "pag_folders") parts.push(`${row.pages_count} páginas`);
       else if (row.structure === "artboards") parts.push(`${row.pages_count} Mesas de trabajo`);
       else if (row.structure === "single_page") parts.push("Página única");
-      else if (row.pages_count) parts.push(`${row.pages_count} página(s)`);
+      else if (row.pages_count) parts.push(`${row.pages_count} ${row.pages_count === 1 ? "página" : "páginas"}`);
       if (row.prices_count) parts.push(`${row.prices_count} precios`);
       else if (row.dishes_count) parts.push(`${row.dishes_count} platillos`);
       if (row.multi_price_dishes) parts.push(`${row.multi_price_dishes} con varios precios`);
@@ -13483,6 +13513,7 @@
       resetExportOptions();
       focusExportPreviewOnCurrentPage();
       openModal("exportModal");
+      syncExportTifDemoNotice();
       updateExportSpellingGate();
       syncExportTextFixesNote();
       refreshExportPreflight();
@@ -13786,7 +13817,7 @@
           updateSheetSelectionVisuals();
           scheduleSheetProof(180, true);
           loadOverflowFlags();
-          toast(`Redondeo aplicado a ${changed} celda(s)`, false, "rounding");
+          toast(`Redondeo aplicado a ${changed} ${changed === 1 ? "celda" : "celdas"}`, false, "rounding");
           return;
         }
       }
@@ -14126,7 +14157,7 @@
       if (!text) return;
       e.preventDefault();
       if (e.clipboardData) e.clipboardData.setData("text/plain", text);
-      toast(`Copiadas ${state.selectedCells.length} celda(s)`, false, "copy_cells");
+      toast(state.selectedCells.length === 1 ? "Copiada 1 celda" : `Copiadas ${state.selectedCells.length} celdas`, false, "copy_cells");
     });
 
     // Ctrl+V directo: pega una matriz desde Excel en las celdas seleccionadas.
@@ -14195,12 +14226,12 @@
       $("renderEngineSelect").addEventListener("change", async (e) => {
         const res = await api("set_render_engine", e.target.value);
         if (!res || res.ok === false) {
-          toast((res && res.error) || "No se pudo cambiar el motor de renderizado", true);
+          toast((res && res.error) || "No se pudo cambiar cómo se generan las imágenes", true);
           return;
         }
         syncRenderEngineUi(res.render_engine || res);
         const labels = { auto: "Automático", photoshop: "Solo Photoshop", native: "Sin Photoshop" };
-        toast(`Motor de renderizado: ${labels[e.target.value] || e.target.value}`);
+        toast(`Cómo se generan las imágenes: ${labels[e.target.value] || e.target.value}`);
       });
     }
     $("btnBackupZip").addEventListener("click", async () => {
@@ -14471,17 +14502,18 @@
       if (heading && /Iniciando/i.test(heading.textContent || "")) {
         heading.textContent = "Error al iniciar AutoCarta";
       }
-      toast(`Error al iniciar AutoCarta: ${err && err.message ? err.message : err}`, true, "boot_err");
+      toast("No se pudo iniciar AutoCarta. Inténtalo de nuevo; si el problema sigue, reinicia la aplicación.", true, "boot_err");
     });
   }
 
   function handleUnexpectedUiError(detail) {
+    console.error("Error inesperado en la interfaz:", detail);
     if ($("previewLoader")) $("previewLoader").hidden = true;
     const heading = $("activePageHeading");
     if (heading && /Iniciando/i.test(heading.textContent || "")) {
       heading.textContent = "Error al cargar la vista";
     }
-    toast(`Error inesperado en la interfaz: ${detail}`, true, "ui_runtime_err");
+    toast("Algo salió mal en la pantalla. Inténtalo de nuevo; si sigue, reinicia AutoCarta.", true, "ui_runtime_err");
   }
   window.addEventListener("error", (e) => {
     if (e && e.message) handleUnexpectedUiError(e.message);

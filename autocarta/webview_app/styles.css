@@ -4952,15 +4952,18 @@ body[data-reduced-motion="true"] *::after {
 }
 @media (max-width: 900px) {
   #exportModal .modal-card.modal-export-preview .modal-body {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     overflow-y: auto;
   }
   .export-controls-col {
+    flex: 0 0 auto;
+    min-height: auto;
     max-height: none;
     overflow: visible;
     padding-right: 0;
   }
-  .export-preview-col { min-height: 360px; }
+  .export-preview-col { flex: 0 0 auto; min-height: 360px; }
 }
 .export-advanced {
   flex-shrink: 0;
@@ -5096,6 +5099,10 @@ body[data-reduced-motion="true"] *::after {
   font-size: 11.5px;
   line-height: 1.3;
   white-space: normal;
+}
+.exp-tif-demo-notice {
+  color: var(--warn);
+  font-weight: 600;
 }
 .export-grid-2 {
   display: grid;

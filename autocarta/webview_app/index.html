@@ -494,7 +494,7 @@
             <label class="check-card">
               <input type="checkbox" id="expFmtTif" />
               <span class="check-box"></span>
-              <span class="check-text"><strong>TIF editable</strong><small>Para seguir editando en Photoshop</small></span>
+              <span class="check-text"><strong>TIF editable</strong><small>Para seguir editando en Photoshop</small><small id="expTifDemoNotice" class="exp-tif-demo-notice" role="note" hidden>Solo con licencia activa; en Modo Demo exporta JPG/PDF con marca de agua.</small></span>
             </label>
             </div>
             <label class="radio-row export-extra-opt">
@@ -1115,7 +1115,7 @@
           <div id="snapshotsList" class="snapshots-list"></div>
         </div>
         <div class="form-block render-engine-block">
-          <label class="form-label" for="renderEngineSelect">Motor de renderizado</label>
+          <label class="form-label" for="renderEngineSelect">Cómo se generan las imágenes</label>
           <select id="renderEngineSelect" class="modal-select">
             <option value="auto">Automático — Photoshop si está disponible (recomendado)</option>
             <option value="photoshop">Solo Photoshop (máxima fidelidad de imprenta)</option>

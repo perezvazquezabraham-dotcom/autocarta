@@ -15,6 +15,7 @@ Cuatro piezas independientes (0% IA, sin Photoshop):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -46,6 +47,8 @@ from .excel.importer import (
     clean_text,
 )
 from .inspector.tiff_psd_inspector import inspect_file
+
+logger = logging.getLogger(__name__)
 
 _MENU_KEYWORDS = (("desayuno", "desayunos"), ("comida", "comidas"),
                   ("bebida", "bebidas"))
@@ -330,7 +333,10 @@ def inspect_excel_sheets(xlsx_path: str, brand_code: str = "",
     try:
         wb = load_workbook(xlsx_path, read_only=True, data_only=True)
     except Exception as exc:  # noqa: BLE001 - reporte al usuario, nunca raise
-        return {"ok": False, "error": str(exc)}
+        logger.debug("No se pudo abrir el Excel %s: %s", xlsx_path, exc)
+        return {"ok": False, "error": (
+            "No se pudo abrir el Excel. Revisa que sea un archivo .xlsx válido "
+            "y que no esté abierto en Excel u otro programa.")}
     sheets = []
     file_hint = _file_variant_hint(xlsx_path)
     active_norm = canonical_name(active_variant)
@@ -640,7 +646,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
             (variant_id, brand_id)).fetchone()
         if brand is None or variant is None:
             return {"ok": False,
-                    "error": f"Marca o variante no encontrada: {brand_id}/{variant_id}"}
+                    "error": f"Marca o variante no encontrada (variante {variant_id})."}
         english_variant = (
             "ingles" in canonical_name(variant["name"]) or
             "english" in canonical_name(variant["code"]))
@@ -1328,7 +1334,10 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
         except Exception:  # noqa: BLE001
             pass
         conn.close()
-        return {"ok": False, "error": str(exc)}
+        logger.debug("No se pudieron aplicar los cambios de Excel: %s", exc)
+        return {"ok": False, "error": (
+            "No se pudieron aplicar los cambios y no quedó nada guardado. "
+            "Vuelve a comparar el Excel e inténtalo de nuevo.")}
 
     try:
         text_fixes, added_in_art, added_catalog_only = _plan_additions_in_art(

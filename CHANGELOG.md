@@ -9,6 +9,19 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.23.3 — 2026-12-08 · Modal Exportar sin solape a media pantalla, aviso preventivo en Modo Demo, intercambio automático en Unificar y mensajes sin jerga técnica
+
+- **UI Exportar, Modo Demo y Unificar variantes (`webview_app/styles.css`, `webview_app/app.js`, `webview_app/index.html`):**
+  - Corregido el solape en `#exportModal` a `≤900px` (680×720 y 760×800): pasó de grid comprimido a columna flex desplazable para que la vista previa quede debajo y las tarjetas **JPG / PDF / TIF editable** sean siempre visibles y clicables.
+  - Aviso preventivo inline en la tarjeta **TIF editable** cuando Modo Demo está activo (`expTifDemoNotice`), manteniendo el bloqueo existente al exportar.
+  - Intercambio automático de variantes en `unifyVariantsModal` cuando el usuario selecciona la misma carta en Origen y Destino (evita el toast rojo intermedio).
+  - Limpieza de jerga técnica y plurales en frontend (`pywebview`, nombres de métodos internos, `err.message` crudo, `Lote #N`, aviso de fallos parciales en edición masiva, `(s)` en plurales y etiqueta *Cómo se generan las imágenes*).
+- **Mensajes humanos en backend (`webview_bridge.py`, `excel_sync.py`, `licensing.py`):**
+  - Endurecido `_friendly_error` para traducir carpetas inválidas (`out_dir`), datos faltantes de carta, fórmulas/números inválidos, fuentes faltantes, SQLite, ZIP, `[Errno]`, `Traceback` y excepciones crudas en inglés (dejando los detalles técnicos solo en log).
+  - Cerradas fugas directas de `str(exc)` en exportación, edición masiva, pegado, análisis de archivos, selectores de archivos y sincronización de Excel (`excel_sync.py`).
+  - Fechas de licencia en español legible (`31 de enero de 2027`) y mensaje más amable cuando la activación guardada no coincide.
+- **Pruebas y reglas (`tests/test_v1233_ui_export_unify_and_copy.py`, `tests/test_v1233_friendly_errors.py`, `AGENTS.md`):** 39 pruebas nuevas de regresión y actualización de política de modelos (`opencode/muse-ember-1.1-free` + `opencode-go/step-5`).
+
 ## 1.23.2 — 2026-12-08 · Limpieza de falsos positivos reales del Revisor de carta, diminutivos en español, corpus Excel→Revisor y singular en Globales
 
 - **Corrector y Revisor de carta (`spellcheck.py`, `card_audit.py`):**

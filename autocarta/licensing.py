@@ -548,6 +548,9 @@ def parse_and_verify_key(
     days_left = (exp_date - ref).days
     exp_iso = exp_date.isoformat()
     if days_left < 0:
+        months = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
+                  "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+        expiry_label = f"{exp_date.day} de {months[exp_date.month - 1]} de {exp_date.year}"
         return {
             "ok": False,
             "status": "expired",
@@ -560,7 +563,7 @@ def parse_and_verify_key(
             "days_left": 0,
             "permanent": False,
             "error": (
-                f"Esta clave venció el {exp_iso}. "
+                f"Esta clave venció el {expiry_label}. "
                 "Solicita una nueva clave para continuar usando AutoCarta."
             ),
             **extra,
@@ -730,7 +733,7 @@ def get_license_status(
             "expires_at": None,
             "days_left": None,
             "permanent": False,
-            "error": "El registro de licencia fue alterado. Ingresa una clave válida.",
+            "error": "No pudimos verificar el registro de licencia. Ingresa tu clave de nuevo.",
             **machine_extra,
         }
 
@@ -749,7 +752,7 @@ def get_license_status(
             "expires_at": None,
             "days_left": None,
             "permanent": False,
-            "error": "El registro de licencia fue alterado. Ingresa una clave válida.",
+            "error": "No pudimos verificar el registro de licencia. Ingresa tu clave de nuevo.",
             **machine_extra,
         }
 

@@ -33,14 +33,14 @@ El dueño paga cada llamada. Elige el modelo más barato que resuelva la tarea.
 
 | Tarea | Modelo | Motivo |
 |---|---|---|
-| **Primera opción general (arquitectura, binarios, render, UI, pruebas y lotes paralelos)** | **`opencode/tinsel-alpha-free` (`max`)** | **Gratis por tiempo limitado y prácticamente ilimitado.** Combina rapidez (3–5 min) con nivel senior real en binarios PSD/PSB, colorimetría CMYK/ICC, arquitectura, UI y pruebas |
-| **Respaldo rápido, UI, pruebas y lotes paralelos** | **`opencode-go/deepseek-v4.1-flash` (`max`)** | **Sin limitaciones de uso en OpenCode Go** (cuota por aprovechar). Muy rápido y sólido como respaldo si Tinsel no está disponible o se satura |
-| **Segundo par de ojos en arquitectura/bugs difíciles** | **`opencode-go/subq-savant-1.4-free` (`max`)** | **Gratis por tiempo limitado.** Nivel senior en arquitectura, RAM, compositor y causa raíz; **lento** (25–50 min, a veces hace cola en tareas chicas — usarlo solo si Tinsel no está disponible o para segunda opinión) |
+| **Primera opción general (arquitectura, binarios, render, UI, pruebas y lotes paralelos)** | **`opencode/muse-ember-1.1-free` (`max`)** | **Gratis por tiempo limitado y prácticamente ilimitado.** Muy rápido (2–5 min) y sólido en arquitectura, binarios PSD/PSB, colorimetría CMYK/ICC, UI, pruebas y auditorías |
+| **Respaldo inteligente en OpenCode Go (reemplaza a `deepseek-v4.1-flash`)** | **`opencode-go/step-5`** | **Modelo muy inteligente en OpenCode Go** (un escalón debajo de Sonnet 5.5). Reemplaza por el momento a `opencode-go/deepseek-v4.1-flash` para implementaciones, arquitectura, UI, pruebas, auditorías y lotes paralelos |
+| **Segundo par de ojos en arquitectura/bugs difíciles** | **`opencode-go/subq-savant-1.4-free` (`max`)** | **Gratis por tiempo limitado.** Nivel senior en arquitectura, RAM, compositor y causa raíz; **lento** (25–50 min, a veces hace cola en tareas chicas — usarlo solo como segunda opinión) |
 | Alternativa gratis rápida | `opencode-go/hy4-flash-free` / `opencode-go/beam-free` | Ediciones mecánicas, renombres, formato, docs |
 | Arquitectura atascada de pago | Preguntar antes | `deepseek-v4-pro`, `kimi-k3.1-pro` — solo con autorización explícita |
 | Orquestar y decidir | Lo elige el dueño | No lo cambies por iniciativa propia |
 
-**Ojo con el prefijo del proveedor.** Para los modelos de OpenCode Go escribe siempre `opencode-go/...`, nunca `opencode/...` — el proveedor `opencode` en modelos de pago factura a una cuenta sin saldo (*"Insufficient balance … billed to OpenCode Models credits"*). **Única excepción gratuita verificada:** **`opencode/tinsel-alpha-free`**, que vive en `opencode/` y es 100 % gratis por tiempo limitado.
+**Ojo con el prefijo del proveedor.** Para los modelos de OpenCode Go escribe siempre `opencode-go/...`, nunca `opencode/...` — el proveedor `opencode` en modelos de pago factura a una cuenta sin saldo (*"Insufficient balance … billed to OpenCode Models credits"*). **Excepción gratuita verificada:** **`opencode/muse-ember-1.1-free`**, que vive en `opencode/` y es 100 % gratis por tiempo limitado.
 
 **Prohibido sin autorización explícita:**
 
@@ -48,7 +48,7 @@ El dueño paga cada llamada. Elige el modelo más barato que resuelva la tarea.
 - **Subagentes con Hydrogen o Neon**: consumen la cuota que el dueño necesita para orquestar.
 - **`hermes-local/qwen4-max`**: devuelve 429 y tarda minutos; no está disponible hoy.
 
-**Subagentes:** usar por defecto **`opencode/tinsel-alpha-free`** (`variant: "max"`, gratis por tiempo limitado y prácticamente ilimitado) para arquitectura, binarios/compositor/ICC, UI, pruebas, auditorías y lotes en paralelo. Respaldos en OpenCode Go: **`opencode-go/deepseek-v4.1-flash`** (`variant: "max"`, sin límite en OpenCode Go) para velocidad/lotes, y **`opencode-go/subq-savant-1.4-free`** (`variant: "max"`, gratis temporal, lento 25–50 min) si hace falta segundo diagnóstico profundo. Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
+**Subagentes:** usar por defecto **`opencode/muse-ember-1.1-free`** (`variant: "max"`, gratis por tiempo limitado y muy rápido) para arquitectura, binarios/compositor/ICC, UI, pruebas, auditorías y lotes en paralelo. Respaldo principal en OpenCode Go: **`opencode-go/step-5`** (muy inteligente, reemplaza por el momento a `opencode-go/deepseek-v4.1-flash`), y **`opencode-go/subq-savant-1.4-free`** (`variant: "max"`, gratis temporal, lento 25–50 min) si hace falta segundo diagnóstico profundo. Máximo 10 en paralelo, cada uno con un encargo pequeño y cerrado, y **nunca dos subagentes tocando el mismo archivo**.
 
 ## 9. Entrega, versiones y respaldos
 

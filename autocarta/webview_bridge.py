@@ -165,6 +165,37 @@ _UNSET = object()
 def _friendly_error(exc: Exception) -> str:
     """Traduce excepciones técnicas crudas a español claro para la interfaz."""
     import zipfile
+
+    logger.debug("Error técnico: %s", exc)
+    msg = str(exc).strip()
+    normalized = _norm(msg)
+    if any(token in normalized for token in (
+        "out_dir apunta a un archivo",
+        "out_dir contiene un archivo maestro",
+        "out_dir dentro del directorio maestro",
+        "salida fuera de out_dir",
+    )):
+        return (
+            "La carpeta de salida no es válida o está dentro de la carpeta de archivos "
+            "maestros. Elige otra carpeta y vuelve a exportar."
+        )
+    if "db no existe" in normalized or "manifest sin variant_id" in normalized:
+        return "Falta información de la carta. Vuelve a importarla antes de continuar."
+    if "valor numerico invalido" in normalized or "formula invalida" in normalized:
+        return "El número o la fórmula no son válidos. Revisa el valor e inténtalo de nuevo."
+    if ("fuente no instalada" in normalized
+            or "ninguna fuente instalada" in normalized
+            or "ninguna fuente de la capa" in normalized):
+        font_name = msg.split(":", 1)[1].strip() if ":" in msg else ""
+        if font_name:
+            return (
+                f"Falta instalar la fuente '{font_name}' para exportar con fidelidad de imprenta. "
+                "Instálala o usa «Reemplazar fuentes» y vuelve a exportar."
+            )
+        return (
+            "Falta instalar una fuente para exportar con fidelidad de imprenta. "
+            "Instálala o usa «Reemplazar fuentes» y vuelve a exportar."
+        )
     if isinstance(exc, zipfile.BadZipFile):
         return "El archivo está dañado o no tiene un formato válido."
     if isinstance(exc, FileNotFoundError):
@@ -179,22 +210,38 @@ def _friendly_error(exc: Exception) -> str:
     if isinstance(exc, KeyError):
         return "Faltan datos obligatorios para completar la operación."
     if isinstance(exc, sqlite3.IntegrityError):
-        if "foreign key" in str(exc).lower():
+        if "foreign key" in msg.lower():
             return "Referencia de datos inconsistente al guardar en la base de datos."
         return "Conflicto de datos duplicados al guardar en la base de datos."
     if isinstance(exc, (sqlite3.OperationalError, sqlite3.ProgrammingError)):
         return "Error al acceder a la base de datos local. Inténtalo de nuevo."
-    msg = str(exc).strip()
     if isinstance(exc, (TypeError, AttributeError)):
         return "Los datos recibidos no tienen el formato esperado."
-    if any(tok in msg for tok in (
+    if isinstance(exc, (IndexError, ZeroDivisionError)):
+        return "Ocurrió un problema al procesar los datos. Revisa la información e inténtalo de nuevo."
+    if any(token in normalized for token in (
+        "foreign key",
+        "unique constraint",
+        "sqlite",
+        "badzipfile",
+        "file is not a zip file",
+        "[errno",
+        "permissionerror",
+        "traceback",
+        "keyerror",
+        "typeerror",
+        "attributeerror",
+        "indexerror",
+        "zerodivisionerror",
         "invalid literal for int()",
         "object has no attribute",
         "object is not iterable",
         "int() argument must be",
-        "[Errno ",
+        "no such file or directory",
+        "division by zero",
+        "list index out of range",
     )):
-        return "Los datos recibidos no tienen un formato válido."
+        return "Ocurrió un problema al procesar la información. Inténtalo de nuevo."
     return msg or "Ocurrió un error inesperado."
 
 
@@ -248,7 +295,7 @@ def _overflow_block_message(item: dict) -> str:
     product = item.get("product_name") or item.get("display_name") or "platillo sin nombre"
     slot_id = item.get("slot_id")
     slot_key = str(item.get("slot_key") or "").strip()
-    slot = f"slot {slot_id}" if slot_id is not None else (slot_key or "sin slot")
+    slot = f"slot {slot_id}" if slot_id is not None else (slot_key or "sin posición")
     ratio = float(item.get("fit_ratio") or 0.0)
     return (
         "Exportación bloqueada: el platillo '%s' (%s) tiene un precio que no cabe "
@@ -662,7 +709,7 @@ def _evaluate(value, base=None):
     if fn is None:
         parsed = _decimal(text)
         if parsed is None:
-            raise ValueError("valor numerico invalido: %r" % value)
+            raise ValueError("El número no es válido.")
         return parsed
     context = {}
     if base is not None:
@@ -674,7 +721,7 @@ def _evaluate(value, base=None):
         result = fn(text)
     if isinstance(result, dict):
         if not result.get("ok", True):
-            raise ValueError(result.get("error") or "formula invalida")
+            raise ValueError("La fórmula no es válida.")
         result = result.get("value")
     return to_decimal(result)
 
@@ -1097,7 +1144,7 @@ class AutoCartaBridge:
         eng = str(engine or "").strip().lower()
         if eng not in ("auto", "photoshop", "native"):
             return {"ok": False,
-                    "error": "Motor inválido: usa 'auto', 'photoshop' o 'native'."}
+                    "error": "Elige un motor válido: Automático, Photoshop o Sin Photoshop."}
         self._save_settings({"render_engine": eng})
         return self.get_render_engine_status()
 
@@ -2096,7 +2143,8 @@ class AutoCartaBridge:
             doctor_summary = {"ok": doc["ok"], "errors": doc["errors"],
                               "warnings": doc["warnings"], "counts": doc["counts"]}
         except Exception as exc:
-            doctor_summary = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
+            doctor_summary = {"ok": False, "errors": [_friendly_error(exc)],
+                              "warnings": [], "counts": {}}
 
         render_engine_info = self._resolve_render_engine(check_running=False)
         photoshop_available = bool(render_engine_info.get("photoshop_available"))
@@ -2815,7 +2863,8 @@ class AutoCartaBridge:
                                 raise ValueError("el precio no puede ser negativo")
                             new_price = round_price(new_price, effective_rule)
                     except Exception as exc:
-                        errors.append({"product_price_id": pid, "error": str(exc)})
+                        errors.append({"product_price_id": pid,
+                                       "error": _friendly_error(exc)})
                         continue
                     if new_price != prev_price:
                         items.append({"product_price_id": pid, "old_price": _fmt_price(prev_price),
@@ -3012,11 +3061,12 @@ class AutoCartaBridge:
                     "valid": True,
                 })
             except Exception as exc:
+                friendly = _friendly_error(exc)
                 matches.append({"row_index": row["row_index"],
                                 "product_price_id": row["product_price_id"],
                                 "display_name": row["display_name"],
-                                "valid": False, "error": str(exc)})
-                errors.append("fila %d: %s" % (index + 1, exc))
+                                "valid": False, "error": friendly})
+                errors.append("fila %d: %s" % (index + 1, friendly))
         return {"ok": True, "count": len(matches),
                 "valid_count": sum(1 for m in matches if m.get("valid")),
                 "matches": matches, "errors": errors}
@@ -3254,7 +3304,7 @@ class AutoCartaBridge:
                     if not ids:
                         conn.rollback()
                         return {"ok": False,
-                                "error": "Snapshot incompleto: no se puede rehacer la eliminación."}
+                                "error": "No se puede rehacer la eliminación porque falta información guardada de la carta."}
                     marks = ",".join("?" * len(ids))
                     conn.execute(
                         "DELETE FROM price_history WHERE product_price_id IN (%s)" % marks,
@@ -4096,7 +4146,7 @@ class AutoCartaBridge:
         if group is None:
             return None, "grupo de ligas inexistente: %s" % group_id
         if not any(int(p.slot_id) == int(slot_id) for p in group.pairs):
-            return None, "slot de liga inexistente: %s" % slot_id
+            return None, "la posición de liga indicada no existe."
         return group, None
 
     def _save_group_and_payload(self, group, template_id, page_slug):
@@ -4153,7 +4203,7 @@ class AutoCartaBridge:
             return {"ok": False, "error": "grupo de ligas inexistente: %s" % group_id}
         if anchor_slot_id is not None and not any(
                 int(p.slot_id) == int(anchor_slot_id) for p in group.pairs):
-            return {"ok": False, "error": "slot de ancla inexistente: %s" % anchor_slot_id}
+            return {"ok": False, "error": "la posición de ancla indicada no existe."}
         anchor = int(anchor_slot_id) if anchor_slot_id is not None else None
         group = links_model.align_group(group, str(target or "prices_x"), anchor)
         return self._save_group_and_payload(group, template_id, page_slug)
@@ -4733,7 +4783,7 @@ class AutoCartaBridge:
             template_ids = [template_ids]
         template_ids = [int(t) for t in template_ids or []]
         if not template_ids:
-            return {"ok": False, "error": "Falta template_ids"}
+            return {"ok": False, "error": "Selecciona al menos una carta para exportar."}
 
         repo = self._repo()
         try:
@@ -4770,7 +4820,8 @@ class AutoCartaBridge:
         try:
             doc = doctor.run_doctor(self.workspace_dir, db_path=self.db_path)
         except Exception as exc:
-            doc = {"ok": False, "errors": [str(exc)], "warnings": [], "counts": {}}
+            doc = {"ok": False, "errors": [_friendly_error(exc)],
+                   "warnings": [], "counts": {}}
         warnings.extend(doc.get("warnings") or [])
 
         # --- Trazabilidad del motor: cero fallback silencioso ---
@@ -4929,11 +4980,11 @@ class AutoCartaBridge:
                 _pb.set_configured_photoshop_exe(eng_st["photoshop_exe"])
             elif eng_st["render_engine"] == "native":
                 warnings.append(
-                    "Motor nativo seleccionado: el archivo editable se generó 0% Photoshop."
+                    "Motor nativo seleccionado: el archivo editable se generó sin Photoshop."
                 )
             elif eng_st["photoshop_available"] and eng_st["photoshop_running"]:
                 warnings.append(
-                    "Photoshop está abierto: el archivo editable se generó con el motor nativo 0% Photoshop."
+                    "Photoshop está abierto: el archivo editable se generó sin Photoshop."
                 )
         if use_photoshop_editable and eng_st["photoshop_running"]:
             warnings.append(
@@ -5136,9 +5187,9 @@ class AutoCartaBridge:
                         % (fname, trow["name"])
                     )
                 else:
-                    errors.append("%s: %s" % (trow["name"], raw_msg))
+                    errors.append("%s: %s" % (trow["name"], _friendly_error(fexc)))
             except Exception as texc:
-                errors.append("%s: %s" % (trow["name"], texc))
+                errors.append("%s: %s" % (trow["name"], _friendly_error(texc)))
 
         text_fixes_applied_total: list[dict] = []
         dish_removals_applied_total = 0
@@ -5279,7 +5330,7 @@ class AutoCartaBridge:
                                         files.append({"type": "print_pdf", "path": full})
                         continue
                     else:
-                        # Motor nativo 0% Photoshop: parcheo quirurgico de capas de texto TySh
+                        # Motor nativo: parcheo quirúrgico de capas de texto TySh
                         from autocarta.blueprint import validator as _val
                         from autocarta.exporter import native_editable_writer as _new
                         from autocarta.inspector import tiff_psd_inspector as _insp
@@ -5324,7 +5375,7 @@ class AutoCartaBridge:
                         for move in link_layout.get("layout_moves") or []:
                             message = (
                                 "Página %s, capa %s: los movimientos de ligas no se aplican "
-                                "al editable nativo; solo se ven en el render plano (JPG/PDF 0-PSD)."
+                                "al editable nativo; solo se ven en JPG/PDF."
                                 % (move.get("page_name") or "sin página",
                                    move.get("layer_path") or move.get("layer_index"))
                             )
@@ -5373,14 +5424,16 @@ class AutoCartaBridge:
                                 engines_used.append("photoshop")
                                 engines_by_template[str(tid)] = "photoshop"
                             except Exception as exc:
+                                logger.debug("No se pudo compilar %s con Photoshop: %s",
+                                              trow["name"], exc)
                                 warnings.append(
-                                    "%s: no se pudo compilar con Photoshop (%s); se exporta "
-                                    "con el motor nativo." % (trow["name"], exc))
+                                    "%s: no se pudo compilar con Photoshop; se exporta "
+                                    "con el motor nativo." % trow["name"])
                                 engines_used.append("native")
                                 engines_by_template[str(tid)] = "native"
                     elif eng_st["render_engine"] == "native" and eng_st["photoshop_available"]:
                         warnings.append(
-                            "%s: motor nativo seleccionado; los fondos se generan 0%% Photoshop."
+                            "%s: motor nativo seleccionado; los fondos se generan sin Photoshop."
                             % trow["name"])
                 if wanted_set:
                     slug_check = True
@@ -5457,8 +5510,11 @@ class AutoCartaBridge:
                             fullres_manifest = _onb.build_fullres_export_manifest(
                                 data, master["path"], fullres_dir, **fullres_kwargs)
                         except Exception as exc:
-                            warnings.append("%s: exportación 300 DPI no disponible (%s)"
-                                            % (trow["name"], exc))
+                            logger.debug("No se pudo preparar exportación 300 DPI para %s: %s",
+                                          trow["name"], exc)
+                            warnings.append(
+                                "%s: no se pudo preparar la exportación a 300 DPI; "
+                                "se usará la calidad disponible." % trow["name"])
                         if fullres_is_persistent:
                             try:
                                 _prune_fullres_cache(os.path.dirname(fullres_dir),
@@ -5530,7 +5586,7 @@ class AutoCartaBridge:
                     else:
                         _run_export(data, item["base_out"], item, temp_dirs)
         except Exception as exc:
-            errors.append(str(exc))
+            errors.append(_friendly_error(exc))
         finally:
             for fullres_dir in fullres_dirs:
                 shutil.rmtree(fullres_dir, ignore_errors=True)
@@ -5624,7 +5680,10 @@ class AutoCartaBridge:
                 if xres.get("ok") and os.path.isfile(xlsx_path):
                     files.append({"type": "changes_xlsx", "path": xlsx_path})
             except Exception as exc:
-                warnings.append("Resumen_Cambios.xlsx no generado: %s" % exc)
+                logger.debug("No se pudo generar el resumen de cambios en Excel: %s", exc)
+                warnings.append(
+                    "No se pudo generar el resumen de cambios en Excel. "
+                    "La exportación principal no se vio afectada.")
 
         # Ultimo checkpoint: si cancelaron aqui, no se mueve ni se sobrescribe
         # ningun archivo final; todo quedo solo en `staging`.
@@ -7076,18 +7135,18 @@ class AutoCartaBridge:
                 directory: str | None = None, save_filename: str | None = None):
         win = self._get_window()
         if win is None:
-            return {"ok": False, "error": "Sin ventana WebView2 (modo headless)"}
+            return {"ok": False, "error": "No hay una ventana disponible para elegir archivos. Abre AutoCarta en su ventana normal e inténtalo de nuevo."}
         try:
             import webview
         except ImportError:
-            return {"ok": False, "error": "pywebview no disponible"}
+            return {"ok": False, "error": "No se pudo abrir el selector de archivos. Reinicia AutoCarta e inténtalo de nuevo."}
         dir_arg = str(directory) if directory and os.path.isdir(str(directory)) else ""
         if kind == "folder":
             dialog = getattr(webview, "FOLDER_DIALOG", None)
             if dialog is None:
                 dialog = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
             if dialog is None:
-                return {"ok": False, "error": "pywebview sin selector de carpetas"}
+                return {"ok": False, "error": "Este equipo no permite elegir carpetas desde AutoCarta. Escribe la ruta manualmente e inténtalo de nuevo."}
             kwargs = {"directory": dir_arg} if dir_arg else {}
         else:
             is_save = kind == "save_file"
@@ -7096,7 +7155,7 @@ class AutoCartaBridge:
                 dialog = getattr(getattr(webview, "FileDialog", None),
                                  "SAVE" if is_save else "OPEN", None)
             if dialog is None:
-                return {"ok": False, "error": "pywebview sin selector de archivos"}
+                return {"ok": False, "error": "Este equipo no permite elegir archivos desde AutoCarta. Reinicia AutoCarta e inténtalo de nuevo."}
             if is_save:
                 kwargs = {
                     "save_filename": str(save_filename or "proyecto.autocarta"),
@@ -7120,13 +7179,13 @@ class AutoCartaBridge:
                 pass
             result = win.create_file_dialog(dialog, **kwargs)
         if not result:
-            return {"ok": False, "error": "Seleccion cancelada"}
+            return {"ok": False, "error": "Selección cancelada."}
         if isinstance(result, (list, tuple)):
             paths = [str(p) for p in result if p]
         else:
             paths = [str(result)]
         if not paths:
-            return {"ok": False, "error": "Seleccion cancelada"}
+            return {"ok": False, "error": "Selección cancelada."}
         return {"ok": True, "path": paths[0], "paths": paths}
 
     @staticmethod
@@ -7911,7 +7970,7 @@ class AutoCartaBridge:
                 except Exception as exc:
                     with self._analysis_lock:
                         job["items"][idx]["status"] = "error"
-                        job["items"][idx]["error"] = str(exc)
+                        job["items"][idx]["error"] = _friendly_error(exc)
                         job["completed"] += 1
             with self._analysis_lock:
                 job["status"] = "done"
