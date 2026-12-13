@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
 from .bilingual_glossary import bilingual_similarity
 from .blueprint.matcher import line_records, normalize_name, section_prefix_score
@@ -137,6 +139,67 @@ def _is_base_variant(name: str) -> bool:
     return canonical_name(name) in _BASE_VARIANTS
 
 
+def _effective_price_value(row):
+    """Precio efectivo: ``final_price`` si existe, si no ``current_price``.
+
+    Mismo selector que ``standalone_exporter._load_db_prices`` y
+    ``photoshop_exporter.load_db_prices`` (``final or current``), para que la
+    comparación Excel↔catálogo vea el mismo precio que se exporta.
+    ``current_price`` se conserva como precio original del maestro.
+    """
+    final = row["final_price"]
+    if final is not None and str(final).strip() != "":
+        return _to_float(final)
+    return _to_float(row["current_price"])
+
+
+def _explicit_price_label(value):
+    """``"paquete"``/``"default"`` si el encabezado lo dice explícito, si no None.
+
+    C/PQ, CON PAQUETE o PAQUETE a secas -> ``"paquete"``;
+    S/PQ o SIN PAQUETE -> ``"default"``. Un ``PRECIO`` genérico no es
+    explícito (``None``) y conserva el comportamiento ``"default"``.
+    """
+    norm = canonical_name(value)
+    if not norm:
+        return None
+    if re.search(r"s\s*/\s*pq", norm) or "sin paquete" in norm:
+        return "default"
+    if re.search(r"c\s*/\s*pq", norm) or "con paquete" in norm or \
+            re.search(r"\bpaquete\b", norm):
+        return "paquete"
+    return None
+
+
+def _mvp_price_columns_extended(header_cells):
+    """Columnas MVP de ``_mvp_price_columns`` + etiquetas paquete explícitas.
+
+    ``C/PQ`` o ``PAQUETE`` sin la palabra PRECIO también cuentan como
+    columna de paquete (el helper del importador solo mira PRECIO...).
+    """
+    cols = dict(_mvp_price_columns(header_cells))
+    for j in range(2, 14):
+        if j in cols or j >= len(header_cells):
+            continue
+        label = _explicit_price_label(header_cells[j])
+        if label is not None:
+            cols[j] = label
+    return sorted(cols.items())
+
+
+def _mvp_header_index(rows):
+    """Encabezado MVP: el del importador o uno solo-C/PQ sin ``PRECIO``."""
+    hdr = _detect_mvp_header(rows)
+    if hdr is not None:
+        return hdr
+    for i, cells in enumerate(rows[:20]):
+        if canonical_name(cells[0]) == "familia" and \
+                canonical_name(cells[1]) == "producto" and any(
+                    _explicit_price_label(c) == "paquete" for c in cells[2:8]):
+            return i
+    return None
+
+
 def _read_rows(ws, max_col: int = 20) -> list:
     rows = []
     for row in ws.iter_rows(min_row=1, max_col=max_col, values_only=True):
@@ -248,11 +311,21 @@ _MVP_LABELS = ("default", "paquete")
 
 
 def _parse_mvp(rows, hdr_idx):
-    all_cols = _mvp_price_columns(rows[hdr_idx])
+    all_cols = _mvp_price_columns_extended(rows[hdr_idx])
     price_cols = [(j, label) for j, label in all_cols if label in _MVP_LABELS]
     if not price_cols:
         price_cols = all_cols
     single_col_sheet = len(price_cols) == 1
+    # Columna única: conservar "paquete" solo si el encabezado lo dice
+    # explícito (PRECIO C/PQ, C/PQ, CON PAQUETE, PAQUETE). Una columna
+    # genérica (PRECIO, PRECIO S/PQ, SIN PAQUETE) sigue siendo "default".
+    single_label = None
+    if single_col_sheet:
+        j0, label0 = price_cols[0]
+        explicit = _explicit_price_label(rows[hdr_idx][j0]) \
+            if j0 < len(rows[hdr_idx]) else None
+        single_label = "paquete" if explicit == "paquete" \
+            or label0 == "paquete" else "default"
     products = []
     section = ""
     for idx in range(hdr_idx + 1, len(rows)):
@@ -270,11 +343,11 @@ def _parse_mvp(rows, hdr_idx):
                 prices.setdefault(label, value)
         if not prices:
             continue
-        # Con una sola columna de precio en el encabezado se conserva el
-        # comportamiento previo ("default"); en hojas S/PQ + C/PQ se respeta
-        # la etiqueta aunque una fila solo traiga precio de paquete.
+        # Una sola columna: etiqueta explícita del encabezado (paquete o
+        # default). En hojas S/PQ + C/PQ se respeta la etiqueta de cada
+        # columna aunque una fila solo traiga precio de paquete.
         if single_col_sheet:
-            prices = {"default": next(iter(prices.values()))}
+            prices = {single_label: next(iter(prices.values()))}
         product = _product(name, None, section,
                            prices.get("default", next(iter(prices.values()))),
                            idx + 1)
@@ -285,9 +358,14 @@ def _parse_mvp(rows, hdr_idx):
 
 def _parse_generic(rows):
     header = _detect_generic_header(rows)
+    price_label = "default"
     if header is not None:
         hdr_idx, name_col, price_col = header
         start = hdr_idx + 1
+        header_cells = rows[hdr_idx]
+        if price_col is not None and price_col < len(header_cells) and \
+                _explicit_price_label(header_cells[price_col]) == "paquete":
+            price_label = "paquete"
     else:
         name_col, price_col = _infer_columns(rows)
         start = 0
@@ -310,12 +388,14 @@ def _parse_generic(rows):
                           if p is not None), None)
         if price is None:
             continue
-        products.append(_product(name, None, "", price, idx + 1))
+        product = _product(name, None, "", price, idx + 1)
+        product["prices"] = {price_label: price}
+        products.append(product)
     return products
 
 
 def _parse_sheet_rows(rows):
-    hdr = _detect_mvp_header(rows)
+    hdr = _mvp_header_index(rows)
     if hdr is not None:
         return "mvp", _parse_mvp(rows, hdr)
     mvc_hdr = _detect_mvc_header(rows)
@@ -402,8 +482,7 @@ def _price_map(conn, variant_id):
         pid = r["product_id"]
         if pid in out:
             continue
-        out[pid] = _to_float(r["current_price"] if r["current_price"] is not None
-                             else r["final_price"])
+        out[pid] = _effective_price_value(r)
     return out
 
 
@@ -418,8 +497,7 @@ def _price_map_by_label(conn, variant_id):
         key = (r["product_id"], str(r["price_label"] or "default"))
         if key in out:
             continue
-        out[key] = _to_float(r["current_price"] if r["current_price"] is not None
-                             else r["final_price"])
+        out[key] = _effective_price_value(r)
     return out
 
 
@@ -504,21 +582,116 @@ def _best_removable(product, pairs):
     return best
 
 
+_FORMULA_TOTAL_LABELS = {"TOTAL", "TOTAL GLOBAL", "DESAYUNO", "COMIDA",
+                         "BEBIDA"}
+
+
+def _formula_warnings_for_rows(title, menu_type, data_rows, formula_rows):
+    """Fórmulas sin valor cacheado en filas con platillo válido (C3).
+
+    Con ``data_only=True`` una fórmula que Excel nunca calculó llega como
+    ``None`` y la fila desaparecía en silencio (falsa baja). Aquí se cruza
+    contra la lectura ``data_only=False`` —mismo patrón que
+    ``excel/importer.py``— y se reporta cada celda ``=...`` sin precio.
+    """
+    mvp_hdr = _mvp_header_index(data_rows)
+    mvc_hdr = _detect_mvc_header(data_rows)
+    if mvp_hdr is not None:
+        name_col, start = 1, mvp_hdr + 1
+        price_cols = [j for j, _label in
+                      _mvp_price_columns_extended(data_rows[mvp_hdr])]
+    elif mvc_hdr is not None:
+        name_col, start, price_cols = 1, mvc_hdr + 1, [2, 9]
+    elif _looks_like_mvc(data_rows):
+        name_col, start, price_cols = 1, 0, [2, 9]
+    else:
+        generic = _detect_generic_header(data_rows)
+        if generic is not None:
+            hdr_idx, name_col, price_col = generic
+            start = hdr_idx + 1
+            price_cols = [price_col] if price_col is not None else []
+        else:
+            inferred_name, inferred_price = _infer_columns(data_rows)
+            if inferred_name is None:
+                return []
+            name_col, start = inferred_name, 0
+            price_cols = [inferred_price] if inferred_price is not None else []
+
+    warnings = []
+    for idx in range(start, len(data_rows)):
+        if idx >= len(formula_rows):
+            break
+        dcells, fcells = data_rows[idx], formula_rows[idx]
+        if name_col >= len(dcells):
+            continue
+        dish = clean_text(dcells[name_col])
+        if not dish or not any(ch.isalpha() for ch in dish):
+            continue
+        canon = canonical_name(dish)
+        if dish.upper() in _FORMULA_TOTAL_LABELS or canon == "producto" \
+                or canon in _NAME_HEADERS or "precio" in canon:
+            continue
+        cols = price_cols or [j for j in range(len(fcells)) if j != name_col]
+        for col in cols:
+            if col >= len(fcells):
+                continue
+            formula = fcells[col]
+            if not (isinstance(formula, str) and formula.startswith("=")):
+                continue
+            cached = dcells[col] if col < len(dcells) else None
+            if _as_price(cached) is not None:
+                continue  # fórmula calculada por Excel: fila válida, sin aviso
+            warnings.append({
+                "sheet": title,
+                "row": idx + 1,
+                "cell": f"{get_column_letter(col + 1)}{idx + 1}",
+                "dish": dish,
+                "menu_type": menu_type or "",
+                "formula": formula,
+                "reason": "formula_sin_valor",
+            })
+    return warnings
+
+
 def _parse_selected(xlsx_path, selected, inspection):
+    rows, _warnings = _parse_selected_with_formulas(
+        xlsx_path, selected, inspection)
+    return rows
+
+
+def _parse_selected_with_formulas(xlsx_path, selected, inspection):
+    """Filas del Excel + avisos de fórmulas sin valor (ver ``_parse_selected``)."""
     info = {s["sheet_name"]: s for s in inspection.get("sheets", [])}
-    out = []
+    out, warnings = [], []
     wb = load_workbook(xlsx_path, read_only=True, data_only=True)
+    wb_formulas = None
     try:
+        try:
+            wb_formulas = load_workbook(xlsx_path, read_only=True,
+                                        data_only=False)
+        except Exception:  # noqa: BLE001 - sin sonda de fórmulas no se bloquea
+            wb_formulas = None
         for sel in selected or []:
             title = sel.get("sheet_name")
             if not title or title not in wb.sheetnames:
                 continue
             menu = sel.get("menu_type") or \
                 info.get(title, {}).get("suggested_menu_type") or ""
-            _fmt, products = _parse_sheet_rows(_read_rows(wb[title]))
+            data_rows = _read_rows(wb[title])
+            _fmt, products = _parse_sheet_rows(data_rows)
+            if wb_formulas is not None and title in wb_formulas.sheetnames:
+                try:
+                    warnings.extend(_formula_warnings_for_rows(
+                        title, menu, data_rows,
+                        _read_rows(wb_formulas[title])))
+                except Exception:  # noqa: BLE001 - aviso_best_effort
+                    pass
             for product in products:
-                excel_prices = {label: _to_float(value)
-                                for label, value in (product.get("prices") or {}).items()}
+                excel_prices = {}
+                for label, value in (product.get("prices") or {}).items():
+                    price = _to_float(value)
+                    if price is not None:
+                        excel_prices[str(label or "default")] = price
                 if not excel_prices and product["price"] is not None:
                     excel_prices = {"default": _to_float(product["price"])}
                 out.append({
@@ -534,7 +707,9 @@ def _parse_selected(xlsx_path, selected, inspection):
                 })
     finally:
         wb.close()
-    return out
+        if wb_formulas is not None:
+            wb_formulas.close()
+    return out, warnings
 
 
 def _match_score(row, product):
@@ -666,7 +841,8 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         else:
             selected = list(selected_sheets)
 
-        excel_rows = _parse_selected(xlsx_path, selected, inspection)
+        excel_rows, formula_warnings = _parse_selected_with_formulas(
+            xlsx_path, selected, inspection)
         catalog = _catalog_rows(conn, brand_id, variant_id)
         prices = _price_map(conn, variant_id)
         prices_by_label = _price_map_by_label(conn, variant_id)
@@ -736,9 +912,31 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         new_price = row["excel_price"]
         row_prices = row.get("excel_prices") or {}
         current_label_prices, price_changes = {}, []
+        legacy_labels = []
         for label in sorted(row_prices):
-            label_old = prices_by_label.get((product["id"], label))
+            key = (product["id"], label)
+            if key not in prices_by_label:
+                # Etiqueta explícita aún no en el catálogo: se propone crearla
+                # aparte. JAMÁS usar otra etiqueta (p. ej. el "default" de
+                # 90) como destino de un precio "paquete" (120).
+                if label in _MVP_LABELS:
+                    price_changes.append({
+                        "price_label": label,
+                        "current_price": None,
+                        "excel_price": row_prices[label],
+                        "is_new_label": True,
+                    })
+                else:
+                    legacy_labels.append(label)
+                continue
+            label_old = prices_by_label[key]
             if label_old is None:
+                price_changes.append({
+                    "price_label": label,
+                    "current_price": None,
+                    "excel_price": row_prices[label],
+                    "is_new_label": True,
+                })
                 continue
             current_label_prices[label] = label_old
             if abs(label_old - row_prices[label]) > 1e-9:
@@ -747,9 +945,12 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                     "current_price": label_old,
                     "excel_price": row_prices[label],
                 })
-        # Compatibilidad: catálogos viejos con una sola etiqueta no estándar.
-        if not current_label_prices and old_price is not None \
-                and new_price is not None and abs(old_price - new_price) > 1e-9:
+        # Compatibilidad heredada SOLO para etiquetas no estándar (ni
+        # "default" ni "paquete") en catálogos viejos: nunca entre
+        # etiquetas explícitas distintas.
+        if legacy_labels and not current_label_prices and not price_changes \
+                and old_price is not None and new_price is not None \
+                and abs(old_price - new_price) > 1e-9:
             current_label_prices["default"] = old_price
             price_changes.append({
                 "price_label": "default",
@@ -778,10 +979,16 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         matched.append(item)
     matched.sort(key=lambda m: m["product_id"])
 
+    # Canal con fórmulas sin valor: la hoja está incompleta y ningún
+    # platillo de ese canal puede proponerse como baja (sería falsa).
+    incomplete_channels = sorted(
+        {w["menu_type"] for w in formula_warnings if w["menu_type"]})
     covered = {row["menu_type"] for row in excel_rows if row["menu_type"]}
     to_remove = []
     for product in catalog:
         if product["menu_type"] not in covered:
+            continue
+        if product["menu_type"] in incomplete_channels:
             continue
         if product["id"] in matched_products or product["id"] in review_products:
             continue
@@ -870,6 +1077,9 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         "to_add_candidates": to_add,
         "matched": matched,
         "ambiguous_matches": ambiguous_matches,
+        "formula_warnings": formula_warnings,
+        "has_uncached_formulas": bool(formula_warnings),
+        "incomplete_channels": incomplete_channels,
         "summary": {
             "excel_count": len(excel_rows),
             "catalog_count": len(catalog),
@@ -1177,21 +1387,34 @@ def _apply_additions(conn, brand_id, variant_id, additions):
                 (brand_id, menu_type, section, canonical, name,
                  clean_text(addition.get("portion")), None, now, now))
             product_id = cur.lastrowid
-        price = _addition_price(addition)
-        price_row = conn.execute(
-            "SELECT id FROM product_prices WHERE product_id=? AND variant_id=?"
-            " AND price_label='default'", (product_id, variant_id)).fetchone()
-        if price_row is not None:
-            conn.execute(
-                "UPDATE product_prices SET current_price=?, raw_excel_price=?,"
-                " final_price=?, active_in_variant=1, updated_at=? WHERE id=?",
-                (price, price, price, now, price_row["id"]))
-        else:
-            conn.execute(
-                "INSERT INTO product_prices (product_id, variant_id, price_label,"
-                " current_price, raw_excel_price, final_price, active_in_variant,"
-                " updated_at) VALUES (?,?,'default',?,?,?,1,?)",
-                (product_id, variant_id, price, price, price, now))
+        # Todas las etiquetas del Excel (default y paquete) tienen su fila.
+        # Sin excel_prices se cae al precio único previo, como "default".
+        label_prices = {}
+        raw_prices = addition.get("excel_prices")
+        if isinstance(raw_prices, dict):
+            for label, value in raw_prices.items():
+                price_text = _price_text(value)
+                if price_text is not None:
+                    label_prices[str(label or "default")] = price_text
+        if not label_prices:
+            single = _addition_price(addition)
+            if single is not None:
+                label_prices = {"default": single}
+        for label, price in label_prices.items():
+            price_row = conn.execute(
+                "SELECT id FROM product_prices WHERE product_id=? AND variant_id=?"
+                " AND price_label=?", (product_id, variant_id, label)).fetchone()
+            if price_row is not None:
+                conn.execute(
+                    "UPDATE product_prices SET current_price=?, raw_excel_price=?,"
+                    " final_price=?, active_in_variant=1, updated_at=? WHERE id=?",
+                    (price, price, price, now, price_row["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO product_prices (product_id, variant_id, price_label,"
+                    " current_price, raw_excel_price, final_price, active_in_variant,"
+                    " updated_at) VALUES (?,?,?,?,?,?,1,?)",
+                    (product_id, variant_id, label, price, price, price, now))
         inserted.append(addition)
     return inserted
 
@@ -1239,18 +1462,41 @@ def _apply_price_updates(conn, brand_id, variant_id, updates):
             new_price = _price_text(new_value)
             if new_price is None:
                 continue
+            price_label = str(price_label or "default").strip() or "default"
             price_row = conn.execute(
                 "SELECT * FROM product_prices WHERE product_id=?"
                 " AND variant_id=? AND price_label=?",
                 (product_id, variant_id, price_label)).fetchone()
             if price_row is None:
+                # Upsert: etiqueta explícita nueva (p. ej. "paquete") sin
+                # tocar ninguna otra fila. Historial "added" para que el
+                # rollback la borre, como en repository/importer.
+                cur = conn.execute(
+                    "INSERT INTO product_prices (product_id, variant_id, price_label,"
+                    " current_price, raw_excel_price, final_price, active_in_variant,"
+                    " updated_at) VALUES (?,?,?,?,?,?,1,?)",
+                    (product_id, variant_id, price_label, new_price, new_price,
+                     new_price, now))
+                after = dict(conn.execute(
+                    "SELECT * FROM product_prices WHERE id=?",
+                    (cur.lastrowid,)).fetchone())
+                applied.append((cur.lastrowid, None, after, "added"))
                 continue
             before = dict(price_row)
-            conn.execute("UPDATE product_prices SET final_price=?, updated_at=?"
-                         " WHERE id=?", (new_price, now, price_row["id"]))
+            # No-op idempotente (C4): precio efectivo ya igual al pedido.
+            effective = _effective_price_value(price_row)
+            if effective is not None and int(price_row["active_in_variant"] or 0) == 1 \
+                    and abs(effective - _to_float(new_price)) <= 1e-9:
+                continue
+            # current_price (precio original) se conserva; cambian
+            # final_price y raw_excel_price con el precio del Excel.
+            conn.execute(
+                "UPDATE product_prices SET final_price=?, raw_excel_price=?,"
+                " active_in_variant=1, updated_at=? WHERE id=?",
+                (new_price, new_price, now, price_row["id"]))
             after = dict(conn.execute(
                 "SELECT * FROM product_prices WHERE id=?", (price_row["id"],)).fetchone())
-            applied.append((price_row["id"], before, after))
+            applied.append((price_row["id"], before, after, "excel_sync"))
     if not applied:
         return 0
     cur = conn.execute(
@@ -1259,15 +1505,19 @@ def _apply_price_updates(conn, brand_id, variant_id, updates):
         (json.dumps({"variant_id": variant_id, "count": len(applied)},
                     sort_keys=True), now))
     batch_id = cur.lastrowid
-    for price_id, before, after in applied:
+    for price_id, before, after, change_type in applied:
         conn.execute(
             "INSERT INTO price_history (batch_id, product_price_id, old_price,"
             " new_price, old_raw_price, new_raw_price, change_type,"
             " before_state, after_state, product_created, created_at)"
-            " VALUES (?,?,?,?,?,?,'excel_sync',?,?,0,?)",
-            (batch_id, price_id, before["final_price"], after["final_price"],
-             before["raw_excel_price"], after["raw_excel_price"],
-             json.dumps(before, sort_keys=True),
+            " VALUES (?,?,?,?,?,?,?,?,?,0,?)",
+            (batch_id, price_id,
+             (before["final_price"] if before["final_price"] not in (None, "")
+              else before["current_price"]) if before else None,
+             after["final_price"],
+             before["raw_excel_price"] if before else None,
+             after["raw_excel_price"], change_type,
+             json.dumps(before, sort_keys=True) if before else None,
              json.dumps(after, sort_keys=True), now))
     return len(applied)
 

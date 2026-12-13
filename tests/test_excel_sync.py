@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import zipfile
+from decimal import Decimal
+from pathlib import Path
 
 from openpyxl import Workbook
 
@@ -1102,3 +1106,388 @@ def test_double_dollar_price_parsed_exact_bh001():
     assert excel_sync._to_float("$$165.00") == 165.0
     assert excel_sync._price_text("$$165.00") == "165"
     assert excel_sync._to_float("abc") is None
+
+
+# --------------------------------------------------------------------------- #
+# Ola 1: C1 etiquetas explícitas / C2 altas / C3 fórmulas / C4 idempotencia   #
+# --------------------------------------------------------------------------- #
+def _write_mvp_two_cols(path, rows, header=("FAMILIA", "PRODUCTO",
+                                            "PRECIO S/PQ", "PRECIO C/PQ")):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "comidas"
+    ws.append(list(header))
+    for familia, name, sin_pq, con_pq in rows:
+        ws.append([familia, name, sin_pq, con_pq])
+    wb.save(path)
+
+
+def _write_mvp_one_col(path, header_price, name, price):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "comidas"
+    ws.append(["FAMILIA", "PRODUCTO", header_price])
+    ws.append(["FUERTES", name, price])
+    wb.save(path)
+
+
+def _apply_matched_price_changes(db, brand_id, variant_id, result):
+    updates = [{"product_id": m["product_id"],
+                "price_changes": m["price_changes"]}
+               for m in result["matched"] if m["price_differs"]]
+    return apply_excel_sync_decisions(str(db), brand_id, variant_id, {
+        "price_updates": updates})
+
+
+def _price_rows(db, product_id, variant_id):
+    check = sqlite3.connect(str(db))
+    try:
+        return dict(check.execute(
+            "SELECT price_label, final_price FROM product_prices"
+            " WHERE product_id=? AND variant_id=?",
+            (product_id, variant_id)).fetchall())
+    finally:
+        check.close()
+
+
+def _diff_comidas(xlsx, db, brand_id, variant_id):
+    return diff_excel_vs_catalog(
+        str(xlsx), str(db), brand_id, variant_id,
+        selected_sheets=[{"sheet_name": "comidas", "menu_type": "comidas"}])
+
+
+def test_paquete_only_row_never_overwrites_default(tmp_path):
+    """C1: fila solo C/PQ con catálogo solo-default crea 'paquete' aparte."""
+    xlsx = tmp_path / "solo_paquete.xlsx"
+    _write_mvp_two_cols(xlsx, [("FUERTES", "MOLE POBLANO", None, 120)])
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, ids, _tid = _make_db(db, [
+        ("MOLE POBLANO", "comidas", 90),
+    ])
+    conn.close()
+
+    result = _diff_comidas(xlsx, db, brand_id, variant_id)
+    assert result["ok"] is True
+    match = result["matched"][0]
+    assert match["excel_prices"] == {"paquete": 120.0}
+    assert match["price_changes"] == [{
+        "price_label": "paquete", "current_price": None,
+        "excel_price": 120.0, "is_new_label": True}]
+    assert "paquete" not in match["current_prices"]
+    assert all(c["price_label"] != "default" for c in match["price_changes"])
+
+    applied = _apply_matched_price_changes(db, brand_id, variant_id, result)
+    assert applied["ok"] is True
+    assert applied["summary"]["prices_updated"] == 1
+    assert _price_rows(db, ids["MOLE POBLANO"], variant_id) == {
+        "default": "90", "paquete": "120"}
+
+    check = sqlite3.connect(str(db))
+    try:
+        history = check.execute(
+            "SELECT old_price, new_price, change_type FROM price_history"
+            " ORDER BY id").fetchall()
+        assert history == [(None, "120", "added")]
+        default_row = check.execute(
+            "SELECT current_price, active_in_variant FROM product_prices"
+            " WHERE product_id=? AND price_label='default'",
+            (ids["MOLE POBLANO"],)).fetchone()
+        assert default_row == ("90", 1)
+    finally:
+        check.close()
+
+    again = _diff_comidas(xlsx, db, brand_id, variant_id)
+    assert again["matched"][0]["price_differs"] is False
+    assert again["summary"]["price_diffs_count"] == 0
+
+
+def test_full_row_creates_paquete_label_when_catalog_has_only_default(tmp_path):
+    """C1: fila completa S/PQ+C/PQ cuando el catálogo solo tenía default."""
+    xlsx = tmp_path / "completa.xlsx"
+    _write_mvp_two_cols(xlsx, [("FUERTES", "MOLE POBLANO", 90, 120)])
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, ids, _tid = _make_db(db, [
+        ("MOLE POBLANO", "comidas", 90),
+    ])
+    conn.close()
+
+    result = _diff_comidas(xlsx, db, brand_id, variant_id)
+    match = result["matched"][0]
+    assert match["excel_prices"] == {"default": 90.0, "paquete": 120.0}
+    assert match["current_prices"] == {"default": 90.0}
+    assert match["price_changes"] == [{
+        "price_label": "paquete", "current_price": None,
+        "excel_price": 120.0, "is_new_label": True}]
+
+    applied = _apply_matched_price_changes(db, brand_id, variant_id, result)
+    assert applied["summary"]["prices_updated"] == 1
+    assert _price_rows(db, ids["MOLE POBLANO"], variant_id) == {
+        "default": "90", "paquete": "120"}
+
+
+def test_single_column_precio_cpqq_keeps_paquete_label(tmp_path):
+    """C1: una sola columna PRECIO C/PQ (o C/PQ) no se renombra a default."""
+    for header in ("PRECIO C/PQ", "C/PQ"):
+        xlsx = tmp_path / f"unica_{len(header)}.xlsx"
+        _write_mvp_one_col(xlsx, header, "MOLE POBLANO", 120)
+        db = tmp_path / f"catalog_{len(header)}.sqlite"
+        conn, brand_id, variant_id, ids, _tid = _make_db(db, [
+            ("MOLE POBLANO", "comidas", 90),
+        ])
+        conn.close()
+
+        result = _diff_comidas(xlsx, db, brand_id, variant_id)
+        match = result["matched"][0]
+        assert match["excel_prices"] == {"paquete": 120.0}, header
+        assert match["price_changes"] == [{
+            "price_label": "paquete", "current_price": None,
+            "excel_price": 120.0, "is_new_label": True}], header
+
+        applied = _apply_matched_price_changes(db, brand_id, variant_id, result)
+        assert applied["summary"]["prices_updated"] == 1
+        assert _price_rows(db, ids["MOLE POBLANO"], variant_id) == {
+            "default": "90", "paquete": "120"}
+
+
+def test_single_column_precio_spq_stays_default(tmp_path):
+    """C1: una sola columna genérica/SIN paquete sigue siendo 'default'."""
+    xlsx = tmp_path / "unica_spq.xlsx"
+    _write_mvp_one_col(xlsx, "PRECIO S/PQ", "SOPA DE TORTILLA", 100)
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, _ids, _tid = _make_db(db, [
+        ("SOPA DE TORTILLA", "comidas", 90),
+    ])
+    conn.close()
+
+    result = _diff_comidas(xlsx, db, brand_id, variant_id)
+    match = result["matched"][0]
+    assert match["excel_prices"] == {"default": 100.0}
+    assert match["price_changes"] == [{
+        "price_label": "default", "current_price": 90.0, "excel_price": 100.0}]
+
+
+def test_new_dish_addition_preserves_section_and_all_price_labels(tmp_path):
+    """C2: el payload de app.js (section + excel_prices) crea ambas filas."""
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, _ids, _tid = _make_db(db, [])
+    conn.close()
+
+    # Mismo payload que construye buildExcelSyncDecisions en app.js.
+    payload = {
+        "excel_name": "Platillo nuevo", "portion": "",
+        "description": "", "price": 90,
+        "excel_prices": {"default": 90, "paquete": 120},
+        "section": "FUERTES", "menu_type": "comidas",
+        "template_id": None, "page_name": "Pag 9",
+    }
+    applied = apply_excel_sync_decisions(str(db), brand_id, variant_id, {
+        "additions": [payload]})
+    assert applied["ok"] is True, applied.get("error")
+    assert applied["summary"]["added"] == 1
+
+    check = sqlite3.connect(str(db))
+    try:
+        product_id, section = check.execute(
+            "SELECT id, section FROM products WHERE canonical_name='platillo nuevo'"
+        ).fetchone()
+        assert section == "FUERTES", "section manda sobre page_name"
+        rows = dict(check.execute(
+            "SELECT price_label, final_price FROM product_prices"
+            " WHERE product_id=? AND variant_id=?",
+            (product_id, variant_id)).fetchall())
+        assert rows == {"default": "90", "paquete": "120"}
+        currents = dict(check.execute(
+            "SELECT price_label, current_price FROM product_prices"
+            " WHERE product_id=?", (product_id,)).fetchall())
+        assert currents == {"default": "90", "paquete": "120"}
+    finally:
+        check.close()
+
+    xlsx = tmp_path / "re_diff.xlsx"
+    _write_mvp_two_cols(xlsx, [("FUERTES", "Platillo nuevo", 90, 120)])
+    result = _diff_comidas(xlsx, db, brand_id, variant_id)
+    assert result["summary"]["matched_count"] == 1
+    assert result["summary"]["to_add_count"] == 0
+    assert result["summary"]["price_diffs_count"] == 0
+    assert result["matched"][0]["price_differs"] is False
+
+
+def _write_mvc_formula_sheet(path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "desayunos"
+    ws.append(MVC_HEADER)
+    ws.append(["", "ANTOJITOS"])
+    ws.append(["1", "Chilaquiles", 99, None, None, None, None, None, None,
+               99, ""])
+    ws.append(["1", "Huevos rancheros", None, None, None, None, None, None,
+               None, "=40+10", ""])
+    ws.append(["", "TOTAL", None, None, None, None, None, None, None, 139])
+    wb.save(path)
+
+
+def _inject_cached_formula_value(xlsx_path, cell_ref, value):
+    """Agrega el <v> cacheado que Excel escribiría al calcular la fórmula."""
+    target = "xl/worksheets/sheet1.xml"
+    pattern = re.compile(
+        rb'(<c r="' + cell_ref.encode() + rb'"[^>]*><f[^>]*>.*?</f>)')
+    tmp_path = Path(str(xlsx_path) + ".tmp")
+    with zipfile.ZipFile(xlsx_path) as zin, \
+            zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+        patched = 0
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == target:
+                data, patched = pattern.subn(
+                    rb"\1<v>" + str(value).encode() + rb"</v>", data, count=1)
+            zout.writestr(info, data)
+    assert patched == 1, "no se encontró la celda con fórmula para cachear"
+    tmp_path.replace(xlsx_path)
+
+
+def test_uncached_formula_blocks_false_removals_and_warns(tmp_path):
+    """C3: =40+10 sin cachear -> aviso trazable y cero bajas del canal."""
+    xlsx = tmp_path / "formula.xlsx"
+    _write_mvc_formula_sheet(xlsx)
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, _ids, _tid = _make_db(db, [
+        ("Chilaquiles", "desayunos", 99),
+        ("Huevos rancheros", "desayunos", 120),
+        ("Tamales", "desayunos", 70),
+    ])
+    conn.close()
+
+    result = diff_excel_vs_catalog(
+        str(xlsx), str(db), brand_id, variant_id,
+        selected_sheets=[{"sheet_name": "desayunos",
+                          "menu_type": "desayunos"}])
+
+    assert result["ok"] is True
+    assert result["summary"]["to_remove_count"] == 0
+    assert result["to_remove_candidates"] == []
+    assert result["has_uncached_formulas"] is True
+    assert result["incomplete_channels"] == ["desayunos"]
+    warnings = result["formula_warnings"]
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["sheet"] == "desayunos"
+    assert warning["row"] == 4
+    assert warning["cell"] == "J4"
+    assert warning["dish"] == "Huevos rancheros"
+    assert warning["menu_type"] == "desayunos"
+    assert warning["formula"] == "=40+10"
+    assert warning["reason"] == "formula_sin_valor"
+    names = [m["excel_name"] for m in result["matched"]] + \
+        [c["excel_name"] for c in result["to_add_candidates"]]
+    assert "Huevos rancheros" not in names
+
+
+def test_cached_formula_value_processes_row_without_warning(tmp_path):
+    """C3: =40+10 con valor cacheado (140) se procesa sin aviso."""
+    xlsx = tmp_path / "formula_cacheada.xlsx"
+    _write_mvc_formula_sheet(xlsx)
+    _inject_cached_formula_value(xlsx, "J4", 140)
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, _ids, _tid = _make_db(db, [
+        ("Chilaquiles", "desayunos", 99),
+        ("Huevos rancheros", "desayunos", 120),
+        ("Tamales", "desayunos", 70),
+    ])
+    conn.close()
+
+    result = diff_excel_vs_catalog(
+        str(xlsx), str(db), brand_id, variant_id,
+        selected_sheets=[{"sheet_name": "desayunos",
+                          "menu_type": "desayunos"}])
+
+    assert result["ok"] is True
+    assert result["formula_warnings"] == []
+    assert result["has_uncached_formulas"] is False
+    assert result["incomplete_channels"] == []
+    matched = {m["excel_name"]: m for m in result["matched"]}
+    assert matched["Huevos rancheros"]["excel_price"] == 140.0
+    assert matched["Huevos rancheros"]["price_differs"] is True
+    removed = {c["display_name"] for c in result["to_remove_candidates"]}
+    assert removed == {"Tamales"}
+
+
+def test_excel_resync_is_idempotent_and_can_revert(tmp_path):
+    """C4: 90 -> 100 -> 100 -> 90 aplica [1, 0, 1] sin historial repetido."""
+    db = tmp_path / "catalog.sqlite"
+    conn, brand_id, variant_id, ids, _tid = _make_db(db, [
+        ("Chilaquiles", "desayunos", 90),
+    ])
+    conn.close()
+    selected = [{"sheet_name": "desayunos", "menu_type": "desayunos"}]
+
+    def step(price):
+        xlsx = tmp_path / f"precio_{price}.xlsx"
+        _write_desayunos(xlsx, [("Chilaquiles", price)])
+        result = diff_excel_vs_catalog(
+            str(xlsx), str(db), brand_id, variant_id,
+            selected_sheets=selected)
+        applied = _apply_matched_price_changes(db, brand_id, variant_id, result)
+        assert applied["ok"] is True, applied.get("error")
+        return applied["summary"]["prices_updated"]
+
+    assert [step(100), step(100), step(90)] == [1, 0, 1]
+
+    from autocarta.exporter.photoshop_exporter import load_db_prices
+    from autocarta.exporter.standalone_exporter import _load_db_prices
+
+    pid = ids["Chilaquiles"]
+    check = sqlite3.connect(str(db))
+    try:
+        row = check.execute(
+            "SELECT current_price, final_price FROM product_prices"
+            " WHERE product_id=? AND variant_id=? AND price_label='default'",
+            (pid, variant_id)).fetchone()
+        assert row == ("90", "90"), "current conserva el original y final revierte"
+        history = check.execute(
+            "SELECT old_price, new_price FROM price_history ORDER BY id"
+        ).fetchall()
+        assert history == [("90", "100"), ("100", "90")]
+    finally:
+        check.close()
+    assert _load_db_prices(str(db), variant_id)[(pid, "default")] == Decimal("90")
+    assert load_db_prices(str(db), variant_id)[(pid, "default")] == Decimal("90")
+
+
+def test_excel_sync_js_contract_payload_labels_and_formula_block():
+    """Contrato JS: payload app.js, 'Nuevo → $…' y bloqueo por fórmulas."""
+    app_js = (Path(__file__).resolve().parents[1] / "autocarta"
+              / "webview_app" / "app.js").read_text(encoding="utf-8")
+
+    def function_body(name):
+        pattern = (r"^  function " + re.escape(name)
+                   + r"\([^\n]*\) \{[\s\S]*?^  \}$")
+        match = re.search(pattern, app_js, re.MULTILINE)
+        assert match, f"No se encontró la función {name}"
+        return match.group(0)
+
+    build_body = function_body("buildExcelSyncDecisions")
+    assert 'section: c.section || ""' in build_body
+    assert "excel_prices: c.excel_prices" in build_body
+    assert "price: c.excel_price" in build_body
+    assert "m.price_changes" in build_body
+
+    label_body = function_body("excelPriceLabelText")
+    assert '"Paquete"' in label_body
+
+    change_body = function_body("excelPriceChangeText")
+    assert "is_new_label" in change_body
+    assert "current_price === null" in change_body
+    assert "Nuevo →" in change_body
+
+    addition_body = function_body("excelAdditionPriceText")
+    assert "excel_prices" in addition_body
+    assert "Paquete" not in addition_body  # la etiqueta vive en el helper
+
+    render_body = function_body("renderExcelSyncResults")
+    assert "formula_warnings" in render_body
+    assert "has_uncached_formulas" in render_body
+    assert "fórmulas sin calcular" in render_body
+    assert 'data-esync-action="remove-all"${hasUncachedFormulas ? " disabled' \
+        in render_body
+    assert "excelAdditionPriceText(c)" in render_body
+    assert "excelPriceChangeText" in render_body

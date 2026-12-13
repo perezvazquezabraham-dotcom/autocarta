@@ -9580,6 +9580,8 @@
           portion: c.portion || "",
           description: cfg.description || "",
           price: c.excel_price,
+          excel_prices: c.excel_prices,
+          section: c.section || "",
           menu_type: c.menu_type || "",
           template_id: page ? page.template_id : null,
           page_name: page ? String(page.page_name || "") : "",
@@ -9635,11 +9637,55 @@
     return `<div class="esync">${bar}${sheetsBlock}${error}${success}${results}</div>`;
   }
 
+  function excelPriceLabelText(label) {
+    const key = String(label || "default");
+    if (key === "paquete") return "Paquete";
+    if (key === "default") return "Sin paquete";
+    return key;
+  }
+
+  function excelPriceChangeText(change) {
+    const label = excelPriceLabelText(change && change.price_label);
+    const next = formatMoney(change && change.excel_price !== null
+      && change.excel_price !== undefined ? change.excel_price
+      : (change && change.new_price));
+    if (!change || change.current_price === null
+        || change.current_price === undefined || change.is_new_label) {
+      return `${label}: Nuevo → ${next}`;
+    }
+    return `${label}: ${formatMoney(change.current_price)} → ${next}`;
+  }
+
+  function excelAdditionPriceText(candidate) {
+    const prices = candidate && candidate.excel_prices
+      && typeof candidate.excel_prices === "object" ? candidate.excel_prices : null;
+    if (prices) {
+      const labels = Object.keys(prices)
+        .filter((k) => prices[k] !== null && prices[k] !== undefined);
+      if (labels.length > 1 || (labels.length === 1 && labels[0] !== "default")) {
+        labels.sort((a, b) => ((a === "default" ? 0 : 1) - (b === "default" ? 0 : 1))
+          || String(a).localeCompare(String(b)));
+        return labels.map((k) => `${excelPriceLabelText(k)} ${formatMoney(prices[k])}`)
+          .join(" · ");
+      }
+    }
+    return formatMoney(candidate && candidate.excel_price);
+  }
+
   function renderExcelSyncResults(preview, es) {
     const summary = preview.summary || {};
     const removals = Array.isArray(preview.to_remove_candidates) ? preview.to_remove_candidates : [];
     const additions = Array.isArray(preview.to_add_candidates) ? preview.to_add_candidates : [];
     const pages = Array.isArray(preview.available_pages) ? preview.available_pages : [];
+    const formulaWarnings = Array.isArray(preview.formula_warnings)
+      ? preview.formula_warnings : [];
+    const hasUncachedFormulas = Boolean(preview.has_uncached_formulas)
+      || formulaWarnings.length > 0;
+    const formulaBlock = hasUncachedFormulas ? `<div class="audit-empty" role="alert">
+      <strong>Ojo: hay fórmulas sin calcular en el Excel.</strong>
+      ${formulaWarnings.map((w) => `<div>${escapeHtml(w.sheet || "Hoja")} fila ${Number(w.row) || "?"} (${escapeHtml(w.cell || "")}): ${escapeHtml(w.dish || "Platillo")} — ${escapeHtml(w.formula || "")}</div>`).join("")}
+      <div>Abre el Excel, deja que calcule las fórmulas y guárdalo; después vuelve a comparar. Mientras tanto no se pueden quitar platillos de forma masiva.</div>
+    </div>` : "";
 
     const kpis = `<div class="esync-summary-row">
       <div class="esync-kpi is-danger"><strong>${Number(summary.to_remove_count) || 0}</strong><span>Sobran en carta</span></div>
@@ -9672,6 +9718,7 @@
       const adding = Boolean(cfg);
       const bits = [];
       if (c.portion) bits.push(String(c.portion));
+      if (c.section) bits.push(String(c.section));
       if (c.sheet_name) bits.push(`Hoja ${c.sheet_name}`);
       let fields = "";
       if (adding) {
@@ -9688,7 +9735,7 @@
           <small>${escapeHtml(bits.join(" · ") || "En el Excel")}</small>
         </div>
         <div class="esync-row-controls">
-          <span class="esync-price">${escapeHtml(formatMoney(c.excel_price))}</span>
+          <span class="esync-price">${escapeHtml(excelAdditionPriceText(c))}</span>
           <div class="esync-seg">
             <button type="button" class="esync-seg-btn${adding ? "" : " is-active"}" data-esync-action="ignore" data-esync-id="${escapeHtml(c.id)}">Ignorar</button>
             <button type="button" class="esync-seg-btn is-add${adding ? " is-active" : ""}" data-esync-action="add" data-esync-id="${escapeHtml(c.id)}">Agregar</button>
@@ -9706,11 +9753,26 @@
       </label>
     </div>` : "";
 
+    const priceChangeRows = (Array.isArray(preview.matched) ? preview.matched : [])
+      .filter((m) => m && m.price_differs && Array.isArray(m.price_changes)
+        && m.price_changes.length)
+      .map((m) => {
+        const bits = m.price_changes.map((ch) => excelPriceChangeText(ch));
+        return `<div class="esync-row"><div class="esync-row-info">
+          <strong>${escapeHtml(m.display_name || m.excel_name || "Platillo")}</strong>
+          <small>${escapeHtml(bits.join(" · "))}</small>
+        </div></div>`;
+      }).join("");
+    const priceChangeBlock = priceChangeRows ? `<div class="esync-section">
+      <h3 class="esync-section-title">Precios que cambiarían</h3>
+      <div class="audit-list">${priceChangeRows}</div>
+    </div>` : "";
+
     const sectionA = `<div class="esync-section">
       <div class="esync-section-head">
         <h3 class="esync-section-title">Sobran en la carta (no están en el Excel)</h3>
         <div class="esync-bulk-actions">
-          <button type="button" data-esync-action="remove-all">Quitar todos</button>
+          <button type="button" data-esync-action="remove-all"${hasUncachedFormulas ? " disabled title=\"Hay fórmulas sin calcular en el Excel\"" : ""}>Quitar todos</button>
           <button type="button" data-esync-action="keep-all">Mantener todos</button>
         </div>
       </div>
@@ -9736,7 +9798,7 @@
       <button type="button" class="primary-btn" data-esync-action="apply"${es.busy || !hasChanges ? " disabled" : ""}>${es.busy ? "Aplicando…" : "Aplicar mis decisiones"}</button>
     </div>`;
 
-    return `${kpis}${sectionA}${sectionB}${priceBlock}${applyBar}`;
+    return `${kpis}${formulaBlock}${sectionA}${sectionB}${priceBlock}${priceChangeBlock}${applyBar}`;
   }
 
   async function excelSyncPick() {
@@ -9925,6 +9987,12 @@
       return;
     }
     if (action === "remove-all") {
+      if (preview.has_uncached_formulas
+          || (Array.isArray(preview.formula_warnings)
+            && preview.formula_warnings.length)) {
+        toast("Hay fórmulas sin calcular en el Excel: abre el Excel, deja que calcule las fórmulas y guárdalo, luego vuelve a comparar.", true);
+        return;
+      }
       removalCandidates.forEach((c) => es.removals.add(c.id));
       renderAudit();
       return;

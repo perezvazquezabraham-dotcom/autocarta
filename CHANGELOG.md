@@ -9,6 +9,14 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.24.1 — 2026-12-12 · Blindaje de sincronización Excel (Ola 1 auditoría: etiquetas paquete sin pisar base, altas con sección y 2 precios, protección ante fórmulas sin calcular y reimportación idempotente con vuelta al precio base)
+
+- **Sincronización Excel (`excel_sync.py`, `webview_app/app.js`):**
+  - **C1 (etiquetas explícitas):** una columna `PRECIO C/PQ`/`C/PQ`/`PAQUETE` ya nunca sobrescribe el precio base (`default`); si la etiqueta `paquete` no existe aún en el catálogo se propone aparte (`Nuevo → $X`) y se crea por upsert sin tocar `default`.
+  - **C2 (altas completas):** las altas desde Excel conservan `section` y todas las etiquetas de precio (`excel_prices`) desde la UI hasta `product_prices`, dejando el re-diff inmediato en cero cambios.
+  - **C3 (fórmulas sin calcular):** sonda `data_only=False` reporta `formula_warnings` trazables (hoja/fila/celda/platillo), bloquea bajas falsas en canales incompletos y deshabilita «Quitar todos» en la UI con aviso claro.
+  - **C4 (idempotencia y reversión):** la comparación usa el mismo precio efectivo que los exportadores (`final_price` o `current_price`), conserva `current_price` original, salta no-ops en `price_history` y permite volver al precio base desde Excel.
+
 ## 1.24.0 — 2026-12-12 · PDF Revisión vs Listo para imprenta (300 DPI página por página), Hoja de entrega TXT/CSV y 4 cartas sintéticas (A/B/C/D) en bug_hunter
 
 ## 1.23.5 — 2026-12-12 · Orden visual único por columnas, secciones en español, letra fija sin encoger (`shrink_to_fit=False`), fixes Marea (export 4 formatos + sync Vista Previa), fix Excel `$$`/ortografía `rr` y laboratorios dev (`empirical_eval` y `bug_hunter`)
