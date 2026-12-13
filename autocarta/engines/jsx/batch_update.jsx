@@ -502,12 +502,42 @@ function exportPageReview(doc, jpgPath, pdfPath) {
             try { p.layers = false; } catch (e1) {}
             try { p.preserveEditing = false; } catch (e2) {}
             try { p.embedColorProfile = true; } catch (e3) {}
+            // v1.25.1-A: inclusion explicita del perfil cuando esta version
+            // de PS expone la propiedad; si no existe en PDFSaveOptions el
+            // try/catch la ignora y Python incrusta el ICC real tras la
+            // corrida (embed_icc_in_devicecmyk_pdf en photoshop_exporter).
+            try { p.profileInclusionPolicy = true; } catch (e3b) {}
             try { p.encoding = PDFEncoding.PDFZIP; } catch (e4) {}
             try { p.downSample = PDFResample.NONE; } catch (e5) {}
             try { p.view = false; } catch (e6) {}
             try { p.colorConversion = false; } catch (e7) {}
             try { p.PDFCompatibility = PDFCompatibility.PDF16; } catch (e8) {}
             try { p.optimizeForWeb = false; } catch (e9) {}
+            // v1.25.1-A (Marea.tif real, PS 2024): sin perfil en el documento,
+            // embedColorProfile no tiene nada que embeber y PS deja imagenes
+            // /DeviceCMYK pelonas sin /ICCBased. En la COPIA de exportacion:
+            // con perfil distinto se convierte (valores correctos); sin
+            // perfil se asigna (solo etiqueta, 0 pixeles alterados). Si PS no
+            // tiene instalado el perfil destino, catch + nota y la defensa
+            // en Python incrusta el ICC real del paquete tras la corrida.
+            var targetIcc = "";
+            try { targetIcc = String(JOB.target_icc_profile || JOB.icc_profile || ""); } catch (eT) { targetIcc = ""; }
+            if (targetIcc !== "" && targetIcc !== "original" && targetIcc !== "none") {
+                var curProfile = "";
+                try { curProfile = String(d2.colorProfileName || ""); } catch (eC) { curProfile = ""; }
+                if (curProfile !== targetIcc) {
+                    try {
+                        if (curProfile !== "") {
+                            d2.convertProfile(targetIcc, Intent.RELATIVECOLORIMETRIC, true, false);
+                        } else {
+                            d2.assignProfile(targetIcc);
+                        }
+                        RESULT.notes.push("PDF CMYK: perfil destino aplicado en la copia: " + targetIcc + " (origen: " + (curProfile === "" ? "sin perfil" : curProfile) + ")");
+                    } catch (eP) {
+                        RESULT.notes.push("PDF CMYK: Photoshop no aplico el perfil destino '" + targetIcc + "' (" + eP + "); Python incrusta el ICC real tras la corrida");
+                    }
+                }
+            }
             d2.saveAs(new File(pdfPath), p, true, Extension.LOWERCASE);
             RESULT.files[pdfPath] = true;
         }
@@ -1408,15 +1438,24 @@ try {
     RESULT.error = String(err) + (err.line ? " (line " + err.line + ")" : "");
     log("ERROR: " + RESULT.error);
 } finally {
-    // Higiene R4: restaurar SIEMPRE las preferencias del usuario (exito o
-    // error), sin tocar el cierre del documento ni su sesion abierta.
+    // Higiene R4: restaurar SIEMPRE rulerUnits y cerrar el documento MIENTRAS
+    // DialogModes.NO sigue activo. Si se restaura displayDialogs=ALL antes,
+    // Photoshop 2024 abre el dialogo modal "Preferencias" al cambiar
+    // rulerUnits y cuelga el lote antes de escribir el centinela.
+    try { app.displayDialogs = DialogModes.NO; } catch (eNoD) {}
+    try {
+        if (__prevRulerUnits !== null && app.preferences.rulerUnits !== __prevRulerUnits) {
+            app.preferences.rulerUnits = __prevRulerUnits;
+        }
+    } catch (eRestR) {}
+    try {
+        if (doc && openedByJob) {
+            doc.close(SaveOptions.DONOTSAVECHANGES);
+            doc = null;
+        }
+    } catch (e) { log("close error " + e); }
     try { if (__prevDisplayDialogs !== null) { app.displayDialogs = __prevDisplayDialogs; } } catch (eRestD) {}
-    try { if (__prevRulerUnits !== null) { app.preferences.rulerUnits = __prevRulerUnits; } } catch (eRestR) {}
 }
-
-try {
-    if (doc && openedByJob) { doc.close(SaveOptions.DONOTSAVECHANGES); }
-} catch (e) { log("close error " + e); }
 
 // Borra la copia temporal, nunca el maestro que el usuario tenia abierto.
 if (tmpOpenSrc) {

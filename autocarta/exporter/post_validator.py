@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
+import re
 from pathlib import Path
 
 import pymupdf as fitz
@@ -124,8 +126,26 @@ def _icc_name(icc: bytes) -> str:
         return ""
 
 
+def _squash(text) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
 def _name_ok(name: str, expected: str | None) -> bool:
-    return expected is None or expected.lower() in (name or "").lower()
+    if expected is None or not str(expected).strip():
+        return True
+    squashed_name = _squash(name)
+    if _squash(expected) and _squash(expected) in squashed_name:
+        return True
+    tokens = re.findall(r"[a-z0-9]+", str(expected).lower())
+    # Token distintivo (letra+dígito, p. ej. fogra39): ese manda solo.
+    # Así «Coated FOGRA39» coincide con «Coated FOGRA39 (ISO …)» y
+    # «FOGRA39» jamás aprueba un SWOP embebido.
+    for tok in tokens:
+        if any(c.isdigit() for c in tok) and any(c.isalpha() for c in tok):
+            return tok in squashed_name
+    if tokens:
+        return max(tokens, key=len) in squashed_name
+    return False
 
 
 def validate_tiff_cmyk(path: str, expected_dpi: float = 300.0,
@@ -311,6 +331,19 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
             if not has_xobjects:
                 errors.append("pag %d: sin XObject de imagen" % i)
             imgs = page.get_images(full=True)
+            # Matriz afín por colocación: sus columnas son los ejes reales
+            # de la imagen; con rotación 90° el bbox cruza los ejes.
+            try:
+                img_infos = page.get_image_info(xrefs=True)
+            except Exception:
+                img_infos = []
+            transforms_by_xref: dict[int, list] = {}
+            for inf in img_infos or []:
+                try:
+                    transforms_by_xref.setdefault(
+                        int(inf["xref"]), []).append(inf["transform"])
+                except Exception:
+                    continue
             page_n_channels = []
             found_cmyk = False
             dpi_errors_seen: set = set()
@@ -358,16 +391,30 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
                     except Exception:
                         pix_w = pix_h = 0
                     if pix_w > 0 and pix_h > 0:
-                        try:
-                            rects = page.get_image_rects(xref)
-                        except Exception:
-                            rects = []
-                        # Sin rect real no se inventa el DPI: se omite.
-                        for rect in rects or []:
-                            rw = float(rect.x1 - rect.x0)
-                            rh = float(rect.y1 - rect.y0)
-                            if rw <= 0 or rh <= 0:
+                        # Largo real de cada eje en pt desde la matriz
+                        # (hypot de columna): correcto también rotado 90°.
+                        placed_axes = []
+                        for mat in transforms_by_xref.get(xref) or []:
+                            try:
+                                a, b, c, d = (float(v) for v in mat[:4])
+                            except Exception:
                                 continue
+                            len_x, len_y = math.hypot(a, b), math.hypot(c, d)
+                            if len_x > 0 and len_y > 0:
+                                placed_axes.append((len_x, len_y))
+                        if not placed_axes:
+                            try:
+                                rects = page.get_image_rects(xref)
+                            except Exception:
+                                rects = []
+                            # Fallback al bbox solo si no hay transform.
+                            for rect in rects or []:
+                                rw = float(rect.x1 - rect.x0)
+                                rh = float(rect.y1 - rect.y0)
+                                if rw > 0 and rh > 0:
+                                    placed_axes.append((rw, rh))
+                        # Sin transform ni rect real no se inventa el DPI.
+                        for rw, rh in placed_axes:
                             eff = min(pix_w / (rw / 72.0), pix_h / (rh / 72.0))
                             if min_eff_dpi is None or eff < min_eff_dpi:
                                 min_eff_dpi = float(eff)

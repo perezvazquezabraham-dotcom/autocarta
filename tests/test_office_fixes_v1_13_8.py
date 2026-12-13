@@ -105,7 +105,9 @@ def test_proof_cache_wired_to_price_revision(app_js):
 
     api_src = function_source(app_js, "api")
     assert "PROOF_INVALIDATING_METHODS.has(method)" in api_src
-    assert "clearProofImageCache()" in api_src
+    # v1.25.1: invalidación selectiva por página (con onlyPageKey) o total
+    # (undefined); sheetPriceRev sube en ambas ramas de clearProofImageCache.
+    assert "clearProofImageCache(onlyPageKey || undefined)" in api_src
     for method in PRICE_MUTATING_METHODS:
         assert f'"{method}"' in app_js, method
 

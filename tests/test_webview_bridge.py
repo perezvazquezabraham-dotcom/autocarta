@@ -117,6 +117,14 @@ class TestAutoCartaBridge(unittest.TestCase):
             exports_root=os.path.join(self.ws, "exports"))
 
     def tearDown(self):
+        # v1.25.1: get_template_pages dispara el pre-render en segundo plano,
+        # que abre su propia conexión a la BD; close() lo espera y cierra las
+        # conexiones calientes antes de borrar el temporal (si no, Windows
+        # bloquea autocarta.sqlite con WinError 32).
+        try:
+            self.bridge.close()
+        except Exception:
+            pass
         self._tmp.cleanup()
 
     def test_bootstrap_and_compiled_templates(self):

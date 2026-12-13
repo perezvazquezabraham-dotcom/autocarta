@@ -90,6 +90,18 @@ class TestBatchJsxHygiene:
         # la restauracion no altera el cierre del documento abierto por el job
         assert main.index("if (doc && openedByJob)") > fin
 
+    def test_finally_restores_ruler_and_close_before_display_dialogs(self):
+        # PS 2024: cambiar rulerUnits con DialogModes.ALL abre el modal
+        # "Preferencias" y cuelga el lote antes del centinela. El orden en
+        # el finally debe ser rulerUnits -> doc.close -> displayDialogs.
+        main = self.src.split("// MAIN", 1)[1]
+        fin = main.index("} finally {")
+        tail = main[fin:]
+        assert tail.index("app.preferences.rulerUnits = __prevRulerUnits") \
+            < tail.index("app.displayDialogs = __prevDisplayDialogs")
+        assert tail.index("doc.close(SaveOptions.DONOTSAVECHANGES)") \
+            < tail.index("app.displayDialogs = __prevDisplayDialogs")
+
     def test_job_id_echoed_when_writing_sentinel(self):
         result_init = self.src.split("var RESULT = {", 1)[1].split("};", 1)[0]
         assert "job_id" in result_init

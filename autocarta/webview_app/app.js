@@ -248,7 +248,11 @@
     "undo_link_move",
     "redo_link_move",
     "align_prices_to_dishes",
+    "set_link_pair_offsets",
   ]);
+  // Pista de página para invalidación fina: la pone un sitio de edición simple
+  // justo antes de api() y api() la consume al entrar (sin await intermedio).
+  let proofPageHint = null;
 
   // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
   const quickPreviewInfoSeen = new Set();
@@ -738,11 +742,56 @@
     return JSON.stringify([templateId, pageKey, icc || null, !!original, sheetPriceRev]);
   }
 
-  function clearProofImageCache() {
-    proofImageCache.clear();
-    proofImageCacheChars = 0;
-    lastSheetProofKey = "";
+  // Sin onlyPageKey: invalidación total. Con onlyPageKey: borra solo esa
+  // página (normal y original) y re-clavea las demás a la nueva revisión,
+  // así conservan su cache_hit. sheetPriceRev sube siempre, así el guard
+  // reqRev === sheetPriceRev de api() bloquea los renders tardíos.
+  function clearProofImageCache(onlyPageKey) {
+    if (!onlyPageKey) {
+      proofImageCache.clear();
+      proofImageCacheChars = 0;
+      lastSheetProofKey = "";
+      sheetPriceRev += 1;
+      return;
+    }
     sheetPriceRev += 1;
+    const targetPageKey = String(onlyPageKey);
+    for (const [key, url] of Array.from(proofImageCache.entries())) {
+      let parsed = null;
+      try { parsed = JSON.parse(key); } catch (_) { parsed = null; }
+      if (!Array.isArray(parsed) || parsed.length < 5) continue;
+      if (String(parsed[1]) === targetPageKey) {
+        proofImageCache.delete(key);
+        proofImageCacheChars -= String(url || "").length;
+      } else {
+        parsed[parsed.length - 1] = sheetPriceRev;
+        const newKey = JSON.stringify(parsed);
+        if (newKey !== key) {
+          proofImageCache.delete(key);
+          if (proofImageCache.has(newKey)) {
+            proofImageCacheChars -= String(proofImageCache.get(newKey) || "").length;
+          }
+          proofImageCache.set(newKey, url);
+        }
+      }
+    }
+    if (proofImageCacheChars < 0) proofImageCacheChars = 0;
+    let parsedLast = null;
+    try { parsedLast = JSON.parse(lastSheetProofKey || ""); } catch (_) { parsedLast = null; }
+    if (Array.isArray(parsedLast) && parsedLast.length >= 3) {
+      if (`${parsedLast[1]}:${parsedLast[2]}` === targetPageKey) {
+        lastSheetProofKey = "";
+      } else {
+        parsedLast[parsedLast.length - 1] = sheetPriceRev;
+        lastSheetProofKey = JSON.stringify(parsedLast);
+      }
+    } else {
+      lastSheetProofKey = "";
+    }
+  }
+
+  function invalidateProofImagePage(pageKey) {
+    clearProofImageCache(pageKey || undefined);
   }
 
   function rememberProofImage(key, url) {
@@ -782,9 +831,20 @@
     // guardado (clearProofImageCache sube sheetPriceRev), la imagen que
     // llega tarde ya es vieja y no se guarda en la caché.
     const reqRev = sheetPriceRev;
+    const hintedPageKey = (typeof proofPageHint !== "undefined" && proofPageHint) ? proofPageHint : null;
+    if (typeof proofPageHint !== "undefined") proofPageHint = null;
     try {
       const res = await fn(...args);
-      if (res && res.ok && PROOF_INVALIDATING_METHODS.has(method)) clearProofImageCache();
+      if (res && res.ok && PROOF_INVALIDATING_METHODS.has(method)) {
+        let onlyPageKey = hintedPageKey;
+        if (!onlyPageKey && (method === "edit_cell" || method === "save_portion_edit")
+          && typeof state !== "undefined" && state && state.view === "preview"
+          && state.activeCategory && state.activeCategory.code
+          && state.activePage && state.activePage.slug) {
+          onlyPageKey = proofPreviewPageKey(state.activeCategory.code, state.activePage.slug);
+        }
+        clearProofImageCache(onlyPageKey || undefined);
+      }
       if (method === "render_preview" && res && res.ok && reqRev === sheetPriceRev) {
         const url = res.image_data_uri || res.data_uri;
         if (url) {
@@ -5270,7 +5330,7 @@
     if (open) scheduleSheetProof(0);
   }
 
-  function scheduleSheetProof(delayMs = 150, force = false) {
+  function scheduleSheetProof(delayMs = 40, force = false) {
     clearTimeout(sheetProofTimer);
     sheetProofTimer = null;
     const seq = ++sheetProofSeq;
@@ -6506,6 +6566,13 @@
       }
 
       try {
+        if (typeof sheetProofMetaForSelection === "function" && typeof proofPreviewPageKey === "function"
+          && typeof proofPageHint !== "undefined") {
+          const selMeta = sheetProofMetaForSelection();
+          if (selMeta && selMeta.meta) {
+            proofPageHint = proofPreviewPageKey(selMeta.meta.catCode, selMeta.meta.page_slug);
+          }
+        }
         const res = await api("edit_cell", ppid, val, state.roundingRule, true);
         if (editSeq !== td._sheetEditSeq) return;
         if (res && res.ok) {
@@ -10565,12 +10632,18 @@
       <div class="audit-dish-groups">${blocks}</div>`;
   }
 
+  function syncAuditSaveButtonVisibility() {
+    const btn = $("btnAuditSave");
+    if (btn) btn.hidden = auditTab === "excel_sync";
+  }
+
   function renderAudit() {
     const body = $("auditBody");
     if (!body) return;
     document.querySelectorAll("[data-audit-tab]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.auditTab === auditTab);
     });
+    if (typeof syncAuditSaveButtonVisibility === "function") syncAuditSaveButtonVisibility();
     const report = state.lastAuditReport;
     if (auditTab === "excel_sync") {
       body.innerHTML = renderExcelSync();

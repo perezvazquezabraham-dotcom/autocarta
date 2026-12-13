@@ -212,12 +212,14 @@ def test_export_formats_passes_keep_open_and_keeps_warnings(tmp_path, monkeypatc
     def fake_export(source_tif, db_path, template_id, out_dir, compiled_dir=None,
                     variant_id=None, actions=None, editable_name=None,
                     timeout_s=900.0, inspect_result=None, text_fixes=None,
-                    dish_removals=None, keep_open=None):
+                    dish_removals=None, keep_open=None,
+                    icc_profile="Coated FOGRA39"):
         out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         path = out / ("carta_%s_editable.tif" % template_id)
         path.write_bytes(b"fake-editable-tiff")
-        calls.append({"template_id": template_id, "keep_open": keep_open})
+        calls.append({"template_id": template_id, "keep_open": keep_open,
+                      "icc_profile": icc_profile})
         return {"ok": True, "editable_tiff": str(path),
                 "warnings": ["aviso del exportador %s" % template_id],
                 "text_fixes_applied": [], "dish_removals_summary": {}}
@@ -230,6 +232,7 @@ def test_export_formats_passes_keep_open_and_keeps_warnings(tmp_path, monkeypatc
         tids, "puebla", formats=formats, output_dir=str(tmp_path / "out1"))
     assert first["ok"] is True, first.get("error")
     assert [c["keep_open"] for c in calls] == [True, True, False]
+    assert [c["icc_profile"] for c in calls] == ["Coated FOGRA39"] * 3
     assert any("aviso del exportador" in w for w in first["warnings"])
 
     calls.clear()

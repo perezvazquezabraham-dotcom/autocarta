@@ -27,9 +27,18 @@ from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
 from .bilingual_glossary import bilingual_similarity
-from .blueprint.matcher import line_records, normalize_name, section_prefix_score
+from .blueprint.matcher import (
+    _fix_typos,
+    core_tokens,
+    line_records,
+    normalize_name,
+    section_prefix_score,
+    singularize,
+)
 from .blueprint.tokens import is_pure_price_column, split_lines
-from .card_audit import _similarity
+from .card_audit import _equiv, _similarity, _similarity_equiv
+
+_ORIGINAL_SIMILARITY = _similarity
 from .dish_removal import (
     _active_text_layers,
     _dish_blocks,
@@ -59,7 +68,13 @@ logger = logging.getLogger(__name__)
 
 _MENU_KEYWORDS = (("desayuno", "desayunos"), ("comida", "comidas"),
                   ("bebida", "bebidas"))
-_NAME_HEADERS = ("producto", "platillo", "nombre", "item", "dish")
+_NAME_HEADERS = ("producto", "platillo", "nombre", "item", "dish", "descripcion")
+# Columna de porcion en layout generico (se compara contra canonical_name).
+_PORTION_HEADER_TOKENS = frozenset({
+    "porcion", "porciones", "tamano", "tamanos", "presentacion",
+    "presentaciones", "gramaje", "medida"})
+# Filas de totales que en layout generico no son platillos (como en MVC).
+_GENERIC_TOTAL_LABELS = frozenset({"total", "subtotal", "gran total"})
 _PRICE_HEADERS = ("precio", "price", "pvp", "nuevo", "final", "importe",
                   "costo", "monto", "valor", "tarifa", "total")
 # Encabezados que jamás son precio (E1): Cantidad/Índice/identificadores.
@@ -179,26 +194,12 @@ def _portion_number(raw):
     return float(text)
 
 
-def _norm_portion_size(text):
-    """Normaliza una porción a forma comparable: ``500ml``, ``1000g``, ``3pz``.
-
-    Equivalencias: ``½ l``/``1/2 l``/``0.5 l``/``500 ml`` → ``500ml``;
-    ``1 l``/``1000 ml`` → ``1000ml``; ``kg`` → gramos; ``pza(s)``/``piezas``
-    → ``pz``; ``onzas`` → ``oz``. Sin número+unidad reconocible → ``None``.
-    """
-    if text is None or isinstance(text, bool):
-        return None
-    raw = str(text).replace("\xa0", " ")
-    raw = (raw.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
-           .replace("⁄", "/"))
-    match = _PORTION_UNIT_RE.search(raw)
-    if not match:
-        return None
+def _portion_from_num_unit(num_raw, unit_raw):
     try:
-        value = _portion_number(match.group("num"))
+        value = _portion_number(num_raw)
     except (ValueError, ZeroDivisionError):
         return None
-    unit = match.group("unit").lower()
+    unit = str(unit_raw).lower()
     if unit in ("l", "litro", "litros"):
         value *= 1000
         canon = "ml"
@@ -220,14 +221,96 @@ def _norm_portion_size(text):
     return f"{number}{canon}"
 
 
+# Tamaños textuales canónicos (v1.25.1-B). El orden importa: ``extra grande``
+# antes que ``grande`` y ``media orden``/``orden completa`` antes que ``orden``.
+_TEXTUAL_PORTION_PATTERNS = tuple(
+    (re.compile(pattern), canon) for pattern, canon in (
+        (r"\bextra\s+grande\b", "size:xl"),
+        (r"\b(?:1\s*/\s*2\s*(?:de\s+)?orden|media\s+orden)\b", "size:media_orden"),
+        (r"\borden\s+completa\b", "size:orden"),
+        (r"\b(?:xg|xl)\b", "size:xl"),
+        (r"\borden\b", "size:orden"),
+        (r"\b(?:chico|chica|chicos|chicas|ch)\b", "size:chico"),
+        (r"\b(?:mediano|mediana|medianos|medianas|med)\b", "size:mediano"),
+        (r"\b(?:grande|grandes|gde|grde)\b", "size:grande"),
+        (r"\b(?:individual|individuales|ind)\b", "size:individual"),
+        (r"\b(?:familiar|familiares|fam)\b", "size:familiar"),
+        (r"\b(?:sencillo|sencilla|sencillos|sencillas)\b", "size:sencillo"),
+        (r"\b(?:doble|dobles)\b", "size:doble"),
+        (r"\b(?:triple|triples)\b", "size:triple"),
+        (r"\b(?:mini|minis|infantil|infantiles|kids)\b", "size:mini"),
+    ))
+
+# Porcion numerica pegada al final del nombre, sin parentesis ("Jugo 500 ml").
+_PORTION_SUFFIX_RE = re.compile(
+    r"(?P<num>\d+\s*/\s*\d+(?:\.\d+)?|\d+(?:[.,]\d+)?)\s*"
+    r"(?P<unit>ml|cl|litros?|l|kg|gramos?|grs|gr|g|oz|onzas?|pzas?|piezas?|pz)"
+    r"\s*\.?\s*$",
+    re.IGNORECASE)
+
+
+def _canonical_portion_text(text):
+    """Texto comparable para porciones textuales: sin acentos, guiones→espacio."""
+    txt = canonical_name(text)
+    txt = txt.replace("-", " ").replace("_", " ")
+    return " ".join(txt.split())
+
+
+def _norm_portion_size(text):
+    """Normaliza una porción a forma comparable: ``500ml``, ``1000g``, ``3pz``.
+
+    Equivalencias numéricas: ``½ l``/``1/2 l``/``0.5 l``/``500 ml`` → ``500ml``;
+    ``1 l``/``1000 ml`` → ``1000ml``; ``kg`` → gramos; ``pza(s)``/``piezas``
+    → ``pz``; ``onzas`` → ``oz``. Tamaños textuales canónicos →
+    ``size:chico``, ``size:grande``, ``size:media_orden``, etc.
+    Sin número+unidad ni tamaño textual reconocible → ``None``.
+    """
+    if text is None or isinstance(text, bool):
+        return None
+    raw = str(text).replace("\xa0", " ")
+    raw = (raw.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+           .replace("⁄", "/"))
+    match = _PORTION_UNIT_RE.search(raw)
+    if match:
+        return _portion_from_num_unit(match.group("num"), match.group("unit"))
+    txt = _canonical_portion_text(raw)
+    for pattern, canon in _TEXTUAL_PORTION_PATTERNS:
+        if pattern.search(txt):
+            return canon
+    return None
+
+
 def _extract_portion_from_name(name):
-    """Porción normalizada entre paréntesis del nombre, o ``None``."""
+    """Porción normalizada del nombre: entre paréntesis o al final sin ellos.
+
+    Entre paréntesis se busca en cada chunk (``Café (Chico)``). Sin paréntesis
+    solo cuenta un sufijo final con unidad/tamaño conocidos precedido por
+    límite de token (``Jugo naranja 500 ml``, ``Café grande``,
+    ``Chalupas 5 pzas``, ``... media orden``): nunca una palabra intermedia
+    del platillo (``Tacos al pastor``, ``Sopa`` → ``None``).
+    """
     if not name:
         return None
-    for chunk in reversed(re.findall(r"\(([^()]*)\)", str(name))):
+    text = str(name)
+    for chunk in reversed(re.findall(r"\(([^()]*)\)", text)):
         normalized = _norm_portion_size(chunk)
         if normalized:
             return normalized
+    raw = text.replace("\xa0", " ")
+    raw = (raw.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+           .replace("⁄", "/"))
+    stripped = raw.strip()
+    while stripped.endswith("."):
+        stripped = stripped[:-1].strip()
+    if not stripped:
+        return None
+    match = _PORTION_SUFFIX_RE.search(stripped)
+    if match:
+        return _portion_from_num_unit(match.group("num"), match.group("unit"))
+    txt = _canonical_portion_text(stripped)
+    for pattern, canon in _TEXTUAL_PORTION_PATTERNS:
+        if pattern.search(txt + " ") and re.search(pattern.pattern + r"\s*$", txt):
+            return canon
     return None
 
 
@@ -363,9 +446,14 @@ def _looks_like_mvc(rows) -> bool:
     return hits >= 1 and hits * 3 >= max(1, seen)
 
 
-def _detect_generic_header(rows):
+def _is_portion_header(norm: str) -> bool:
+    return any(tok in _PORTION_HEADER_TOKENS for tok in norm.split())
+
+
+def _detect_generic_header_full(rows):
+    """``(hdr_idx, name_col, price_col, portion_col)`` o ``None``."""
     for i, cells in enumerate(rows[:10]):
-        name_col = price_col = None
+        name_col = price_col = portion_col = None
         for j, value in enumerate(cells):
             norm = canonical_name(value)
             if not norm:
@@ -375,9 +463,20 @@ def _detect_generic_header(rows):
             if price_col is None and not _is_non_price_header(norm) \
                     and any(k in norm for k in _PRICE_HEADERS):
                 price_col = j
+            if portion_col is None and _is_portion_header(norm):
+                portion_col = j
         if name_col is not None and price_col is not None and name_col != price_col:
-            return i, name_col, price_col
+            if portion_col in (name_col, price_col):
+                portion_col = None
+            return i, name_col, price_col, portion_col
     return None
+
+
+def _detect_generic_header(rows):
+    full = _detect_generic_header_full(rows)
+    if full is None:
+        return None
+    return full[0], full[1], full[2]
 
 
 def _price_plausibility(values):
@@ -402,6 +501,11 @@ def _price_plausibility(values):
         score = n * 0.08
     if len(set(nums)) == n and all(v == int(v) for v in nums) \
             and max(nums) - min(nums) == n - 1 and min(nums) <= 2:
+        score *= 0.05
+    # SKU/ID secuencial sin encabezado (101, 102, 103, 104...): paso +1
+    # constante en orden de fila, desde cualquier arranque, no es un precio.
+    if n >= 3 and all(v == int(v) for v in nums) \
+            and all(nums[k + 1] - nums[k] == 1 for k in range(n - 1)):
         score *= 0.05
     if len(set(nums)) == 1 and nums[0] < 10:
         score *= 0.1
@@ -536,10 +640,11 @@ def _parse_mvp(rows, hdr_idx):
 
 
 def _parse_generic(rows):
-    header = _detect_generic_header(rows)
+    header = _detect_generic_header_full(rows)
     price_label = "default"
+    portion_col = None
     if header is not None:
-        hdr_idx, name_col, price_col = header
+        hdr_idx, name_col, price_col, portion_col = header
         start = hdr_idx + 1
         header_cells = rows[hdr_idx]
         if price_col is not None and price_col < len(header_cells) and \
@@ -557,6 +662,8 @@ def _parse_generic(rows):
         name = clean_text(cells[name_col]) if name_col < len(cells) else None
         if not name:
             continue
+        if canonical_name(name).strip(" .:") in _GENERIC_TOTAL_LABELS:
+            continue
         price = None
         if price_col is not None:
             # Columna de precio explicita: una celda vacia = fila sin precio.
@@ -569,7 +676,10 @@ def _parse_generic(rows):
         if price is None:
             excluded += 1
             continue
-        product = _product(name, None, "", price, idx + 1)
+        portion = None
+        if portion_col is not None and portion_col < len(cells):
+            portion = clean_text(cells[portion_col])
+        product = _product(name, portion, "", price, idx + 1)
         product["prices"] = {price_label: price}
         products.append(product)
     return products, excluded
@@ -588,12 +698,16 @@ def _sheet_provenance(rows, fmt, excluded):
                 price_header = clean_text(rows[hdr][cols[0][0]]) or ""
             if len(rows[hdr]) > 1:
                 name_header = clean_text(rows[hdr][1]) or ""
+        if not price_header:
+            price_header = "Precio (MVP)"
     elif fmt == "mvc":
         source = "mvc"
         hdr = _detect_mvc_header(rows)
         if hdr is not None and len(rows[hdr]) > 9:
             price_header = clean_text(rows[hdr][9]) or ""
             name_header = clean_text(rows[hdr][1]) or ""
+        if not price_header:
+            price_header = "Precio (MVC)"
     else:
         header = _detect_generic_header(rows)
         if header is not None:
@@ -614,7 +728,10 @@ def _sheet_provenance(rows, fmt, excluded):
     return {
         "price_col_header": price_header,
         "column_source": source,
-        "needs_confirmation": source == "inferred" or not price_header,
+        # MVC/MVP reconocido es seguro aunque la fila de precio no traiga
+        # encabezado textual (hojas MVC sin renglon de titulos).
+        "needs_confirmation": source not in ("mvc", "mvp") and (
+            source == "inferred" or not price_header),
         "name_col_header": name_header,
         "excluded_no_price_count": excluded,
     }
@@ -980,6 +1097,179 @@ def _match_score(row, product):
     return score
 
 
+def _section_prefixes_for(section_value):
+    """Prefijos de seccion ya con typos corregidos (como section_prefix_score)."""
+    norm = normalize_name(section_value or "")
+    if not norm:
+        return frozenset()
+    fixed = _fix_typos(norm)
+    first, _, rest = fixed.partition(" ")
+    second = " ".join(filter(None, (singularize(first), rest)))
+    return frozenset((fixed, second))
+
+
+def _core_bigram_set(tokens, min_len):
+    bigrams = set()
+    for tok in tokens:
+        if len(tok) < min_len:
+            continue
+        for i in range(len(tok) - 1):
+            bigrams.add(tok[i:i + 2])
+    return frozenset(bigrams)
+
+
+def _precompute_match(entry, is_row):
+    """Todo lo que el doble bucle necesita, una sola vez por fila/producto."""
+    display = entry.get("display_name") or ""
+    canonical = entry.get("canonical_name") or ""
+    norm = normalize_name(display if is_row else canonical)
+    equiv = _equiv(norm)
+    equiv_fixed = _fix_typos(equiv)
+    toks = equiv_fixed.split()
+    core = core_tokens(equiv_fixed)
+    core_counts = {}
+    for tok in core:
+        core_counts[tok] = core_counts.get(tok, 0) + 1
+    token_infos = []
+    for tok in toks:
+        is_core = core_counts.get(tok, 0) > 0
+        if is_core:
+            core_counts[tok] -= 1
+        bigrams = frozenset(tok[i:i + 2] for i in range(len(tok) - 1))
+        token_infos.append((
+            tok, len(tok), bigrams, is_core,
+            len(bigrams) == max(0, len(tok) - 1)))
+    char_counter_ns = {}
+    for ch in equiv_fixed:
+        if ch != " ":
+            char_counter_ns[ch] = char_counter_ns.get(ch, 0) + 1
+    return {
+        "canonical": canonical,
+        "norm_fixed": _fix_typos(norm),
+        "equiv": equiv,
+        "equiv_fixed": equiv_fixed,
+        "tokens": frozenset(toks),
+        "token_infos": tuple(token_infos),
+        "core_set": frozenset(core),
+        "token_count": len(toks),
+        "core_count": len(core),
+        "len_norm": len(equiv_fixed),
+        "len_nospace": len(equiv_fixed) - equiv_fixed.count(" "),
+        "core_bigrams_a": _core_bigram_set(core, 3),
+        "core_bigrams_b": _core_bigram_set(core, 2),
+        "char_counter_ns": char_counter_ns,
+        "section_prefixes": _section_prefixes_for(entry.get("section")),
+        "declared_portion": _declared_portion(entry.get("portion"), display),
+    }
+
+
+def _char_intersection(a, b):
+    if len(a) > len(b):
+        a, b = b, a
+    total = 0
+    for ch, cnt in a.items():
+        other = b.get(ch)
+        if other:
+            total += cnt if cnt < other else other
+    return total
+
+
+def _sim_can_skip(rpre, ppre):
+    """True si la similitud real no puede llegar al umbral 0.80.
+
+    Cubre los componentes de ``name_similarity``: cotas de longitud (seq y
+    sin espacios) y de conteo de tokens/core, la cota de multiconjunto de
+    caracteres (``SequenceMatcher`` nunca empata mas caracteres que la
+    interseccion) y el ancla de ``_similarity`` (un par de tokens con
+    ratio >= 0.8 siempre comparte un bigram). El boost por subconjunto de
+    core tokens queda fuera del atajo: si es posible, no se salta.
+    """
+    ca, cb = rpre["core_set"], ppre["core_set"]
+    if ca and cb and (ca <= cb or cb <= ca):
+        return False
+    if rpre["core_bigrams_a"].isdisjoint(ppre["core_bigrams_b"]):
+        return True
+    la, lb = rpre["len_norm"], ppre["len_norm"]
+    if not la or not lb:
+        return False
+    na, nb = rpre["len_nospace"], ppre["len_nospace"]
+    seq_ok = 2 * min(la, lb) / (la + lb) < 0.80 and \
+        2 * min(na, nb) / (na + nb) < 0.80
+    if not seq_ok:
+        # Interseccion sin espacios: la cota con espacios es la misma mas
+        # los espacios empatables (minimo de ambos), sin segundo recorrido.
+        inter_ns = _char_intersection(rpre["char_counter_ns"],
+                                       ppre["char_counter_ns"])
+        seq_ok = bool(na + nb) and 2 * inter_ns / (na + nb) < 0.80 and \
+            2 * (inter_ns + min(la - na, lb - nb)) / (la + lb) < 0.80
+    ta, tb = rpre["token_count"], ppre["token_count"]
+    ka, kb = rpre["core_count"], ppre["core_count"]
+    counts_ok = (not max(ta, tb) or min(ta, tb) / max(ta, tb) < 0.80) and \
+        (not max(ka, kb) or min(ka, kb) / max(ka, kb) < 0.80)
+    if counts_ok:
+        return seq_ok
+    # Cota token/core por pares posibles: un par con ratio >= 0.8 exige
+    # longitud comparable (2*min/(la+lb) >= 0.8) y un bigram compartido
+    # (sin bigram comun los bloques empatados serian de 1 char y el ratio
+    # no llega a 0.8); los tokens de 1 char solo empatan identicos.
+    need_tok = max(ta, tb)
+    need_core = max(ka, kb)
+    pa_tok, pb_tok, pa_core, pb_core = set(), set(), set(), set()
+    for i, (toka, lena, biga, corea, dista) in enumerate(rpre["token_infos"]):
+        for j, (tokb, lenb, bigb, coreb, distb) in enumerate(ppre["token_infos"]):
+            if 5 * (lena if lena < lenb else lenb) < 2 * (lena + lenb):
+                continue
+            if lena == 1 or lenb == 1:
+                if lena != 1 or lenb != 1 or toka != tokb:
+                    continue
+            elif lena >= 5 and lenb >= 5 and dista and distb:
+                # Sin bigrams repetidos, un ratio >= 0.8 con min>=5 comparte
+                # al menos 2 bigrams (bloques empatados largos).
+                if len(biga & bigb) < 2:
+                    continue
+            elif biga.isdisjoint(bigb):
+                continue
+            pa_tok.add(i)
+            pb_tok.add(j)
+            if corea and coreb:
+                pa_core.add(i)
+                pb_core.add(j)
+        if need_tok and len(pa_tok) >= need_tok * 0.80 and \
+                len(pb_tok) >= need_tok * 0.80:
+            return False
+        if need_core and len(pa_core) >= need_core * 0.80 and \
+                len(pb_core) >= need_core * 0.80:
+            return False
+    tok_bound = min(len(pa_tok), len(pb_tok)) / need_tok if need_tok else 0.0
+    core_bound = min(len(pa_core), len(pb_core)) / need_core if need_core else 0.0
+    return seq_ok and tok_bound < 0.80 and core_bound < 0.80
+
+
+def _match_score_fast(rpre, ppre, row, product, cache):
+    """``_match_score`` con precomputo; mismo veredicto, sin re-normalizar."""
+    if rpre["canonical"] == ppre["canonical"]:
+        return 1.1
+    section_score = 0.0
+    card_fixed, prod_fixed = rpre["norm_fixed"], ppre["norm_fixed"]
+    for prefixes in (rpre["section_prefixes"], ppre["section_prefixes"]):
+        for prefix in prefixes:
+            if f"{prefix} {card_fixed}" == prod_fixed:
+                section_score = 1.0
+                break
+        if section_score:
+            break
+    if _similarity is not _ORIGINAL_SIMILARITY:
+        return max(_similarity(row["display_name"],
+                                product["canonical_name"]), section_score)
+    key = (rpre["equiv"], ppre["equiv"])
+    sim = cache.get(key)
+    if sim is None:
+        sim = 0.0 if _sim_can_skip(rpre, ppre) else _similarity_equiv(
+            rpre["equiv"], ppre["equiv"])
+        cache[key] = sim
+    return max(sim, section_score)
+
+
 def _candidate(row, product, score, method):
     other_channel = bool(row["menu_type"] and
                          row["menu_type"] != product["menu_type"])
@@ -1126,38 +1416,53 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
     # del otro tamaño.
     portion_vetoes = {}
 
-    def _offer(candidates, row, product, score, method):
-        if _portion_conflict(row, product):
+    def _offer(candidates, row, product, score, method, rpre=None, ppre=None):
+        if rpre is not None and ppre is not None:
+            conflict = bool(rpre["declared_portion"] and ppre["declared_portion"]
+                            and rpre["declared_portion"] != ppre["declared_portion"])
+        else:
+            conflict = _portion_conflict(row, product)
+        if conflict:
             portion_vetoes.setdefault(row["row_id"], {})[product["id"]] = \
                 _candidate(row, product, score, method)
         else:
             candidates.append(_candidate(row, product, score, method))
 
+    # Precomputo unico por fila/producto + cache de similitud por par de
+    # nombres normalizados (Velocidad #1): el doble bucle ya no re-normaliza.
+    row_pre = [_precompute_match(r, True) for r in excel_rows]
+    prod_pre = [_precompute_match(p, False) for p in catalog]
+    sim_cache = {}
+
     direct = []
-    for row in excel_rows:
-        for product in catalog:
+    for ri, row in enumerate(excel_rows):
+        rpre = row_pre[ri]
+        for pi, product in enumerate(catalog):
             if row["menu_type"] and product["menu_type"] != row["menu_type"]:
                 continue
-            score = _match_score(row, product)
+            score = _match_score_fast(rpre, prod_pre[pi], row, product, sim_cache)
             if score >= _SIM_THRESHOLD:
-                _offer(direct, row, product, score, "name")
+                _offer(direct, row, product, score, "name", rpre, prod_pre[pi])
     resolve_stage(direct, _SIM_THRESHOLD)
 
     cross_channel = []
-    for row in excel_rows:
+    for ri, row in enumerate(excel_rows):
         if not row["menu_type"] or row["row_id"] in ambiguous:
             continue
-        for product in catalog:
+        rpre = row_pre[ri]
+        for pi, product in enumerate(catalog):
             if product["menu_type"] == row["menu_type"] or \
                     product["id"] in review_products:
                 continue
-            score = _match_score(row, product)
+            score = _match_score_fast(rpre, prod_pre[pi], row, product, sim_cache)
             if score >= _SIM_THRESHOLD:
-                _offer(cross_channel, row, product, score, "other_channel")
+                _offer(cross_channel, row, product, score, "other_channel",
+                       rpre, prod_pre[pi])
     resolve_stage(cross_channel, _CROSS_CHANNEL_THRESHOLD, _SIM_THRESHOLD)
 
     if english_variant:
         bilingual = []
+        bilingual_cache = {}
         for row in excel_rows:
             if row["row_id"] in ambiguous:
                 continue
@@ -1166,8 +1471,12 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                     continue
                 if product["id"] in review_products:
                     continue
-                score = bilingual_similarity(
-                    row["display_name"], product["display_name"])
+                bkey = (row["display_name"], product["display_name"])
+                score = bilingual_cache.get(bkey)
+                if score is None:
+                    score = bilingual_similarity(
+                        row["display_name"], product["display_name"])
+                    bilingual_cache[bkey] = score
                 if score >= _BILINGUAL_THRESHOLD:
                     _offer(bilingual, row, product, score, "bilingual")
         resolve_stage(bilingual, _BILINGUAL_THRESHOLD)

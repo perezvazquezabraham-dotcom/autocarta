@@ -36,6 +36,9 @@ def _pdf_cmyk(path, page_specs):
     """page_specs: lista de (ancho_px, alto_px, dpi) por página, CMYK."""
     import pymupdf as fitz
 
+    from autocarta.exporter.icc_profiles import load_icc_bytes
+    from autocarta.exporter.post_validator import _fitz_icc_xref
+
     doc = fitz.open()
     for width_px, height_px, dpi in page_specs:
         inch_w, inch_h = width_px / float(dpi), height_px / float(dpi)
@@ -43,6 +46,17 @@ def _pdf_cmyk(path, page_specs):
         samples = bytes([120, 40, 30, 10]) * (width_px * height_px)
         pix = fitz.Pixmap(fitz.csCMYK, width_px, height_px, samples, False)
         page.insert_image(page.rect, pixmap=pix)
+    # fitz.csCMYK embebe «Artifex CMYK SWOP Profile»; sustituir el stream ICC
+    # por el Coated_FOGRA39.icc real para ejercer el default FOGRA39 sin aflojar
+    # print_readiness (SWOP != FOGRA39 debe seguir fallando en su propio test).
+    icc_bytes, _icc_name = load_icc_bytes("Coated FOGRA39")
+    seen_icc: set[int] = set()
+    for page in doc:
+        for img in page.get_images(full=True):
+            icc_xref = _fitz_icc_xref(doc, int(img[0]))
+            if icc_xref and icc_xref not in seen_icc:
+                seen_icc.add(icc_xref)
+                doc.update_stream(icc_xref, bytes(icc_bytes))
     doc.save(str(path))
     doc.close()
     return path

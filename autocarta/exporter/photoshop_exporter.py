@@ -282,10 +282,48 @@ def _apply_user_font_overrides(font_map: dict, font_names: list,
     return font_map
 
 
+# v1.25.1-A: valores que significan "sin perfil ICC destino" (el PDF conserva
+# lo que Photoshop haya puesto; NO se incrusta nada). Misma semantica que el
+# puente (webview_bridge: target_icc_profile=None si _norm en estos valores).
+_ICC_NO_REQUEST = {"", "original", "none"}
+
+
+def _norm_icc_request(icc_profile):
+    """Normaliza el perfil destino pedido: None si no se pide ninguno."""
+    if icc_profile is None:
+        return None
+    if isinstance(icc_profile, (bytes, bytearray)):
+        data = bytes(icc_profile)
+        return data or None
+    text = str(icc_profile).strip()
+    return None if text.lower() in _ICC_NO_REQUEST else text
+
+
+def _ps_icc_profile_name(icc_profile) -> str | None:
+    """Nombre de perfil que Photoshop entiende (para JOB en batch_update.jsx).
+
+    Acepta id/nombre/ruta/bytes via ``icc_profiles.load_icc_bytes`` y devuelve
+    la descripcion ICC real; si el paquete no lo conoce se devuelve el texto
+    tal cual (PS puede tenerlo instalado aunque AutoCarta no lo resuelva).
+    Nunca lanza: un nombre malo lo caza el try/catch del JSX y la defensa en
+    Python (``embed_icc_in_devicecmyk_pdf``) decide el resultado final.
+    """
+    requested = _norm_icc_request(icc_profile)
+    if requested is None:
+        return None
+    try:
+        from . import icc_profiles
+        _data, name = icc_profiles.load_icc_bytes(requested)
+        return name or (str(requested) if isinstance(requested, str) else None)
+    except Exception:
+        return requested if isinstance(requested, str) else None
+
+
 def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
                    out_dir: str, compiled_dir: str, actions: dict | None = None,
                    installed_fonts: dict | None = None,
-                   db_path: str | None = None) -> dict:
+                   db_path: str | None = None,
+                   icc_profile="Coated FOGRA39") -> dict:
     """JOB combinado: solo ``ready_updates`` validados entran como capas a editar."""
     acts = {
         "compile_backgrounds": True,
@@ -341,6 +379,7 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
     link_layout = build_link_layout_moves(
         inspect_result, blueprint, db_path, compiled_dir=compiled_dir
     )
+    ps_icc_name = _ps_icc_profile_name(icc_profile)
     return {
         "source": PB.fwd(inspect_result["file"]),
         "out_dir": PB.fwd(out_dir),
@@ -349,6 +388,10 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
         "font_map": font_map,
         "layers": layers,
         "actions": acts,
+        # v1.25.1-A: perfil ICC destino (nombre PS) para el PDF CMYK del JSX;
+        # None con "original"/"none"/vacio (PS no convierte ni asigna nada).
+        "icc_profile": ps_icc_name,
+        "target_icc_profile": ps_icc_name,
         "layout_moves": link_layout["layout_moves"],
         "warnings": link_layout["warnings"],
     }
@@ -1209,13 +1252,157 @@ def _enrich_text_fixes_skipped(skipped, input_fixes) -> list:
     return out
 
 
+def _image_colorspace_counts(doc) -> tuple[list[int], int]:
+    """(xrefs con /DeviceCMYK pelon, n imagenes ya /ICCBased) sin decodificar.
+
+    Escanea TODOS los objetos imagen del PDF (incluye Form XObjects anidados),
+    no solo los de la primera pagina: Photoshop puede repartir el fondo en
+    varios XObjects.
+    """
+    total = doc.xref_length()
+    total = int(total() if callable(total) else total)
+    devicecmyk: list[int] = []
+    iccbased = 0
+    for xref in range(1, total):
+        try:
+            stype, sval = doc.xref_get_key(xref, "Subtype")
+            if stype != "name" or sval != "/Image":
+                continue
+            ctype, cval = doc.xref_get_key(xref, "ColorSpace")
+            value = str(cval).strip()
+            if ctype == "xref":
+                value = doc.xref_object(int(value.split()[0])).strip()
+            if value == "/DeviceCMYK" or value == "[/DeviceCMYK]":
+                devicecmyk.append(xref)
+            elif value.startswith("[/ICCBased") or value.startswith("/ICCBased"):
+                iccbased += 1
+        except Exception:
+            continue
+    return devicecmyk, iccbased
+
+
+def embed_icc_in_devicecmyk_pdf(pdf_path, icc_profile="Coated FOGRA39") -> dict:
+    """Incrusta el ICC destino en las imagenes /DeviceCMYK pelonas de un PDF.
+
+    Defensa en profundidad v1.25.1-A: Photoshop puede dejar /DeviceCMYK sin
+    /ICCBased cuando el maestro no trae perfil embebido o el perfil destino
+    no esta instalado en PS con ese nombre exacto. Aqui se crea UN stream ICC
+    compartido (``<< /N 4 /Alternate /DeviceCMYK >>``) con los bytes reales
+    del perfil destino del paquete y cada imagen pelona pasa a
+    ``[/ICCBased <icc_xref> 0 R]`` sin tocar un solo pixel. Escritura atomica
+    (tmp en el mismo directorio + ``os.replace``, regla 5); si no hay imagenes
+    /DeviceCMYK el archivo ni se reescribe. Con ``icc_profile`` en
+    ``"original"``/``"none"``/``""``/``None`` no se altera nada.
+    """
+    path = os.path.abspath(str(pdf_path))
+    result = {"path": path, "embedded": False, "changed_images": 0,
+              "icc_name": None, "reason": None}
+    requested = _norm_icc_request(icc_profile)
+    if requested is None:
+        result["reason"] = "sin_perfil_destino"
+        return result
+    from . import icc_profiles
+    icc_bytes, icc_name = icc_profiles.load_icc_bytes(requested)
+    icc_bytes = bytes(icc_bytes)
+    if icc_profiles.icc_color_space(icc_bytes) != "CMYK":
+        raise ValueError(
+            "el perfil ICC destino no es CMYK: %r" % (icc_name or requested,))
+    try:
+        import pymupdf as fitz
+    except ImportError:  # pragma: no cover - dependencia aprobada del proyecto
+        import fitz  # type: ignore[no-redef]
+
+    doc = fitz.open(path)
+    tmp_path = path + ".icc_tmp.pdf"
+    targets: list[int] = []
+    try:
+        if getattr(doc, "needs_pass", False):
+            raise ValueError(
+                "PDF protegido con contrasena; no se puede incrustar el ICC: %s"
+                % path)
+        targets, _iccbased = _image_colorspace_counts(doc)
+        if not targets:
+            result["reason"] = "sin_imagenes_devicecmyk"
+            result["icc_name"] = icc_name
+            return result
+        try:
+            icc_xref = doc.get_new_xref()
+        except AttributeError:
+            total = doc.xref_length()
+            icc_xref = int(total() if callable(total) else total)
+        doc.update_object(icc_xref, "<< /N 4 /Alternate /DeviceCMYK >>")
+        doc.update_stream(icc_xref, icc_bytes, compress=True)
+        for xref in targets:
+            doc.xref_set_key(
+                xref, "ColorSpace", "[/ICCBased %d 0 R]" % icc_xref)
+        doc.save(tmp_path, incremental=False)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        doc.close()
+
+    # Verificacion antes del reemplazo: 0 /DeviceCMYK pelones y al menos
+    # tantas imagenes /ICCBased como convertidas. Si falla, el original queda
+    # intacto (el tmp se borra; jamas se publica un PDF a medias).
+    try:
+        check = fitz.open(tmp_path)
+        try:
+            remaining, iccbased = _image_colorspace_counts(check)
+        finally:
+            check.close()
+        if remaining or iccbased < len(targets):
+            raise ValueError(
+                "verificacion del ICC incrustado fallo en %s "
+                "(DeviceCMYK restantes=%d, ICCBased=%d, esperados>=%d)"
+                % (path, len(remaining), iccbased, len(targets)))
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    result.update({"embedded": True, "changed_images": len(targets),
+                   "icc_name": icc_name})
+    return result
+
+
+def _embed_icc_in_photoshop_pdfs(pdf_paths, icc_profile) -> tuple[list, list]:
+    """Aplica ``embed_icc_in_devicecmyk_pdf`` a cada PDF; nunca lanza.
+
+    Un fallo queda como entrada con ``error`` + advertencia visible en el
+    reporte (la QA posterior del puente rechazara el PDF sin ICC con su error
+    claro si el usuario pidio un perfil): jamas se marca "con perfil" un PDF
+    que no lo lleva.
+    """
+    entries, warnings = [], []
+    for path in pdf_paths:
+        try:
+            entries.append(embed_icc_in_devicecmyk_pdf(path, icc_profile))
+        except Exception as exc:
+            entries.append({"path": os.path.abspath(str(path)),
+                            "embedded": False, "changed_images": 0,
+                            "icc_name": None, "error": str(exc)})
+            warnings.append(
+                "No se pudo incrustar el perfil ICC destino en el PDF de "
+                "Photoshop %s: %s" % (os.path.basename(str(path)), exc))
+    return entries, warnings
+
+
 def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir: str,
                         compiled_dir: str | None = None, variant_id: int | None = None,
                         actions: dict | None = None, editable_name: str | None = None,
                         timeout_s: float = 900.0, inspect_result: dict | None = None,
                         text_fixes: list[dict] | None = None,
                         dish_removals: list[dict] | None = None,
-                        keep_open: bool | None = None) -> dict:
+                        keep_open: bool | None = None,
+                        icc_profile="Coated FOGRA39") -> dict:
     """Corrida combinada real: compila + edita + reviews + TIFF editable + certifica."""
     source_tif = os.path.abspath(source_tif)
     out_dir = os.path.abspath(out_dir)
@@ -1258,7 +1445,7 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
     acts = dict(actions or {})
     acts.setdefault("save_editable_tiff", True)
     job = build_edit_job(inspect_result, blueprint, plan, out_dir, compiled_dir,
-                         actions=acts, db_path=db_path)
+                         actions=acts, db_path=db_path, icc_profile=icc_profile)
     job["editable_tiff_path"] = PB.fwd(editable_path)
     if rem_plan is not None:
         job["hide_layers"] = list(rem_plan.get("hide_layers") or [])
@@ -1350,6 +1537,22 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         report["error"] = "Photoshop fallido: %s (runner=%s)" % (detail, runner.get("status"))
         _write_report(report, out_dir)
         raise RuntimeError(report["error"])
+
+    # v1.25.1-A (defensa en profundidad): si Photoshop dejo el/los PDF de
+    # imprenta como /DeviceCMYK sin /ICCBased (maestro sin perfil o perfil no
+    # instalado en PS con ese nombre), se incrusta aqui el ICC destino real
+    # del paquete sin tocar pixeles. Solo corre cuando se pidio PDF de
+    # imprenta; con "original"/"none" el helper no altera nada.
+    if actions.get("export_print_pdf"):
+        pdf_paths = [p for p in (res.get("files") or {})
+                     if str(p).lower().endswith(".pdf") and os.path.isfile(str(p))]
+        if pdf_paths:
+            embed_entries, embed_warnings = _embed_icc_in_photoshop_pdfs(
+                pdf_paths, icc_profile)
+            report["pdf_icc_embed"] = embed_entries
+            if embed_warnings:
+                report["warnings"] = list(dict.fromkeys(
+                    report["warnings"] + embed_warnings))
 
     if job["actions"].get("compile_backgrounds"):
         if not (res.get("compiled_pages") or []):

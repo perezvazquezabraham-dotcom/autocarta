@@ -55,7 +55,8 @@ _SIGNIFICANT_COVERAGE = 0.01
 
 def _page_issue(page_no: int, dpi: float, is_cmyk: bool, channels: int,
                 has_image: bool, min_dpi: float, expected_icc: str,
-                icc_missing: bool = False) -> str:
+                icc_missing: bool = False, icc_mismatch: bool = False,
+                icc_name: str = "") -> str:
     if not has_image:
         return ("Pág. %d: sin imagen de página; compila desde el maestro "
                 "y vuelve a exportar" % page_no)
@@ -75,6 +76,10 @@ def _page_issue(page_no: int, dpi: float, is_cmyk: bool, channels: int,
         return ("Pág. %d: sin perfil ICC real embebido (/ICCBased); "
                 "exporta con perfil ICC CMYK válido (%s)"
                 % (page_no, expected_icc))
+    if icc_mismatch:
+        return ("Pág. %d: perfil ICC embebido '%s' no coincide con el "
+                "esperado '%s'; exporta con perfil %s"
+                % (page_no, icc_name, expected_icc, expected_icc))
     return ""
 
 
@@ -105,8 +110,11 @@ def _aggregate_page(page_no: int, width_pt: float, height_pt: float,
     manda la de mayor cobertura (página con una sola imagen pequeña).
     La página exige: todas las significativas CMYK, DPI real >= min_dpi
     (sin redondear antes de comparar) y, si se espera ICC, perfil ICC
-    real (/ICCBased) en todas ellas — un /DeviceCMYK pelón no aprueba.
+    real (/ICCBased) en todas ellas — un /DeviceCMYK pelón no aprueba —
+    cuyo nombre además coincida con ``expected_icc`` (SWOP ≠ FOGRA39).
     """
+    from autocarta.exporter.post_validator import _name_ok
+
     page_area = width_pt * height_pt
     sig = [c for c in candidates
            if page_area > 0 and c.get("coverage", 0.0) >= _SIGNIFICANT_COVERAGE]
@@ -122,15 +130,22 @@ def _aggregate_page(page_no: int, width_pt: float, height_pt: float,
         has_icc = all(bool(c.get("has_icc")) for c in sig)
         icc_keys = {c.get("icc_key") for c in sig if c.get("has_icc")}
         icc_objects = len(icc_keys)
+        icc_names = [str(c.get("icc_name") or "") for c in sig
+                     if c.get("has_icc")]
     else:
         raw_dpi, channels, is_cmyk = 0.0, 0, False
         has_icc, icc_objects = False, 0
+        icc_names = []
+    icc_name = icc_names[0] if icc_names else ""
     dpi = _floor2(raw_dpi)
     # Sin redondeo antes de comparar: 249.96 < 250 debe fallar.
     icc_missing = bool(str(expected_icc or "").strip()) and has_image \
         and not has_icc
+    icc_mismatch = bool(str(expected_icc or "").strip()) and has_image \
+        and has_icc and not all(
+            _name_ok(name, expected_icc) for name in icc_names)
     ok = bool(has_image and raw_dpi >= float(min_dpi) and is_cmyk
-              and not icc_missing)
+              and not icc_missing and not icc_mismatch)
     return {
         "page": page_no,
         "width_pt": round(width_pt, 2),
@@ -138,24 +153,41 @@ def _aggregate_page(page_no: int, width_pt: float, height_pt: float,
         "effective_dpi": dpi,
         "is_cmyk": bool(is_cmyk),
         "has_icc": bool(has_icc),
+        "icc_name": icc_name,
+        "icc_mismatch": bool(icc_mismatch),
         "icc_objects": icc_objects,
         "ok": ok,
         "issue": "" if ok else _page_issue(
             page_no, dpi, is_cmyk, channels, has_image,
-            float(min_dpi), expected_icc, icc_missing=icc_missing),
+            float(min_dpi), expected_icc, icc_missing=icc_missing,
+            icc_mismatch=icc_mismatch, icc_name=icc_name),
     }
 
 
 def _pages_with_fitz(doc, min_dpi: float, expected_icc: str) -> list[dict]:
     from autocarta.exporter.post_validator import (
-        _fitz_icc_xref, _fitz_image_channels)
+        _fitz_icc_xref, _fitz_image_channels, _icc_name)
 
     pages: list[dict] = []
+    icc_name_cache: dict[int, str] = {}
     for page_no, page in enumerate(doc, start=1):
         mb = page.mediabox
         width_pt = float(mb.x1 - mb.x0)
         height_pt = float(mb.y1 - mb.y0)
         page_area = width_pt * height_pt
+        # Matriz afín por colocación: columnas = ejes reales de la
+        # imagen; con rotación 90° el bbox cruza los ejes.
+        try:
+            img_infos = page.get_image_info(xrefs=True)
+        except Exception:
+            img_infos = []
+        transforms_by_xref: dict[int, list] = {}
+        for inf in img_infos or []:
+            try:
+                transforms_by_xref.setdefault(
+                    int(inf["xref"]), []).append(inf["transform"])
+            except Exception:
+                continue
         candidates: list[dict] = []
         for im in page.get_images(full=True):
             xref, pix_w, pix_h = int(im[0]), int(im[2]), int(im[3])
@@ -167,25 +199,50 @@ def _pages_with_fitz(doc, min_dpi: float, expected_icc: str) -> list[dict]:
                 icc_xref = _fitz_icc_xref(doc, xref)
             except Exception:
                 icc_xref = None
-            try:
-                rects = page.get_image_rects(xref)
-            except Exception:
-                rects = []
-            if not rects:
-                rects = [mb]
-            for rect in rects:
-                placed_w = float(rect.x1 - rect.x0)
-                placed_h = float(rect.y1 - rect.y0)
-                if placed_w <= 0 or placed_h <= 0:
+            icc_name = ""
+            if icc_xref is not None:
+                if icc_xref not in icc_name_cache:
+                    try:
+                        icc_name_cache[icc_xref] = _icc_name(
+                            doc.xref_stream(icc_xref))
+                    except Exception:
+                        icc_name_cache[icc_xref] = ""
+                icc_name = icc_name_cache[icc_xref]
+            # (dpi, área colocada pt²) por colocación de esta imagen.
+            placed: list[tuple[float, float]] = []
+            for mat in transforms_by_xref.get(xref) or []:
+                try:
+                    a, b, c, d = (float(v) for v in mat[:4])
+                except Exception:
                     continue
-                dpi = min(pix_w / (placed_w / 72.0),
-                          pix_h / (placed_h / 72.0))
+                len_x, len_y = math.hypot(a, b), math.hypot(c, d)
+                if len_x <= 0 or len_y <= 0:
+                    continue
+                dpi = min(pix_w / (len_x / 72.0), pix_h / (len_y / 72.0))
+                placed.append((float(dpi), abs(a * d - b * c)))
+            if not placed:
+                try:
+                    rects = page.get_image_rects(xref)
+                except Exception:
+                    rects = []
+                if not rects:
+                    rects = [mb]
+                for rect in rects:
+                    placed_w = float(rect.x1 - rect.x0)
+                    placed_h = float(rect.y1 - rect.y0)
+                    if placed_w <= 0 or placed_h <= 0:
+                        continue
+                    dpi = min(pix_w / (placed_w / 72.0),
+                              pix_h / (placed_h / 72.0))
+                    placed.append((float(dpi), placed_w * placed_h))
+            for dpi, placed_area in placed:
                 candidates.append({
                     "dpi": float(dpi),
                     "channels": channels,
                     "has_icc": icc_xref is not None,
+                    "icc_name": icc_name,
                     "icc_key": ("fitz", icc_xref) if icc_xref is not None else None,
-                    "coverage": (placed_w * placed_h / page_area
+                    "coverage": (placed_area / page_area
                                  if page_area > 0 else 0.0),
                 })
         pages.append(_aggregate_page(page_no, width_pt, height_pt,
@@ -205,7 +262,9 @@ def _channels_from_cs_name(name: str) -> int:
 
 
 def _pypdf_image_infos(page) -> dict:
-    """name -> {pix_w, pix_h, channels, has_icc, icc_key} desde /Resources."""
+    """name -> {pix_w, pix_h, channels, has_icc, icc_key, icc_name}."""
+    from autocarta.exporter.post_validator import _icc_name
+
     infos: dict = {}
     try:
         resources = page.get("/Resources")
@@ -227,7 +286,7 @@ def _pypdf_image_infos(page) -> dict:
                 continue
             cs = obj.get("/ColorSpace")
             cs = cs.get_object() if hasattr(cs, "get_object") else cs
-            channels, has_icc, icc_key = 0, False, None
+            channels, has_icc, icc_key, icc_name = 0, False, None, ""
             if isinstance(cs, (list, tuple)) and cs:
                 first = str(cs[0].get_object()
                             if hasattr(cs[0], "get_object") else cs[0])
@@ -240,6 +299,10 @@ def _pypdf_image_infos(page) -> dict:
                         channels = int(icc_obj.get("/N") or 0)
                     except Exception:
                         channels = 0
+                    try:
+                        icc_name = _icc_name(icc_obj.get_data())
+                    except Exception:
+                        icc_name = ""
                 elif first == "/Indexed" and len(cs) >= 2:
                     base = cs[1].get_object() \
                         if hasattr(cs[1], "get_object") else cs[1]
@@ -250,16 +313,11 @@ def _pypdf_image_infos(page) -> dict:
                 channels = _channels_from_cs_name(str(cs or ""))
             infos[str(name)] = {
                 "pix_w": pix_w, "pix_h": pix_h, "channels": channels,
-                "has_icc": has_icc, "icc_key": icc_key,
+                "has_icc": has_icc, "icc_key": icc_key, "icc_name": icc_name,
             }
         except Exception:
             continue
     return infos
-
-
-def _mat_apply(m, x, y):
-    a, b, c, d, e, f = m
-    return (a * x + c * y + e, b * x + d * y + f)
 
 
 def _mat_concat(outer, inner):
@@ -272,7 +330,11 @@ def _mat_concat(outer, inner):
 
 
 def _pypdf_placements(page, infos: dict) -> dict:
-    """name -> [(placed_w_pt, placed_h_pt)] siguiendo q/Q/cm/Do.
+    """name -> [(len_x_pt, len_y_pt, area_pt2)] siguiendo q/Q/cm/Do.
+
+    Los largos son hypot de cada columna de la matriz ``cm`` (ejes
+    reales de la imagen), no el bbox: con rotación 90° el bbox cruza
+    los ejes y el DPI saldría al revés. El área es |det| de la matriz.
 
     shortcut: no desciende a Form XObjects; si una imagen no aparece
     colocada, el llamador la trata a tamaño de página completa.
@@ -307,13 +369,12 @@ def _pypdf_placements(page, infos: dict) -> dict:
             name = str(operands[0])
             if name not in infos:
                 continue
-            corners = [_mat_apply(ctm, x, y)
-                       for x in (0.0, 1.0) for y in (0.0, 1.0)]
-            xs = [c[0] for c in corners]
-            ys = [c[1] for c in corners]
-            w_pt, h_pt = max(xs) - min(xs), max(ys) - min(ys)
-            if w_pt > 0 and h_pt > 0:
-                placements.setdefault(name, []).append((w_pt, h_pt))
+            a, b, c, d, _e, _f = ctm
+            len_x_pt = math.hypot(a, b)
+            len_y_pt = math.hypot(c, d)
+            if len_x_pt > 0 and len_y_pt > 0:
+                placements.setdefault(name, []).append(
+                    (len_x_pt, len_y_pt, abs(a * d - b * c)))
     return placements
 
 
@@ -331,18 +392,20 @@ def _pages_with_pypdf(pdf_path, min_dpi: float, expected_icc: str) -> list[dict]
         infos = _pypdf_image_infos(page)
         placements = _pypdf_placements(page, infos) if infos else {}
         for name, info in infos.items():
-            placed_list = placements.get(name) or [(width_pt, height_pt)]
-            for placed_w, placed_h in placed_list:
-                if placed_w <= 0 or placed_h <= 0:
+            placed_list = placements.get(name) or [
+                (width_pt, height_pt, width_pt * height_pt)]
+            for len_x_pt, len_y_pt, placed_area in placed_list:
+                if len_x_pt <= 0 or len_y_pt <= 0:
                     continue
-                dpi = min(info["pix_w"] / (placed_w / 72.0),
-                          info["pix_h"] / (placed_h / 72.0))
+                dpi = min(info["pix_w"] / (len_x_pt / 72.0),
+                          info["pix_h"] / (len_y_pt / 72.0))
                 candidates.append({
                     "dpi": float(dpi),
                     "channels": info["channels"],
                     "has_icc": info["has_icc"],
+                    "icc_name": info.get("icc_name", ""),
                     "icc_key": info["icc_key"],
-                    "coverage": (placed_w * placed_h / page_area
+                    "coverage": (placed_area / page_area
                                  if page_area > 0 else 0.0),
                 })
         if not candidates:
@@ -363,6 +426,7 @@ def _pages_with_pypdf(pdf_path, min_dpi: float, expected_icc: str) -> list[dict]
                     "channels": _channels_from_cs_name(
                         str(getattr(img, "color_space", "") or "")),
                     "has_icc": False,
+                    "icc_name": "",
                     "icc_key": None,
                     "coverage": 1.0,
                 })

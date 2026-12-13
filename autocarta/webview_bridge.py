@@ -797,6 +797,10 @@ class AutoCartaBridge:
         self._preview_repo = None
         self._preview_repo_identity = None
         self._preview_repo_lock = threading.RLock()
+        self._closed = False
+        self._prerender_lock = threading.Lock()
+        self._prerender_inflight: dict = {}
+        self._prerender_warmed: set = set()
         self._session_checkpoint_path = None
         self._snapshot_session_start()
         try:
@@ -1066,6 +1070,19 @@ class AutoCartaBridge:
         repo.close()
 
     def close(self) -> None:
+        # v1.25.1-C: marcar cerrado y esperar brevemente al pre-render para
+        # que ningun hilo toque una BD recien cerrada tras el cierre.
+        self._closed = True
+        _threads = list(getattr(self, "_prerender_inflight", {}).values())
+        _deadline = time.monotonic() + 2.0
+        for _thread in _threads:
+            _remaining = _deadline - time.monotonic()
+            if _remaining <= 0:
+                break
+            try:
+                _thread.join(timeout=_remaining)
+            except RuntimeError:
+                pass
         with self._edit_repo_lock:
             if self._edit_repo is not None:
                 self._checkpoint_and_close(self._edit_repo)
@@ -1854,6 +1871,99 @@ class AutoCartaBridge:
 
         thread = threading.Thread(target=_worker,
                                   name="autocarta-bgcompile-%s" % tid, daemon=True)
+        thread.start()
+        return thread
+
+    def _prerender_state(self):
+        lock = getattr(self, "_prerender_lock", None)
+        if lock is None:
+            lock = self._prerender_lock = threading.Lock()
+            self._prerender_inflight = {}
+            self._prerender_warmed = set()
+        return lock, self._prerender_inflight, self._prerender_warmed
+
+    def _prerender_first_page_async(self, template_id, category_code=None,
+                                    page_slug=None, variant_id=None):
+        """Calienta en segundo plano la primera pagina al abrir la plantilla.
+
+        Resuelve manifiesto/variante en el hilo llamante y en el hilo solo
+        llama a ``render_page_preview`` (que abre su propia conexion), asi
+        ``close()`` puede esperar brevemente sin dejar hilos sobre una BD
+        cerrada. Devuelve el hilo lanzado o None si ya estaba en curso o
+        la primera pagina ya se calento para esta firma del manifiesto.
+        """
+        if getattr(self, "_closed", False):
+            return None
+        lock, inflight, warmed = self._prerender_state()
+        try:
+            tid = int(template_id)
+            path, manifest = self._find_manifest(tid)
+            if not path or not manifest:
+                return None
+            pages = manifest.get("pages") or []
+            if not pages:
+                return None
+            first = pages[0]
+            slug = str(page_slug or first.get("slug") or first.get("name") or "")
+            if not slug:
+                return None
+            vid = variant_id
+            if vid is None:
+                repo = self._repo()
+                try:
+                    trow = self._template_row(repo, tid)
+                    if category_code:
+                        var = self._variant(repo, trow["brand_id"], category_code)
+                        vid = var["id"] if var is not None else trow["variant_id"]
+                    else:
+                        vid = trow["variant_id"]
+                finally:
+                    repo.close()
+            if vid is None:
+                return None
+            vid = int(vid)
+            try:
+                st = os.stat(path)
+                sig = (tid, slug, vid, st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = (tid, slug, vid)
+            with lock:
+                if sig in warmed:
+                    return None
+                existing = inflight.get(tid)
+                if existing is not None and existing.is_alive():
+                    return existing
+        except Exception:
+            logger.debug("No se pudo preparar el pre-render de la primera pagina",
+                         exc_info=True)
+            return None
+
+        def _worker():
+            try:
+                if getattr(self, "_closed", False):
+                    return
+                try:
+                    self._ensure_page_preview_background(tid, slug, path, manifest)
+                except Exception:
+                    logger.debug("Fondo previo al pre-render no listo (plantilla %s)",
+                                 tid, exc_info=True)
+                if getattr(self, "_closed", False):
+                    return
+                preview_engine.render_page_preview(
+                    path, self.db_path, vid, slug, template_id_override=tid)
+                with lock:
+                    warmed.add(sig)
+            except Exception:
+                logger.debug("Pre-render de primera pagina fallo (plantilla %s)",
+                             tid, exc_info=True)
+            finally:
+                with lock:
+                    inflight.pop(tid, None)
+
+        thread = threading.Thread(target=_worker,
+                                  name="autocarta-prerender-%s" % tid, daemon=True)
+        with lock:
+            inflight[int(tid)] = thread
         thread.start()
         return thread
 
@@ -3524,6 +3634,12 @@ class AutoCartaBridge:
                                or manifest.get("color_mode") or "CMYK"),
                 "price_layers": len(page.get("price_layers") or []),
             })
+        # Velocidad #3: al abrir la plantilla se calienta la 1ª pagina en
+        # segundo plano para que la espera ocurra mientras se ve la lista.
+        try:
+            self._prerender_first_page_async(int(template_id))
+        except Exception:
+            pass
         return {"ok": True, "template_id": int(template_id),
                 "template_name": (manifest.get("template") or {}).get("name"),
                 "manifest_path": path, "pages": pages, "count": len(pages)}
@@ -4526,6 +4642,11 @@ class AutoCartaBridge:
                    "engine": used_engine}
         if warning:
             payload["warning"] = warning
+        # Tras compilar, calentar la 1ª pagina para la primera vista previa.
+        try:
+            self._prerender_first_page_async(tid)
+        except Exception:
+            pass
         return payload
 
     def _missing_master_rows(self, tpl_rows) -> list[dict]:
@@ -4887,12 +5008,17 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
-        # A2: cola duradera fusionada con el payload (compatibilidad). La BD
-        # manda: lo ya aplicado jamás se re-aplica y lo de otras plantillas
-        # no participa en esta exportación.
+        # A2 + v1.25.1-C: cola duradera fusionada con el payload. La BD
+        # manda para lo de otras plantillas, pero cada exportacion parte
+        # del maestro original intacto: una correccion de texto ya aplicada
+        # debe reenviarse al motor en la 2ª, 3ª... exportacion o el titulo
+        # corregido se revierte. Solo las que venian pending pueden pasar
+        # a applied (abajo se filtran las candidatas); las aplicadas se
+        # reenvian sin reactivarlas. dish_addition conserva su contrato A2.
         from autocarta.db import art_ops as _art_ops
 
         _pending_by_tid: dict | None = {}
+        _active_text_by_tid: dict = {}
         _merged_text_payloads: list = []
         _merged_removal_payloads: list = []
         _pending_snapshot_rows: list = []
@@ -4905,9 +5031,14 @@ class AutoCartaBridge:
                 _art_ops.ensure_pending_art_ops_table(_conn)
                 _pending_rows = _art_ops.list_pending_art_ops(
                     _conn, template_ids=template_ids, status="pending")
-                _applied_dedupes = {
-                    r["dedupe_key"] for r in _art_ops.list_pending_art_ops(
-                        _conn, template_ids=template_ids, status="applied")}
+                _applied_rows = _art_ops.list_pending_art_ops(
+                    _conn, template_ids=template_ids, status="applied")
+                _applied_dedupes = {r["dedupe_key"] for r in _applied_rows}
+                _applied_text_by_dedupe = {
+                    r["dedupe_key"]: r for r in _applied_rows
+                    if r["op_type"] == "text_fix"
+                    and (r.get("payload") or {}).get("kind") != "dish_addition"}
+                _explicit_applied_text: dict = {}
                 _seen_dedupes = {r["dedupe_key"] for r in _pending_rows}
                 _new_ops = []
                 for _op_type, _items in (("text_fix", raw_text_fixes),
@@ -4930,8 +5061,18 @@ class AutoCartaBridge:
                                 continue
                         _dedupe = _art_ops.make_dedupe_key(
                             _op_type, _item, _tid_res)
-                        if (_dedupe in _applied_dedupes
-                                or _dedupe in _seen_dedupes):
+                        if _dedupe in _applied_dedupes:
+                            # No descartar un text_fix explicito por ya
+                            # aplicado: manda su payload (p. ej. el "new"
+                            # vigente) y se reenvia con el op_id aplicado,
+                            # sin reactivarlo a pending.
+                            _applied_row = _applied_text_by_dedupe.get(_dedupe)
+                            if _applied_row is not None:
+                                _explicit_applied_text[_dedupe] = {
+                                    **_item, "template_id": _tid_res,
+                                    "op_id": _applied_row["op_id"]}
+                            continue
+                        if _dedupe in _seen_dedupes:
                             continue
                         _seen_dedupes.add(_dedupe)
                         _new_ops.append({
@@ -4959,13 +5100,35 @@ class AutoCartaBridge:
                 _payload["op_id"] = _row["op_id"]
                 _pending_by_tid.setdefault(int(_t), []).append(_row)
                 if _row["op_type"] == "text_fix":
+                    _active_text_by_tid.setdefault(int(_t), []).append(_payload)
                     _merged_text_payloads.append(_payload)
                 elif _row["op_type"] == "dish_removal":
                     _merged_removal_payloads.append(_payload)
+            # Aplicadas de texto vigentes: se reenvian desde el maestro
+            # original (salvo payload explicito, que prevalece arriba).
+            for _row in _applied_rows:
+                if _row["op_type"] != "text_fix":
+                    continue
+                if (_row.get("payload") or {}).get("kind") == "dish_addition":
+                    continue
+                _t = _row.get("template_id")
+                if _t is None and len(template_ids) == 1:
+                    _t = int(template_ids[0])
+                if _t is None or int(_t) not in _template_id_set:
+                    continue
+                _payload = dict(
+                    _explicit_applied_text.get(_row.get("dedupe_key"))
+                    or _row.get("payload") or {})
+                _payload["op_id"] = _row["op_id"]
+                if _payload.get("template_id") is None:
+                    _payload["template_id"] = int(_t)
+                _active_text_by_tid.setdefault(int(_t), []).append(_payload)
+                _merged_text_payloads.append(_payload)
         except Exception:
             logger.debug("No se pudo cargar la cola de arte para exportar",
                          exc_info=True)
             _pending_by_tid = None
+            _active_text_by_tid = {}
 
         warnings = []
         if demo_watermark:
@@ -5011,6 +5174,12 @@ class AutoCartaBridge:
                 PE.export_updated_tiff).parameters
         except (TypeError, ValueError):
             ps_accepts_keep_open = False
+        if want_editable and ps_available and ps_accepts_keep_open:
+            # keep_open reutiliza la sesion abierta: el aviso del doctor que
+            # pide cerrarlo contradice una exportacion que funciona abierto.
+            warnings[:] = [w for w in warnings
+                           if not ("EN EJECUCION" in str(w).upper()
+                                   and "ANTES DE EXPORTAR" in str(w).upper())]
 
         def _engine_summary() -> dict:
             if "photoshop" in engines_used:
@@ -5409,14 +5578,14 @@ class AutoCartaBridge:
                     idx + 1, total_tpls)
                 tid = int(trow["id"])
                 if _pending_by_tid is not None:
-                    tpl_fixes = []
+                    # Textos: pending + aplicadas vigentes (maestro original).
+                    tpl_fixes = [dict(_pf)
+                                 for _pf in _active_text_by_tid.get(tid, [])]
                     tpl_removals = []
                     for _prow in _pending_by_tid.get(tid, []):
-                        _ppayload = dict(_prow.get("payload") or {})
-                        _ppayload["op_id"] = _prow["op_id"]
-                        if _prow["op_type"] == "text_fix":
-                            tpl_fixes.append(_ppayload)
-                        elif _prow["op_type"] == "dish_removal":
+                        if _prow["op_type"] == "dish_removal":
+                            _ppayload = dict(_prow.get("payload") or {})
+                            _ppayload["op_id"] = _prow["op_id"]
                             tpl_removals.append(_ppayload)
                 else:
                     tpl_fixes = [f for f in raw_text_fixes
@@ -5479,6 +5648,7 @@ class AutoCartaBridge:
                         report = PE.export_updated_tiff(
                             master["path"], self.db_path, tid, editable_out,
                             compiled_dir=compiled_dir,
+                            icc_profile=icc_profile,
                             variant_id=tpl_variants[tid]["id"],
                             actions={"compile_backgrounds": need_compile_bg,
                                      "save_editable_tiff": True,
