@@ -10936,9 +10936,29 @@
         const warningsNote = saveWarnings.length
           ? `<ul class="export-result-warnings">${saveWarnings.map((warn) => `<li>${escapeHtml(warn)}</li>`).join("")}</ul>`
           : "";
+        const printReadiness = res.print_readiness || null;
+        let printBadge = "";
+        if (printReadiness) {
+          const failingPages = Array.isArray(printReadiness.failing_pages)
+            ? printReadiness.failing_pages.filter((p) => p && p.issue)
+            : [];
+          if (printReadiness.tier === "print_ready") {
+            const minDpi = Number(printReadiness.min_effective_dpi);
+            const dpiNote = Number.isFinite(minDpi) && minDpi > 0
+              ? ` · ${Math.round(minDpi)} DPI efectivos mínimos`
+              : "";
+            printBadge = `<p class="export-print-badge" style="margin:8px 0;padding:8px 10px;border:1px solid #2e7d46;border-radius:6px;background:rgba(46,125,70,.16)"><strong>Listo para imprenta</strong>${escapeHtml(dpiNote)}</p>`;
+          } else {
+            const failingDetail = failingPages
+              .map((p) => escapeHtml(String(p.issue)))
+              .join("<br/>");
+            printBadge = `<p class="export-print-badge" style="margin:8px 0;padding:8px 10px;border:1px solid #b7791f;border-radius:6px;background:rgba(183,121,31,.18)"><strong>PDF solo para revisión</strong>${failingDetail ? `<br/>${failingDetail}` : ""}</p>`;
+          }
+        }
         box.innerHTML = `
           <strong>Exportación lista (${(res.files || []).length} ${(res.files || []).length === 1 ? "archivo" : "archivos"})</strong><br/>
           <span class="muted-note">${escapeHtml(res.out_dir || "")}</span>
+          ${printBadge}
           ${forcedNote}
           ${warningsNote}
           ${res.out_dir ? `<div class="export-result-actions"><button type="button" id="btnOpenExportedDir" class="secondary-btn">Abrir carpeta</button></div>` : ""}

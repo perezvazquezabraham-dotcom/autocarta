@@ -5790,6 +5790,115 @@ class AutoCartaBridge:
                 font_resolutions.extend(report.get("font_resolutions") or [])
 
         engine_summary = _engine_summary()
+
+        # Fase 2 (Auditoría): «Listo para imprenta» vs «PDF para revisión»
+        # página por página sobre el PDF ya movido a su sitio final, y Hoja
+        # de Entrega junto a los archivos. Nunca cambia ok_final ni suma
+        # entradas a file_list (los tests cuentan files[] tal cual).
+        print_readiness = None
+        delivery_sheet = None
+        _pdf_entries = [f for f in file_list
+                        if f.get("type") == "print_pdf"
+                        and f.get("exists") and f.get("size")]
+        if not _pdf_entries:
+            _pdf_entries = [f for f in file_list
+                            if f.get("type") == "print_pdf_page"
+                            and f.get("exists") and f.get("size")]
+        if _pdf_entries:
+            try:
+                from autocarta.exporter.print_readiness import (
+                    evaluate_pdf_print_readiness, write_delivery_sheet)
+                _expected_icc = str(icc_profile or "Coated FOGRA39").split("(")[0].strip() \
+                    or "Coated FOGRA39"
+                _results = []
+                for _f in _pdf_entries:
+                    try:
+                        _results.append(evaluate_pdf_print_readiness(
+                            _f["path"], expected_icc=_expected_icc))
+                    except Exception:
+                        logger.debug("No se pudo evaluar la imprenta de %s",
+                                     os.path.basename(str(_f.get("path") or "")),
+                                     exc_info=True)
+                        _results.append({
+                            "pdf_name": os.path.basename(str(_f.get("path") or "")),
+                            "tier": "review_only",
+                            "label": "PDF para revisión (no imprenta)",
+                            "min_effective_dpi": 0.0, "min_dpi": 250.0,
+                            "expected_icc": _expected_icc,
+                            "failing_pages": [{"page": 0, "width_pt": 0.0,
+                                               "height_pt": 0.0,
+                                               "effective_dpi": 0.0,
+                                               "is_cmyk": False, "ok": False,
+                                               "issue": "PDF ilegible: no se pudo "
+                                                        "verificar la imprenta; "
+                                                        "compila desde el maestro "
+                                                        "y vuelve a exportar"}],
+                            "pages": []})
+                if len(_results) == 1:
+                    print_readiness = _results[0]
+                else:
+                    _all_pages = []
+                    _all_failing = []
+                    for _r in _results:
+                        for _p in _r.get("pages") or []:
+                            _all_pages.append({**_p, "pdf_name": _r.get("pdf_name")})
+                        for _p in _r.get("failing_pages") or []:
+                            _all_failing.append({**_p, "pdf_name": _r.get("pdf_name")})
+                    _ready = bool(_all_pages) and all(
+                        r.get("tier") == "print_ready" for r in _results)
+                    print_readiness = {
+                        "pdf_name": "",
+                        "tier": "print_ready" if _ready else "review_only",
+                        "label": ("Listo para imprenta" if _ready
+                                  else "PDF para revisión (no imprenta)"),
+                        "min_effective_dpi": min(
+                            (float(r.get("min_effective_dpi") or 0.0)
+                             for r in _results), default=0.0),
+                        "min_dpi": 250.0, "expected_icc": _expected_icc,
+                        "failing_pages": _all_failing, "pages": _all_pages,
+                        "pdfs": _results}
+                _failing_issues = [str(p.get("issue") or "")
+                                   for p in (print_readiness.get("failing_pages") or [])
+                                   if p.get("issue")]
+                if print_readiness.get("tier") != "print_ready":
+                    for _issue in _failing_issues:
+                        if _issue not in warnings:
+                            warnings.append(_issue)
+                if file_list and out_dir and os.path.isdir(out_dir):
+                    try:
+                        from autocarta import __version__ as _app_version
+                    except Exception:
+                        _app_version = ""
+                    _sheet_pages = [
+                        "Pág. %s" % p.get("page")
+                        for p in (print_readiness.get("pages") or [])]
+                    if not _sheet_pages:
+                        _sheet_pages = [str(r["name"]) for r in tpl_rows]
+                    try:
+                        delivery_sheet = write_delivery_sheet(
+                            out_dir,
+                            version=str(_app_version),
+                            brand=(str(brand["code"]) if brand else
+                                   ", ".join(brand_codes)),
+                            category=str(category_code),
+                            pages=_sheet_pages,
+                            engine=str(engine_summary.get("engine_used") or ""),
+                            icc_profile=str(icc_profile or ""),
+                            files=file_list,
+                            warnings=list(warnings),
+                            batch_id=None,
+                            excel_source=str(formats.get("excel_source") or ""),
+                            print_readiness=print_readiness)
+                    except Exception:
+                        logger.debug("No se pudo escribir la Hoja de Entrega",
+                                     exc_info=True)
+                        delivery_sheet = None
+            except Exception:
+                logger.debug("No se pudo calcular el estado de imprenta",
+                             exc_info=True)
+                print_readiness = None
+                delivery_sheet = None
+
         if not user_output and os.path.isdir(out_dir):
             try:
                 out_abs = os.path.abspath(out_dir) + os.sep
@@ -5848,6 +5957,8 @@ class AutoCartaBridge:
                 "font_resolutions": font_resolutions,
                 "text_fixes_applied": text_fixes_applied_total,
                 "dish_removals_applied": dish_removals_applied_total,
+                "print_readiness": print_readiness,
+                "delivery_sheet": delivery_sheet,
                 **engine_summary,
                 "doctor": {"ok": doc.get("ok"),
                            "errors": doc.get("errors"),

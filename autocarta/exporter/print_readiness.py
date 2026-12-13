@@ -1,0 +1,362 @@
+"""Estado de imprenta por página y Hoja de Entrega.
+
+Clasifica un PDF ya exportado como ``print_ready`` («Listo para imprenta»)
+solo si TODAS sus páginas quedaron en CMYK con DPI efectivos >= ``min_dpi``;
+si alguna página falla, el PDF completo es ``review_only`` y el aviso nombra
+la página exacta («Pág. 6: 127 DPI efectivos; compila desde el maestro…»).
+
+La Hoja de Entrega (``Entrega_Resumen.txt`` / ``.csv``) se escribe junto a
+los archivos exportados con escrituras atómicas y SIN rutas absolutas de
+máquina: solo nombres base de archivo, para poder compartirla tal cual.
+"""
+from __future__ import annotations
+
+import csv
+import os
+import re
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+__all__ = ["evaluate_pdf_print_readiness", "write_delivery_sheet"]
+
+_LABEL_READY = "Listo para imprenta"
+_LABEL_REVIEW = "PDF para revisión (no imprenta)"
+_MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio",
+          "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+
+_ABS_DRIVE_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"',;]+")
+
+
+def _basename(value) -> str:
+    """Solo el nombre base (nunca una ruta completa de la máquina)."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return text.replace("\\", "/").rstrip("/").split("/")[-1].strip()
+
+
+def _sin_rutas_absolutas(value) -> str:
+    """Reemplaza rutas absolutas estilo unidad por su nombre base."""
+    text = str(value or "")
+    return _ABS_DRIVE_RE.sub(lambda m: _basename(m.group(0)), text)
+
+
+def _page_issue(page_no: int, dpi: float, is_cmyk: bool, channels: int,
+                has_image: bool, min_dpi: float, expected_icc: str) -> str:
+    if not has_image:
+        return ("Pág. %d: sin imagen de página; compila desde el maestro "
+                "y vuelve a exportar" % page_no)
+    low = dpi < float(min_dpi)
+    if low and not is_cmyk:
+        return ("Pág. %d: %.0f DPI efectivos y espacio de color no CMYK; "
+                "compila desde el maestro y vuelve a exportar con perfil %s"
+                % (page_no, dpi, expected_icc))
+    if low:
+        return ("Pág. %d: %.0f DPI efectivos; compila desde el maestro "
+                "y vuelve a exportar" % (page_no, dpi))
+    if not is_cmyk:
+        kind = "RGB" if channels == 3 else "no CMYK"
+        return ("Pág. %d: espacio de color %s (no CMYK); exporta con perfil %s"
+                % (page_no, kind, expected_icc))
+    return ""
+
+
+def _result(pdf_name: str, pages: list, min_dpi: float, expected_icc: str) -> dict:
+    failing = [dict(p) for p in pages if not p.get("ok")]
+    ready = bool(pages) and not failing
+    dpis = [float(p.get("effective_dpi") or 0.0) for p in pages]
+    return {
+        "pdf_name": pdf_name,
+        "tier": "print_ready" if ready else "review_only",
+        "label": _LABEL_READY if ready else _LABEL_REVIEW,
+        "min_effective_dpi": round(min(dpis), 1) if dpis else 0.0,
+        "min_dpi": float(min_dpi),
+        "expected_icc": expected_icc,
+        "failing_pages": failing,
+        "pages": pages,
+    }
+
+
+def _pages_with_fitz(doc, min_dpi: float, expected_icc: str) -> list[dict]:
+    from autocarta.exporter.post_validator import _fitz_image_channels
+
+    pages: list[dict] = []
+    for page_no, page in enumerate(doc, start=1):
+        mb = page.mediabox
+        width_pt = float(mb.x1 - mb.x0)
+        height_pt = float(mb.y1 - mb.y0)
+        candidates = []
+        for im in page.get_images(full=True):
+            xref, pix_w, pix_h = int(im[0]), int(im[2]), int(im[3])
+            if pix_w <= 0 or pix_h <= 0:
+                continue
+            channels = int(_fitz_image_channels(doc, xref, im[5])
+                           if len(im) > 5 else 0)
+            placed_w, placed_h = width_pt, height_pt
+            try:
+                rects = page.get_image_rects(xref)
+            except Exception:
+                rects = []
+            if rects:
+                best = max(rects, key=lambda r: (r.x1 - r.x0) * (r.y1 - r.y0))
+                if (best.x1 - best.x0) > 0 and (best.y1 - best.y0) > 0:
+                    placed_w = float(best.x1 - best.x0)
+                    placed_h = float(best.y1 - best.y0)
+            dpi = min(pix_w / (placed_w / 72.0) if placed_w > 0 else 0.0,
+                      pix_h / (placed_h / 72.0) if placed_h > 0 else 0.0)
+            candidates.append((pix_w * pix_h, dpi, channels))
+        if candidates:
+            # La imagen principal (mayor área en píxeles) manda en la página.
+            _area, dpi, channels = max(candidates, key=lambda c: c[0])
+            is_cmyk = channels == 4
+            has_image = True
+        else:
+            dpi, channels, is_cmyk, has_image = 0.0, 0, False, False
+        dpi = round(float(dpi), 1)
+        ok = bool(has_image and dpi >= float(min_dpi) and is_cmyk)
+        pages.append({
+            "page": page_no,
+            "width_pt": round(width_pt, 2),
+            "height_pt": round(height_pt, 2),
+            "effective_dpi": dpi,
+            "is_cmyk": bool(is_cmyk),
+            "ok": ok,
+            "issue": "" if ok else _page_issue(
+                page_no, dpi, is_cmyk, channels, has_image,
+                float(min_dpi), expected_icc),
+        })
+    return pages
+
+
+def _channels_from_cs_name(name: str) -> int:
+    text = str(name or "").upper()
+    if "CMYK" in text:
+        return 4
+    if "RGB" in text:
+        return 3
+    if "GRAY" in text or "GREY" in text:
+        return 1
+    return 0
+
+
+def _pages_with_pypdf(pdf_path, min_dpi: float, expected_icc: str) -> list[dict]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(pdf_path))
+    pages: list[dict] = []
+    for page_no, page in enumerate(reader.pages, start=1):
+        box = page.mediabox
+        width_pt = float(box.width)
+        height_pt = float(box.height)
+        candidates = []
+        try:
+            images = list(page.images)
+        except Exception:
+            images = []
+        for img in images:
+            pix_w, pix_h = int(getattr(img, "width", 0) or 0), int(
+                getattr(img, "height", 0) or 0)
+            if pix_w <= 0 or pix_h <= 0:
+                continue
+            channels = _channels_from_cs_name(
+                str(getattr(img, "color_space", "") or ""))
+            dpi = min(pix_w / (width_pt / 72.0) if width_pt > 0 else 0.0,
+                      pix_h / (height_pt / 72.0) if height_pt > 0 else 0.0)
+            candidates.append((pix_w * pix_h, dpi, channels))
+        if candidates:
+            _area, dpi, channels = max(candidates, key=lambda c: c[0])
+            is_cmyk, has_image = channels == 4, True
+        else:
+            dpi, channels, is_cmyk, has_image = 0.0, 0, False, False
+        dpi = round(float(dpi), 1)
+        ok = bool(has_image and dpi >= float(min_dpi) and is_cmyk)
+        pages.append({
+            "page": page_no,
+            "width_pt": round(width_pt, 2),
+            "height_pt": round(height_pt, 2),
+            "effective_dpi": dpi,
+            "is_cmyk": bool(is_cmyk),
+            "ok": ok,
+            "issue": "" if ok else _page_issue(
+                page_no, dpi, is_cmyk, channels, has_image,
+                float(min_dpi), expected_icc),
+        })
+    return pages
+
+
+def evaluate_pdf_print_readiness(pdf_path: str | Path, *,
+                                 min_dpi: float = 250.0,
+                                 expected_icc: str = "Coated FOGRA39") -> dict:
+    """Clasifica un PDF terminado, página por página, para imprenta o revisión."""
+    pdf_name = _basename(pdf_path)
+    pages: list[dict] | None = None
+    try:
+        import pymupdf as fitz
+    except ImportError:  # pragma: no cover - PyMuPDF es dependencia aprobada
+        try:
+            import fitz  # type: ignore[no-redef]
+        except ImportError:
+            fitz = None  # type: ignore[assignment]
+    if fitz is not None:
+        doc = None
+        try:
+            doc = fitz.open(str(pdf_path))
+            pages = _pages_with_fitz(doc, float(min_dpi), expected_icc)
+        except Exception:
+            pages = None
+        finally:
+            if doc is not None:
+                doc.close()
+    if pages is None:
+        try:
+            pages = _pages_with_pypdf(pdf_path, float(min_dpi), expected_icc)
+        except Exception:
+            return _result(pdf_name, [], float(min_dpi), expected_icc)
+    return _result(pdf_name, pages, float(min_dpi), expected_icc)
+
+
+def _fecha_legible(now: datetime) -> str:
+    return "%d de %s de %d, %02d:%02d" % (
+        now.day, _MESES[now.month - 1], now.year, now.hour, now.minute)
+
+
+def _file_label(entry) -> tuple[str, str, object]:
+    """(nombre base, tipo, tamaño) sin rutas absolutas, de dict o texto."""
+    if isinstance(entry, dict):
+        raw = entry.get("path") or entry.get("name") or entry.get("file") or ""
+        return _basename(raw), str(entry.get("type") or ""), entry.get("size")
+    return _basename(entry), "", None
+
+
+def _atomic_write(path: Path, write_fn, *, encoding: str = "utf-8",
+                  newline: str | None = None) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent),
+                                    prefix=".%s." % path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as fh:
+            write_fn(fh)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_delivery_sheet(out_dir: str | Path, *, version: str, brand: str,
+                         category: str, pages: list[str], engine: str,
+                         icc_profile: str, files: list[dict],
+                         warnings: list[str], batch_id: int | None = None,
+                         excel_source: str = "",
+                         pending_notes: list[str] | None = None,
+                         print_readiness: dict | None = None) -> dict:
+    """Escribe ``Entrega_Resumen.txt`` y ``.csv`` (atómicos, sin rutas absolutas)."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    fecha = _fecha_legible(now)
+    page_labels = [_sin_rutas_absolutas(p) for p in (pages or []) if str(p).strip()]
+    file_rows = [_file_label(f) for f in (files or [])]
+    file_rows = [r for r in file_rows if r[0]]
+    clean_warnings = [_sin_rutas_absolutas(w) for w in (warnings or []) if str(w).strip()]
+    clean_pending = [_sin_rutas_absolutas(p) for p in (pending_notes or [])
+                     if str(p).strip()]
+    excel_name = _basename(excel_source)
+
+    pr = print_readiness or {}
+    failing = [p for p in (pr.get("failing_pages") or []) if isinstance(p, dict)]
+    if pr.get("tier") == "print_ready":
+        estado_corto = "Listo para imprenta"
+        estado_label = _LABEL_READY
+    elif pr:
+        estado_corto = "Solo revisión"
+        estado_label = str(pr.get("label") or _LABEL_REVIEW)
+    else:
+        estado_corto = "Sin PDF evaluado"
+        estado_label = estado_corto
+
+    lines = [
+        "HOJA DE ENTREGA",
+        "===============",
+        "",
+        "Versión: %s" % _sin_rutas_absolutas(version),
+        "Fecha: %s" % fecha,
+        "Sucursal / categoría: %s / %s" % (
+            _sin_rutas_absolutas(brand), _sin_rutas_absolutas(category)),
+        "Páginas: %s" % (", ".join(page_labels) if page_labels
+                         else "Sin páginas registradas"),
+        "Motor: %s" % _sin_rutas_absolutas(engine),
+        "Perfil ICC: %s" % _sin_rutas_absolutas(icc_profile),
+    ]
+    if excel_name:
+        lines.append("Excel fuente: %s" % excel_name)
+    lines.append("Estado del PDF: %s — %s" % (estado_corto, estado_label))
+    if pr.get("tier") == "print_ready":
+        lines.append("  Todas las páginas en CMYK con DPI efectivos "
+                     "suficientes (mínimo: %.0f DPI)." % float(
+                         pr.get("min_effective_dpi") or 0.0))
+    for p in failing:
+        lines.append("  %s" % _sin_rutas_absolutas(p.get("issue") or ""))
+    lines += ["", "Archivos generados:"]
+    if file_rows:
+        for name, ftype, size in file_rows:
+            extra = []
+            if ftype:
+                extra.append(ftype)
+            if isinstance(size, (int, float)) and size:
+                extra.append("%.1f KB" % (float(size) / 1024.0))
+            lines.append("- %s%s" % (name, (" (%s)" % ", ".join(extra)) if extra else ""))
+    else:
+        lines.append("- (sin archivos)")
+    lines.append("")
+    lines.append("Lote para deshacer: %s" % (
+        batch_id if batch_id is not None else "sin lote asociado"))
+    lines += ["", "Avisos:"]
+    lines += (["- %s" % w for w in clean_warnings] or ["- Ninguno."])
+    lines += ["", "Pendientes:"]
+    lines += (["- %s" % p for p in clean_pending] or ["- Ninguno."])
+    lines.append("")
+
+    txt_path = out / "Entrega_Resumen.txt"
+    csv_path = out / "Entrega_Resumen.csv"
+
+    def _write_txt(fh):
+        fh.write("\n".join(lines))
+
+    _atomic_write(txt_path, _write_txt)
+
+    rows: list[tuple[str, str]] = [
+        ("version", str(version or "")),
+        ("fecha", fecha),
+        ("sucursal", _sin_rutas_absolutas(brand)),
+        ("categoria", _sin_rutas_absolutas(category)),
+        ("paginas", "; ".join(page_labels)),
+        ("motor", _sin_rutas_absolutas(engine)),
+        ("perfil_icc", _sin_rutas_absolutas(icc_profile)),
+        ("excel_fuente", excel_name),
+        ("estado_pdf", estado_label),
+        ("tier_pdf", str(pr.get("tier") or "")),
+        ("dpi_minimo_efectivo", str(pr.get("min_effective_dpi") or "")),
+        ("lote_para_deshacer", "" if batch_id is None else str(batch_id)),
+        ("total_archivos", str(len(file_rows))),
+    ]
+    for idx, (name, ftype, _size) in enumerate(file_rows, start=1):
+        rows.append(("archivo_%d" % idx, name + ((" (%s)" % ftype) if ftype else "")))
+    for idx, p in enumerate(failing, start=1):
+        rows.append(("pagina_con_fallo_%d" % idx,
+                     _sin_rutas_absolutas(p.get("issue") or "")))
+    for idx, w in enumerate(clean_warnings, start=1):
+        rows.append(("aviso_%d" % idx, w))
+    for idx, p in enumerate(clean_pending, start=1):
+        rows.append(("pendiente_%d" % idx, p))
+
+    def _write_csv(fh):
+        writer = csv.writer(fh)
+        writer.writerow(["campo", "valor"])
+        writer.writerows(rows)
+
+    _atomic_write(csv_path, _write_csv, encoding="utf-8-sig", newline="")
+    return {"txt_path": str(txt_path), "csv_path": str(csv_path),
+            "txt_name": "Entrega_Resumen.txt", "csv_name": "Entrega_Resumen.csv"}
