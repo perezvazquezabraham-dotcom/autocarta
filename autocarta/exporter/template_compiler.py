@@ -55,8 +55,50 @@ def is_legacy_name(name: str) -> bool:
     return bool(_LEGACY_RE.search(name or ""))
 
 
+# Carta plana (p. ej. Marea): sin grupos raiz "Pag N" ni subgrupos de pagina,
+# pero con capas en la raiz. Mismo convenio que onboarding._group_pages:
+# nombre canonico "Página 1", page_root ausente y slug "pag1".
+FLAT_PAGE_NAME = "Página 1"
+
+
+def is_flat_page_name(name: str) -> bool:
+    return (name or "").strip() == FLAT_PAGE_NAME
+
+
+def document_has_page_groups(inspect_result: dict) -> bool:
+    for g in (inspect_result or {}).get("groups") or []:
+        parts = [p.strip() for p in (g.get("path") or "").split(" / ") if p.strip()]
+        if not parts or is_legacy_name(parts[0]):
+            continue
+        cand = parts[1] if len(parts) == 2 else (parts[0] if len(parts) == 1 else "")
+        if cand and (_PAG_RE.match(cand) or _FACE_RE.match(cand)):
+            return True
+    return False
+
+
+def is_flat_document(inspect_result: dict) -> bool:
+    return not document_has_page_groups(inspect_result or {})
+
+
+def _has_flat_root_layers(inspect_result: dict) -> bool:
+    layers = list(inspect_result.get("text_layers") or []) \
+        + list(inspect_result.get("layers") or [])
+    for layer in layers:
+        if " / " in (layer.get("path") or ""):
+            continue
+        if layer.get("visible") is False:
+            continue
+        return True
+    return False
+
+
 def page_slug(name: str) -> str:
-    return re.sub(r"\s+", "", (name or "").strip()).lower()
+    nm = (name or "").strip()
+    m = _PAG_RE.match(nm)
+    if m:
+        # Mismo slug que onboarding._page_slug: "Página 1"/"Pag 01" -> "pag1".
+        return "pag%d" % int(m.group(1))
+    return re.sub(r"\s+", "", nm).lower()
 
 
 def delivery_page_slug(name: str) -> str:
@@ -129,6 +171,10 @@ def identify_pages(inspect_result: dict, page_folders=None) -> list:
             non_decor = [n for n in roots if not is_decor_section_name(n)]
             if non_decor:
                 names = non_decor
+    if not names and not explicit and is_flat_document(inspect_result) \
+            and _has_flat_root_layers(inspect_result):
+        # Carta plana sin grupos raiz de pagina: una sola pagina canonica.
+        return [FLAT_PAGE_NAME]
     if explicit:
         return [n for n in page_folders if n in seen]
     return sorted(names, key=page_sort_key)
@@ -179,11 +225,17 @@ def price_layer_specs(inspect_result: dict, blueprint: dict, page_name: str) -> 
     from autocarta.blueprint import validator as _val
     layers_by_index = {l["index"]: l for l in inspect_result.get("layers") or []}
     groups = inspect_result.get("groups") or []
+    # Carta plana: los slots de capas raiz no traen "Página 1" como page_name
+    # usable (su ruta empieza en la propia capa); en un documento sin grupos
+    # de pagina pertenecen a la unica pagina plana.
+    flat_doc = is_flat_document(inspect_result) and is_flat_page_name(page_name)
     specs, seen = [], set()
     for slot in blueprint.get("slots") or []:
         page = _slot_page(slot)
         if not _same_page_name(page, page_name):
-            continue
+            if not (flat_doc and not _PAG_RE.match(page)
+                    and not _FACE_RE.match(page)):
+                continue
         layer, _how = _val._find_layer(slot, inspect_result)
         if layer is None:
             cand = layers_by_index.get(slot.get("layer_index"))
@@ -240,10 +292,14 @@ def build_compile_job(inspect_result: dict, blueprint: dict, out_compiled_dir: s
     page_folders = meta.get("page_folders")
     pages = []
     price_paths = set()
+    flat_doc = is_flat_document(inspect_result)
     for name in identify_pages(inspect_result, page_folders=page_folders):
         specs = price_layer_specs(inspect_result, blueprint, name)
         price_paths.update(s["layer_path"] for s in specs)
-        pages.append({"name": name, "slug": page_slug(name), "price_layer_specs": specs})
+        page = {"name": name, "slug": page_slug(name), "price_layer_specs": specs}
+        if flat_doc and is_flat_page_name(name):
+            page["is_flat_page"] = True
+        pages.append(page)
     font_map = PB.build_font_map(_collect_font_names(inspect_result, price_paths),
                                  installed_fonts=installed_fonts)
     return {
@@ -628,14 +684,18 @@ def build_manifest_from_existing_backgrounds(inspect_result: dict, blueprint: di
                 cal = calibration.get(pl["layer_index"])
                 if cal:
                     pl["calibration"] = cal
-        pages.append({
+        page_entry = {
             "name": name,
             "slug": slug,
             "background": bg_name,
             "background_exists": os.path.exists(bg_path),
             "background_info": _background_info(bg_path, fallback),
             "price_layers": price_layers,
-        })
+        }
+        if is_flat_document(inspect_result) and is_flat_page_name(name):
+            # Sin page_root (como onboarding single_flat) y marca explicita.
+            page_entry["is_flat_page"] = True
+        pages.append(page_entry)
 
     template = {k: tpl.get(k) for k in
                 ("id", "name", "brand_id", "variant_id", "menu_type")}
@@ -685,11 +745,19 @@ def compile_template_with_photoshop(source_tif: str, blueprint: dict, out_compil
     if not res.get("ok") or runner.get("status") != "ok":
         raise RuntimeError("compilacion Photoshop fallida: %s (runner=%s)"
                            % (res.get("error"), runner.get("status")))
+    if not (res.get("compiled_pages") or []):
+        raise RuntimeError(
+            "compilacion Photoshop sin paginas: no se genero ningun fondo "
+            "(compiled_pages vacio); manifiesto existente intacto")
     for entry in res.get("compiled_pages") or []:
         if not os.path.exists(entry["background"]):
             raise RuntimeError("fondo no generado: %s" % entry["background"])
     manifest = build_manifest_from_existing_backgrounds(
         inspect_result, blueprint, out_compiled_dir, font_map=job.get("font_map"))
+    if not manifest.get("pages"):
+        raise RuntimeError(
+            "compilacion Photoshop sin paginas en el manifiesto; "
+            "manifiesto existente intacto")
     manifest_path = write_manifest(manifest, out_compiled_dir)
     return {"job": job, "ps_result": res, "manifest": manifest, "manifest_path": manifest_path}
 
@@ -769,6 +837,10 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
             except OSError:
                 pass
 
+    if not manifest.get("pages"):
+        raise RuntimeError(
+            "compilacion nativa sin paginas en el manifiesto; "
+            "manifiesto existente intacto")
     manifest_path = write_manifest(manifest, out_compiled_dir)
     return {
         "engine": "native",
@@ -785,6 +857,23 @@ def compile_template_native(source_file: str, blueprint: dict, out_compiled_dir:
 def _write_manifest_atomic(manifest: dict, out_compiled_dir: str) -> str:
     os.makedirs(out_compiled_dir, exist_ok=True)
     path = os.path.join(out_compiled_dir, "manifest.json")
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest invalido: se esperaba un objeto JSON")
+    pages = manifest.get("pages")
+    if pages is not None and not isinstance(pages, list):
+        raise ValueError("manifest invalido: 'pages' debe ser una lista")
+    if not pages and os.path.isfile(path):
+        # Nunca destruir un manifiesto valido (>=1 pagina) con uno de 0 paginas.
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = json.load(f)
+        except Exception:
+            existing = None
+        existing_pages = existing.get("pages") if isinstance(existing, dict) else None
+        if isinstance(existing_pages, list) and len(existing_pages) >= 1:
+            raise ValueError(
+                "se niega a sobrescribir el manifiesto existente valido con "
+                "%d paginas con un manifiesto de 0 paginas" % len(existing_pages))
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)

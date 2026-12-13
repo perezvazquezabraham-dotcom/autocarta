@@ -221,7 +221,10 @@ def test_master_never_overwritten_exact_uppercase_short_and_symlink(tmp_path):
     safe_dir.mkdir()
     res_ok = bridge.export_formats(
         [tid], "General",
-        formats={"jpg": True, "pdf_cmyk": False, "tif_editable": False},
+        # flat_output: sin la subcarpeta con fecha/hora que P2 crea por defecto,
+        # el JPG debe quedar directo en la carpeta elegida.
+        formats={"jpg": True, "pdf_cmyk": False, "tif_editable": False,
+                 "flat_output": True},
         output_dir=str(safe_dir),
     )
     assert res_ok["ok"] is True, res_ok

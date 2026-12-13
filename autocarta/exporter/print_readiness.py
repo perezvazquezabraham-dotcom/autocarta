@@ -12,6 +12,7 @@ máquina: solo nombres base de archivo, para poder compartirla tal cual.
 from __future__ import annotations
 
 import csv
+import math
 import os
 import re
 import tempfile
@@ -42,23 +43,38 @@ def _sin_rutas_absolutas(value) -> str:
     return _ABS_DRIVE_RE.sub(lambda m: _basename(m.group(0)), text)
 
 
+def _floor2(value: float) -> float:
+    """Trunca hacia abajo a 2 decimales: 249.96 jamás se reporta como 250.0."""
+    return math.floor(float(value) * 100.0) / 100.0
+
+
+# Una imagen colocada cubriendo >=1% de la página manda en la evaluación
+# (un parche diminuto no tapa un fondo RGB, y una mota no hunde una página).
+_SIGNIFICANT_COVERAGE = 0.01
+
+
 def _page_issue(page_no: int, dpi: float, is_cmyk: bool, channels: int,
-                has_image: bool, min_dpi: float, expected_icc: str) -> str:
+                has_image: bool, min_dpi: float, expected_icc: str,
+                icc_missing: bool = False) -> str:
     if not has_image:
         return ("Pág. %d: sin imagen de página; compila desde el maestro "
                 "y vuelve a exportar" % page_no)
     low = dpi < float(min_dpi)
     if low and not is_cmyk:
-        return ("Pág. %d: %.0f DPI efectivos y espacio de color no CMYK; "
+        return ("Pág. %d: %.2f DPI efectivos y espacio de color no CMYK; "
                 "compila desde el maestro y vuelve a exportar con perfil %s"
                 % (page_no, dpi, expected_icc))
     if low:
-        return ("Pág. %d: %.0f DPI efectivos; compila desde el maestro "
+        return ("Pág. %d: %.2f DPI efectivos; compila desde el maestro "
                 "y vuelve a exportar" % (page_no, dpi))
     if not is_cmyk:
         kind = "RGB" if channels == 3 else "no CMYK"
         return ("Pág. %d: espacio de color %s (no CMYK); exporta con perfil %s"
                 % (page_no, kind, expected_icc))
+    if icc_missing:
+        return ("Pág. %d: sin perfil ICC real embebido (/ICCBased); "
+                "exporta con perfil ICC CMYK válido (%s)"
+                % (page_no, expected_icc))
     return ""
 
 
@@ -70,7 +86,7 @@ def _result(pdf_name: str, pages: list, min_dpi: float, expected_icc: str) -> di
         "pdf_name": pdf_name,
         "tier": "print_ready" if ready else "review_only",
         "label": _LABEL_READY if ready else _LABEL_REVIEW,
-        "min_effective_dpi": round(min(dpis), 1) if dpis else 0.0,
+        "min_effective_dpi": _floor2(min(dpis)) if dpis else 0.0,
         "min_dpi": float(min_dpi),
         "expected_icc": expected_icc,
         "failing_pages": failing,
@@ -78,54 +94,102 @@ def _result(pdf_name: str, pages: list, min_dpi: float, expected_icc: str) -> di
     }
 
 
+def _aggregate_page(page_no: int, width_pt: float, height_pt: float,
+                    candidates: list[dict], min_dpi: float,
+                    expected_icc: str) -> dict:
+    """Veredicto de página sobre TODAS las imágenes significativas.
+
+    ``candidates``: dicts con dpi (real, sin redondear), channels,
+    has_icc, icc_key y coverage (fracción de página cubierta al colocar).
+    Mandan las de coverage >= _SIGNIFICANT_COVERAGE; si ninguna llega,
+    manda la de mayor cobertura (página con una sola imagen pequeña).
+    La página exige: todas las significativas CMYK, DPI real >= min_dpi
+    (sin redondear antes de comparar) y, si se espera ICC, perfil ICC
+    real (/ICCBased) en todas ellas — un /DeviceCMYK pelón no aprueba.
+    """
+    page_area = width_pt * height_pt
+    sig = [c for c in candidates
+           if page_area > 0 and c.get("coverage", 0.0) >= _SIGNIFICANT_COVERAGE]
+    if not sig and candidates:
+        best_cov = max(c.get("coverage", 0.0) for c in candidates)
+        sig = [c for c in candidates if c.get("coverage", 0.0) == best_cov]
+    has_image = bool(candidates)
+    if sig:
+        raw_dpi = min(float(c.get("dpi") or 0.0) for c in sig)
+        is_cmyk = all(int(c.get("channels") or 0) == 4 for c in sig)
+        channels = next((int(c.get("channels") or 0) for c in sig
+                         if int(c.get("channels") or 0) != 4), 4)
+        has_icc = all(bool(c.get("has_icc")) for c in sig)
+        icc_keys = {c.get("icc_key") for c in sig if c.get("has_icc")}
+        icc_objects = len(icc_keys)
+    else:
+        raw_dpi, channels, is_cmyk = 0.0, 0, False
+        has_icc, icc_objects = False, 0
+    dpi = _floor2(raw_dpi)
+    # Sin redondeo antes de comparar: 249.96 < 250 debe fallar.
+    icc_missing = bool(str(expected_icc or "").strip()) and has_image \
+        and not has_icc
+    ok = bool(has_image and raw_dpi >= float(min_dpi) and is_cmyk
+              and not icc_missing)
+    return {
+        "page": page_no,
+        "width_pt": round(width_pt, 2),
+        "height_pt": round(height_pt, 2),
+        "effective_dpi": dpi,
+        "is_cmyk": bool(is_cmyk),
+        "has_icc": bool(has_icc),
+        "icc_objects": icc_objects,
+        "ok": ok,
+        "issue": "" if ok else _page_issue(
+            page_no, dpi, is_cmyk, channels, has_image,
+            float(min_dpi), expected_icc, icc_missing=icc_missing),
+    }
+
+
 def _pages_with_fitz(doc, min_dpi: float, expected_icc: str) -> list[dict]:
-    from autocarta.exporter.post_validator import _fitz_image_channels
+    from autocarta.exporter.post_validator import (
+        _fitz_icc_xref, _fitz_image_channels)
 
     pages: list[dict] = []
     for page_no, page in enumerate(doc, start=1):
         mb = page.mediabox
         width_pt = float(mb.x1 - mb.x0)
         height_pt = float(mb.y1 - mb.y0)
-        candidates = []
+        page_area = width_pt * height_pt
+        candidates: list[dict] = []
         for im in page.get_images(full=True):
             xref, pix_w, pix_h = int(im[0]), int(im[2]), int(im[3])
             if pix_w <= 0 or pix_h <= 0:
                 continue
             channels = int(_fitz_image_channels(doc, xref, im[5])
                            if len(im) > 5 else 0)
-            placed_w, placed_h = width_pt, height_pt
+            try:
+                icc_xref = _fitz_icc_xref(doc, xref)
+            except Exception:
+                icc_xref = None
             try:
                 rects = page.get_image_rects(xref)
             except Exception:
                 rects = []
-            if rects:
-                best = max(rects, key=lambda r: (r.x1 - r.x0) * (r.y1 - r.y0))
-                if (best.x1 - best.x0) > 0 and (best.y1 - best.y0) > 0:
-                    placed_w = float(best.x1 - best.x0)
-                    placed_h = float(best.y1 - best.y0)
-            dpi = min(pix_w / (placed_w / 72.0) if placed_w > 0 else 0.0,
-                      pix_h / (placed_h / 72.0) if placed_h > 0 else 0.0)
-            candidates.append((pix_w * pix_h, dpi, channels))
-        if candidates:
-            # La imagen principal (mayor área en píxeles) manda en la página.
-            _area, dpi, channels = max(candidates, key=lambda c: c[0])
-            is_cmyk = channels == 4
-            has_image = True
-        else:
-            dpi, channels, is_cmyk, has_image = 0.0, 0, False, False
-        dpi = round(float(dpi), 1)
-        ok = bool(has_image and dpi >= float(min_dpi) and is_cmyk)
-        pages.append({
-            "page": page_no,
-            "width_pt": round(width_pt, 2),
-            "height_pt": round(height_pt, 2),
-            "effective_dpi": dpi,
-            "is_cmyk": bool(is_cmyk),
-            "ok": ok,
-            "issue": "" if ok else _page_issue(
-                page_no, dpi, is_cmyk, channels, has_image,
-                float(min_dpi), expected_icc),
-        })
+            if not rects:
+                rects = [mb]
+            for rect in rects:
+                placed_w = float(rect.x1 - rect.x0)
+                placed_h = float(rect.y1 - rect.y0)
+                if placed_w <= 0 or placed_h <= 0:
+                    continue
+                dpi = min(pix_w / (placed_w / 72.0),
+                          pix_h / (placed_h / 72.0))
+                candidates.append({
+                    "dpi": float(dpi),
+                    "channels": channels,
+                    "has_icc": icc_xref is not None,
+                    "icc_key": ("fitz", icc_xref) if icc_xref is not None else None,
+                    "coverage": (placed_w * placed_h / page_area
+                                 if page_area > 0 else 0.0),
+                })
+        pages.append(_aggregate_page(page_no, width_pt, height_pt,
+                                     candidates, float(min_dpi), expected_icc))
     return pages
 
 
@@ -140,6 +204,119 @@ def _channels_from_cs_name(name: str) -> int:
     return 0
 
 
+def _pypdf_image_infos(page) -> dict:
+    """name -> {pix_w, pix_h, channels, has_icc, icc_key} desde /Resources."""
+    infos: dict = {}
+    try:
+        resources = page.get("/Resources")
+        resources = resources.get_object() if resources is not None else None
+        xobjects = resources.get("/XObject") if resources is not None else None
+        xobjects = xobjects.get_object() if xobjects is not None else None
+    except Exception:
+        return infos
+    if not xobjects:
+        return infos
+    for name, ref in xobjects.items():
+        try:
+            obj = ref.get_object()
+            if str(obj.get("/Subtype") or "") != "/Image":
+                continue
+            pix_w = int(obj.get("/Width") or 0)
+            pix_h = int(obj.get("/Height") or 0)
+            if pix_w <= 0 or pix_h <= 0:
+                continue
+            cs = obj.get("/ColorSpace")
+            cs = cs.get_object() if hasattr(cs, "get_object") else cs
+            channels, has_icc, icc_key = 0, False, None
+            if isinstance(cs, (list, tuple)) and cs:
+                first = str(cs[0].get_object()
+                            if hasattr(cs[0], "get_object") else cs[0])
+                if first == "/ICCBased" and len(cs) >= 2:
+                    icc_obj = cs[1].get_object()
+                    has_icc = True
+                    icc_key = ("pypdf", getattr(icc_obj, "indirect_reference", None)
+                               and icc_obj.indirect_reference.idnum or id(icc_obj))
+                    try:
+                        channels = int(icc_obj.get("/N") or 0)
+                    except Exception:
+                        channels = 0
+                elif first == "/Indexed" and len(cs) >= 2:
+                    base = cs[1].get_object() \
+                        if hasattr(cs[1], "get_object") else cs[1]
+                    channels = _channels_from_cs_name(str(base))
+                else:
+                    channels = _channels_from_cs_name(first)
+            else:
+                channels = _channels_from_cs_name(str(cs or ""))
+            infos[str(name)] = {
+                "pix_w": pix_w, "pix_h": pix_h, "channels": channels,
+                "has_icc": has_icc, "icc_key": icc_key,
+            }
+        except Exception:
+            continue
+    return infos
+
+
+def _mat_apply(m, x, y):
+    a, b, c, d, e, f = m
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def _mat_concat(outer, inner):
+    """outer ∘ inner (columnas): aplica inner y luego outer."""
+    a1, b1, c1, d1, e1, f1 = outer
+    a2, b2, c2, d2, e2, f2 = inner
+    return (a1 * a2 + c1 * b2, b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1)
+
+
+def _pypdf_placements(page, infos: dict) -> dict:
+    """name -> [(placed_w_pt, placed_h_pt)] siguiendo q/Q/cm/Do.
+
+    shortcut: no desciende a Form XObjects; si una imagen no aparece
+    colocada, el llamador la trata a tamaño de página completa.
+    """
+    placements: dict[str, list] = {}
+    try:
+        from pypdf.generic import ContentStream
+        contents = page.get_contents()
+        if contents is None:
+            return placements
+        stream = ContentStream(contents, getattr(page, "pdf", None))
+        operations = stream.operations
+    except Exception:
+        return placements
+    ident = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ctm, stack = ident, []
+    for operands, operator in operations:
+        op = operator.decode("latin-1") if isinstance(operator, bytes) \
+            else str(operator)
+        if op == "q":
+            stack.append(ctm)
+        elif op == "Q":
+            if stack:
+                ctm = stack.pop()
+        elif op == "cm" and len(operands) >= 6:
+            try:
+                m = tuple(float(v) for v in operands[:6])
+            except Exception:
+                continue
+            ctm = _mat_concat(m, ctm)
+        elif op == "Do" and operands:
+            name = str(operands[0])
+            if name not in infos:
+                continue
+            corners = [_mat_apply(ctm, x, y)
+                       for x in (0.0, 1.0) for y in (0.0, 1.0)]
+            xs = [c[0] for c in corners]
+            ys = [c[1] for c in corners]
+            w_pt, h_pt = max(xs) - min(xs), max(ys) - min(ys)
+            if w_pt > 0 and h_pt > 0:
+                placements.setdefault(name, []).append((w_pt, h_pt))
+    return placements
+
+
 def _pages_with_pypdf(pdf_path, min_dpi: float, expected_icc: str) -> list[dict]:
     from pypdf import PdfReader
 
@@ -149,39 +326,48 @@ def _pages_with_pypdf(pdf_path, min_dpi: float, expected_icc: str) -> list[dict]
         box = page.mediabox
         width_pt = float(box.width)
         height_pt = float(box.height)
-        candidates = []
-        try:
-            images = list(page.images)
-        except Exception:
-            images = []
-        for img in images:
-            pix_w, pix_h = int(getattr(img, "width", 0) or 0), int(
-                getattr(img, "height", 0) or 0)
-            if pix_w <= 0 or pix_h <= 0:
-                continue
-            channels = _channels_from_cs_name(
-                str(getattr(img, "color_space", "") or ""))
-            dpi = min(pix_w / (width_pt / 72.0) if width_pt > 0 else 0.0,
-                      pix_h / (height_pt / 72.0) if height_pt > 0 else 0.0)
-            candidates.append((pix_w * pix_h, dpi, channels))
-        if candidates:
-            _area, dpi, channels = max(candidates, key=lambda c: c[0])
-            is_cmyk, has_image = channels == 4, True
-        else:
-            dpi, channels, is_cmyk, has_image = 0.0, 0, False, False
-        dpi = round(float(dpi), 1)
-        ok = bool(has_image and dpi >= float(min_dpi) and is_cmyk)
-        pages.append({
-            "page": page_no,
-            "width_pt": round(width_pt, 2),
-            "height_pt": round(height_pt, 2),
-            "effective_dpi": dpi,
-            "is_cmyk": bool(is_cmyk),
-            "ok": ok,
-            "issue": "" if ok else _page_issue(
-                page_no, dpi, is_cmyk, channels, has_image,
-                float(min_dpi), expected_icc),
-        })
+        page_area = width_pt * height_pt
+        candidates: list[dict] = []
+        infos = _pypdf_image_infos(page)
+        placements = _pypdf_placements(page, infos) if infos else {}
+        for name, info in infos.items():
+            placed_list = placements.get(name) or [(width_pt, height_pt)]
+            for placed_w, placed_h in placed_list:
+                if placed_w <= 0 or placed_h <= 0:
+                    continue
+                dpi = min(info["pix_w"] / (placed_w / 72.0),
+                          info["pix_h"] / (placed_h / 72.0))
+                candidates.append({
+                    "dpi": float(dpi),
+                    "channels": info["channels"],
+                    "has_icc": info["has_icc"],
+                    "icc_key": info["icc_key"],
+                    "coverage": (placed_w * placed_h / page_area
+                                 if page_area > 0 else 0.0),
+                })
+        if not candidates:
+            # Sin /Resources legible: último recurso, API page.images.
+            try:
+                images = list(page.images)
+            except Exception:
+                images = []
+            for img in images:
+                pix_w = int(getattr(img, "width", 0) or 0)
+                pix_h = int(getattr(img, "height", 0) or 0)
+                if pix_w <= 0 or pix_h <= 0:
+                    continue
+                dpi = min(pix_w / (width_pt / 72.0) if width_pt > 0 else 0.0,
+                          pix_h / (height_pt / 72.0) if height_pt > 0 else 0.0)
+                candidates.append({
+                    "dpi": float(dpi),
+                    "channels": _channels_from_cs_name(
+                        str(getattr(img, "color_space", "") or "")),
+                    "has_icc": False,
+                    "icc_key": None,
+                    "coverage": 1.0,
+                })
+        pages.append(_aggregate_page(page_no, width_pt, height_pt,
+                                     candidates, float(min_dpi), expected_icc))
     return pages
 
 

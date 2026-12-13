@@ -366,10 +366,10 @@ def _diff_metrics(a: np.ndarray, b: np.ndarray, bbox_render: dict | None,
 
 
 def _case(name: str, ok: bool, summary: str, failures: list, metrics: dict,
-          artifacts: list | None = None) -> dict:
+          artifacts: list | None = None, skipped: bool = False) -> dict:
     return {"name": name, "ok": bool(ok), "summary": summary,
             "failures": list(failures), "metrics": dict(metrics),
-            "artifacts": list(artifacts or [])}
+            "artifacts": list(artifacts or []), "skipped": bool(skipped)}
 
 
 # --------------------------------------------------------------------------- #
@@ -789,20 +789,21 @@ def _real_case(out_dir: Path, tier: str, app_dir: Path | None, roots: tuple = ()
     if not attempt or source is None:
         return _case(name, True,
                      "Omitido: no se encontró la app local (01_AUTOCARTA_APP); no afecta el tier rápido.",
-                     [], skipped_metrics)
+                     [], skipped_metrics, skipped=True)
     try:
         from tools.qa_harness.bridge_harness import IsolatedWorkspace
     except Exception as exc:
         return _case(name, True,
                      "Omitido: no se pudo abrir el espacio aislado para la app real; no afecta el tier rápido.",
-                     ["IsolatedWorkspace no disponible: %s" % _clean_msg(exc, *roots)], skipped_metrics)
+                     ["IsolatedWorkspace no disponible: %s" % _clean_msg(exc, *roots)], skipped_metrics,
+                     skipped=True)
     try:
         with IsolatedWorkspace(str(source), worker_name="empirical_visual") as ws:
             targets = _resolve_targets(ws, source)
             if not targets:
                 return _case(name, True,
                              "Omitido: la app local no tiene destinos válidos para evaluar.",
-                             [], skipped_metrics)
+                             [], skipped_metrics, skipped=True)
             info = _normalize_fixture(targets[0], Path(ws), remap_from=source, remap_to=Path(ws))
             if info.get("manifest_path") is None and targets[0] is not None:
                 # Reintentar resolviendo rutas relativas contra la copia aislada.
@@ -820,7 +821,8 @@ def _real_case(out_dir: Path, tier: str, app_dir: Path | None, roots: tuple = ()
     except Exception as exc:
         return _case(name, True,
                      "Omitido: la evaluación real falló en la copia desechable; no afecta el tier rápido.",
-                     ["fallo en caso real: %s" % _clean_msg(exc, str(source), *roots)], skipped_metrics)
+                     ["fallo en caso real: %s" % _clean_msg(exc, str(source), *roots)], skipped_metrics,
+                     skipped=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -862,14 +864,15 @@ def run_visual_eval(out_dir: Path, tier: str = "fast", app_dir: Path | None = No
                 "Vista previa: la ruta rápida coincide con la completa fuera de la zona editada.",
                 override, roots=roots)
             cases.append(case1)
-            skipped_flags.append(False)
+            skipped_flags.append(bool(case1.get("skipped")))
             case2 = _export_case(info, out_dir, tmpdir, roots=roots)
             cases.append(case2)
-            skipped_flags.append(False)
+            skipped_flags.append(bool(case2.get("skipped")))
 
     case3 = _real_case(out_dir, tier, app_dir)
     cases.append(case3)
-    skipped_flags.append(case3["summary"].startswith("Omitido"))
+    skipped_flags.append(bool(case3.get("skipped"))
+                         or case3["summary"].startswith("Omitido"))
 
     critical: list[str] = []
     overflow_total = 0
@@ -885,15 +888,15 @@ def run_visual_eval(out_dir: Path, tier: str = "fast", app_dir: Path | None = No
                             % (case["name"], int(m["corrupted_px"])))
 
     evaluated = [c for c, sk in zip(cases, skipped_flags) if not sk]
+    skipped_count = int(sum(1 for sk in skipped_flags if sk))
     cases_ok = sum(1 for c in evaluated if c["ok"])
-    if critical:
+    if critical or not evaluated:
+        # Sin casos evaluados no hay evidencia: jamas 100.0/ok por vacio.
         score = 0.0
-    elif evaluated:
-        score = max(0.0, 100.0 * (cases_ok / len(evaluated)) - 5.0 * overflow_total)
     else:
-        score = 100.0
+        score = max(0.0, 100.0 * (cases_ok / len(evaluated)) - 5.0 * overflow_total)
     score = round(float(score), 2)
-    ok = not critical and all(c["ok"] for c in evaluated)
+    ok = bool(evaluated) and not critical and all(c["ok"] for c in evaluated)
 
     def _m(key, default=0):
         for c in cases:
@@ -912,13 +915,19 @@ def run_visual_eval(out_dir: Path, tier: str = "fast", app_dir: Path | None = No
         "bg_correlation": round(float(_m("background_correlation", 0.0) or 0.0), 4),
         "cases_ok": int(cases_ok),
         "cases_total": int(len(evaluated)),
+        "evaluated_count": int(len(evaluated)),
+        "skipped_count": int(skipped_count),
         "real_case_skipped": int(any(skipped_flags)),
     }
-    if critical:
+    if not evaluated:
+        summary = ("Visual: 0 casos evaluados (%d omitidos); sin evidencia, no aprueba."
+                   % skipped_count)
+    elif critical:
         summary = "Visual: fallo crítico de paridad (píxeles fuera de la zona editada)."
     elif ok:
         summary = ("Visual: %d/%d casos OK, 0 píxeles fuera de la zona editada."
-                   % (cases_ok, len(evaluated)))
+                   % (cases_ok, len(evaluated))
+                   + (" (%d omitido(s) sin evaluar)" % skipped_count if skipped_count else ""))
     else:
         summary = "Visual: %d/%d casos OK; revisa los fallos por caso." % (cases_ok, len(evaluated))
     return {

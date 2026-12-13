@@ -117,5 +117,10 @@ def test_export_updated_tiff_engancha_text_fixes(tmp_path, monkeypatch):
 
     assert called["text_fixes"] == fixes
     assert report["text_fixes_applied"] == 2
-    assert report["text_fixes_skipped"] == [{"why": "x"}]
+    # A2: cada omitido trae id/op_id/kind/reason ademas del motivo original.
+    skipped = report["text_fixes_skipped"]
+    assert len(skipped) == 1, skipped
+    assert skipped[0]["why"] == "x", skipped
+    assert {"id", "op_id", "kind", "reason"} <= set(skipped[0]), skipped
+    assert skipped[0]["reason"] == "skipped", skipped
     assert report["ok"] is True

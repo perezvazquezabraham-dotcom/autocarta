@@ -422,8 +422,30 @@ def _check_compiled_portability(workspace_dir):
                   manifests=len(entries), pages_checked=pages_checked, problems=problems)
 
 
+# Estados Authenticode que PowerShell verificó de verdad (cacheables).
+# Cualquier otra cosa (timeout, módulo, salida ilegible) es Unknown y
+# jamás se cachea como si fuera una firma inválida comprobada.
+_AUTHENTICODE_INVALID = frozenset(
+    ("Invalid", "HashMismatch", "NotSigned", "NotTrusted", "Revoked"))
+
+
+def _normalize_authenticode(status) -> str:
+    text = str(status or "").strip()
+    if text == "Valid":
+        return "Valid"
+    if text in _AUTHENTICODE_INVALID:
+        return "Invalid"
+    return "Unknown"
+
+
 def _authenticode_batch(paths: list[str]) -> dict[str, tuple[str, str]]:
-    """Verifica Authenticode de varios archivos en una sola llamada PowerShell (timeout 12s)."""
+    """Verifica Authenticode de varios archivos en una sola llamada PowerShell (timeout 12s).
+
+    Devuelve por archivo ``(Valid|Invalid|Unknown, firmante)``. Solo se
+    cachean Valid/Invalid verificados; Unknown se reintenta en la
+    siguiente llamada. La salida se decodifica siempre en UTF-8 (con
+    ``errors="replace"``) para no morir en Windows en español (cp850).
+    """
     result: dict[str, tuple[str, str]] = {}
     missing_keys = []
     for p in paths:
@@ -440,35 +462,41 @@ def _authenticode_batch(paths: list[str]) -> dict[str, tuple[str, str]]:
     if not missing_keys:
         return result
     ps_items = ",".join("'%s'" % ap.replace("'", "''") for ap, _ in missing_keys)
+    ps_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
     cmd = [
-        "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-        "foreach ($p in @(%s)) { $s = Get-AuthenticodeSignature -LiteralPath $p; "
-        "Write-Output ($p + '|' + $s.Status.ToString() + '|' + $s.SignerCertificate.Subject) }"
+        ps_exe, "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "foreach ($p in @(%s)) { try { "
+        "$s = Get-AuthenticodeSignature -LiteralPath $p; "
+        "$subj = ''; if ($s.SignerCertificate) { $subj = $s.SignerCertificate.Subject }; "
+        "Write-Output ($p + '|' + $s.Status.ToString() + '|' + $subj) } catch { } }"
         % ps_items,
     ]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=12,
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=12,
                              creationflags=_NO_WINDOW)
         parsed = {}
         for line in (out.stdout or "").splitlines():
             parts = line.split("|", 2)
             if len(parts) == 3:
-                parsed[os.path.normcase(parts[0].strip())] = (parts[1].strip() or "desconocido", parts[2].strip())
+                parsed[os.path.normcase(parts[0].strip())] = (
+                    _normalize_authenticode(parts[1]), parts[2].strip())
         for ap, key in missing_keys:
-            val = parsed.get(os.path.normcase(ap), ("desconocido", ""))
-            _AUTHENTICODE_CACHE[key] = val
+            val = parsed.get(os.path.normcase(ap), ("Unknown", ""))
+            if val[0] in ("Valid", "Invalid"):
+                _AUTHENTICODE_CACHE[key] = val
             result[ap] = val
-    except Exception as exc:
-        for ap, key in missing_keys:
-            val = ("desconocido (%r)" % exc, "")
-            _AUTHENTICODE_CACHE[key] = val
-            result[ap] = val
+    except Exception:
+        for ap, _key in missing_keys:
+            result[ap] = ("Unknown", "")
     return result
 
 
 def _authenticode(path):
     ap = os.path.abspath(path)
-    return _authenticode_batch([ap]).get(ap, ("desconocido", ""))
+    return _authenticode_batch([ap]).get(ap, ("Unknown", ""))
 
 
 def _check_psf_runtime(workspace_dir, fast: bool = False):
@@ -486,19 +514,30 @@ def _check_psf_runtime(workspace_dir, fast: bool = False):
     existing = [t for t in targets if os.path.isfile(t)]
     sigs = _authenticode_batch(existing)
     results = []
-    ok = True
+    has_missing = has_invalid = has_unknown = False
     for target in targets:
         if not os.path.isfile(target):
             results.append({"file": os.path.basename(target), "status": "faltante", "subject": ""})
-            ok = False
+            has_missing = True
             continue
-        status, subject = sigs.get(os.path.abspath(target), ("desconocido", ""))
-        valid = status == "Valid" and "Python Software Foundation" in subject
-        ok = ok and valid
+        status, subject = sigs.get(os.path.abspath(target), ("Unknown", ""))
+        if status == "Valid" and "Python Software Foundation" in subject:
+            pass
+        elif status == "Unknown":
+            has_unknown = True
+        else:
+            has_invalid = True
         results.append({"file": os.path.basename(target), "status": status, "subject": subject})
     detail = "; ".join("%s: %s (%s)" % (r["file"], r["status"], r["subject"] or "sin firmante")
                        for r in results)
-    return _check("psf_runtime_signature", "ok" if ok else "error", detail, signatures=results)
+    # Unknown no es una firma inválida verificada: aviso, no error.
+    if has_missing or has_invalid:
+        check_status = "error"
+    elif has_unknown:
+        check_status = "warning"
+    else:
+        check_status = "ok"
+    return _check("psf_runtime_signature", check_status, detail, signatures=results)
 
 
 def _stat_key(path) -> tuple[int, int]:

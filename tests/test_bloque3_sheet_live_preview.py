@@ -117,6 +117,7 @@ let sheetProofSeq = 0;
 let sheetProofGuidesSeq = 0;
 let sheetProofTimer = null;
 let lastSheetProofKey = "";
+let sheetPriceRev = 0;
 let calls = 0;
 const elements = {
   sheetProofImage: { src: "", hidden: true },
@@ -157,6 +158,7 @@ let sheetProofSeq = 0;
 let sheetProofGuidesSeq = 0;
 let sheetProofTimer = null;
 let lastSheetProofKey = "";
+let sheetPriceRev = 0;
 const elements = {
   sheetProofImage: { src: "", hidden: true },
   sheetProofLoader: { hidden: true },
@@ -243,6 +245,7 @@ let sheetProofSeq = 0;
 let sheetProofGuidesSeq = 0;
 let sheetProofTimer = null;
 let lastSheetProofKey = "";
+let sheetPriceRev = 0;
 const timers = [];
 global.setTimeout = (fn, delay) => { timers.push({ fn, delay, cleared: false }); return timers.length; };
 global.clearTimeout = (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; };
@@ -384,7 +387,7 @@ def test_sheet_proof_markup_styles_and_edit_hooks(app_js):
 
     render = function_source(app_js, "renderSheetProof")
     assert 'api("render_preview", meta.template_id, meta.catCode, meta.page_slug, false, icc, !!state.sheetProofShowOriginal)' in render
-    assert "!!state.sheetProofShowOriginal]" in render
+    assert "!!state.sheetProofShowOriginal, sheetPriceRev]" in render
     assert "}, 140);" in render
     assert "if (!force && key === lastSheetProofKey)" in render
     assert "jumpFromSheetToDish(context.selection.row, context.meta)" in app_js
@@ -437,6 +440,7 @@ let sheetProofSeq = 0;
 let sheetProofGuidesSeq = 0;
 let sheetProofTimer = null;
 let lastSheetProofKey = "";
+let sheetPriceRev = 0;
 const calls = [];
 const elements = {
   sheetProofImage: { src: "", hidden: true },

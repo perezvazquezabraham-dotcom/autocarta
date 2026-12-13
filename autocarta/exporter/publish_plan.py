@@ -10,15 +10,19 @@ de tocar el destino.
 
 ``publish_plan_reversible`` publica con respaldo previo de cada archivo
 reemplazado; si cualquier movimiento falla, restaura lo ya movido en
-orden inverso y el destino queda tal como estaba. Nunca borra reportes
-ajenos (``*_export_report.json``) que ya existían en el destino: solo se
-mueven los archivos registrados en el plan.
+orden inverso y el destino queda tal como estaba. Si restaurar también
+falla, conserva los respaldos de lo no restaurado, escribe un journal
+``RECOVERY_NEEDED`` y reporta exactamente qué quedó sin restaurar.
+Nunca borra reportes ajenos (``*_export_report.json``) que ya existían
+en el destino: solo se mueven los archivos registrados en el plan.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import time
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
@@ -36,7 +40,37 @@ _STEM_SUFFIX_RE = re.compile(r"(_Pag_.*|_imprenta_.*|_export_report)$", re.I)
 
 
 class PublishPlanError(ValueError):
-    """El plan es inválido o la publicación no pudo completarse."""
+    """El plan es inválido o la publicación no pudo completarse.
+
+    Con ``recovery_needed=True`` la restauración quedó incompleta:
+    ``unrestored_files``/``failed_restores`` lista (``dst_path``,
+    ``backup_path``, ``error``) lo que no se pudo restaurar, y
+    ``backup_dir``/``backup_dirs``/``journal_paths`` apuntan a los
+    respaldos conservados y al journal ``RECOVERY_NEEDED``.
+    """
+
+    def __init__(self, *args, recovery_needed=False, unrestored_files=None,
+                 failed_restores=None, backup_dir=None, backup_dirs=None,
+                 restored_files=None, journal_paths=None, **kwargs):
+        super().__init__(*args)
+        self.unrestored_files = list(unrestored_files or [])
+        self.failed_restores = list(failed_restores or self.unrestored_files)
+        self.recovery_needed = bool(recovery_needed) or bool(self.unrestored_files)
+        self.restored_files = list(restored_files or [])
+        self.journal_paths = list(journal_paths or [])
+        dirs = [str(d) for d in (backup_dirs or []) if d]
+        if backup_dir and str(backup_dir) not in dirs:
+            dirs.insert(0, str(backup_dir))
+        if not dirs and self.unrestored_files:
+            first = self.unrestored_files[0]
+            bp = first.get("backup_path") if isinstance(first, dict) else ""
+            if bp:
+                dirs = [os.path.dirname(str(bp))]
+        self.backup_dirs = dirs
+        self.backup_dir = (str(backup_dir) if backup_dir
+                            else (dirs[0] if dirs else None))
+        for key, value in kwargs.items():
+            setattr(self, key, value)
 
 
 @dataclass
@@ -277,7 +311,11 @@ def validate_staging_contract(plan, *, staging_dir=None, missing_formats=(),
         if item not in missing:
             missing.append(item)
     requested = []
-    for req in (requested_types or []):
+    if isinstance(requested_types, dict):
+        _requested_items = list(requested_types.items())
+    else:
+        _requested_items = list(requested_types or [])
+    for req in _requested_items:
         if isinstance(req, (tuple, list)) and len(req) >= 2:
             requested.append((str(req[0]), str(req[1])))
         elif isinstance(req, dict):
@@ -285,6 +323,23 @@ def validate_staging_contract(plan, *, staging_dir=None, missing_formats=(),
                               str(req.get("type") or req.get("file_type") or "")))
         else:
             requested.append((str(req), str(req)))
+    if not moves:
+        _expected_total = 0
+        if isinstance(expected_counts, dict):
+            for _value in expected_counts.values():
+                try:
+                    _expected_total += int(_value)
+                except (TypeError, ValueError):
+                    _expected_total += 1
+        elif expected_counts is not None:
+            try:
+                _expected_total = int(expected_counts)
+            except (TypeError, ValueError):
+                _expected_total = 0
+        if _expected_total > 0 or _requested_items or require_xlsx:
+            errors.append(
+                "Plan de publicación vacío: se esperaban archivos en el "
+                "staging y no hay ninguno; no se publica nada.")
     for fmt_name, ftype in requested:
         if ftype not in present_types and fmt_name not in missing:
             missing.append(fmt_name)
@@ -296,12 +351,31 @@ def validate_staging_contract(plan, *, staging_dir=None, missing_formats=(),
         errors.append(
             "No se generó el Excel de cambios solicitado (changes_xlsx); "
             "no se publica ningún archivo hasta que el lote esté completo.")
-    for ftype, expected in (expected_counts or {}).items():
-        actual = len(counts.get(str(ftype), set()))
-        if actual != int(expected):
+    if isinstance(expected_counts, dict):
+        for ftype, expected in expected_counts.items():
+            actual = len(counts.get(str(ftype), set()))
+            try:
+                expected_int = int(expected)
+            except (TypeError, ValueError):
+                errors.append(
+                    "Conteo esperado inválido para %s: %r." % (ftype, expected))
+                continue
+            if actual != expected_int:
+                errors.append(
+                    "Conteo inconsistente para %s: se esperaban %s archivo(s) "
+                    "y hay %s en el staging." % (ftype, expected, actual))
+    elif expected_counts is not None:
+        try:
+            expected_total = int(expected_counts)
+        except (TypeError, ValueError):
+            expected_total = None
+        if expected_total is None:
             errors.append(
-                "Conteo inconsistente para %s: se esperaban %s archivo(s) "
-                "y hay %s en el staging." % (ftype, expected, actual))
+                "Conteo esperado inválido: %r." % (expected_counts,))
+        elif len(moves) != expected_total:
+            errors.append(
+                "Conteo inconsistente: se esperaban %s archivo(s) y hay %s "
+                "en el staging." % (expected_total, len(moves)))
     return {"ok": not errors, "errors": errors, "missing_formats": missing}
 
 
@@ -311,7 +385,10 @@ def publish_plan_reversible(plan, *, staging_dir=None):
     Respalda cada destino reemplazado en ``._autocarta_rollback_<token>``
     junto a su carpeta durante la corrida. Al éxito elimina respaldos y
     el staging; ante un fallo restaura los originales y borra lo creado,
-    sin tocar ningún otro archivo del destino.
+    sin tocar ningún otro archivo del destino. Si restaurar también
+    falla, conserva los respaldos no restaurados con journal
+    ``RECOVERY_NEEDED`` y lanza :class:`PublishPlanError` con
+    ``recovery_needed=True`` y ``unrestored_files`` detallados.
     """
     moves = list(plan or [])
     token = uuid.uuid4().hex[:12]
@@ -328,19 +405,141 @@ def publish_plan_reversible(plan, *, staging_dir=None):
         for path in backup_dirs:
             shutil.rmtree(path, ignore_errors=True)
 
+    def _cleanup_restored_copies(restored):
+        # Solo respaldos de archivos ya restaurados (vía copy2); jamás
+        # los respaldos de archivos sin restaurar.
+        for entry in restored:
+            backup = entry.get("backup_path") or ""
+            if backup and os.path.isfile(backup):
+                try:
+                    os.remove(backup)
+                except OSError:
+                    continue
+
+    def _write_recovery_journal(unrestored, restored, original_exc):
+        journal_dirs = []
+        for entry in unrestored:
+            backup = entry.get("backup_path") or ""
+            bdir = os.path.dirname(backup) if backup else ""
+            if bdir and bdir not in journal_dirs:
+                journal_dirs.append(bdir)
+        for path in sorted(backup_dirs):
+            if path not in journal_dirs:
+                journal_dirs.append(path)
+        if not journal_dirs:
+            for entry in unrestored:
+                parent = os.path.dirname(entry.get("dst_path") or "")
+                if parent:
+                    bdir = os.path.join(
+                        parent, "._autocarta_rollback_%s" % token)
+                    backup_dirs.add(bdir)
+                    if bdir not in journal_dirs:
+                        journal_dirs.append(bdir)
+        payload = {
+            "state": "RECOVERY_NEEDED",
+            "status": "RECOVERY_NEEDED",
+            "token": token,
+            "error": str(original_exc),
+            "unrestored_files": unrestored,
+            "failed_restores": unrestored,
+            "restored_files": restored,
+            "backup_dirs": sorted(backup_dirs),
+        }
+        written = []
+        for bdir in journal_dirs:
+            try:
+                os.makedirs(bdir, exist_ok=True)
+                target = os.path.join(bdir, "RECOVERY_NEEDED.json")
+                with open(target, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False,
+                              indent=2, sort_keys=True)
+                    fh.write("\n")
+                written.append(target)
+            except OSError as jexc:
+                payload.setdefault("journal_errors", []).append(
+                    "%s: %s" % (bdir, jexc))
+        payload["journal_paths"] = written
+        return written
+
     def _rollback():
+        restored = []
+        unrestored = []
         for move, replaced, backup in reversed(done):
             dst = move.dst_path
-            try:
-                if replaced and backup and os.path.isfile(backup):
+            if replaced:
+                if not backup or not os.path.isfile(backup):
+                    unrestored.append({
+                        "dst_path": dst, "destination": dst,
+                        "backup_path": backup or "",
+                        "error": "respaldo no disponible o no encontrado",
+                    })
+                    continue
+                last_error = None
+                ok = False
+                try:
+                    os.replace(backup, dst)
+                    ok = os.path.isfile(dst)
+                    if not ok:
+                        last_error = OSError(
+                            "la restauración no dejó el archivo destino")
+                except OSError as exc:
+                    last_error = exc
+                    # Reintentos breves por copy2 ante locks transitorios
+                    # (antivirus/Explorador); el respaldo queda intacto
+                    # hasta verificar que el destino restauró.
+                    for delay in (0.05, 0.1):
+                        time.sleep(delay)
+                        try:
+                            shutil.copy2(backup, dst)
+                            if (os.path.isfile(dst) and os.path.getsize(dst)
+                                    == os.path.getsize(backup)):
+                                ok = True
+                                break
+                            last_error = OSError(
+                                "verificación de restauración fallida: "
+                                "tamaño destino != respaldo")
+                        except OSError as copy_exc:
+                            last_error = copy_exc
+                if ok:
+                    restored.append({
+                        "dst_path": dst, "destination": dst,
+                        "backup_path": backup,
+                    })
+                else:
+                    unrestored.append({
+                        "dst_path": dst, "destination": dst,
+                        "backup_path": backup,
+                        "error": (str(last_error) if last_error
+                                  else "error desconocido al restaurar"),
+                    })
+            else:
+                last_error = None
+                ok = False
+                for attempt in range(3):
                     try:
-                        os.replace(backup, dst)
-                    except OSError:
-                        shutil.copy2(backup, dst)
-                elif not replaced:
-                    os.remove(dst)
-            except OSError:
-                pass
+                        os.remove(dst)
+                        ok = True
+                        break
+                    except FileNotFoundError:
+                        ok = True
+                        break
+                    except OSError as exc:
+                        last_error = exc
+                        if attempt < 2:
+                            time.sleep(0.05 * (attempt + 1))
+                if ok:
+                    restored.append({
+                        "dst_path": dst, "destination": dst,
+                        "backup_path": backup or "",
+                    })
+                else:
+                    unrestored.append({
+                        "dst_path": dst, "destination": dst,
+                        "backup_path": backup or "",
+                        "error": (str(last_error) if last_error else
+                                  "error desconocido al retirar el archivo creado"),
+                    })
+        return restored, unrestored
 
     try:
         for move in moves:
@@ -357,12 +556,47 @@ def publish_plan_reversible(plan, *, staging_dir=None):
             os.replace(src, dst)
             done.append((move, replaced, backup))
     except Exception as exc:
-        _rollback()
+        restored, unrestored = _rollback()
+        if unrestored:
+            _cleanup_restored_copies(restored)
+            journal_paths = _write_recovery_journal(unrestored, restored, exc)
+            first_backup = unrestored[0].get("backup_path") or ""
+            backup_dir = (os.path.dirname(first_backup) if first_backup
+                          else (sorted(backup_dirs)[0] if backup_dirs else ""))
+            details = "; ".join(
+                "«%s» (respaldo: «%s»: %s)" % (
+                    item.get("dst_path", ""),
+                    item.get("backup_path") or "(sin respaldo)",
+                    item.get("error", ""))
+                for item in unrestored)
+            if journal_paths:
+                journal_txt = " (journal de recuperación: %s)" % "; ".join(
+                    "«%s»" % p for p in journal_paths)
+            else:
+                journal_txt = (" (no se pudo escribir el journal "
+                               "RECOVERY_NEEDED; conserva los respaldos "
+                               "igualmente)")
+            msg = (
+                "No se pudo publicar la exportación y la restauración "
+                "quedó incompleta (RECOVERY_NEEDED): no se pudo restaurar "
+                "%s. La carpeta destino quedó modificada parcialmente y "
+                "la recuperación está pendiente de restauración. Los "
+                "respaldos de los archivos sin restaurar quedaron "
+                "conservados intactos en «%s»%s para recuperación "
+                "posterior; conserva esa carpeta de respaldos hasta "
+                "recuperarla (detalle del fallo original: %s)."
+                % (details, backup_dir or "(ver journal)", journal_txt, exc))
+            raise PublishPlanError(
+                msg, recovery_needed=True, unrestored_files=unrestored,
+                failed_restores=unrestored, backup_dir=backup_dir or None,
+                backup_dirs=sorted(backup_dirs), restored_files=restored,
+                journal_paths=journal_paths) from exc
         _cleanup_backups()
         raise PublishPlanError(
             "No se pudo publicar la exportación y se restauró la carpeta "
             "destino tal como estaba; no se modificó la carpeta destino "
-            "(%s)." % exc) from exc
+            "(%s)." % exc, recovery_needed=False, restored_files=restored,
+            unrestored_files=[], failed_restores=[]) from exc
 
     _cleanup_backups()
     if staging_dir:

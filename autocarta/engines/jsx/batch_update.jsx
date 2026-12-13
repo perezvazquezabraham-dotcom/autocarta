@@ -29,7 +29,7 @@
 
 var T_START = new Date().getTime();
 var RESULT = {
-    ok: false, error: null, stages: {}, compiled_pages: [], edited_layers: [],
+    ok: false, error: null, job_id: null, stages: {}, compiled_pages: [], edited_layers: [],
     edit_log: [], font_resolutions: [], removed_groups: [], editable_tiff: null,
     notes: [], files: {}, doc: {}, flat_tiffs: [], layout_moves: [],
     applied_layout_moves: [], hidden_layers: []
@@ -112,6 +112,8 @@ function toJSON(v) {
 }
 
 function writeResult() {
+    // Identidad del trabajo: el puente rechaza centinelas con otro job_id.
+    if (JOB.job_id) { RESULT.job_id = JOB.job_id; }
     RESULT.stages.total_s = round3(nowS());
     var f = new File(OUT_DIR + "/ps_batch_result.json");
     f.encoding = "UTF-8";
@@ -361,7 +363,10 @@ function collectPageSets(doc, names) {
 // Muestra SOLO la pagina indicada; oculta grupos legacy; conserva el resto de
 // capas raiz (p. ej. "Fondo") tal cual estaban. Solo escribe visible cuando el
 // valor cambia: cada asignacion crea historial/redibujo y en TIFF de 1 GB pesa.
-function showOnlyPage(doc, pageName) {
+// Pagina plana (isFlat): no existe grupo raiz de pagina que buscar ni mover;
+// solo se ocultan los grupos legacy y el resto queda intacto (reglas 1/4: los
+// grupos "Pag N" ocultos de un documento normal jamas se tocan desde aqui).
+function showOnlyPage(doc, pageName, isFlat) {
     var names = pageNames(), pageSets = collectPageSets(doc, names), parents = [];
     var i, j, it, parent;
     for (i = 0; i < doc.layers.length; i++) {
@@ -370,6 +375,7 @@ function showOnlyPage(doc, pageName) {
             it.visible = false;
         }
     }
+    if (isFlat === true) { return; }
     // Un contenedor (nivel 0) de paginas anidadas solo queda visible si
     // contiene la pagina pedida.
     for (i = 0; i < pageSets.length; i++) {
@@ -388,6 +394,16 @@ function showOnlyPage(doc, pageName) {
         var want = (pageSets[i].name === pageName);
         if (pageSets[i].set.visible !== want) { pageSets[i].set.visible = want; }
     }
+}
+
+// Entrada por pagina del JOB: una pagina plana no busca grupo raiz; las capas
+// de precio se ocultan por spec (PRICE) al congelar el fondo, no por grupo.
+function showOnlyJobPage(doc, pg) {
+    if (pg && pg.is_flat_page === true) {
+        showOnlyPage(doc, pg.name, true);
+        return;
+    }
+    showOnlyPage(doc, pg ? pg.name : pg, false);
 }
 
 function snapshotTopVisibility(doc) {
@@ -1120,7 +1136,11 @@ function findOpenDocumentByPath(path) {
 var doc = null;
 var openedByJob = false;
 var tmpOpenSrc = null;
+var __prevDisplayDialogs = null;
+var __prevRulerUnits = null;
 try {
+    try { __prevDisplayDialogs = app.displayDialogs; } catch (ePrevD) {}
+    try { __prevRulerUnits = app.preferences.rulerUnits; } catch (ePrevR) {}
     app.displayDialogs = DialogModes.NO;
     app.preferences.rulerUnits = Units.PIXELS;
     ensureFolder(OUT_DIR); ensureFolder(PS_DIR); ensureFolder(COMPILED_DIR);
@@ -1224,7 +1244,7 @@ try {
         var tOrig = nowS();
         for (i = 0; i < pages.length; i++) {
             pg = pages[i];
-            showOnlyPage(doc, pg.name);
+            showOnlyJobPage(doc, pg);
             saveFlatTiff(doc, COMPILED_DIR + "/" + pg.slug + "_orig_cmyk.tif");
             log("original " + pg.name + " ok");
         }
@@ -1236,7 +1256,7 @@ try {
         var tComp = nowS();
         for (i = 0; i < pages.length; i++) {
             pg = pages[i];
-            showOnlyPage(doc, pg.name);
+            showOnlyJobPage(doc, pg);
             var plArr = PRICE[pg.name];
             for (j = 0; j < plArr.length; j++) {
                 if (plArr[j].expected) { plArr[j].layer.visible = false; }
@@ -1336,7 +1356,7 @@ try {
         if (flag("export_print_pdf", false)) { ensureFolder(OUT_DIR + "/pdf"); }
         for (i = 0; i < pages.length; i++) {
             pg = pages[i];
-            showOnlyPage(doc, pg.name);
+            showOnlyJobPage(doc, pg);
             var outSlug = pg.output_slug ? pg.output_slug : pg.slug;
             var jpgPath = flag("export_review_jpg", false) ? OUT_DIR + "/jpg/" + outSlug + "_review.jpg" : null;
             var pdfPath = flag("export_print_pdf", false) ? OUT_DIR + "/pdf/" + outSlug + "_print.pdf" : null;
@@ -1355,7 +1375,7 @@ try {
         ensureFolder(flatDir);
         for (i = 0; i < pages.length; i++) {
             pg = pages[i];
-            showOnlyPage(doc, pg.name);
+            showOnlyJobPage(doc, pg);
             var flatPath = flatDir + "/" + pg.slug + "_flat_cmyk.tif";
             saveFlatTiff(doc, flatPath);
             RESULT.flat_tiffs.push({ page: pg.name, slug: pg.slug, path: flatPath });
@@ -1387,6 +1407,11 @@ try {
     RESULT.ok = false;
     RESULT.error = String(err) + (err.line ? " (line " + err.line + ")" : "");
     log("ERROR: " + RESULT.error);
+} finally {
+    // Higiene R4: restaurar SIEMPRE las preferencias del usuario (exito o
+    // error), sin tocar el cierre del documento ni su sesion abierta.
+    try { if (__prevDisplayDialogs !== null) { app.displayDialogs = __prevDisplayDialogs; } } catch (eRestD) {}
+    try { if (__prevRulerUnits !== null) { app.preferences.rulerUnits = __prevRulerUnits; } } catch (eRestR) {}
 }
 
 try {

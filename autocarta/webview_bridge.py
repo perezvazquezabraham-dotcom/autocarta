@@ -977,10 +977,12 @@ class AutoCartaBridge:
         with self._edit_repo_lock:
             if self._edit_repo is None or self._edit_repo_identity != identity:
                 if self._edit_repo is not None:
-                    self._edit_repo.close()
+                    self._checkpoint_and_close(self._edit_repo)
                 self._edit_repo = CatalogRepository(
                     self.db_path, check_same_thread=False)
-                self._edit_repo.conn.execute("PRAGMA wal_autocheckpoint=0")
+                # Umbral sano por defecto (1000 páginas): con 0 el -wal crece
+                # toda la sesión y copiar solo el .sqlite perdería cambios.
+                self._edit_repo.conn.execute("PRAGMA wal_autocheckpoint=1000")
                 # Prepara las páginas del historial para que la primera edición
                 # no pague la asignación de disco; no deja filas ni cambia IDs.
                 try:
@@ -1053,10 +1055,20 @@ class AutoCartaBridge:
                 if not getattr(self, "_hot_connections", False):
                     repo.close()
 
+    @staticmethod
+    def _checkpoint_and_close(repo) -> None:
+        # PASSIVE: vuelca el WAL a la BD principal sin bloquear lectores. Es el
+        # respaldo de seguridad ante una copia solo del .sqlite tras cerrar.
+        try:
+            repo.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
+        repo.close()
+
     def close(self) -> None:
         with self._edit_repo_lock:
             if self._edit_repo is not None:
-                self._edit_repo.close()
+                self._checkpoint_and_close(self._edit_repo)
                 self._edit_repo = None
         with self._preview_repo_lock:
             if self._preview_repo is not None:
@@ -2752,10 +2764,12 @@ class AutoCartaBridge:
             update = {"product_id": int(product_id), "variant_id": int(variant_id)}
 
         def resolve(row):
-            base = _decimal(row["final_price"]) or _decimal(row["current_price"])
+            _fin = _decimal(row["final_price"])
+            base = _fin if _fin is not None else _decimal(row["current_price"])
             eval_base = base
             if from_base and _is_relative_formula(value):
-                eval_base = _decimal(row["current_price"]) or _decimal(row["final_price"])
+                _cur = _decimal(row["current_price"])
+                eval_base = _cur if _cur is not None else _decimal(row["final_price"])
             if eval_base is None:
                 raise ValueError("precio vacio")
             return _evaluate(value, eval_base)
@@ -2846,7 +2860,8 @@ class AutoCartaBridge:
                     raise ValueError("raw_value o price_cents requerido")
 
                 def resolve(row, raw=value):
-                    base = _decimal(row["final_price"]) or _decimal(row["current_price"])
+                    _fin = _decimal(row["final_price"])
+                    base = _fin if _fin is not None else _decimal(row["current_price"])
                     if base is None:
                         raise ValueError("precio vacio")
                     return _evaluate(raw, base)
@@ -2909,14 +2924,16 @@ class AutoCartaBridge:
                     if row is None:
                         errors.append({"product_price_id": pid, "error": "precio inexistente"})
                         continue
-                    prev_price = _decimal(row["final_price"]) or _decimal(row["current_price"])
+                    _fin = _decimal(row["final_price"])
+                    prev_price = _fin if _fin is not None else _decimal(row["current_price"])
                     if prev_price is None:
                         errors.append({"product_price_id": pid, "error": "precio vacio"})
                         continue
                     base = prev_price
                     eval_base = base
                     if from_base and _is_relative_formula(value_or_formula):
-                        eval_base = _decimal(row["current_price"]) or _decimal(row["final_price"])
+                        _cur = _decimal(row["current_price"])
+                        eval_base = _cur if _cur is not None else _decimal(row["final_price"])
                     try:
                         if is_round:
                             new_price = round_price(base, effective_rule)
@@ -3964,9 +3981,9 @@ class AutoCartaBridge:
     def get_page_link_groups(self, template_id, page_slug: str) -> dict:
         """Ligas de una pagina con cajas normalizadas para el overlay JS."""
         tid = int(template_id)
+        # Firma completa (BD + WAL con mtime): recortarla a solo el tamaño del
+        # WAL servía datos viejos tras una edición que no cambiaba su tamaño.
         db_sig = preview_engine._db_signature(self.db_path)
-        # Las lecturas tocan el mtime del WAL; su tamaño solo crece al confirmar cambios.
-        db_sig = (*db_sig[:4], db_sig[4][1] if db_sig[4] is not None else 0)
         history = self._links_history.get(self._link_history_key(tid, page_slug)) or {}
 
         def make_cache_key(path):
@@ -4837,7 +4854,9 @@ class AutoCartaBridge:
         user_output = bool(chosen_output_dir is not None and str(chosen_output_dir).strip())
         flat_output = formats.get("flat_output")
         if flat_output is None:
-            flat_output = user_output
+            # P2: carpeta elegida sin flat explícito -> subcarpeta con
+            # fecha/hora. Solo "Guardar como" (output_file exacto) va plano.
+            flat_output = bool(output_file and str(output_file).strip())
         no_timestamp = bool(user_output and flat_output)
         if not (want_jpg or want_highlight or want_pdf or want_editable):
             return {"ok": False, "error": "Selecciona al menos un formato de salida"}
@@ -5064,11 +5083,12 @@ class AutoCartaBridge:
             if chosen_output_dir and str(chosen_output_dir).strip() else None
         )
         if target_export_dir:
-            norm_target = os.path.normcase(os.path.normpath(os.path.abspath(target_export_dir)))
+            # O1: canonical_path cubre junctions/symlinks/8.3, no solo texto.
+            norm_target = safety.canonical_path(target_export_dir)
             blocked_reason = None
             cfg_masters_root = str(self._settings().get("masters_root") or "").strip()
             if cfg_masters_root:
-                norm_mroot = os.path.normcase(os.path.normpath(os.path.abspath(cfg_masters_root)))
+                norm_mroot = safety.canonical_path(cfg_masters_root)
                 try:
                     if os.path.commonpath([norm_target, norm_mroot]) == norm_mroot:
                         blocked_reason = (
@@ -5082,9 +5102,8 @@ class AutoCartaBridge:
                 for mp in protected_masters:
                     if not mp or not str(mp).strip():
                         continue
-                    norm_mdir = os.path.normcase(os.path.normpath(
-                        os.path.dirname(os.path.abspath(str(mp).strip()))
-                    ))
+                    norm_mdir = safety.canonical_path(
+                        os.path.dirname(str(mp).strip()))
                     if norm_target == norm_mdir:
                         blocked_reason = (
                             "Exportación bloqueada: la carpeta elegida contiene archivos "
@@ -5232,7 +5251,9 @@ class AutoCartaBridge:
             os.makedirs(candidate_dir, exist_ok=True)
             export_parent = candidate_dir
 
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Formato corto y legible (p. ej. 2026-12-13_1130); la colisión de
+        # minuto se resuelve con sufijo incremental abajo.
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
         base_name = "%s_%s_%s" % (stamp, _slug(brand["code"] if brand else "marca"),
                                   _slug(category_code))
         if no_timestamp:
@@ -5336,6 +5357,15 @@ class AutoCartaBridge:
                 files.extend(f for f in report.files
                              if f.get("type") not in _skip_types)
                 warnings.extend(getattr(report, "warnings", []) or [])
+                # A3: omitidas del standalone siempre visibles, aunque el
+                # reporte no las haya metido ya en sus warnings.
+                for _sf in (getattr(report, "text_fixes_skipped", None) or []):
+                    if isinstance(_sf, dict):
+                        _text_fixes_skipped_total.append(_sf)
+                        _msg = ("Correccion de texto omitida: id=%s motivo=%s; no se aplico en "
+                                "ningun formato generado." % (_sf.get("id"), _sf.get("reason")))
+                        if _msg not in warnings:
+                            warnings.append(_msg)
             except FileNotFoundError as fexc:
                 raw_msg = str(fexc)
                 if "fuente no instalada:" in raw_msg.lower():
@@ -5351,6 +5381,8 @@ class AutoCartaBridge:
                 errors.append("%s: %s" % (trow["name"], _friendly_error(texc)))
 
         text_fixes_applied_total: list[dict] = []
+        _text_fixes_skipped_total: list[dict] = []
+        _ps_qa_files: list[dict] = []
         dish_removals_applied_total = 0
         _applied_candidate_ids: list[str] = []
         ps_total = 0
@@ -5459,19 +5491,106 @@ class AutoCartaBridge:
                             dish_removals=tpl_removals or None,
                             **ps_kwargs)
                         reports.append(("photoshop", trow, report))
-                        # Candidatas a applied: solo se marcan si ok_final.
+                        # A1: Photoshop recompila fondos/manifiesto en esta
+                        # corrida; recargar el manifiesto fresco de disco en
+                        # vez de seguir con el cargado antes de compilar.
+                        try:
+                            _manifest_path = report.get("manifest_path")
+                            if _manifest_path and os.path.isfile(str(_manifest_path)):
+                                with open(str(_manifest_path), encoding="utf-8") as _fh:
+                                    manifest = json.load(_fh)
+                                path = str(_manifest_path)
+                            else:
+                                _fresh_path, _fresh_manifest = self._find_manifest(tid)
+                                if _fresh_manifest is not None:
+                                    path, manifest = _fresh_path, _fresh_manifest
+                        except Exception:
+                            logger.debug("No se pudo recargar el manifiesto tras compilar %s",
+                                         trow["name"], exc_info=True)
+                        # A2: candidatas a applied SOLO si el exportador las
+                        # aplicó de verdad (por ids) y nunca si las omitió.
+                        _skipped_now = [s for s in (report.get("text_fixes_skipped") or [])
+                                        if isinstance(s, dict)]
+                        _text_fixes_skipped_total.extend(_skipped_now)
+                        _skipped_op_ids = {str(s["op_id"]) for s in _skipped_now
+                                           if s.get("op_id")}
+                        _skipped_fix_ids = {str(s["id"]) for s in _skipped_now
+                                            if s.get("id")}
+                        for _sf in _skipped_now:
+                            _wmsg = ("Corrección de texto omitida: id=%s motivo=%s; "
+                                     "quedó pendiente y no se marcó como aplicada."
+                                     % (_sf.get("id"), _sf.get("reason")))
+                            if _wmsg not in warnings:
+                                warnings.append(_wmsg)
+                        _applied_entries = report.get("text_fixes_applied_ids")
+                        _applied_op_ids, _applied_fix_ids = set(), set()
+                        if isinstance(_applied_entries, list):
+                            for _ae in _applied_entries:
+                                if isinstance(_ae, dict):
+                                    if _ae.get("op_id"):
+                                        _applied_op_ids.add(str(_ae["op_id"]))
+                                    if _ae.get("id"):
+                                        _applied_fix_ids.add(str(_ae["id"]))
+                                elif _ae:
+                                    _applied_fix_ids.add(str(_ae))
+                        _applied_count = report.get("text_fixes_applied")
+                        _applied_list_ids = set()
+                        if isinstance(_applied_count, list):
+                            for _ae in _applied_count:
+                                if isinstance(_ae, dict):
+                                    if _ae.get("op_id"):
+                                        _applied_list_ids.add(str(_ae["op_id"]))
+                                    if _ae.get("id"):
+                                        _applied_list_ids.add(str(_ae["id"]))
+                                elif _ae:
+                                    _applied_list_ids.add(str(_ae))
+
+                        def _fix_was_applied(op_id, fix_id):
+                            if str(op_id) in _skipped_op_ids:
+                                return False
+                            if fix_id and str(fix_id) in _skipped_fix_ids:
+                                return False
+                            if isinstance(_applied_entries, list):
+                                return (str(op_id) in _applied_op_ids
+                                        or (fix_id and str(fix_id) in _applied_fix_ids))
+                            if isinstance(_applied_count, bool):
+                                return True
+                            if isinstance(_applied_count, int):
+                                return _applied_count > 0
+                            if isinstance(_applied_count, list) and _applied_count:
+                                return (str(op_id) in _applied_list_ids
+                                        or (fix_id and str(fix_id) in _applied_list_ids))
+                            # Reporte legado sin ids ni conteo: compatibilidad
+                            # con dobles/fakes que no distinguen aplicadas.
+                            return True
+
                         _pend_rows = (_pending_by_tid or {}).get(tid, [])
-                        _applied_candidate_ids.extend(
-                            r["op_id"] for r in _pend_rows)
-                        if not _pend_rows:
-                            _applied_candidate_ids.extend(
-                                str(f["op_id"]) for f in tpl_fixes + tpl_removals
-                                if isinstance(f, dict) and f.get("op_id"))
+                        _candidate_ops = [
+                            (r["op_id"], r["op_type"],
+                             (r.get("payload") or {}).get("id"))
+                            for r in _pend_rows]
+                        if not _candidate_ops:
+                            _candidate_ops = [
+                                (str(f["op_id"]), "text_fix", f.get("id"))
+                                for f in tpl_fixes
+                                if isinstance(f, dict) and f.get("op_id")]
+                            _candidate_ops += [
+                                (str(f["op_id"]), "dish_removal", f.get("id"))
+                                for f in tpl_removals
+                                if isinstance(f, dict) and f.get("op_id")]
+                        for _op_id, _op_type, _fix_id in _candidate_ops:
+                            if _op_type == "text_fix":
+                                if _fix_was_applied(_op_id, _fix_id):
+                                    _applied_candidate_ids.append(_op_id)
+                            elif str(_op_id) not in _skipped_op_ids:
+                                _applied_candidate_ids.append(_op_id)
                         warnings.extend(report.get("warnings") or [])
                         engines_used.append("photoshop")
                         engines_by_template[str(tid)] = "photoshop"
                         if isinstance(report.get("text_fixes_applied"), list):
                             text_fixes_applied_total.extend(report["text_fixes_applied"])
+                        elif isinstance(_applied_entries, list):
+                            text_fixes_applied_total.extend(_applied_entries)
                         _drs = report.get("dish_removals_summary")
                         if isinstance(_drs, dict):
                             dish_removals_applied_total += (
@@ -5481,6 +5600,7 @@ class AutoCartaBridge:
                             files.append({"type": "editable_tiff",
                                           "path": report["editable_tiff"]})
                         _ps_jpg = _ps_pdf = False
+                        _qa_jpgs, _qa_pdfs = [], []
                         if want_jpg:
                             jpg_dir = os.path.join(editable_out, "jpg")
                             if os.path.isdir(jpg_dir):
@@ -5495,6 +5615,7 @@ class AutoCartaBridge:
                                             and os.path.isfile(full) and norm_full not in known_j):
                                         known_j.add(norm_full)
                                         files.append({"type": "review_jpg", "path": full})
+                                        _qa_jpgs.append(full)
                                         _ps_jpg = True
                         if want_pdf:
                             pdf_dir = os.path.join(editable_out, "pdf")
@@ -5510,8 +5631,12 @@ class AutoCartaBridge:
                                             and os.path.isfile(full) and norm_full not in known_p):
                                         known_p.add(norm_full)
                                         files.append({"type": "print_pdf", "path": full})
+                                        _qa_pdfs.append(full)
                                         _ps_pdf = True
                         ps_produced_by_tid[tid] = {"jpg": _ps_jpg, "pdf": _ps_pdf}
+                        if _qa_jpgs or _qa_pdfs:
+                            _ps_qa_files.append({"tid": tid, "jpgs": _qa_jpgs,
+                                                 "pdfs": _qa_pdfs})
                         if not (want_jpg or want_pdf) or path is None:
                             continue
                         if ((not want_jpg or _ps_jpg)
@@ -5575,6 +5700,15 @@ class AutoCartaBridge:
                                 native_warnings.append(message)
                         nres["warnings"] = native_warnings
                         warnings.extend(native_warnings)
+                        # A3: el editable nativo no aplica correcciones de
+                        # porción/título ni bajas; avisar, nunca callar.
+                        if tpl_fixes or tpl_removals:
+                            warnings.append(
+                                "%s: el editable nativo no aplica correcciones de "
+                                "porción/título ni bajas del Revisor "
+                                "(%d corrección(es), %d baja(s)); quedaron "
+                                "pendientes para el TIF editable con Photoshop."
+                                % (trow["name"], len(tpl_fixes), len(tpl_removals)))
                         reports.append(("native_editable", trow, nres))
                         engines_used.append("native_editable")
                         files.append({"type": "editable_tiff", "path": nres["path"]})
@@ -5804,6 +5938,22 @@ class AutoCartaBridge:
         self._set_export_progress(True, 88, "Verificando calidad de salida…",
                                   total_tpls, total_tpls)
         qa_ok, qa_errors = True, []
+
+        def _qa_expected_icc():
+            if _norm(icc_profile) in ("", "original", "none"):
+                return None
+            if "fogra39" in _norm(icc_profile):
+                return "FOGRA39"
+            if "fogra51" in _norm(icc_profile):
+                return "FOGRA51"
+            if "gracol" in _norm(icc_profile):
+                return "GRACoL"
+            if "swop" in _norm(icc_profile):
+                return "SWOP"
+            if "japan" in _norm(icc_profile):
+                return "Japan"
+            return str(icc_profile).split("(")[0].strip().split()[-1]
+
         for entry in reports:
             _engine = entry[0]
             trow = entry[1]
@@ -5816,42 +5966,66 @@ class AutoCartaBridge:
                 detail = (report.get("error") if isinstance(report, dict)
                           else getattr(report, "error", None))
                 qa_errors.append("%s: %s" % (trow["name"], detail or "verificacion fallida"))
-            if _engine != "standalone":
-                continue
-            jpgs = [f["path"] for f in report.files if f["type"] == "review_jpg"]
-            if jpgs and want_jpg:
-                res = PV.validate_review_jpgs(jpgs, report.pages)
-                if not res["ok"]:
-                    qa_ok = False
-                    qa_errors.extend(res["errors"])
-            manifest_dpi = float(mdata.get("dpi") or 300.0)
-            if manifest_dpi < 250.0:
-                warnings.append(
-                    "%s: generado a ~%d DPI (vista rápida sin compilar en Photoshop; compila para 300 DPI de imprenta)"
-                    % (trow["name"], int(round(manifest_dpi)))
-                )
-            for f in report.files:
-                if f["type"] == "print_pdf" and want_pdf:
-                    expected_icc = None
-                    if _norm(icc_profile) not in ("", "original", "none"):
-                        expected_icc = str(icc_profile).split("(")[0].strip().split()[-1]
-                        if "fogra39" in _norm(icc_profile):
-                            expected_icc = "FOGRA39"
-                        elif "fogra51" in _norm(icc_profile):
-                            expected_icc = "FOGRA51"
-                        elif "gracol" in _norm(icc_profile):
-                            expected_icc = "GRACoL"
-                        elif "swop" in _norm(icc_profile):
-                            expected_icc = "SWOP"
-                        elif "japan" in _norm(icc_profile):
-                            expected_icc = "Japan"
-                    res = PV.validate_pdf_cmyk(
-                        f["path"], report.pages,
-                        expected_dpi=300.0 if manifest_dpi >= 250.0 else manifest_dpi,
-                        expected_icc_contains=expected_icc)
+            if _engine == "standalone":
+                jpgs = [f["path"] for f in report.files if f["type"] == "review_jpg"]
+                if jpgs and want_jpg:
+                    res = PV.validate_review_jpgs(jpgs, report.pages)
                     if not res["ok"]:
                         qa_ok = False
                         qa_errors.extend(res["errors"])
+                manifest_dpi = float(mdata.get("dpi") or 300.0)
+                if manifest_dpi < 250.0:
+                    warnings.append(
+                        "%s: generado a ~%d DPI (vista rápida sin compilar en Photoshop; compila para 300 DPI de imprenta)"
+                        % (trow["name"], int(round(manifest_dpi)))
+                    )
+                for f in report.files:
+                    if f["type"] == "print_pdf" and want_pdf:
+                        res = PV.validate_pdf_cmyk(
+                            f["path"], report.pages,
+                            expected_dpi=300.0 if manifest_dpi >= 250.0 else manifest_dpi,
+                            expected_icc_contains=_qa_expected_icc())
+                        if not res["ok"]:
+                            qa_ok = False
+                            qa_errors.extend(res["errors"])
+                    elif f["type"] == "print_pdf_page" and want_pdf:
+                        res = PV.validate_pdf_cmyk(
+                            f["path"], 1,
+                            expected_dpi=300.0 if manifest_dpi >= 250.0 else manifest_dpi,
+                            expected_icc_contains=_qa_expected_icc())
+                        if not res["ok"]:
+                            qa_ok = False
+                            qa_errors.extend(res["errors"])
+            elif _engine == "photoshop":
+                # P3: los JPG/PDF que produjo Photoshop también se validan.
+                for _qa in _ps_qa_files:
+                    if _qa["tid"] != int(trow["id"]):
+                        continue
+                    _qa_pages, _qa_dpi = 0, 300.0
+                    try:
+                        _qmp, _qmm = self._find_manifest(int(trow["id"]))
+                        if _qmm:
+                            _qa_pages = len(_qmm.get("pages") or [])
+                            _qa_dpi = float(_qmm.get("dpi") or 300.0)
+                    except Exception:
+                        pass
+                    if _qa["jpgs"] and want_jpg:
+                        res = PV.validate_review_jpgs(
+                            _qa["jpgs"], _qa_pages or len(_qa["jpgs"]))
+                        if not res["ok"]:
+                            qa_ok = False
+                            qa_errors.extend(res["errors"])
+                    for _pdf_path in _qa["pdfs"]:
+                        if want_pdf:
+                            res = PV.validate_pdf_cmyk(
+                                _pdf_path, _qa_pages or 1,
+                                expected_dpi=300.0 if _qa_dpi >= 250.0 else _qa_dpi,
+                                expected_icc_contains=_qa_expected_icc())
+                            if not res["ok"]:
+                                qa_ok = False
+                                qa_errors.extend(res["errors"])
+            # native_editable no genera JPG/PDF propios: los produce el
+            # standalone de la misma plantilla y ya quedaron validados.
         if qa_errors:
             errors.extend(qa_errors)
             shutil.rmtree(staging, ignore_errors=True)
@@ -5893,7 +6067,8 @@ class AutoCartaBridge:
         if want_jpg:
             _requested_types.append(("jpg", "review_jpg"))
         if want_pdf:
-            _requested_types.append(("pdf_cmyk", "print_pdf"))
+            _requested_types.append(
+                ("pdf_cmyk", "print_pdf_page" if per_page_pdf else "print_pdf"))
         if want_editable:
             _requested_types.append(("tif_editable", "editable_tiff"))
         if want_changes_xlsx and not demo_watermark:
@@ -5906,16 +6081,24 @@ class AutoCartaBridge:
         missing_formats = [fmt for fmt, ftype in _requested_types
                            if ftype not in _present_types]
 
-        def _publish_abort(msg: str, blocked: bool = False) -> dict:
+        def _publish_abort(msg: str, blocked: bool = False, exc=None) -> dict:
             shutil.rmtree(staging, ignore_errors=True)
             if msg not in errors:
                 errors.append(msg)
+            # P1: si el rollback quedó incompleto, propagar recuperación
+            # tal cual (sin enmascarar el mensaje honesto del error).
             return {"ok": False, "blocked": blocked,
                     "error": "; ".join(errors), "out_dir": None,
                     "files": [], "qa_ok": False,
                     "elapsed_s": round(time.perf_counter() - t0, 3),
                     "errors": errors, "warnings": warnings,
                     "missing_formats": missing_formats,
+                    "recovery_needed": bool(getattr(exc, "recovery_needed", False)),
+                    "unrestored_files": list(getattr(exc, "unrestored_files", []) or []),
+                    "failed_restores": list(getattr(exc, "failed_restores", []) or []),
+                    "backup_dir": getattr(exc, "backup_dir", None),
+                    "backup_dirs": list(getattr(exc, "backup_dirs", []) or []),
+                    "journal_paths": list(getattr(exc, "journal_paths", []) or []),
                     "print_readiness": None, "delivery_sheet": None,
                     "brand_codes": brand_codes, "missing_fonts": list(missing_fonts),
                     "title_missing_fonts": list(title_missing_fonts),
@@ -5980,10 +6163,47 @@ class AutoCartaBridge:
                 custom_stem=custom_stem if no_timestamp else "",
                 custom_filename=custom_raw if no_timestamp else "")
         except PublishPlanError as exc:
-            return _publish_abort(str(exc))
+            return _publish_abort(str(exc), exc=exc)
+        # P3: conteos esperados reales desde los manifiestos (páginas x
+        # formatos pedidos), no solo presencia >=1 por tipo. En modos
+        # impar/par e interleave el PDF se parte/combina: solo conteos
+        # deterministas (editable/XLSX).
+        _expected_counts: dict[str, int] = {}
+        _total_pages = 0
+        _tpls_with_manifest = 0
+        try:
+            for _trow_e in tpl_rows:
+                _ep, _em = self._find_manifest(int(_trow_e["id"]))
+                if not _em:
+                    continue
+                _epages = list(_em.get("pages") or [])
+                if wanted_set:
+                    _epages = [p for p in _epages
+                               if _norm_slug(p.get("slug")) in wanted_set
+                               or _norm_slug(p.get("name")) in wanted_set]
+                _total_pages += len(_epages)
+                _tpls_with_manifest += 1
+        except Exception:
+            logger.debug("No se pudieron contar páginas para el contrato de staging",
+                         exc_info=True)
+        if odd_even_mode == "default":
+            if want_jpg and _total_pages:
+                _expected_counts["review_jpg"] = _total_pages
+            if want_pdf:
+                if per_page_pdf:
+                    if _total_pages:
+                        _expected_counts["print_pdf_page"] = _total_pages
+                elif _tpls_with_manifest:
+                    _expected_counts["print_pdf"] = _tpls_with_manifest
+        if want_editable:
+            _expected_counts["editable_tiff"] = len(tpl_rows)
+        if want_changes_xlsx and not demo_watermark:
+            _expected_counts["changes_xlsx"] = 1
         _contract = validate_staging_contract(
             publish_plan, staging_dir=staging,
-            missing_formats=missing_formats)
+            missing_formats=missing_formats,
+            requested_types=_requested_types,
+            expected_counts=_expected_counts or None)
         if not _contract["ok"]:
             return _publish_abort("; ".join(_contract["errors"]))
         if no_timestamp:
@@ -5995,7 +6215,7 @@ class AutoCartaBridge:
             try:
                 publish_plan_reversible(publish_plan, staging_dir=staging)
             except PublishPlanError as exc:
-                return _publish_abort(str(exc))
+                return _publish_abort(str(exc), exc=exc)
             for _item, _move in zip(files, publish_plan):
                 _item["path"] = _move.dst_path
             file_list = []
@@ -6240,6 +6460,7 @@ class AutoCartaBridge:
                 "font_fallback_forced": font_fallback_forced,
                 "font_resolutions": font_resolutions,
                 "text_fixes_applied": text_fixes_applied_total,
+                "text_fixes_skipped": _text_fixes_skipped_total,
                 "dish_removals_applied": dish_removals_applied_total,
                 "applied_art_op_ids": applied_art_op_ids,
                 "remaining_art_ops": _remaining_art_ops,
@@ -7754,12 +7975,20 @@ class AutoCartaBridge:
 
     @_guard
     def apply_excel_sync(self, decisions: dict, brand_code: str | None = None,
-                         variant_id: int | None = None) -> dict:
+                         variant_id: int | None = None,
+                         ambiguous_resolutions=None,
+                         confirm_outliers=None) -> dict:
         """Aplica quitar/agregar/precio en una sola transacción."""
         from autocarta import excel_sync
 
         brand_id, vid, _code, _name = self._sync_target(brand_code, variant_id)
-        payload = decisions if isinstance(decisions, dict) else {}
+        payload = dict(decisions) if isinstance(decisions, dict) else {}
+        # Aceptar también como kwargs (o dentro de decisions): excel_sync los
+        # consume y reporta lo rechazado; aquí solo se propagan sin recortar.
+        if ambiguous_resolutions is not None:
+            payload["ambiguous_resolutions"] = ambiguous_resolutions
+        if confirm_outliers is not None:
+            payload["confirm_outliers"] = confirm_outliers
         res = excel_sync.apply_excel_sync_decisions(
             self.db_path, brand_id, vid, payload) or {}
         if res.get("ok"):
@@ -7772,6 +8001,16 @@ class AutoCartaBridge:
             "ok": bool(res.get("ok")),
             "error": res.get("error"),
             "summary": res.get("summary") or {},
+            # Ola 2A/2B: lo rechazado por extremo/ambiguo llega intacto a UI.
+            "rejected_outliers": res.get("rejected_outliers") or [],
+            "outliers_rejected_count": res.get(
+                "outliers_rejected_count",
+                len(res.get("rejected_outliers") or [])),
+            "rejected_ambiguous_resolutions": res.get(
+                "rejected_ambiguous_resolutions") or [],
+            "sheet_meta": res.get("sheet_meta") or {},
+            "ambiguous_matches": res.get("ambiguous_matches") or [],
+            "excluded_no_price_count": res.get("excluded_no_price_count", 0),
             "dish_removals": res.get("dish_removals") or [],
             "text_fixes": res.get("text_fixes") or [],
             "art_dish_removals": res.get("art_dish_removals")

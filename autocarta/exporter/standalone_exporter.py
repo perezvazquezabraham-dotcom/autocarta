@@ -1577,8 +1577,16 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             box = (int(rbox[0]) - pad, int(rbox[1]) - pad,
                    int(rbox[2]) + pad, int(rbox[3]) + pad)
             arrow = " -> " if ascii_arrow else " → "
+            # La etiqueta es solo revision: si 'old' viene ausente, se rotula
+            # solo el texto nuevo en vez de abortar el render ya pintado.
+            old_text = rep.get("old")
+            if old_text is None:
+                label = "%s%s" % (prefix, rep.get("new", ""))
+            else:
+                label = "%s%s%s%s%s" % (prefix, old_text, arrow, prefix,
+                                        rep.get("new", ""))
             regions.append({"box": box,
-                            "label": "%s%s%s%s%s" % (prefix, rep["old"], arrow, prefix, rep["new"]),
+                            "label": label,
                             "slot_key": rep.get("slot_key")})
 
     dirty_list = getattr(_RENDER_DIRTY_TLS, "rects", None) \
@@ -2190,6 +2198,10 @@ class ExportReport:
     highlight_regions: dict = field(default_factory=dict)
     page_size_px: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
+    # Correcciones de texto (porciones) aplicadas/omitidas: nunca silencio.
+    text_fixes_applied: int = 0
+    text_fixes_applied_ids: list = field(default_factory=list)
+    text_fixes_skipped: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -2813,12 +2825,26 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
         report_warnings.append(
             "El archivo original está a %s DPI (baja resolución para imprenta); "
             "revisa el tamaño físico del PDF antes de imprimir." % dpi_text)
+    # Fixes omitidos (p. ej. porcion en capa de platillo que no es price_layer):
+    # visibles en warnings y en el reporte, para todos los formatos generados.
+    tf_skipped = [dict(s) for s in (summary.get("text_fixes_skipped") or [])
+                  if isinstance(s, dict)]
+    for sf in tf_skipped:
+        report_warnings.append(
+            "Correccion de texto omitida: id=%s motivo=%s; no se aplico en "
+            "ningun formato generado." % (sf.get("id"), sf.get("reason")))
+    tf_applied_raw = summary.get("text_fixes_applied", 0)
+    tf_applied = (len(tf_applied_raw) if isinstance(tf_applied_raw, list)
+                  else int(tf_applied_raw or 0))
+    tf_applied_ids = list(summary.get("text_fixes_applied_ids") or [])
     report = ExportReport(
         ok=True, slug=slug, out_dir=out, pages=len(pages), files=files,
         prices_changed=prices_changed, prices_skipped=skipped,
         icc_source=icc_source_name, icc_final=icc_final_name,
         timings=stages, total_s=total, highlight_regions=regions_by_page,
-        page_size_px=page_size, warnings=report_warnings)
+        page_size_px=page_size, warnings=report_warnings,
+        text_fixes_applied=tf_applied, text_fixes_applied_ids=tf_applied_ids,
+        text_fixes_skipped=tf_skipped)
     if opts.write_report_json:
         payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=1).encode("utf-8")
         _atomic_write_bytes(os.path.join(out, slug + "_export_report.json"), payload)
@@ -3455,6 +3481,7 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     slots = db_slots if db_slots is not None else manifest_slots
     inspect_result = {"file": manifest.get("source"), "layers": insp_layers}
     plan = plan_updates({"slots": slots}, prices, inspect_result)
+    portion_load_skipped: list = []
     try:
         from autocarta import portion_edit
         from autocarta.card_audit import merge_text_fixes_into_plan
@@ -3464,6 +3491,9 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     except Exception as exc:
         logger.warning("No se pudieron cargar porciones editadas para template %s: %s",
                        tpl.get("id"), exc)
+        portion_load_skipped = [{
+            "id": None, "kind": "portion_edit", "op_id": None,
+            "reason": "load_error: %s" % exc}]
     ready_by_index = {u["layer_index"]: u for u in plan["ready_updates"]}
     font_overrides = _load_font_overrides_cached(db_path)
 
@@ -3728,9 +3758,30 @@ def export_from_manifest(manifest_path: str | dict, db_path: str, out_dir: str,
     slug = manifest.get("slug") or (
         os.path.basename(compiled_dir.rstrip("/\\")) if compiled_dir else "") or \
         _slugify(os.path.splitext(src_base or "carta")[0])
+    # Fixes de porcion: propagar aplicados Y omitidos (con motivo, p. ej.
+    # layer_not_found cuando la capa no es price_layer) en vez de descartarlos.
+    tf_skipped = [dict(s) for s in (plan.get("text_fixes_skipped") or [])
+                  if isinstance(s, dict)]
+    for sf in tf_skipped:
+        sf.setdefault("op_id", None)
+    tf_skipped.extend(portion_load_skipped)
+    tf_applied_ids, _seen_tf = [], set()
+    for _upd in plan.get("ready_updates") or []:
+        for _rep in _upd.get("replacements") or []:
+            _fid = _rep.get("text_fix_id")
+            if _fid and _fid not in _seen_tf:
+                _seen_tf.add(_fid)
+                tf_applied_ids.append({"id": _fid, "op_id": _rep.get("op_id")})
     legacy = {"source": manifest.get("source"), "slug": slug,
               "doc_title": str((manifest.get("template") or {}).get("name") or slug),
               "size_ratio": opts.size_ratio,
-              "plan_summary": {k: plan[k] for k in ("unchanged", "blocked", "unconfirmed")},
+              "plan_summary": {
+                  "unchanged": plan.get("unchanged"),
+                  "blocked": plan.get("blocked"),
+                  "unconfirmed": plan.get("unconfirmed"),
+                  "text_fixes_applied": int(plan.get("text_fixes_applied", 0) or 0),
+                  "text_fixes_applied_ids": tf_applied_ids,
+                  "text_fixes_skipped": tf_skipped,
+              },
               "pages": legacy_pages}
     return export_manifest(legacy, out_dir, opts)

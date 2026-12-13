@@ -240,6 +240,14 @@
     "undo_last_batch",
     "redo_last_batch",
     "update_global_complement_price",
+    "save_portion_edit",
+    "reset_dish_portions",
+    "move_link_group",
+    "move_link_pair",
+    "move_link_price_x",
+    "undo_link_move",
+    "redo_link_move",
+    "align_prices_to_dishes",
   ]);
 
   // Proyectos que ya vieron el aviso de vista rápida multipágina en esta sesión
@@ -720,6 +728,12 @@
     return !!(window.pywebview && window.pywebview.api);
   }
 
+  // Única forma de armar la página en la clave de caché: categoría:slug.
+  // Guardar y buscar (preview y Hoja) usan este helper para acertar siempre.
+  function proofPreviewPageKey(catCode, pageSlug) {
+    return `${catCode}:${pageSlug}`;
+  }
+
   function proofImageKey(templateId, pageKey, icc, original) {
     return JSON.stringify([templateId, pageKey, icc || null, !!original, sheetPriceRev]);
   }
@@ -764,14 +778,18 @@
     if (typeof fn !== "function") {
       return { ok: false, code: "method_unavailable", error: "Esa acción no está disponible en esta versión de AutoCarta." };
     }
+    // R1: se anota la revisión ANTES del await. Si en el camino hubo un
+    // guardado (clearProofImageCache sube sheetPriceRev), la imagen que
+    // llega tarde ya es vieja y no se guarda en la caché.
+    const reqRev = sheetPriceRev;
     try {
       const res = await fn(...args);
       if (res && res.ok && PROOF_INVALIDATING_METHODS.has(method)) clearProofImageCache();
-      if (method === "render_preview" && res && res.ok) {
+      if (method === "render_preview" && res && res.ok && reqRev === sheetPriceRev) {
         const url = res.image_data_uri || res.data_uri;
         if (url) {
           rememberProofImage(
-            proofImageKey(args[0], `${args[1]}:${args[2]}`, args[4], args[5] === true),
+            proofImageKey(args[0], proofPreviewPageKey(args[1], args[2]), args[4], args[5] === true),
             url
           );
         }
@@ -5331,7 +5349,7 @@
     if (expand) expand.disabled = false;
 
     const icc = state.activeIcc || null;
-    const key = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc, !!state.sheetProofShowOriginal]);
+    const key = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc, !!state.sheetProofShowOriginal, sheetPriceRev]);
     if (!force && key === lastSheetProofKey) {
       if (image) image.hidden = false;
       loadSheetProofGuides(meta);
@@ -9483,7 +9501,8 @@
     if (!el) return;
     if (auditTab === "excel_sync") {
       const counts = excelSyncDecisionCounts(state.excelSync);
-      el.textContent = `Sincronizar Excel: ${counts.removals} a quitar · ${counts.additions} a agregar`;
+      el.textContent = `Sincronizar Excel: ${counts.removals} a quitar · ${counts.additions} a agregar`
+        + (counts.ambiguous ? ` · ${counts.ambiguous} por decidir` : "");
       return;
     }
     const textCount = auditSelected.size;
@@ -9505,10 +9524,18 @@
         preview: null,
         removals: new Set(),
         additions: new Map(),
+        ambiguousResolutions: new Map(),
+        confirmedOutliers: new Set(),
         priceUpdate: false,
         error: "",
         success: "",
       };
+    }
+    if (!(state.excelSync.ambiguousResolutions instanceof Map)) {
+      state.excelSync.ambiguousResolutions = new Map();
+    }
+    if (!(state.excelSync.confirmedOutliers instanceof Set)) {
+      state.excelSync.confirmedOutliers = new Set();
     }
     return state.excelSync;
   }
@@ -9560,13 +9587,55 @@
     }).join("");
   }
 
+  function excelAmbiguousKey(item) {
+    if (!item) return "";
+    if (item.row_id !== null && item.row_id !== undefined && item.row_id !== "") return String(item.row_id);
+    const rowNum = item.row_num !== null && item.row_num !== undefined ? item.row_num : "";
+    return `${item.sheet_name || ""}:${rowNum}:${item.excel_name || ""}`;
+  }
+
+  function excelAmbiguousReasonText(reason) {
+    const key = String(reason || "");
+    if (key === "portion_mismatch") return "Tamaño/porción distinta";
+    if (key === "duplicate_row" || key === "duplicate" || key === "fila_duplicada") return "Fila duplicada en el Excel";
+    if (key === "ambiguous_match") return "Empate entre platillos: no se sabe cuál es";
+    return key || "No se sabe con seguridad a qué platillo va";
+  }
+
+  function excelOutlierReasonText(reason) {
+    const key = String(reason || "");
+    if (key === "tiny_price") return "precio diminuto comparado con el actual";
+    if (key === "extreme_drop") return "baja extrema, más del 85%";
+    if (key === "extreme_increase") return "subida extrema, más de 10 veces";
+    return "";
+  }
+
+  function excelIsOutlierMatch(m) {
+    if (!m) return false;
+    if (m.is_outlier === true) return true;
+    const changes = Array.isArray(m.price_changes) ? m.price_changes : [];
+    return changes.some((ch) => Boolean(ch && ch.is_outlier));
+  }
+
+  function excelOutlierConfirmed(es, productId) {
+    if (!es || !es.confirmedOutliers) return false;
+    return es.confirmedOutliers.has(productId) || es.confirmedOutliers.has(String(productId));
+  }
+
   function excelSyncDecisionCounts(es) {
     const preview = es && es.preview ? es.preview : null;
     const totalRemove = preview && Array.isArray(preview.to_remove_candidates)
       ? preview.to_remove_candidates.length : 0;
     const removals = es && es.removals ? es.removals.size : 0;
     const additions = es && es.additions ? es.additions.size : 0;
-    return { removals, keep: Math.max(0, totalRemove - removals), additions };
+    const matched = preview && Array.isArray(preview.matched) ? preview.matched : [];
+    const priceUpdates = matched.filter((m) => {
+      if (!m || !m.price_differs) return false;
+      if (excelIsOutlierMatch(m)) return excelOutlierConfirmed(es, m.product_id);
+      return Boolean(es && es.priceUpdate);
+    }).length;
+    const ambiguous = es && es.ambiguousResolutions ? es.ambiguousResolutions.size : 0;
+    return { removals, keep: Math.max(0, totalRemove - removals), additions, priceUpdates, ambiguous };
   }
 
   function buildExcelSyncDecisions(es) {
@@ -9592,16 +9661,43 @@
           page_name: page ? String(page.page_name || "") : "",
         };
       });
-    const price_updates = es.priceUpdate
-      ? (Array.isArray(preview.matched) ? preview.matched : [])
-        .filter((m) => m.price_differs)
-        .map((m) => ({
+    const matchedAll = Array.isArray(preview.matched) ? preview.matched : [];
+    const price_updates = matchedAll
+      .filter((m) => m && m.price_differs)
+      .map((m) => {
+        const outlier = excelIsOutlierMatch(m);
+        const confirmed = excelOutlierConfirmed(es, m.product_id);
+        if (outlier && !confirmed) return null;
+        if (!outlier && !es.priceUpdate) return null;
+        const update = {
           product_id: m.product_id,
           new_price: m.excel_price,
           price_changes: Array.isArray(m.price_changes) ? m.price_changes : undefined,
-        }))
-      : [];
-    return { removals, additions, price_updates };
+        };
+        if (outlier) update.confirm_outlier = true;
+        return update;
+      })
+      .filter(Boolean);
+    const ambiguousMatches = Array.isArray(preview.ambiguous_matches)
+      ? preview.ambiguous_matches : [];
+    const ambiguous_resolutions = ambiguousMatches.map((item) => {
+      const key = excelAmbiguousKey(item);
+      const chosen = es.ambiguousResolutions ? es.ambiguousResolutions.get(key) : null;
+      if (chosen === null || chosen === undefined || chosen === "") return null;
+      const candidates = Array.isArray(item.candidates) ? item.candidates : [];
+      const cand = candidates.find((c) => String(c.product_id) === String(chosen));
+      if (!cand) return null;
+      return {
+        row_id: item.row_id,
+        excel_name: item.excel_name || "",
+        sheet_name: item.sheet_name || "",
+        row_num: item.row_num !== undefined ? item.row_num : null,
+        product_id: cand.product_id,
+        excel_price: cand.excel_price !== null && cand.excel_price !== undefined
+          ? cand.excel_price : item.excel_price,
+      };
+    }).filter(Boolean);
+    return { removals, additions, price_updates, ambiguous_resolutions };
   }
 
   function renderExcelSync() {
@@ -9624,9 +9720,14 @@
       const branchTag = branch
         ? `<span class="esync-branch" title="Esta hoja es de la sucursal ${escapeHtml(branch)}">→ ${escapeHtml(branch)}</span>`
         : `<span class="esync-branch is-base">Base / sin sucursal</span>`;
+      const priceTag = s.price_col_header
+        ? `<span class="esync-price-source" title="Columna de esta hoja de donde salieron los precios">Precio: ${escapeHtml(s.price_col_header)}</span>` : "";
+      const needsConfirm = s.column_source === "inferred" || Boolean(s.needs_confirmation);
+      const confirmTag = needsConfirm
+        ? `<span class="esync-confirm-tag">Columna detectada automáticamente — verifica antes de aplicar</span>` : "";
       return `<div class="esync-sheet-chip${s.checked ? " is-on" : ""}">
         <label><input type="checkbox" data-esync-sheet="${i}"${s.checked ? " checked" : ""} /> <span>${escapeHtml(s.sheet_name || "Hoja")}</span></label>
-        ${branchTag}
+        ${branchTag}${priceTag}${confirmTag}
         <span class="esync-count">${Number(s.row_count) || 0}</span>
         <select data-esync-sheet-menu="${i}" title="Canal de esta hoja">${opts}</select>
       </div>`;
@@ -9692,11 +9793,39 @@
       <div>Abre el Excel, deja que calcule las fórmulas y guárdalo; después vuelve a comparar. Mientras tanto no se pueden quitar platillos de forma masiva.</div>
     </div>` : "";
 
+    const ambiguousMatches = Array.isArray(preview.ambiguous_matches)
+      ? preview.ambiguous_matches : [];
+    const ambiguousCount = Number(summary.ambiguous_count || preview.ambiguous_count
+      || ambiguousMatches.length) || 0;
+    const excludedNoPrice = Number(preview.excluded_no_price_count
+      || summary.excluded_no_price_count || 0) || 0;
+    const excludedBlock = excludedNoPrice > 0 ? `<p class="audit-hint" role="status">${excludedNoPrice} ${excludedNoPrice === 1 ? "fila sin precio válido omitida" : "filas sin precio válido omitidas"} — esos platillos no se tocaron.</p>` : "";
+
     const kpis = `<div class="esync-summary-row">
       <div class="esync-kpi is-danger"><strong>${Number(summary.to_remove_count) || 0}</strong><span>Sobran en carta</span></div>
       <div class="esync-kpi is-success"><strong>${Number(summary.to_add_count) || 0}</strong><span>Nuevos en Excel</span></div>
       <div class="esync-kpi"><strong>${Number(summary.matched_count) || 0}</strong><span>Coinciden</span></div>
+      <div class="esync-kpi is-warning"><strong>${ambiguousCount}</strong><span>Requieren tu decisión</span></div>
     </div>`;
+
+    const sheetMeta = preview.sheet_meta && typeof preview.sheet_meta === "object"
+      ? preview.sheet_meta : {};
+    const selectedSheetNames = es && Array.isArray(es.sheets)
+      ? es.sheets.filter((s) => s && s.checked).map((s) => s.sheet_name) : [];
+    const procedenciaRows = Object.keys(sheetMeta)
+      .filter((name) => !selectedSheetNames.length || selectedSheetNames.includes(name))
+      .map((name) => {
+        const meta = sheetMeta[name] || {};
+        const needsConfirm = meta.column_source === "inferred" || Boolean(meta.needs_confirmation);
+        const header = meta.price_col_header || "(sin encabezado de precio)";
+        const confirmTag = needsConfirm
+          ? ` <span class="esync-confirm-tag">Columna detectada automáticamente — verifica antes de aplicar</span>` : "";
+        return `<p class="esync-meta-line"><strong>${escapeHtml(name)}</strong> · Precio: ${escapeHtml(header)}${confirmTag}</p>`;
+      }).join("");
+    const procedenciaBlock = procedenciaRows ? `<div class="esync-section">
+      <h3 class="esync-section-title">De dónde salió cada precio</h3>
+      ${procedenciaRows}
+    </div>` : "";
 
     const removeRows = removals.length ? removals.map((c) => {
       const removing = es.removals.has(c.id);
@@ -9751,22 +9880,38 @@
     }).join("") : `<p class="audit-hint">No hay platillos nuevos en el Excel.</p>`;
 
     const priceDiffs = Number(summary.price_diffs_count) || 0;
+    const matchedAll = Array.isArray(preview.matched) ? preview.matched : [];
+    const hasOutliers = matchedAll.some((m) => m && m.price_differs && excelIsOutlierMatch(m));
     const priceBlock = priceDiffs > 0 ? `<div class="esync-section">
       <label class="audit-dish-reflow">
         <input type="checkbox" data-esync-price${es.priceUpdate ? " checked" : ""} />
-        <span>Actualizar también los ${priceDiffs} ${priceDiffs === 1 ? "precio que cambió" : "precios que cambiaron"} en el Excel</span>
+        <span>Actualizar también los ${priceDiffs} ${priceDiffs === 1 ? "precio que cambió" : "precios que cambiaron"} en el Excel${hasOutliers ? " (los cambios extremos no entran solos: márcalos uno por uno en la lista)" : ""}</span>
       </label>
     </div>` : "";
 
-    const priceChangeRows = (Array.isArray(preview.matched) ? preview.matched : [])
+    const priceChangeRows = matchedAll
       .filter((m) => m && m.price_differs && Array.isArray(m.price_changes)
         && m.price_changes.length)
       .map((m) => {
         const bits = m.price_changes.map((ch) => excelPriceChangeText(ch));
-        return `<div class="esync-row"><div class="esync-row-info">
+        const extraBits = [];
+        if (m.excel_name && String(m.excel_name) !== String(m.display_name || "")) {
+          extraBits.push(`En el Excel: ${m.excel_name}`);
+        }
+        if (m.portion) extraBits.push(`Porción: ${m.portion}`);
+        const outlier = excelIsOutlierMatch(m);
+        const firstOutlier = m.price_changes.find((ch) => ch && ch.is_outlier) || {};
+        const reasonText = outlier
+          ? excelOutlierReasonText(m.outlier_reason || firstOutlier.outlier_reason) : "";
+        const alertText = outlier
+          ? `<small class="esync-alert-text">Cambio extremo — confirma manualmente${reasonText ? ` (${escapeHtml(reasonText)})` : ""}</small>` : "";
+        const confirmControl = outlier
+          ? `<label class="esync-outlier-confirm"><input type="checkbox" data-esync-outlier-confirm="${escapeHtml(m.product_id)}"${excelOutlierConfirmed(es, m.product_id) ? " checked" : ""} /> Sí, aplica este cambio extremo</label>` : "";
+        return `<div class="esync-row${outlier ? " is-outlier" : ""}"><div class="esync-row-info">
           <strong>${escapeHtml(m.display_name || m.excel_name || "Platillo")}</strong>
-          <small>${escapeHtml(bits.join(" · "))}</small>
-        </div></div>`;
+          <small>${escapeHtml(extraBits.concat(bits).join(" · "))}</small>
+          ${alertText}
+        </div>${confirmControl}</div>`;
       }).join("");
     const priceChangeBlock = priceChangeRows ? `<div class="esync-section">
       <h3 class="esync-section-title">Precios que cambiarían</h3>
@@ -9795,15 +9940,59 @@
       <div class="audit-list">${addRows}</div>
     </div>`;
 
+    const ambiguousRows = ambiguousMatches.map((item) => {
+      const key = excelAmbiguousKey(item);
+      const selected = es.ambiguousResolutions ? es.ambiguousResolutions.get(key) : null;
+      const candidates = Array.isArray(item.candidates) ? item.candidates : [];
+      const options = candidates.map((cand) => {
+        const nextPrice = cand.excel_price !== null && cand.excel_price !== undefined
+          ? cand.excel_price : item.excel_price;
+        const bits = [cand.display_name || "Platillo"];
+        if (cand.portion) bits.push(String(cand.portion));
+        bits.push(`${formatMoney(cand.current_price)} → ${formatMoney(nextPrice)}`);
+        const isSel = selected !== null && selected !== undefined
+          && String(selected) === String(cand.product_id);
+        return `<option value="${escapeHtml(cand.product_id)}"${isSel ? " selected" : ""}>${escapeHtml(bits.join(" · "))}</option>`;
+      }).join("");
+      const bits = [
+        `Hoja ${item.sheet_name || "?"}`,
+        `Fila ${item.row_num !== null && item.row_num !== undefined ? item.row_num : "?"}`,
+        formatMoney(item.excel_price),
+        excelAmbiguousReasonText(item.reason),
+      ];
+      if (item.portion) bits.push(`Porción en Excel: ${item.portion}`);
+      return `<div class="esync-row esync-ambiguous-row">
+        <div class="esync-row-info">
+          <strong>${escapeHtml(item.excel_name || "Platillo del Excel")}</strong>
+          <small>${escapeHtml(bits.join(" · "))}</small>
+        </div>
+        <label class="esync-ambiguous-pick">
+          <span>¿Con cuál platillo se cruza?</span>
+          <select data-esync-ambiguous="${escapeHtml(key)}">
+            <option value=""${!selected ? " selected" : ""}>Dejar sin cambiar</option>
+            ${options}
+          </select>
+        </label>
+      </div>`;
+    }).join("");
+    const ambiguousBlock = ambiguousMatches.length ? `<div class="esync-section">
+      <h3 class="esync-section-title">Requieren tu decisión</h3>
+      <p class="audit-hint">AutoCarta no los aplica solo: dime con cuál platillo va cada uno, o déjalo sin cambiar.</p>
+      <div class="audit-list">${ambiguousRows}</div>
+    </div>` : "";
+
     const counts = excelSyncDecisionCounts(es);
-    const hasChanges = counts.removals + counts.additions + (es.priceUpdate && priceDiffs > 0 ? 1 : 0) > 0;
-    const summaryText = `Tu decisión: Quitar ${counts.removals} · Mantener ${counts.keep} · Agregar ${counts.additions}`;
+    const hasChanges = counts.removals + counts.additions + counts.priceUpdates
+      + counts.ambiguous > 0;
+    let summaryText = `Tu decisión: Quitar ${counts.removals} · Mantener ${counts.keep} · Agregar ${counts.additions}`;
+    if (counts.priceUpdates) summaryText += ` · Precios: ${counts.priceUpdates}`;
+    if (ambiguousCount) summaryText += ` · Por decidir: ${counts.ambiguous} de ${ambiguousCount} resueltas`;
     const applyBar = `<div class="esync-apply-bar">
       <span class="esync-apply-summary">${escapeHtml(summaryText)}</span>
       <button type="button" class="primary-btn" data-esync-action="apply"${es.busy || !hasChanges ? " disabled" : ""}>${es.busy ? "Aplicando…" : "Aplicar mis decisiones"}</button>
     </div>`;
 
-    return `${kpis}${formulaBlock}${sectionA}${sectionB}${priceBlock}${priceChangeBlock}${applyBar}`;
+    return `${kpis}${formulaBlock}${excludedBlock}${procedenciaBlock}${ambiguousBlock}${sectionA}${sectionB}${priceBlock}${priceChangeBlock}${applyBar}`;
   }
 
   async function excelSyncPick() {
@@ -9834,10 +10023,16 @@
       checked: Boolean(s.selected_by_default),
       variant_hint: s.variant_hint || s.file_variant_hint || "",
       matched_variant: s.matched_variant || "",
+      price_col_header: s.price_col_header || "",
+      name_col_header: s.name_col_header || "",
+      column_source: s.column_source || "",
+      needs_confirmation: Boolean(s.needs_confirmation),
     }));
     es.preview = null;
     es.removals = new Set();
     es.additions = new Map();
+    es.ambiguousResolutions = new Map();
+    es.confirmedOutliers = new Set();
     es.priceUpdate = false;
     es.error = "";
     renderAudit();
@@ -9866,6 +10061,8 @@
       es.preview = null;
       es.removals = new Set();
       es.additions = new Map();
+      es.ambiguousResolutions = new Map();
+      es.confirmedOutliers = new Set();
       es.error = "La carta cambió mientras se comparaba el Excel. Vuelve a comparar.";
       renderAudit();
       return;
@@ -9880,6 +10077,8 @@
     es.preview = res;
     es.removals = new Set();
     es.additions = new Map();
+    es.ambiguousResolutions = new Map();
+    es.confirmedOutliers = new Set();
     es.priceUpdate = false;
     renderAudit();
     renderAuditBadges();
@@ -9985,8 +10184,7 @@
     const es = ensureExcelSync();
     if (es.busy || !es.preview) return;
     const counts = excelSyncDecisionCounts(es);
-    const priceDiffs = Number(es.preview.summary && es.preview.summary.price_diffs_count) || 0;
-    if (counts.removals + counts.additions + (es.priceUpdate && priceDiffs > 0 ? 1 : 0) === 0) {
+    if (counts.removals + counts.additions + counts.priceUpdates + counts.ambiguous === 0) {
       toast("No hay cambios que aplicar todavía.", true);
       return;
     }
@@ -10019,19 +10217,39 @@
     const prices = Number(summary.prices_updated) || 0;
     const queuedRemovals = (Array.isArray(res.dish_removals) ? res.dish_removals : []).length;
     const queuedFixes = (Array.isArray(res.text_fixes) ? res.text_fixes : []).length;
+    const rejectedOutliers = Array.isArray(res.rejected_outliers) ? res.rejected_outliers : [];
+    const rejectedAmbiguous = Array.isArray(res.rejected_ambiguous_resolutions)
+      ? res.rejected_ambiguous_resolutions : [];
+    const rejectedParts = [];
+    if (rejectedOutliers.length) {
+      rejectedParts.push(rejectedOutliers.length === 1
+        ? "1 precio extremo no se aplicó porque pedía confirmación manual"
+        : `${rejectedOutliers.length} precios extremos no se aplicaron porque pedían confirmación manual`);
+    }
+    if (rejectedAmbiguous.length) {
+      rejectedParts.push(rejectedAmbiguous.length === 1
+        ? "1 cruce dudoso no se aplicó"
+        : `${rejectedAmbiguous.length} cruces dudosos no se aplicaron`);
+    }
     es.preview = null;
     es.removals = new Set();
     es.additions = new Map();
+    es.ambiguousResolutions = new Map();
+    es.confirmedOutliers = new Set();
     es.priceUpdate = false;
     es.success = `Listo. Quitamos ${removed} ${removed === 1 ? "platillo" : "platillos"} del catálogo`
       + `, agregamos ${added} (${inArt} dentro de la carta, ${catalogOnly} solo en catálogo)`
       + ` y actualizamos ${prices} ${prices === 1 ? "precio" : "precios"}.`
       + ` En Photoshop se aplicarán ${queuedRemovals} ${queuedRemovals === 1 ? "platillo quitado" : "platillos quitados"}`
-      + ` y ${queuedFixes} ${queuedFixes === 1 ? "ajuste de arte" : "ajustes de arte"}.`;
+      + ` y ${queuedFixes} ${queuedFixes === 1 ? "ajuste de arte" : "ajustes de arte"}.`
+      + (rejectedParts.length ? ` Ojo: ${rejectedParts.join(" y ")}.` : "");
     syncExportTextFixesNote();
     renderAuditBadges();
     renderAudit();
     toast(`Sincronización aplicada · ${added} altas · ${removed} bajas · ${prices} precios`, false, "excel-sync-apply");
+    if (rejectedParts.length) {
+      toast(`Ojo: ${rejectedParts.join(" · ")}.`, true, "excel-sync-rejected");
+    }
   }
 
   function onExcelSyncClick(e) {
@@ -10804,6 +11022,24 @@
       renderAudit();
       return;
     }
+    const outlierCheck = e.target.closest("[data-esync-outlier-confirm]");
+    if (outlierCheck) {
+      const es = ensureExcelSync();
+      const pid = String(outlierCheck.dataset.esyncOutlierConfirm);
+      if (outlierCheck.checked) es.confirmedOutliers.add(pid);
+      else es.confirmedOutliers.delete(pid);
+      renderAudit();
+      return;
+    }
+    const ambiguousSelect = e.target.closest("[data-esync-ambiguous]");
+    if (ambiguousSelect) {
+      const es = ensureExcelSync();
+      const key = String(ambiguousSelect.dataset.esyncAmbiguous);
+      if (ambiguousSelect.value) es.ambiguousResolutions.set(key, ambiguousSelect.value);
+      else es.ambiguousResolutions.delete(key);
+      renderAudit();
+      return;
+    }
     const addPage = e.target.closest("[data-esync-add-page]");
     if (addPage) {
       const es = ensureExcelSync();
@@ -10957,6 +11193,7 @@
     const { scope, catCode, icc, templateIds, pageSlugs } = resolveExportTargets();
     const includeXlsx = Boolean($("expIncludeChangesXlsx") && $("expIncludeChangesXlsx").checked);
     const organizeByMenu = Boolean($("expOrganizeByMenu") && $("expOrganizeByMenu").checked);
+    const flatOutput = Boolean($("expFlatOutput") && $("expFlatOutput").checked);
     const oddEvenMode = ($("expOddEvenMode") && $("expOddEvenMode").value) || "default";
     const perPagePdf = Boolean($("expPerPagePdf") && $("expPerPagePdf").checked);
     const bleedMm = Math.max(0, Math.min(15, parseFloat($("expBleedMm")?.value || "0") || 0));
@@ -11053,9 +11290,12 @@
         output_dir: chosenOutputDir,
         output_file: chosenOutputFile,
         custom_filename: customFilename,
-        flat_output: true,
         open_folder: openFolder,
       };
+      // P2: flat_output solo si el usuario lo pidió. Sin la clave, el
+      // backend crea la subcarpeta con fecha/hora en la carpeta elegida
+      // y sigue tratando "Guardar como" (un archivo) como destino exacto.
+      if (flatOutput) formatsPayload.flat_output = true;
       if (state.demoMode && state.license && state.license.required && !state.license.active) {
         formatsPayload.demo_mode = true;
       }
@@ -11329,7 +11569,7 @@
     const btn = $("btnCompareOriginal");
     if (btn) btn.classList.toggle("is-active", next);
     if (state.view !== "preview" || !state.activeTemplate || !state.activePage) return;
-    const key = proofImageKey(state.activeTemplate.id, state.activePage.slug, state.activeIcc, next);
+    const key = proofImageKey(state.activeTemplate.id, proofPreviewPageKey(state.activeCategory && state.activeCategory.code, state.activePage.slug), state.activeIcc, next);
     const cached = cachedProofImage(key);
     const img = $("previewImage");
     if (cached && img) {
@@ -11355,7 +11595,7 @@
     const image = $("sheetProofImage");
     if (meta && image) {
       const icc = state.activeIcc || null;
-      const cached = cachedProofImage(proofImageKey(meta.template_id, `${meta.catCode}:${meta.page_slug}`, icc, next));
+      const cached = cachedProofImage(proofImageKey(meta.template_id, proofPreviewPageKey(meta.catCode, meta.page_slug), icc, next));
       if (cached) {
         sheetProofSeq += 1;
         sheetProofGuidesSeq += 1;
@@ -11365,7 +11605,7 @@
         image.hidden = false;
         const empty = $("sheetProofEmpty");
         if (empty) empty.hidden = true;
-        lastSheetProofKey = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc, next]);
+        lastSheetProofKey = JSON.stringify([meta.template_id, meta.catCode, meta.page_slug, icc, next, sheetPriceRev]);
         return;
       }
     }

@@ -22,6 +22,7 @@ import os
 import subprocess
 import threading
 import time
+import uuid
 
 from autocarta.engines.ps_dialogs import (
     dismiss_safe_dialogs,
@@ -357,12 +358,33 @@ def _kill_tree(pid: int) -> None:
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
-def _read_json_when_ready(path: str):
+_STALE_JOB_ID_LOGGED: set = set()
+
+
+def _read_json_when_ready(path: str, expected_job_id: str | None = None):
+    """Lee el centinela si esta completo; None si aun no sirve.
+
+    Con ``expected_job_id`` se rechaza un centinela de otro job (un JSX
+    tardio del trabajo anterior que escribio tras expirar su timeout):
+    devuelve None para seguir esperando el centinela propio. Un centinela
+    sin campo ``job_id`` se acepta (compatibilidad con mocks/JSX viejos).
+    """
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
         return None
+    if expected_job_id and isinstance(data, dict):
+        found = data.get("job_id")
+        if found is not None and str(found) != str(expected_job_id):
+            key = (str(path), str(expected_job_id), str(found))
+            if key not in _STALE_JOB_ID_LOGGED:
+                _STALE_JOB_ID_LOGGED.add(key)
+                logger.warning(
+                    "stale_job_id_ignored path=%s expected_job_id=%s found_job_id=%s",
+                    path, expected_job_id, found)
+            return None
+    return data
 
 
 def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
@@ -401,6 +423,10 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         keep_open = is_photoshop_running() if is_batch else False
     keep_open = bool(keep_open)
     job["keep_open"] = keep_open
+    # Identidad unica del trabajo: el JSX la devuelve en el centinela y el
+    # polling rechaza centinelas tardios de trabajos anteriores.
+    job_id = str(job.get("job_id") or uuid.uuid4())
+    job["job_id"] = job_id
     ps_dir = os.path.join(out_dir, "ps")
     os.makedirs(ps_dir, exist_ok=True)
     os.makedirs(os.path.join(out_dir, "compiled"), exist_ok=True)
@@ -424,6 +450,7 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
     stop = threading.Event()
     dismissed: list = []
     status = "error"
+    stale_noted = False
     timeout_detail = None
     result = None
     t_result = 0.0
@@ -460,13 +487,22 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
         last_pre_check = 0.0
         while True:
             elapsed = time.perf_counter() - t0
-            result = _read_json_when_ready(sentinel) if os.path.exists(sentinel) else None
+            result = _read_json_when_ready(sentinel, job_id) if os.path.exists(sentinel) else None
             if result is not None:
                 break
+            if not stale_noted and os.path.exists(sentinel):
+                peek = _read_json_when_ready(sentinel)
+                if isinstance(peek, dict) and peek.get("job_id") is not None \
+                        and str(peek.get("job_id")) != job_id:
+                    stale_noted = True
             if elapsed > timeout_s:
                 status = "timeout"
                 break
-            if proc.poll() is not None and not os.path.exists(sentinel):
+            if proc.poll() is not None:
+                # Relectura final: el centinela pudo aparecer tras la lectura previa.
+                result = _read_json_when_ready(sentinel, job_id) if os.path.exists(sentinel) else None
+                if result is not None:
+                    break
                 # En Windows Photoshop es single-instance: cuando ya habia una
                 # instancia abierta (pre_existing), el proceso stub entrega el
                 # .jsx a esa instancia viva y sale al instante (con codigo 0 o
@@ -482,8 +518,6 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
                         pre_alive = True
                     if pre_alive:
                         time.sleep(0.15)
-                        continue
-                    if os.path.exists(sentinel):
                         continue
                 status = "exited_without_result"
                 break
@@ -538,15 +572,25 @@ def run_photoshop_job(job: dict, out_dir: str, timeout_s: float = 900.0,
             th.join(timeout=2)
         if proc is not None and proc.poll() is None and not keep_open:
             _kill_tree(proc.pid)
-        # el centinela siempre existe, incluso si el JSX fallo o hubo excepcion
-        if not os.path.exists(sentinel):
+        # El centinela siempre existe, incluso si el JSX fallo o hubo excepcion.
+        # Si solo quedo un centinela tardio (job_id ajeno) o ilegible, se
+        # reemplaza por el sintetico de ESTE job (nunca se acepta el ajeno).
+        # Con keep_open+timeout Photoshop NO se mata: el sintetico marca
+        # timed_out para que nadie confunda este resultado con uno tardio.
+        if result is None:
+            synth = {"ok": False, "status": status, "job_id": job_id,
+                     "error": "job sin centinela (%s)" % status}
+            if status == "timeout":
+                synth["timed_out"] = True
             with open(sentinel, "w", encoding="utf-8") as f:
-                json.dump({"ok": False, "status": status,
-                           "error": "job sin centinela (%s)" % status}, f, ensure_ascii=True)
+                json.dump(synth, f, ensure_ascii=True)
 
     out = dict(result or {})
+    out.setdefault("job_id", job_id)
     out["runner"] = {
         "status": status,
+        "job_id": job_id,
+        "stale_job_id_ignored": stale_noted,
         "wall_to_result_s": round(t_result, 3),
         "wall_total_s": round(time.perf_counter() - t0, 3),
         "clean_exit": clean_exit,

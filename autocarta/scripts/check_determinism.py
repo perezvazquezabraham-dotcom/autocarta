@@ -427,11 +427,15 @@ def _ink_at(gray, bbox):
 
 
 def check_page_visual_parity(orig_cmyk, flat_cmyk, visible_slot_bboxes,
-                             edited_layer_bboxes, shadow_margin=40):
-    """Delegado a la implementacion unica de ``post_validator``."""
+                             edited_layer_bboxes, shadow_margin=40, exact=True):
+    """Delegado a la implementacion unica de ``post_validator``.
+
+    ``exact=True`` (default) es el modo estricto sin perdida; quien compare
+    contra un JPG con compresion con perdida debe pasar ``exact=False``.
+    """
     return PV.validate_page_visual_parity(
         orig_cmyk, flat_cmyk, visible_slot_bboxes, edited_layer_bboxes,
-        shadow_margin=shadow_margin)
+        shadow_margin=shadow_margin, exact=exact)
 
 
 def _load_lum(path, page_index=None):
@@ -581,9 +585,13 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
                     layer.get("bbox") for layer in master.get("layers", [])
                     if layer.get("text") and layer.get("visible")
                     and _page_for_layer(layer) == page_name and layer.get("bbox")]
+                # ``flat`` es el JPG de revision (con perdida) contra el
+                # maestro sin perdida: exact=False a proposito, sin tocar
+                # el default exacto estricto de post_validator.
                 parity = check_page_visual_parity(
                     original, flat, visible_slot_bboxes=visible_slots,
-                    edited_layer_bboxes=edited_by_page.get(page_name) or [])
+                    edited_layer_bboxes=edited_by_page.get(page_name) or [],
+                    exact=False)
                 failures.extend("PARIDAD VISUAL %s pag %s: %s"
                                 % (tif, page_name, problem)
                                 for problem in parity["failures"])

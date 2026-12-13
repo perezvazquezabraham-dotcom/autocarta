@@ -1593,7 +1593,7 @@ def _check_export_single_and_batch(out_dir: Path, app_dir, params: dict) -> dict
     steps = [
         "En copia desechable con fixture sintético, aplica +%s%% a los precios." % percent,
         "Exporta la página sola (manifest_single.json) y el lote completo con export_from_manifest a JPG+PDF.",
-        "Verifica JPG/PDF válidos (%PDF, tamaño razonable), que la página sola sea idéntica a la del lote y que contra la base no haya píxeles fuera de las zonas + margen; guarda un JPG de muestra.",
+        "Verifica JPG válidos y PDF de imprenta reales (CMYK 4 canales, ICC FOGRA39 embebido y DPI efectivo vía fitz), que la página sola sea idéntica a la del lote y que contra la base no haya píxeles fuera de las zonas + margen; guarda un JPG de muestra.",
     ]
     failures: list[str] = []
     artifacts: list[str] = []
@@ -1650,10 +1650,38 @@ def _check_export_single_and_batch(out_dir: Path, app_dir, params: dict) -> dict
                         failures.append("el JPG %s está corrupto: %s" % (name, _clean(exc, *roots)))
                 if pdf is None:
                     failures.append("la exportación %s no generó PDF" % name)
-                elif pdf.read_bytes()[:4] != b"%PDF":
-                    failures.append("el PDF %s no es un PDF válido (sin cabecera %%PDF)" % name)
-                elif pdf.stat().st_size < 1024:
-                    failures.append("el PDF %s es sospechosamente chico (%d bytes)" % (name, pdf.stat().st_size))
+                else:
+                    # Imprenta de verdad (no solo cabecera %PDF/tamaño):
+                    # canales CMYK, perfil ICC embebido y DPI efectivo real.
+                    expected_pages = (1 if name == "single"
+                                      else len(manifest_data.get("pages") or []) or 1)
+                    try:
+                        from autocarta.exporter.post_validator import validate_pdf_cmyk
+                        from autocarta.exporter.print_readiness import (
+                            evaluate_pdf_print_readiness)
+
+                        pv = validate_pdf_cmyk(
+                            str(pdf), expected_pages, 300.0,
+                            expected_icc_contains="FOGRA39")
+                        if not pv.get("ok"):
+                            failures.append(
+                                "el PDF %s no pasó la validación de imprenta: %s"
+                                % (name, "; ".join(
+                                    str(e) for e in (pv.get("errors") or [])[:3])))
+                        readiness = evaluate_pdf_print_readiness(
+                            pdf, min_dpi=250.0, expected_icc="Coated FOGRA39")
+                        if readiness.get("tier") != "print_ready":
+                            issues = [str(p.get("issue") or "")
+                                      for p in (readiness.get("failing_pages") or [])
+                                      if p.get("issue")]
+                            failures.append(
+                                "el PDF %s no está listo para imprenta: %s"
+                                % (name, "; ".join(issues[:3])
+                                   or "sin páginas CMYK/ICC/DPI suficientes"))
+                    except Exception as exc:
+                        failures.append(
+                            "el PDF %s no se pudo auditar para imprenta: %s"
+                            % (name, _clean(exc, *roots)))
             if copies.get("single") is not None and copies.get("batch") is not None:
                 single_arr = _load_rgb(copies["single"])
                 batch_arr = _load_rgb(copies["batch"])
@@ -1733,6 +1761,7 @@ def run_persona(persona_id: str, out_dir: Path, app_dir: Path | None = None,
     findings: list[dict] = []
     artifacts: list[str] = []
     skipped: list[str] = []
+    skipped_checks: list[str] = []
     passed = 0
     for check_id in wanted:
         outcome = _run_check(persona_id, check_id, {}, out_path, app_dir)
@@ -1741,14 +1770,21 @@ def run_persona(persona_id: str, out_dir: Path, app_dir: Path | None = None,
         artifacts.extend(str(a) for a in (outcome.get("artifacts") or []))
         if outcome.get("skipped_reason"):
             skipped.append(str(outcome["skipped_reason"]))
-        if not check_findings:
-            passed += 1
+        if check_findings:
+            continue  # falló: ni pasado ni omitido limpio
+        if outcome.get("skipped_reason"):
+            # Omitido ≠ pasado: se reporta aparte, jamás suma a checks_passed.
+            skipped_checks.append(check_id)
+            continue
+        passed += 1
     return {
         "persona": persona_id,
         "label": meta["label"],
-        "ok": not findings,
+        "ok": not findings and not skipped_checks,
         "checks_run": len(wanted),
         "checks_passed": int(passed),
+        "checks_skipped": int(len(skipped_checks)),
+        "skipped_checks": list(skipped_checks),
         "findings": findings,
         "artifacts": list(dict.fromkeys(artifacts)),
         "duration_s": round(time.perf_counter() - t0, 3),

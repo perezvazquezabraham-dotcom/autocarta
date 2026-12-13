@@ -375,7 +375,7 @@ console.log(JSON.stringify({ lineDelta: 48, pageDelta: 1800, anchored: true, def
 
 def test_original_comparator_uses_bounded_client_cache(app_js):
     functions = "\n".join(function_source(app_js, name) for name in (
-        "proofImageKey", "rememberProofImage", "cachedProofImage", "setShowOriginal",
+        "proofPreviewPageKey", "proofImageKey", "rememberProofImage", "cachedProofImage", "setShowOriginal",
     ))
     script = """
 const assert = require("node:assert/strict");
@@ -387,10 +387,10 @@ const image = { src: "", hidden: true }; const empty = { hidden: false };
 const pill = { hidden: true }; const btn = { classList: { toggle() {} } };
 const elements = { previewImage: image, previewEmpty: empty, originalPill: pill, btnCompareOriginal: btn };
 const $ = (id) => elements[id];
-const state = { showOriginal: false, view: "preview", activeTemplate: { id: 7 }, activePage: { slug: "pag1" }, activeIcc: "icc-a" };
+const state = { showOriginal: false, view: "preview", activeTemplate: { id: 7 }, activeCategory: { code: "UG" }, activePage: { slug: "pag1" }, activeIcc: "icc-a" };
 const renderLiveProof = async () => { renders += 1; };
-const originalKey = proofImageKey(7, "pag1", "icc-a", true);
-const editedKey = proofImageKey(7, "pag1", "icc-a", false);
+const originalKey = proofImageKey(7, proofPreviewPageKey("UG", "pag1"), "icc-a", true);
+const editedKey = proofImageKey(7, proofPreviewPageKey("UG", "pag1"), "icc-a", false);
 rememberProofImage(originalKey, "data:original");
 rememberProofImage(editedKey, "data:edited");
 (async () => {

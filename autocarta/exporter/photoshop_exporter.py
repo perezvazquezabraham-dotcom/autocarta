@@ -324,12 +324,16 @@ def build_edit_job(inspect_result: dict, blueprint: dict, plan: dict,
     if not isinstance(meta, dict):
         meta = blueprint.get("metadata") or {}
     page_folders = meta.get("page_folders")
+    flat_doc = TC.is_flat_document(inspect_result)
     for name in TC.identify_pages(inspect_result, page_folders=page_folders):
         specs = TC.price_layer_specs(inspect_result, blueprint, name)
         price_paths.update(s["layer_path"] for s in specs)
-        pages.append({"name": name, "slug": TC.page_slug(name),
-                      "output_slug": TC.delivery_page_slug(name),
-                      "price_layer_specs": specs})
+        page = {"name": name, "slug": TC.page_slug(name),
+                "output_slug": TC.delivery_page_slug(name),
+                "price_layer_specs": specs}
+        if flat_doc and TC.is_flat_page_name(name):
+            page["is_flat_page"] = True
+        pages.append(page)
     font_names = TC._collect_font_names(inspect_result, edit_paths | price_paths)
     font_map = _apply_user_font_overrides(
         PB.build_font_map(font_names, installed_fonts=installed_fonts),
@@ -1157,6 +1161,54 @@ def _copy_master_as_editable(source_tif: str, editable_path: str) -> None:
                 pass
 
 
+def _normalize_text_fixes(fixes) -> list:
+    """Copia los fixes asegurando 'id' (desde 'op_id' si el puente solo trae eso)."""
+    out = []
+    for fix in fixes or []:
+        fix = dict(fix or {})
+        if not fix.get("id") and fix.get("op_id"):
+            fix["id"] = fix["op_id"]
+        out.append(fix)
+    return out
+
+
+def _text_fix_ids_by_id(input_fixes) -> dict:
+    return {f.get("id"): f for f in (input_fixes or [])
+            if isinstance(f, dict) and f.get("id")}
+
+
+def _applied_text_fix_ids(plan: dict, input_fixes) -> list:
+    """Fixes realmente presentes como replacements en el plan (id + op_id)."""
+    by_id = _text_fix_ids_by_id(input_fixes)
+    out, seen = [], set()
+    for upd in plan.get("ready_updates") or []:
+        for rep in upd.get("replacements") or []:
+            fid = rep.get("text_fix_id")
+            if fid and fid not in seen:
+                seen.add(fid)
+                src = by_id.get(fid) or {}
+                out.append({"id": fid,
+                            "op_id": src.get("op_id") or rep.get("op_id")})
+    return out
+
+
+def _enrich_text_fixes_skipped(skipped, input_fixes) -> list:
+    """Skipped del merge con id/op_id/reason explicitos (nunca silencio)."""
+    by_id = _text_fix_ids_by_id(input_fixes)
+    out = []
+    for entry in skipped or []:
+        entry = dict(entry or {})
+        src = by_id.get(entry.get("id")) or {}
+        if not entry.get("op_id") and src.get("op_id"):
+            entry["op_id"] = src["op_id"]
+        entry.setdefault("id", None)
+        entry.setdefault("op_id", None)
+        entry.setdefault("kind", src.get("kind"))
+        entry.setdefault("reason", "skipped")
+        out.append(entry)
+    return out
+
+
 def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir: str,
                         compiled_dir: str | None = None, variant_id: int | None = None,
                         actions: dict | None = None, editable_name: str | None = None,
@@ -1178,6 +1230,7 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         inspect_result = inspect_file(source_tif)
     db_prices = load_db_prices(db_path, variant_id)
     plan = plan_updates(blueprint, db_prices, inspect_result)
+    text_fixes = _normalize_text_fixes(text_fixes) if text_fixes else text_fixes
     if text_fixes:
         from autocarta.card_audit import merge_text_fixes_into_plan
         plan = merge_text_fixes_into_plan(plan, inspect_result, text_fixes)
@@ -1188,8 +1241,16 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         rem_plan = plan_dish_removals(inspect_result, dish_removals)
         if rem_plan.get("text_replacements"):
             from autocarta.card_audit import merge_text_fixes_into_plan
+            # El segundo merge reescribe applied/skipped: acumular ambos lotes
+            # para que ningun fix del primero desaparezca del reporte.
+            prev_applied = int(plan.get("text_fixes_applied", 0) or 0)
+            prev_skipped = list(plan.get("text_fixes_skipped") or [])
             plan = merge_text_fixes_into_plan(plan, inspect_result,
                                               rem_plan["text_replacements"])
+            plan["text_fixes_applied"] = prev_applied + int(
+                plan.get("text_fixes_applied", 0) or 0)
+            plan["text_fixes_skipped"] = prev_skipped + list(
+                plan.get("text_fixes_skipped") or [])
 
     if compiled_dir is None:
         compiled_dir = os.path.join(out_dir, "compiled")
@@ -1207,6 +1268,12 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         check_output_safety(source_tif,
                             os.path.join(compiled_dir, page["slug"] + "_bg_cmyk.tif"),
                             os.path.join(compiled_dir, page["slug"] + "_orig_cmyk.tif"))
+
+    if job["actions"].get("compile_backgrounds") and not job["pages"]:
+        # Sin paginas no hay nada que compilar: fallar sin tocar el manifiesto.
+        raise RuntimeError(
+            "compilacion de fondos sin paginas: no se identifico ninguna pagina "
+            "en el documento; manifiesto existente intacto")
 
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(compiled_dir, exist_ok=True)
@@ -1261,7 +1328,9 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         "job_layers": len(job["layers"]),
         "ready_updates": len(plan["ready_updates"]),
         "text_fixes_applied": int(plan.get("text_fixes_applied", 0)),
-        "text_fixes_skipped": list(plan.get("text_fixes_skipped") or []),
+        "text_fixes_applied_ids": _applied_text_fix_ids(plan, text_fixes),
+        "text_fixes_skipped": _enrich_text_fixes_skipped(
+            plan.get("text_fixes_skipped"), text_fixes),
         "blocked": plan["blocked"],
         "unconfirmed": plan["unconfirmed"],
         "stages": res.get("stages"),
@@ -1283,6 +1352,13 @@ def export_updated_tiff(source_tif: str, db_path: str, template_id: int, out_dir
         raise RuntimeError(report["error"])
 
     if job["actions"].get("compile_backgrounds"):
+        if not (res.get("compiled_pages") or []):
+            # No validar/publicar un manifiesto en vacio: el existente queda intacto.
+            report["error"] = (
+                "compilacion de fondos sin paginas: Photoshop no devolvio "
+                "ningun fondo (compiled_pages vacio); manifiesto existente intacto")
+            _write_report(report, out_dir)
+            raise RuntimeError(report["error"])
         for entry in res.get("compiled_pages") or []:
             if not os.path.exists(entry["background"]):
                 report["error"] = "fondo no generado: %s" % entry["background"]

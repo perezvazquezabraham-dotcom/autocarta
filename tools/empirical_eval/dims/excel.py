@@ -287,6 +287,8 @@ def run_excel_eval(out_dir: Path, tier: str = "fast", app_dir: Path | None = Non
                 "audit_probable_matches": int((audit.get("counts") or {}).get("probable_matches") or 0),
                 "excel_rows": int(len(excel_rows)),
                 "catalog_count": int((diff.get("summary") or {}).get("catalog_count") or 0),
+                "evaluated_count": 2,
+                "skipped_count": 0,
             }
 
             case_failures: list[str] = []
@@ -333,7 +335,8 @@ def run_excel_eval(out_dir: Path, tier: str = "fast", app_dir: Path | None = Non
         metrics = {"additions_tp": 0, "additions_fp": 0, "additions_fn": int(len(gt_additions)),
                    "price_changes_ok": 0, "price_errors": int(len(gt_price_changes)),
                    "spell_flagged": 0, "spell_expected": int(len(_TYPO_NAMES)),
-                   "audit_missing": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+                   "audit_missing": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0,
+                   "evaluated_count": 0, "skipped_count": 0}
         score = 0.0
         cases = [{"name": "excel_diff_precios_y_altas", "ok": False,
                   "summary": "El corpus Excel sintético no se pudo evaluar.",

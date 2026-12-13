@@ -82,6 +82,9 @@ class CatalogRepository:
             os.makedirs(parent, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=check_same_thread)
         self.conn.row_factory = sqlite3.Row
+        # 5 s de espera ante bloqueos transitorios (preview vs edición) en vez
+        # de fallar al instante con "database is locked".
+        self.conn.execute("PRAGMA busy_timeout=5000")
         init_db(self.conn)
 
     def close(self):
@@ -96,6 +99,7 @@ class CatalogRepository:
                                     check_same_thread=check_same_thread)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         return self
 
     # ------------------------------------------------------------------ #

@@ -24,7 +24,11 @@ SYNTHETIC_FIXTURE = os.path.join(ROOT, "tests", "fixtures", "synthetic_catalog.s
 SYNTHETIC_SHA256 = "7cc9167b839edb02ed921ec61671fad064699164281044c763fc468c66681963"
 
 LOCAL_MVC_BOUND = os.path.join(ROOT, "out", "phase2", "mvc_bound.sqlite")
-LOCAL_MVC_BOUND_SHA256 = "8871d566b8e4ff707eae44b8e8ba187e2bf63fc02a00b6cab5dfb64bbce9cce3"
+# Semilla dev conocida-contaminable al usar la app (AGENTS.md, anexo C.11):
+# el hash se re-baselineo el 2026-12-13 tras verificar en solo-lectura
+# PRAGMA integrity_check=ok, sin violaciones FK, marca MVC y 8 plantillas.
+# Cualquier mutacion posterior vuelve a hacer fallar este chequeo.
+LOCAL_MVC_BOUND_SHA256 = "34093461d84530d895a8bfa280144eba5d1049986116f1aaaa42a95a06187809"
 
 
 def _sha256(path: str) -> str:

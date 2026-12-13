@@ -171,8 +171,67 @@ def _patch_run_length_array_in_section(eng: bytes, section_marker: bytes,
     return eng[:lb] + replacement + eng[rb + 1:]
 
 
+def _normalize_replacements(items, orig_text: str = "") -> list[dict[str, Any]]:
+    """Normaliza reemplazos a dicts canonicos {start, end, old, new, ...}.
+
+    Acepta dicts completos (preserva prefix/suffix/slot_id/... intactos) y,
+    en la frontera legada, tuplas (start, end, new) / (start, end, old, new).
+    Si falta ``old`` se deriva de ``orig_text[start:end]``; nunca se inventa
+    ni se devuelve un rep sin ``old`` (contrato de text_edit.apply_replacements).
+    """
+    orig_text = str(orig_text or "")
+    out: list[dict[str, Any]] = []
+    for item in list(items or []):
+        if isinstance(item, dict):
+            if "start" not in item or "end" not in item or "new" not in item:
+                raise ValueError("reemplazo sin start/end/new: %r" % (item,))
+            rep = dict(item)
+            s, e = int(rep["start"]), int(rep["end"])
+            if not (0 <= s <= e):
+                raise ValueError("reemplazo fuera de rango: %r" % (item,))
+            rep["start"], rep["end"], rep["new"] = s, e, str(rep["new"])
+            if rep.get("old") is None:
+                if e > len(orig_text):
+                    raise ValueError(
+                        "reemplazo [%d,%d) fuera del texto original (%d chars) "
+                        "y sin 'old': %r" % (s, e, len(orig_text), item))
+                rep["old"] = orig_text[s:e]
+            else:
+                rep["old"] = str(rep["old"])
+            out.append(rep)
+        elif isinstance(item, (tuple, list)):
+            if len(item) == 3:
+                s, e, new = int(item[0]), int(item[1]), str(item[2])
+                if not (0 <= s <= e <= len(orig_text)):
+                    raise ValueError(
+                        "reemplazo legado [%d,%d) fuera del texto original "
+                        "(%d chars): %r" % (s, e, len(orig_text), item))
+                out.append({"start": s, "end": e,
+                            "old": orig_text[s:e], "new": new})
+            elif len(item) == 4:
+                s, e = int(item[0]), int(item[1])
+                if not (0 <= s <= e):
+                    raise ValueError("reemplazo fuera de rango: %r" % (item,))
+                out.append({"start": s, "end": e,
+                            "old": str(item[2]), "new": str(item[3])})
+            else:
+                raise ValueError("reemplazo invalido: %r" % (item,))
+        else:
+            raise ValueError("reemplazo invalido: %r" % (item,))
+    return out
+
+
+def _replacement_tuple(item) -> tuple[int, int, str]:
+    """Extrae (start, end, new) de un rep dict o tupla legada, sin perder nada mas."""
+    if isinstance(item, dict):
+        return int(item["start"]), int(item["end"]), str(item["new"])
+    if len(item) == 3:
+        return int(item[0]), int(item[1]), str(item[2])
+    return int(item[0]), int(item[1]), str(item[3])
+
+
 def patch_tysh_block(tysh_bytes: bytes, new_text: str,
-                     span_edits: list[tuple[int, int, str]] | None = None) -> bytes:
+                     span_edits=None) -> bytes:
     """Reescribe ``Txt TEXT`` y ``EngineData`` dentro de un bloque ``TySh``."""
     raw = bytes(tysh_bytes)
     # Normaliza saltos de linea a CR (estandar Photoshop)
@@ -217,7 +276,8 @@ def patch_tysh_block(tysh_bytes: bytes, new_text: str,
         old_len = len(old_plain) if old_plain else max(1, len(old_ps_str) // 2)
         span_edits = [(0, old_len, txt_no_cr)]
 
-    edits_desc = sorted(span_edits, key=lambda x: x[0], reverse=True)
+    edits_desc = sorted((_replacement_tuple(x) for x in span_edits),
+                          key=lambda x: x[0], reverse=True)
     new_ps_bytes = b"(" + _ps_escape_utf16be(engine_text) + b")"
     eng = eng[:p_start] + new_ps_bytes + eng[p_end:]
 
@@ -262,8 +322,10 @@ def _render_text_layer_channels(
     para que Photoshop y Photopea muestren los precios nuevos al abrir el archivo."""
     try:
         from autocarta.exporter import standalone_exporter as SE
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(
+            "standalone_exporter no disponible para re-renderizar la capa: %s" % exc
+        ) from exc
     text_info = layer_meta.get("text") or {}
     eng = text_info.get("engine") or {}
     tr = text_info.get("transform")
@@ -299,10 +361,9 @@ def _render_text_layer_channels(
         "bottom": orig_bottom - roi_top,
         "right": orig_right - roi_left,
     }
-    reps = [
-        {"start": int(s), "end": int(e), "new": str(nt)}
-        for s, e, nt in (span_edits or [])
-    ]
+    # Diccionarios canonicos completos (con 'old' y extras); las tuplas
+    # legadas (start, end, new) derivan 'old' del texto original de la capa.
+    reps = _normalize_replacements(span_edits, text_info.get("text") or "")
     layer_payload = {
         "original_text": text_info.get("text") or "",
         "new_text": str(new_text).replace("\r\n", "\r").replace("\n", "\r"),
@@ -326,8 +387,9 @@ def _render_text_layer_channels(
     try:
         SE.render_layer(on_white, layer_payload)
         SE.render_layer(on_black, layer_payload)
-    except Exception:
-        return None
+    except Exception as exc:
+        # Fallo cerrado: jamas devolver None y conservar el raster viejo.
+        raise RuntimeError("render_layer fallo al re-renderizar la capa: %s" % exc) from exc
     finally:
         SE._FONT_FALLBACK_STATE.state = prev_fb_state
 
@@ -437,13 +499,30 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
 
         edit_spec = edits_by_layer[i]
         new_text_str = str(edit_spec["new_text"])
+        raw_reps = edit_spec.get("span_edits") or edit_spec.get("replacements")
+        meta_i = layer_metas.get(i) if layer_metas else None
+        orig_text_i = (((meta_i or {}).get("text") or {}).get("text") or "")
         # Re-renderiza canales raster de esta capa para que Photoshop y Photopea muestren el nuevo precio ya!
         rendered_ch = None
-        if layer_metas and i in layer_metas and doc_w > 0 and doc_h > 0:
-            rendered_ch = _render_text_layer_channels(
-                layer_metas[i], new_text_str, edit_spec.get("span_edits"),
-                doc_w, doc_h, color_mode, [cid for cid, _ in ch_entries], e,
-            )
+        if meta_i is not None and doc_w > 0 and doc_h > 0:
+            try:
+                rendered_ch = _render_text_layer_channels(
+                    meta_i, new_text_str, raw_reps,
+                    doc_w, doc_h, color_mode, [cid for cid, _ in ch_entries], e,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    "capa %d: re-render de canales fallo (%s); se aborta el "
+                    "parche en vez de conservar los pixeles viejos" % (i, exc)
+                ) from exc
+        _norm_txt = lambda t: str(t).replace("\r\n", "\r").rstrip("\r")
+        edit_changed = bool(raw_reps) or meta_i is None or doc_w <= 0 or doc_h <= 0 \
+            or _norm_txt(new_text_str) != _norm_txt(orig_text_i)
+        if edit_changed and rendered_ch is None:
+            raise RuntimeError(
+                "capa %d: no se pudieron re-renderizar los canales con el texto "
+                "nuevo; se aborta el parche para no entregar pixeles viejos "
+                "con texto nuevo" % i)
 
         if rendered_ch is not None:
             new_bb, enc_map = rendered_ch
@@ -528,7 +607,7 @@ def _patch_layr_header(f, layr_off: int, layr_len: int, psb: bool,
                 new_content = patch_tysh_block(
                     content,
                     new_text_str,
-                    span_edits=edit_spec.get("span_edits"),
+                    span_edits=raw_reps,
                 )
                 pad_len = (4 - (len(new_content) % 4)) % 4
                 extra_out.extend(sig_raw)
@@ -661,7 +740,9 @@ def patch_editable_file(
 ) -> dict[str, Any]:
     """Genera una copia editable de ``src_path`` en ``dst_path`` con textos parcheados 0% Photoshop.
 
-    ``edits_by_layer`` mapea ``layer_index -> {"new_text": str, "span_edits": [(s,e,new), ...]}``.
+    ``edits_by_layer`` mapea ``layer_index -> {"new_text": str, "span_edits": [reps]}``
+    donde cada rep es un dict canonico {start, end, old, new, ...} (las tuplas
+    legadas (s, e, new) se normalizan derivando ``old`` del texto original).
     """
     src_path = os.path.abspath(src_path)
     dst_path = os.path.abspath(dst_path)
@@ -945,18 +1026,32 @@ def export_editable_native(
             continue
         spans = []
         for s in upd.get("replacements") or []:
-            st = s.get("start")
-            en = s.get("end")
-            nt = s.get("new")
-            if st is not None and en is not None and nt is not None:
-                spans.append((int(st), int(en), str(nt)))
+            if isinstance(s, dict):
+                # Esquema canonico completo: preservar old/prefix/suffix/
+                # slot_id/... tal cual llega de validator.plan_updates.
+                if (s.get("start") is not None and s.get("end") is not None
+                        and s.get("new") is not None):
+                    spans.append(dict(s))
+            elif isinstance(s, (tuple, list)) and len(s) >= 3:
+                spans.append({"start": int(s[0]), "end": int(s[1]),
+                              "new": str(s[2])})
         if not spans:
             for s in upd.get("slots") or []:
+                if not isinstance(s, dict):
+                    continue
                 st = s.get("token_start")
                 en = s.get("token_end")
                 nt = s.get("new_token")
                 if st is not None and en is not None and nt is not None:
-                    spans.append((int(st), int(en), str(nt)))
+                    rep = {"start": int(st), "end": int(en), "new": str(nt)}
+                    if s.get("original_token") is not None:
+                        rep["old"] = s["original_token"]
+                    for k in ("prefix", "suffix", "slot_id", "slot_key",
+                              "product_id", "price_label", "original_amount",
+                              "original_token", "amount_start", "amount_end"):
+                        if k in s and k not in rep:
+                            rep[k] = s[k]
+                    spans.append(rep)
         edits_by_layer[int(li)] = {
             "new_text": str(new_text),
             "span_edits": spans or None,

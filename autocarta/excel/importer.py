@@ -89,7 +89,7 @@ _STR_PRICE_RE = re.compile(
     # BH-001: el dedo repite el signo ("$$165.00", "$ $165"); se acepta 1+ signos
     # con espacios entre ellos, sin abrir la puerta a basura ("abc" sigue fuera).
     r"^(?:(?:IND[ \t]+)?(?:(?:\+[ \t]*)?(?:(?:MXN|USD|M\.?N\.?)[ \t]*)?[$€](?:[ \t]*[$€])*|(?:MXN|USD|M\.?N\.?)[ \t]+)[ \t]*)?"
-    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d+(?:[.,]\d{1,2})?|\d+\.\d+)"
+    r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d+(?:[.,]\d{1,2})?|\d{1,3}(?:\.\d{3})+|\d+\.\d+)"
     r"(?:[ \t]*(?:[$€]|MXN|USD|M\.?N\.?|IND\b))?$",
     re.IGNORECASE,
 )
@@ -114,6 +114,11 @@ def _as_price(value):
         if not m:
             return None
         num = m.group("num")
+        if "," not in num and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", num):
+            # Caso C: "$1.250" es 1250 (punto de miles), no 1.25. Solo aplica
+            # con grupos de exactamente 3 dígitos y sin coma decimal; "1.25",
+            # "$0.99" y "99.00" siguen siendo decimales.
+            num = num.replace(".", "")
         if "," in num and "." in num:
             if num.rfind(".") < num.rfind(","):
                 num = num.replace(".", "").replace(",", ".")  # europeo: 1.250,00

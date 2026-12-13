@@ -884,6 +884,7 @@ def _preview_connection(db_path: str) -> sqlite3.Connection:
         uri = "file:%s?mode=ro" % quote(os.path.abspath(str(db_path)).replace("\\", "/"), safe="/:")
         conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -896,6 +897,16 @@ def _page_snapshot(db_path: str, manifest_key: tuple, manifest: dict, page: dict
                             if pl.get("layer_index") is not None})
     marks = ",".join("?" for _ in layer_indices)
     conn = db_conn if db_conn is not None else _preview_connection(db_path)
+    # Foto única y consistente: si la conexión está en autocommit, todos los
+    # SELECT de esta página van en una misma transacción de lectura. Si el
+    # llamador ya trae una transacción abierta, se respeta tal cual.
+    _started_read_tx = False
+    if not getattr(conn, "in_transaction", False):
+        try:
+            conn.execute("BEGIN")
+            _started_read_tx = True
+        except Exception:
+            _started_read_tx = False
     try:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN"
@@ -1002,6 +1013,11 @@ def _page_snapshot(db_path: str, manifest_key: tuple, manifest: dict, page: dict
                 font_overrides = all_overrides
         font_resolution.sort()
     finally:
+        if _started_read_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
         if db_conn is None:
             conn.close()
 
@@ -2049,7 +2065,14 @@ def _inpaint_composite_bbox(arr: np.ndarray, bbox: dict, pad: int = 2) -> tuple[
     return (y0, y1, x0, x1)
 
 
-def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
+def render_page_preview(*args, **kwargs) -> dict:
+    # Una sola foto de la firma de fuentes por render (se consulta una vez
+    # por fuente resuelta): entre renders se recalcula y detecta cambios.
+    with fonts_check.frozen_fonts_signature():
+        return _render_page_preview_impl(*args, **kwargs)
+
+
+def _render_page_preview_impl(manifest_path: str, db_path: str, variant_id: int,
                         page_slug: str, price_overrides: dict | None = None,
                         highlight_changes: bool = False,
                         max_height: int = DEFAULT_MAX_HEIGHT,

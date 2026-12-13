@@ -9,6 +9,8 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.25.0 — 2026-12-13 · Blindaje integral tras auditoría externa: TIFF nativo fail-closed, paridad CMYK 4 canales, cartas planas/porciones/correcciones por ID, rollback con respaldos protegidos y subcarpeta fecha/hora corta, cruce Excel con columnas/porciones/ambiguas/outliers, imprenta ICC+DPI efectivo, higiene Photoshop y QA honesto
+
 ## 1.24.2 — 2026-12-12 · Entregas atómicas sin colisión y estado persistente (Ola 2 auditoría: destinos únicos multi-plantilla, publicación reversible, cola de arte en SQLite y snapshots completos con `config.json`)
 
 - **Publicación y entregas (`exporter/publish_plan.py`, `webview_bridge.py`):**

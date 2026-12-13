@@ -1,8 +1,9 @@
 """Validador post-exportacion automatico (0% Photoshop).
 
 Audita TIFF CMYK (modo, 4 canales, DPI exacto, ICC), PDF CMYK multi-pagina
-(conteo, /ICCBased /N 4 o /DeviceCMYK, 0 imagenes RGB, MediaBox fisico,
-ICC legible) y JPGs de revision antes de entregar a la jefa o a imprenta.
+(conteo, /ICCBased /N 4 —o /DeviceCMYK solo si nadie pide un ICC—, 0 imagenes
+RGB, MediaBox fisico, DPI efectivo real por imagen colocada, ICC legible)
+y JPGs de revision antes de entregar a la jefa o a imprenta.
 """
 from __future__ import annotations
 
@@ -28,13 +29,10 @@ def _norm_bbox(bbox) -> tuple:
     raise ValueError("bbox invalido: %r" % (bbox,))
 
 
-def _as_gray(arr) -> np.ndarray:
-    a = np.asarray(arr)
-    if a.ndim == 3:
-        if a.shape[2] == 4:
-            return a.max(axis=2).astype(np.float32)
-        return a.mean(axis=2).astype(np.float32)
-    return a.astype(np.float32)
+def _max_channel_diff(a, b) -> np.ndarray:
+    """Maximo |a-b| por pixel sobre TODOS los canales (CMYK, RGB o gris)."""
+    d = np.abs(np.asarray(a).astype(np.int32) - np.asarray(b).astype(np.int32))
+    return d.max(axis=2) if d.ndim == 3 else d
 
 
 def _bbox_slice(shape, bbox) -> tuple:
@@ -44,25 +42,49 @@ def _bbox_slice(shape, bbox) -> tuple:
 
 
 def _ink_ratio(patch) -> float:
-    if patch.size == 0:
+    a = np.asarray(patch)
+    if a.size == 0:
         return 0.0
-    med = float(np.median(patch))
-    return float((np.abs(patch - med) > 25).mean())
+    if a.ndim == 3:
+        f = a.astype(np.float32)
+        med = np.median(f.reshape(-1, f.shape[2]), axis=0)
+        return float((np.abs(f - med).max(axis=2) > 25).mean())
+    med = float(np.median(a))
+    return float((np.abs(a.astype(np.float32) - med) > 25).mean())
 
 
 def validate_page_visual_parity(orig_cmyk, flat_cmyk, visible_slot_bboxes,
-                                edited_layer_bboxes, shadow_margin=40) -> dict:
+                                edited_layer_bboxes, shadow_margin=40,
+                                exact=True, channel_tolerance=None,
+                                max_outside_pixels=None) -> dict:
     """Chequeo puro de paridad visual por pagina (implementacion unica).
 
     (a) Ningun slot visible puede perder toda su tinta (precio desaparecido).
     (b) Ningun pixel fuera de las capas editadas (+shadow_margin) puede cambiar
-        (capa oculta que se volvio visible / solapamiento fantasma).
+        en NINGUN canal (capa oculta visible / solapamiento fantasma). La
+        comparacion es por canal completo (max |a-b| sobre CMYK/RGB), jamas
+        colapsada a gris: un intercambio C<->M cuenta como diferencia total.
+
+    Por defecto ``exact=True`` (arreglos sin perdida): tolerancia 0 por canal
+    y 0 pixeles inesperados fuera del ROI. Quien compare material con perdida
+    (p. ej. JPG) pasa ``exact=False`` (legado: tolerancia 24 y
+    ``max(50, 0.02 %)`` pixeles) o valores explicitos de
+    ``channel_tolerance`` / ``max_outside_pixels``, que se respetan tal cual.
     """
-    orig = _as_gray(orig_cmyk)
-    flat = _as_gray(flat_cmyk)
+    orig = np.asarray(orig_cmyk)
+    flat = np.asarray(flat_cmyk)
     if orig.shape != flat.shape:
         return {"ok": False, "unexpected_pixels": 0,
                 "failures": ["paridad visual: orig %s != flat %s" % (orig.shape, flat.shape)]}
+
+    if channel_tolerance is None:
+        tol = 0 if exact else 24
+    else:
+        tol = int(channel_tolerance)
+    if max_outside_pixels is None:
+        max_out = 0 if exact else max(50, int(0.0002 * orig.shape[0] * orig.shape[1]))
+    else:
+        max_out = int(max_outside_pixels)
 
     failures = []
     for i, bbox in enumerate(visible_slot_bboxes):
@@ -74,7 +96,7 @@ def validate_page_visual_parity(orig_cmyk, flat_cmyk, visible_slot_bboxes,
                 "slot %d bbox %s perdio toda su tinta (contraste %.3f -> %.3f): precio desaparecido"
                 % (i, _norm_bbox(bbox), o_ink, f_ink))
 
-    allowed = np.zeros(orig.shape, dtype=bool)
+    allowed = np.zeros(orig.shape[:2], dtype=bool)
     for bbox in edited_layer_bboxes:
         t, l, b, r = _bbox_slice(orig.shape, bbox)
         t = max(0, t - shadow_margin)
@@ -82,10 +104,10 @@ def validate_page_visual_parity(orig_cmyk, flat_cmyk, visible_slot_bboxes,
         b = min(orig.shape[0], b + shadow_margin)
         r = min(orig.shape[1], r + shadow_margin)
         allowed[t:b, l:r] = True
-    changed = np.abs(orig - flat) > 24
+    changed = _max_channel_diff(orig, flat) > tol
     unexpected = changed & ~allowed
     n_unexpected = int(unexpected.sum())
-    if n_unexpected > max(50, int(0.0002 * orig.size)):
+    if n_unexpected > max_out:
         ys, xs = np.nonzero(unexpected)
         failures.append(
             "cambio inesperado fuera de las capas editadas en (%d,%d)-(%d,%d): %d px "
@@ -266,6 +288,17 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
         icc_objs = set()
         channels_by_xref: dict[int, int] = {}
         page_channels: list[list[int]] = []
+        # DPI efectivo real por imagen colocada (pix / pulgadas colocadas).
+        # Tolerancia 1% sobre expected_dpi: absorbe el redondeo de puntos
+        # PDF de productores reales sin tapar un 72 contra un 300 esperado.
+        try:
+            exp_dpi = float(expected_dpi) if expected_dpi is not None else None
+        except (TypeError, ValueError):
+            exp_dpi = None
+        if exp_dpi is not None and exp_dpi <= 0:
+            exp_dpi = None
+        dpi_threshold = exp_dpi * 0.99 if exp_dpi else None
+        min_eff_dpi: float | None = None
         for i, page in enumerate(doc, start=1):
             mb_rect = page.mediabox
             mb = [float(mb_rect.x0), float(mb_rect.y0), float(mb_rect.x1), float(mb_rect.y1)]
@@ -280,6 +313,7 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
             imgs = page.get_images(full=True)
             page_n_channels = []
             found_cmyk = False
+            dpi_errors_seen: set = set()
             for im in imgs:
                 xref = int(im[0])
                 if xref not in channels_by_xref:
@@ -308,13 +342,50 @@ def validate_pdf_cmyk(path: str, expected_pages: int, expected_dpi: float = 300.
                             errors.append("pag %d: ICC %r no contiene %r" % (i, name, expected_icc_contains))
                 elif cs_type == "name" and str(cs_value) == "/DeviceCMYK":
                     found_cmyk = True
+                    if expected_icc_contains:
+                        # /DeviceCMYK sin /ICCBased no es «con perfil»:
+                        # si el llamador pide un ICC, jamás aprobarlo.
+                        errors.append(
+                            "pag %d: /DeviceCMYK sin perfil ICC embebido "
+                            "(/ICCBased); se esperaba ICC %r"
+                            % (i, expected_icc_contains))
                 else:
                     cs_display = None if cs_type == "null" else cs_value
                     errors.append("pag %d: imagen no CMYK (/ColorSpace %s)" % (i, cs_display))
+                if dpi_threshold is not None:
+                    try:
+                        pix_w, pix_h = int(im[2]), int(im[3])
+                    except Exception:
+                        pix_w = pix_h = 0
+                    if pix_w > 0 and pix_h > 0:
+                        try:
+                            rects = page.get_image_rects(xref)
+                        except Exception:
+                            rects = []
+                        # Sin rect real no se inventa el DPI: se omite.
+                        for rect in rects or []:
+                            rw = float(rect.x1 - rect.x0)
+                            rh = float(rect.y1 - rect.y0)
+                            if rw <= 0 or rh <= 0:
+                                continue
+                            eff = min(pix_w / (rw / 72.0), pix_h / (rh / 72.0))
+                            if min_eff_dpi is None or eff < min_eff_dpi:
+                                min_eff_dpi = float(eff)
+                            if eff < dpi_threshold:
+                                err_key = (xref, round(float(eff), 2))
+                                if err_key not in dpi_errors_seen:
+                                    dpi_errors_seen.add(err_key)
+                                    errors.append(
+                                        "pag %d: DPI efectivo %.2f de imagen "
+                                        "%dx%d colocada en %.2fx%.2f pt < "
+                                        "esperado %.1f (tolerancia 1%%)"
+                                        % (i, eff, pix_w, pix_h, rw, rh, exp_dpi))
             if has_xobjects and not found_cmyk:
                 errors.append("pag %d: sin imagen CMYK" % i)
             page_channels.append(page_n_channels)
         info["icc_objects"] = len(icc_objs)
+        info["min_effective_dpi"] = (
+            round(float(min_eff_dpi), 2) if min_eff_dpi is not None else None)
 
         rgb_images = 0
         for i, channels_list in enumerate(page_channels, start=1):
@@ -370,6 +441,30 @@ def _check_originals(protected, root: Path | None = None) -> dict:
             "ok": not changed and not missing}
 
 
+_VALIDABLE_TYPES = {"flat_tiff", "editable_tiff", "print_pdf",
+                    "print_pdf_page", "review_jpg", "changes_jpg"}
+
+
+def _validate_editable_psd(path) -> dict:
+    """Editable PSD/PSB: las comprobaciones TIFF (strip offsets/DPI de tag)
+    no aplican; basta cabecera legible, modo CMYK y tamano valido."""
+    if not path or not os.path.isfile(str(path)):
+        return {"ok": False, "path": path,
+                "errors": ["editable no existe: %r" % (path,)]}
+    try:
+        with Image.open(path) as im:
+            mode, size = im.mode, list(im.size)
+    except Exception as e:
+        return {"ok": False, "path": path,
+                "errors": ["editable ilegible: %s" % e]}
+    errors = []
+    if mode != "CMYK":
+        errors.append("no es CMYK (mode=%s)" % mode)
+    if not (size[0] > 0 and size[1] > 0):
+        errors.append("tamano invalido: %r" % (size,))
+    return {"ok": not errors, "path": path, "errors": errors, "mode": mode}
+
+
 def validate_export_bundle(export_report, expected_pages: int,
                            expected_dpi: float = 300.0,
                            expected_icc_contains: str | None = None,
@@ -377,6 +472,15 @@ def validate_export_bundle(export_report, expected_pages: int,
     report = export_report.to_dict() if hasattr(export_report, "to_dict") else dict(export_report)
     files = report.get("files") or []
     checks, errors = [], []
+
+    # Fallo cerrado: un lote vacio o sin ningun tipo validable conocido
+    # jamas aprueba (antes devolvia ok=True sin haber validado nada).
+    if not files:
+        errors.append("bundle vacio: sin archivos que validar")
+    elif not any(isinstance(f, dict) and f.get("type") in _VALIDABLE_TYPES
+                 for f in files):
+        errors.append("bundle sin tipos validables conocidos: %s" % sorted(
+            {str(f.get("type")) for f in files if isinstance(f, dict)}))
 
     def add(name, res):
         checks.append({"check": name, "ok": res["ok"],
@@ -387,6 +491,14 @@ def validate_export_bundle(export_report, expected_pages: int,
         if f["type"] == "flat_tiff":
             add("tiff_pag%s" % f.get("page"),
                 validate_tiff_cmyk(f["path"], expected_dpi, expected_icc_contains))
+        elif f["type"] == "editable_tiff":
+            _ep = f.get("path") or ""
+            if str(_ep).lower().endswith((".psd", ".psb")):
+                add("editable_psd_pag%s" % f.get("page"),
+                    _validate_editable_psd(_ep))
+            else:
+                add("editable_tiff_pag%s" % f.get("page"),
+                    validate_tiff_cmyk(_ep, expected_dpi, expected_icc_contains))
         elif f["type"] == "print_pdf":
             sizes = report.get("page_size_px") or []
             ew = eh = None
@@ -400,6 +512,14 @@ def validate_export_bundle(export_report, expected_pages: int,
                 validate_pdf_cmyk(f["path"], 1, expected_dpi,
                                   f.get("width_px"), f.get("height_px"),
                                   expected_icc_contains))
+    pdf_page_count = sum(1 for f in files
+                         if isinstance(f, dict) and f.get("type") == "print_pdf_page")
+    if pdf_page_count and pdf_page_count != expected_pages:
+        _msg = ("conteo de paginas PDF individuales %d != %d"
+                % (pdf_page_count, expected_pages))
+        errors.append(_msg)
+        checks.append({"check": "pdf_paginas_conteo", "ok": False,
+                       "errors": [_msg], "path": None})
     reviews = [f["path"] for f in files if f["type"] == "review_jpg"]
     if reviews:
         add("jpgs_revision", validate_review_jpgs(reviews, expected_pages))

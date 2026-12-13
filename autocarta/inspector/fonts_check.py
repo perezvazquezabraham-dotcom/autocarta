@@ -17,11 +17,15 @@ import sqlite3
 import struct
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 _FONT_EXTS = {".ttf", ".otf", ".ttc", ".otc"}
 _FONTS_CACHE_VERSION = 2
 _FONTS_CACHE_LOCK = threading.RLock()
 _FONTS_CACHE: dict[tuple, dict] = {}
+_DIR_SIG_POOL: ThreadPoolExecutor | None = None
+_FROZEN_SIG_TLS = threading.local()
 
 
 def _decode_name(raw: bytes, platform: int, encoding: int) -> str:
@@ -202,12 +206,16 @@ _DEFAULT_REGISTRY_FONTS = _registry_fonts
 def _registry_cache_signature() -> tuple:
     if _registry_fonts is not _DEFAULT_REGISTRY_FONTS:
         raw = json.dumps(_registry_fonts(), sort_keys=True, ensure_ascii=False,
-                         separators=(",", ":"))
+                         separators=(",", ":"), default=str)
         return ("values", hashlib.sha256(raw.encode("utf-8")).hexdigest())
     try:
         import winreg
     except ImportError:
         return (None, None)
+    # QueryInfoKey: nº de valores + fecha de última escritura de la clave.
+    # Enumerar nombres/valores costaría varios ms en cada hit de preview;
+    # Windows actualiza esa fecha al añadir/quitar/cambiar cualquier valor,
+    # así que instalar o re-apuntar una fuente sí cambia la firma (<0.1 ms).
     signature = []
     sub = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
     for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
@@ -220,48 +228,80 @@ def _registry_cache_signature() -> tuple:
     return tuple(signature)
 
 
+def _one_fonts_dir_signature(directory: str) -> tuple:
+    suffixes = tuple(_FONT_EXTS)
+    items = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if not (name.endswith(suffixes)
+                        or name.lower().endswith(suffixes)):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                items.append((name, st.st_size, st.st_mtime_ns))
+    except OSError:
+        pass
+    return (os.path.normcase(os.path.abspath(directory)),
+            len(items), tuple(items))
+
+
 def _fonts_dirs_signature(dirs: list[str]) -> tuple:
-    signature = []
-    for directory in dirs:
-        count = 0
-        # Huella por archivo (nombre+tamaño+mtime): los agregados solos colisionan
-        # cuando se reemplaza un archivo por otro de igual tamaño con el mismo
-        # mtime (NTFS tiene granularidad de milisegundos).
-        digest = hashlib.sha256()
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    name = entry.name
-                    dot = name.rfind(".")
-                    if dot < 0 or name[dot:].lower() not in _FONT_EXTS:
-                        continue
-                    try:
-                        st = entry.stat()
-                    except OSError:
-                        continue
-                    count += 1
-                    digest.update(
-                        f"{os.path.normcase(name)}|{st.st_size}|{st.st_mtime_ns};".encode())
-        except OSError:
-            pass
-        signature.append((os.path.normcase(os.path.abspath(directory)),
-                          count, digest.hexdigest()))
-    return tuple(signature)
+    # Huella por archivo (nombre+tamaño+mtime_ns) como tuplas: los agregados
+    # solos colisionan cuando se reemplaza un archivo por otro de igual
+    # tamaño con el mismo mtime. Sin hash ni ordenación: hashear y ordenar
+    # ~800 entradas costaba ~1 ms en cada hit de preview; el orden del FS es
+    # estable sin cambios y, si variara, solo habría una revalidación de
+    # caché de más, nunca un falso acierto. Con varias carpetas se escanean
+    # en paralelo (pool perezoso y persistente): ~2.3 -> ~1.7 ms.
+    global _DIR_SIG_POOL
+    dirs = list(dirs)
+    if len(dirs) < 3:
+        return tuple(_one_fonts_dir_signature(d) for d in dirs)
+    if _DIR_SIG_POOL is None:
+        with _FONTS_CACHE_LOCK:
+            if _DIR_SIG_POOL is None:
+                _DIR_SIG_POOL = ThreadPoolExecutor(max_workers=4)
+    return tuple(_DIR_SIG_POOL.map(_one_fonts_dir_signature, dirs))
 
 
 def fast_fonts_signature() -> tuple:
-    """Firma rápida (~0.05 ms) de directorios y registro de fuentes de Windows.
+    """Firma rápida de fuentes: huella por archivo + registro.
 
-    Detecta en vivo cuando el usuario instala o quita una fuente sin reiniciar.
+    La huella por archivo (nombre+tamaño+``mtime_ns`` vía ``os.scandir``)
+    detecta también sobrescribir un ``.ttf/.otf`` in-place, que no mueve el
+    ``mtime`` de la carpeta. Sigue siendo rápida (unos pocos ms).
     """
-    dirs = _base_font_dirs()
-    dir_sig = []
-    for d in dirs:
-        try:
-            dir_sig.append((os.path.normcase(os.path.abspath(d)), os.stat(d).st_mtime_ns))
-        except OSError:
-            dir_sig.append((os.path.normcase(os.path.abspath(d)), None))
-    return (tuple(dir_sig), _registry_cache_signature())
+    frozen = getattr(_FROZEN_SIG_TLS, "value", None)
+    if frozen is not None:
+        return frozen
+    return (_fonts_dirs_signature(_base_font_dirs()), _registry_cache_signature())
+
+
+@contextmanager
+def frozen_fonts_signature():
+    """Foto de la firma para una operación (p. ej. un render de preview).
+
+    Dentro de la operación, ``fast_fonts_signature()`` devuelve la foto sin
+    reescanear (un render la consulta una vez por fuente: ~7 escaneos serían
+    ~10 ms extra). Al salir se descarta: la siguiente operación recalcula y
+    detecta cualquier cambio in-place entre operaciones.
+    """
+    depth = getattr(_FROZEN_SIG_TLS, "depth", 0)
+    if depth == 0:
+        _FROZEN_SIG_TLS.value = fast_fonts_signature()
+    _FROZEN_SIG_TLS.depth = depth + 1
+    try:
+        yield _FROZEN_SIG_TLS.value
+    finally:
+        if depth == 0:
+            _FROZEN_SIG_TLS.depth = 0
+            _FROZEN_SIG_TLS.value = None
+        else:
+            _FROZEN_SIG_TLS.depth = depth
 
 
 def _fonts_cache_path() -> str:

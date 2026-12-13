@@ -173,6 +173,23 @@ def test_get_bootstrap_exposes_render_engine(tmp_path, monkeypatch):
     assert boot["render_engine"]["effective_engine"] == "native"
 
 
+def _write_valid_ps_file(path, kind):
+    """Archivo mínimo válido de Photoshop para que el QA real (P3) lo audite.
+
+    JPG RGB legible, PDF CMYK a 300 DPI efectivos y TIFF CMYK a 300 DPI:
+    el validador comprueba canales/DPI/páginas de verdad, sin relajarlo.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if kind == "jpg":
+        Image.new("RGB", (32, 32), (180, 40, 40)).save(path, format="JPEG")
+    elif kind == "pdf":
+        Image.fromarray(np.full((64, 64, 4), 30, dtype=np.uint8), "CMYK").save(
+            path, format="PDF", resolution=300.0)
+    else:
+        Image.fromarray(np.full((64, 64, 4), 30, dtype=np.uint8), "CMYK").save(
+            path, format="TIFF", dpi=(300, 300))
+
+
 def _run_doctor_ok(monkeypatch):
     monkeypatch.setattr(
         "autocarta.doctor.run_doctor",
@@ -425,22 +442,19 @@ def test_export_photoshop_includes_editable_jpg_and_pdf(tmp_path, monkeypatch):
     assert bridge.set_photoshop_exe(str(exe))["ok"] is True
 
     def _fake_export(source_tif, db_path, template_id, out_dir, **kwargs):
-        os.makedirs(os.path.join(out_dir, "jpg"), exist_ok=True)
-        os.makedirs(os.path.join(out_dir, "pdf"), exist_ok=True)
         editable = os.path.join(out_dir, "editable.tif")
-        with open(editable, "wb") as fh:
-            fh.write(b"II*\x00")
-        with open(os.path.join(out_dir, "jpg", "pag1_review.jpg"), "wb") as fh:
-            fh.write(b"jpg")
-        with open(os.path.join(out_dir, "pdf", "pag1_print.pdf"), "wb") as fh:
-            fh.write(b"pdf")
+        _write_valid_ps_file(editable, "tif")
+        _write_valid_ps_file(os.path.join(out_dir, "jpg", "pag1_review.jpg"), "jpg")
+        _write_valid_ps_file(os.path.join(out_dir, "pdf", "pag1_print.pdf"), "pdf")
         return {"ok": True, "editable_tiff": editable}
 
     monkeypatch.setattr("autocarta.exporter.photoshop_exporter.export_updated_tiff",
                         _fake_export)
 
+    # icc_profile="none": el fake no embebe ICC FOGRA39; el QA real sigue
+    # validando JPG legible y PDF CMYK/300 DPI/páginas sin fingir un perfil.
     res = bridge.export_formats(
-        [tid], "General",
+        [tid], "General", icc_profile="none",
         formats={"jpg": True, "pdf_cmyk": True, "tif_editable": True},
         output_dir=str(tmp_path / "salida_ps"))
     assert res["ok"] is True, res
@@ -531,20 +545,19 @@ def test_photoshop_export_two_templates_same_menu_no_duplicate_pdf_move(tmp_path
     calls = {"n": 0}
     def _fake_ps_export(src, db, tid, out_dir, **kwargs):
         calls["n"] += 1
-        os.makedirs(os.path.join(out_dir, "jpg"), exist_ok=True)
-        os.makedirs(os.path.join(out_dir, "pdf"), exist_ok=True)
         tag = "pag01" if calls["n"] == 1 else "pag02"
         ed = os.path.join(out_dir, f"carta_{calls['n']}_editable.tif")
-        for p in (ed, os.path.join(out_dir, "jpg", f"{tag}_review.jpg"),
-                  os.path.join(out_dir, "pdf", f"{tag}_print.pdf")):
-            with open(p, "wb") as fh:
-                fh.write(b"DATA")
+        _write_valid_ps_file(ed, "tif")
+        _write_valid_ps_file(os.path.join(out_dir, "jpg", f"{tag}_review.jpg"), "jpg")
+        _write_valid_ps_file(os.path.join(out_dir, "pdf", f"{tag}_print.pdf"), "pdf")
         return {"ok": True, "editable_tiff": ed}
 
     monkeypatch.setattr(PE, "export_updated_tiff", _fake_ps_export)
     out_dir = tmp_path / "salida_comidas"
+    # icc_profile="none": igual que arriba, QA real sin fingir ICC embebido.
     res = bridge.export_formats(
         [imp1["template_id"], imp2["template_id"]], "General",
+        icc_profile="none",
         formats={"tif_editable": True, "jpg": True, "pdf_cmyk": True,
                  "organize_by_menu": True, "flat_output": True},
         output_dir=str(out_dir))

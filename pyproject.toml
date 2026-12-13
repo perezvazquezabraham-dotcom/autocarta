@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autocarta"
-version = "1.24.2"
+version = "1.25.0"
 description = "AutoCarta: inspect, price and export 300 DPI CMYK menu cards without Photoshop"
 readme = "README.md"
 requires-python = ">=3.10"

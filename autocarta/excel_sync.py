@@ -60,7 +60,25 @@ logger = logging.getLogger(__name__)
 _MENU_KEYWORDS = (("desayuno", "desayunos"), ("comida", "comidas"),
                   ("bebida", "bebidas"))
 _NAME_HEADERS = ("producto", "platillo", "nombre", "item", "dish")
-_PRICE_HEADERS = ("precio", "price", "pvp", "nuevo", "final")
+_PRICE_HEADERS = ("precio", "price", "pvp", "nuevo", "final", "importe",
+                  "costo", "monto", "valor", "tarifa", "total")
+# Encabezados que jamás son precio (E1): Cantidad/Índice/identificadores.
+# Se comparan contra ``canonical_name`` (sin acentos), por token completo.
+_NON_PRICE_HEADERS = frozenset({
+    "cantidad", "cant", "qty", "unidades", "pzas", "piezas", "sku", "clave",
+    "codigo", "calorias", "%", "porcentaje", "orden", "id", "#", "no", "num",
+    "numero"})
+_HEADER_TOKEN_RE = re.compile(r"[a-z0-9%#]+")
+
+
+def _is_non_price_header(norm: str) -> bool:
+    """True si el encabezado normalizado es de Cantidad/Índice/ID (nunca precio)."""
+    if not norm:
+        return False
+    if norm in _NON_PRICE_HEADERS:
+        return True
+    return any(tok in _NON_PRICE_HEADERS
+               for tok in _HEADER_TOKEN_RE.findall(norm))
 _SIM_THRESHOLD = 0.80
 _MATCH_MARGIN = 0.05
 _CROSS_CHANNEL_THRESHOLD = 0.90
@@ -142,6 +160,113 @@ def _file_variant_hint(xlsx_path) -> str:
 
 def _is_base_variant(name: str) -> bool:
     return canonical_name(name) in _BASE_VARIANTS
+
+
+# --------------------------------------------------------------------------- #
+# Porciones comparables y puerta de precios extremos (Ola 2A)                 #
+# --------------------------------------------------------------------------- #
+_PORTION_UNIT_RE = re.compile(
+    r"(?P<num>\d+\s*/\s*\d+(?:\.\d+)?|\d+(?:[.,]\d+)?)\s*"
+    r"(?P<unit>ml|cl|litros?|l|kg|gramos?|grs|gr|g|oz|onzas?|pzas?|piezas?|pz)\b",
+    re.IGNORECASE)
+
+
+def _portion_number(raw):
+    text = raw.replace(" ", "").replace(",", ".")
+    if "/" in text:
+        top, bottom = text.split("/", 1)
+        return float(top) / float(bottom)
+    return float(text)
+
+
+def _norm_portion_size(text):
+    """Normaliza una porción a forma comparable: ``500ml``, ``1000g``, ``3pz``.
+
+    Equivalencias: ``½ l``/``1/2 l``/``0.5 l``/``500 ml`` → ``500ml``;
+    ``1 l``/``1000 ml`` → ``1000ml``; ``kg`` → gramos; ``pza(s)``/``piezas``
+    → ``pz``; ``onzas`` → ``oz``. Sin número+unidad reconocible → ``None``.
+    """
+    if text is None or isinstance(text, bool):
+        return None
+    raw = str(text).replace("\xa0", " ")
+    raw = (raw.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+           .replace("⁄", "/"))
+    match = _PORTION_UNIT_RE.search(raw)
+    if not match:
+        return None
+    try:
+        value = _portion_number(match.group("num"))
+    except (ValueError, ZeroDivisionError):
+        return None
+    unit = match.group("unit").lower()
+    if unit in ("l", "litro", "litros"):
+        value *= 1000
+        canon = "ml"
+    elif unit == "cl":
+        value *= 10
+        canon = "ml"
+    elif unit == "ml":
+        canon = "ml"
+    elif unit == "kg":
+        value *= 1000
+        canon = "g"
+    elif unit in ("oz", "onza", "onzas"):
+        canon = "oz"
+    elif unit in ("g", "gr", "grs", "gramo", "gramos"):
+        canon = "g"
+    else:
+        canon = "pz"
+    number = str(int(value)) if float(value).is_integer() else ("%g" % value)
+    return f"{number}{canon}"
+
+
+def _extract_portion_from_name(name):
+    """Porción normalizada entre paréntesis del nombre, o ``None``."""
+    if not name:
+        return None
+    for chunk in reversed(re.findall(r"\(([^()]*)\)", str(name))):
+        normalized = _norm_portion_size(chunk)
+        if normalized:
+            return normalized
+    return None
+
+
+def _declared_portion(portion_field, name):
+    """Porción declarada: columna de porción primero, paréntesis después."""
+    normalized = _norm_portion_size(portion_field) if portion_field else None
+    if normalized:
+        return normalized
+    return _extract_portion_from_name(name)
+
+
+def _portion_conflict(row, product):
+    """True si Excel y catálogo declaran porciones comparables y distintas."""
+    excel_portion = _declared_portion(row.get("portion"), row.get("display_name"))
+    if not excel_portion:
+        return False
+    catalog_portion = _declared_portion(
+        product.get("portion"), product.get("display_name"))
+    return bool(catalog_portion) and catalog_portion != excel_portion
+
+
+def _outlier_reason(old_price, new_price):
+    """Motivo de precio extremo: caída >85%, subida >10x o precio diminuto."""
+    if old_price is None or new_price is None:
+        return None
+    try:
+        old = float(old_price)
+        new = float(new_price)
+    except (TypeError, ValueError):
+        return None
+    if old <= 0 or new <= 0:
+        return None
+    if new < 5 and old >= 50:
+        return "tiny_price"
+    if new / old < 0.15:
+        return "extreme_drop"
+    if new / old > 10:
+        return "extreme_increase"
+    return None
 
 
 def _effective_price_value(row):
@@ -247,18 +372,55 @@ def _detect_generic_header(rows):
                 continue
             if name_col is None and any(k in norm for k in _NAME_HEADERS):
                 name_col = j
-            if price_col is None and any(k in norm for k in _PRICE_HEADERS):
+            if price_col is None and not _is_non_price_header(norm) \
+                    and any(k in norm for k in _PRICE_HEADERS):
                 price_col = j
         if name_col is not None and price_col is not None and name_col != price_col:
             return i, name_col, price_col
     return None
 
 
+def _price_plausibility(values):
+    """Puntaje de una columna como candidata a precio (a mayor, mejor).
+
+    Penaliza medianas chicas (Cantidad/Índice con 1, 2, 3…), secuencias
+    consecutivas ``1..n`` y un solo valor chico repetido, para desempatar
+    por precio real y no por la columna más a la izquierda (E1).
+    """
+    nums = [float(v) for v in values or []]
+    if not nums:
+        return 0.0
+    ordered = sorted(nums)
+    n = len(ordered)
+    median = ordered[n // 2] if n % 2 else (
+        ordered[n // 2 - 1] + ordered[n // 2]) / 2.0
+    if median >= 10:
+        score = float(n)
+    elif median >= 5:
+        score = n * 0.35
+    else:
+        score = n * 0.08
+    if len(set(nums)) == n and all(v == int(v) for v in nums) \
+            and max(nums) - min(nums) == n - 1 and min(nums) <= 2:
+        score *= 0.05
+    if len(set(nums)) == 1 and nums[0] < 10:
+        score *= 0.1
+    return score
+
+
 def _infer_columns(rows):
     width = max((len(r) for r in rows), default=0)
+    if not width:
+        return None, None
+    denied = set()
+    for cells in rows[:10]:
+        for j, value in enumerate(cells):
+            norm = canonical_name(value)
+            if norm and _is_non_price_header(norm):
+                denied.add(j)
     sample = rows[:40]
     text_score = [0] * width
-    numeric_score = [0] * width
+    col_values = [[] for _ in range(width)]
     for cells in sample:
         for j in range(width):
             value = cells[j] if j < len(cells) else None
@@ -266,17 +428,23 @@ def _infer_columns(rows):
                 text = clean_text(value)
                 if text and _as_price(value) is None:
                     text_score[j] += 1
+                price = _as_price(value)
+                if price is not None:
+                    col_values[j].append(float(price))
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 if value >= 1:
-                    numeric_score[j] += 1
-    name_col = max(range(width), key=lambda j: (text_score[j], -j)) if width else None
-    if name_col is None or text_score[name_col] <= 0:
+                    col_values[j].append(float(value))
+    name_col = max(range(width), key=lambda j: (text_score[j], -j))
+    if text_score[name_col] <= 0:
         return None, None
-    price_col = max(range(width), key=lambda j: (numeric_score[j], -j)) if width else None
-    if price_col is not None and numeric_score[price_col] <= 0:
-        price_col = None
-    if price_col == name_col:
-        price_col = None
+    best_col, best_key = None, None
+    for j in range(width):
+        if j == name_col or j in denied:
+            continue
+        key = (_price_plausibility(col_values[j]), len(col_values[j]), -j)
+        if best_key is None or key > best_key:
+            best_key, best_col = key, j
+    price_col = best_col if best_key is not None and best_key[0] > 0 else None
     return name_col, price_col
 
 
@@ -296,6 +464,7 @@ def _product(display_name, portion, section, price, row):
 
 def _parse_mvc(rows, start):
     products = []
+    excluded = 0
     section = ""
     for idx in range(start, len(rows)):
         cells = rows[idx]
@@ -303,13 +472,16 @@ def _parse_mvc(rows, start):
         if kind == "section":
             section = data or ""
             continue
+        if kind == "invalid_price":
+            excluded += 1
+            continue
         if kind != "product":
             continue
         name = clean_text(cells[1])
         if not name:
             continue
         products.append(_product(name, _clean_portion(cells[0]), section, data, idx + 1))
-    return products
+    return products, excluded
 
 
 _MVP_LABELS = ("default", "paquete")
@@ -332,6 +504,7 @@ def _parse_mvp(rows, hdr_idx):
         single_label = "paquete" if explicit == "paquete" \
             or label0 == "paquete" else "default"
     products = []
+    excluded = 0
     section = ""
     for idx in range(hdr_idx + 1, len(rows)):
         cells = rows[idx]
@@ -347,6 +520,7 @@ def _parse_mvp(rows, hdr_idx):
             if value is not None:
                 prices.setdefault(label, value)
         if not prices:
+            excluded += 1
             continue
         # Una sola columna: etiqueta explícita del encabezado (paquete o
         # default). En hojas S/PQ + C/PQ se respeta la etiqueta de cada
@@ -358,7 +532,7 @@ def _parse_mvp(rows, hdr_idx):
                            idx + 1)
         product["prices"] = prices
         products.append(product)
-    return products
+    return products, excluded
 
 
 def _parse_generic(rows):
@@ -375,8 +549,9 @@ def _parse_generic(rows):
         name_col, price_col = _infer_columns(rows)
         start = 0
         if name_col is None:
-            return []
+            return [], 0
     products = []
+    excluded = 0
     for idx in range(start, len(rows)):
         cells = rows[idx]
         name = clean_text(cells[name_col]) if name_col < len(cells) else None
@@ -392,23 +567,79 @@ def _parse_generic(rows):
             price = next((p for p in (_as_price(c) for c in cells)
                           if p is not None), None)
         if price is None:
+            excluded += 1
             continue
         product = _product(name, None, "", price, idx + 1)
         product["prices"] = {price_label: price}
         products.append(product)
-    return products
+    return products, excluded
+
+
+def _sheet_provenance(rows, fmt, excluded):
+    """Procedencia de la columna de precio y filas sin precio de una hoja (E1)."""
+    price_header, source = "", "inferred"
+    name_header = ""
+    if fmt == "mvp":
+        source = "mvp"
+        hdr = _mvp_header_index(rows)
+        if hdr is not None:
+            cols = _mvp_price_columns_extended(rows[hdr])
+            if cols and cols[0][0] < len(rows[hdr]):
+                price_header = clean_text(rows[hdr][cols[0][0]]) or ""
+            if len(rows[hdr]) > 1:
+                name_header = clean_text(rows[hdr][1]) or ""
+    elif fmt == "mvc":
+        source = "mvc"
+        hdr = _detect_mvc_header(rows)
+        if hdr is not None and len(rows[hdr]) > 9:
+            price_header = clean_text(rows[hdr][9]) or ""
+            name_header = clean_text(rows[hdr][1]) or ""
+    else:
+        header = _detect_generic_header(rows)
+        if header is not None:
+            source = "explicit"
+            hdr_idx, name_col, price_col = header
+            if price_col is not None and price_col < len(rows[hdr_idx]):
+                price_header = clean_text(rows[hdr_idx][price_col]) or ""
+            if name_col < len(rows[hdr_idx]):
+                name_header = clean_text(rows[hdr_idx][name_col]) or ""
+        else:
+            name_col, price_col = _infer_columns(rows)
+            if rows and price_col is not None and price_col < len(rows[0]) \
+                    and isinstance(rows[0][price_col], str):
+                price_header = clean_text(rows[0][price_col]) or ""
+            if rows and name_col is not None and name_col < len(rows[0]) \
+                    and isinstance(rows[0][name_col], str):
+                name_header = clean_text(rows[0][name_col]) or ""
+    return {
+        "price_col_header": price_header,
+        "column_source": source,
+        "needs_confirmation": source == "inferred" or not price_header,
+        "name_col_header": name_header,
+        "excluded_no_price_count": excluded,
+    }
+
+
+def _parse_sheet_rows_meta(rows):
+    """Como ``_parse_sheet_rows`` pero además devuelve la procedencia (E1)."""
+    hdr = _mvp_header_index(rows)
+    if hdr is not None:
+        products, excluded = _parse_mvp(rows, hdr)
+        return "mvp", products, _sheet_provenance(rows, "mvp", excluded)
+    mvc_hdr = _detect_mvc_header(rows)
+    if mvc_hdr is not None:
+        products, excluded = _parse_mvc(rows, mvc_hdr + 1)
+        return "mvc", products, _sheet_provenance(rows, "mvc", excluded)
+    if _looks_like_mvc(rows):
+        products, excluded = _parse_mvc(rows, 0)
+        return "mvc", products, _sheet_provenance(rows, "mvc", excluded)
+    products, excluded = _parse_generic(rows)
+    return "generic", products, _sheet_provenance(rows, "generic", excluded)
 
 
 def _parse_sheet_rows(rows):
-    hdr = _mvp_header_index(rows)
-    if hdr is not None:
-        return "mvp", _parse_mvp(rows, hdr)
-    mvc_hdr = _detect_mvc_header(rows)
-    if mvc_hdr is not None:
-        return "mvc", _parse_mvc(rows, mvc_hdr + 1)
-    if _looks_like_mvc(rows):
-        return "mvc", _parse_mvc(rows, 0)
-    return "generic", _parse_generic(rows)
+    fmt, products, _meta = _parse_sheet_rows_meta(rows)
+    return fmt, products
 
 
 # --------------------------------------------------------------------------- #
@@ -425,11 +656,13 @@ def inspect_excel_sheets(xlsx_path: str, brand_code: str = "",
             "No se pudo abrir el Excel. Revisa que sea un archivo .xlsx válido "
             "y que no esté abierto en Excel u otro programa.")}
     sheets = []
+    sheet_meta = {}
     file_hint = _file_variant_hint(xlsx_path)
     active_norm = canonical_name(active_variant)
     try:
         for title in wb.sheetnames:
-            fmt, products = _parse_sheet_rows(_read_rows(wb[title]))
+            fmt, products, meta = _parse_sheet_rows_meta(_read_rows(wb[title]))
+            sheet_meta[title] = meta
             sheet_hint = _variant_hint(title)
             hint = sheet_hint or file_hint
             if sheet_hint:
@@ -451,6 +684,11 @@ def inspect_excel_sheets(xlsx_path: str, brand_code: str = "",
                 "selected_by_default": selected,
                 "row_count": len(products),
                 "sample_names": [p["display_name"] for p in products[:3]],
+                "price_col_header": meta["price_col_header"],
+                "column_source": meta["column_source"],
+                "needs_confirmation": meta["needs_confirmation"],
+                "name_col_header": meta["name_col_header"],
+                "excluded_no_price_count": meta["excluded_no_price_count"],
             })
     finally:
         wb.close()
@@ -459,6 +697,9 @@ def inspect_excel_sheets(xlsx_path: str, brand_code: str = "",
         "file_path": str(xlsx_path),
         "file_name": os.path.basename(xlsx_path),
         "sheets": sheets,
+        "sheet_meta": sheet_meta,
+        "excluded_no_price_count": sum(
+            m["excluded_no_price_count"] for m in sheet_meta.values()),
     }
 
 
@@ -683,7 +924,7 @@ def _parse_selected_with_formulas(xlsx_path, selected, inspection):
             menu = sel.get("menu_type") or \
                 info.get(title, {}).get("suggested_menu_type") or ""
             data_rows = _read_rows(wb[title])
-            _fmt, products = _parse_sheet_rows(data_rows)
+            _fmt, products, _meta = _parse_sheet_rows_meta(data_rows)
             if wb_formulas is not None and title in wb_formulas.sheetnames:
                 try:
                     warnings.extend(_formula_warnings_for_rows(
@@ -691,6 +932,15 @@ def _parse_selected_with_formulas(xlsx_path, selected, inspection):
                         _read_rows(wb_formulas[title])))
                 except Exception:  # noqa: BLE001 - aviso_best_effort
                     pass
+            elif wb_formulas is None:
+                # Sin sonda de fórmulas no se puede descartar una fórmula sin
+                # valor cacheado: se avisa y el canal se marca incompleto para
+                # protegerlo de falsas bajas.
+                warnings.append({
+                    "sheet": title, "row": 0, "cell": "", "dish": "",
+                    "menu_type": menu, "formula": "",
+                    "reason": "formula_probe_unavailable",
+                })
             for product in products:
                 excel_prices = {}
                 for label, value in (product.get("prices") or {}).items():
@@ -701,6 +951,7 @@ def _parse_selected_with_formulas(xlsx_path, selected, inspection):
                     excel_prices = {"default": _to_float(product["price"])}
                 out.append({
                     "row_id": f"{title}:{product['row']}",
+                    "row_num": product["row"],
                     "sheet_name": title,
                     "menu_type": menu,
                     "display_name": product["display_name"],
@@ -870,6 +1121,18 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         for row_id, group in stage_ambiguous.items():
             ambiguous.setdefault(row_id, {}).update(group)
 
+    # E2: candidatos con porción declarada incompatible (250 ml ≠ 500 ml) se
+    # vetan del auto-match; la fila queda para revisión, jamás pisa el precio
+    # del otro tamaño.
+    portion_vetoes = {}
+
+    def _offer(candidates, row, product, score, method):
+        if _portion_conflict(row, product):
+            portion_vetoes.setdefault(row["row_id"], {})[product["id"]] = \
+                _candidate(row, product, score, method)
+        else:
+            candidates.append(_candidate(row, product, score, method))
+
     direct = []
     for row in excel_rows:
         for product in catalog:
@@ -877,7 +1140,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                 continue
             score = _match_score(row, product)
             if score >= _SIM_THRESHOLD:
-                direct.append(_candidate(row, product, score, "name"))
+                _offer(direct, row, product, score, "name")
     resolve_stage(direct, _SIM_THRESHOLD)
 
     cross_channel = []
@@ -890,8 +1153,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                 continue
             score = _match_score(row, product)
             if score >= _SIM_THRESHOLD:
-                cross_channel.append(_candidate(
-                    row, product, score, "other_channel"))
+                _offer(cross_channel, row, product, score, "other_channel")
     resolve_stage(cross_channel, _CROSS_CHANNEL_THRESHOLD, _SIM_THRESHOLD)
 
     if english_variant:
@@ -907,8 +1169,17 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                 score = bilingual_similarity(
                     row["display_name"], product["display_name"])
                 if score >= _BILINGUAL_THRESHOLD:
-                    bilingual.append(_candidate(row, product, score, "bilingual"))
+                    _offer(bilingual, row, product, score, "bilingual")
         resolve_stage(bilingual, _BILINGUAL_THRESHOLD)
+
+    pre_veto_ambiguous = set(ambiguous)
+    portion_mismatch_rows = set()
+    for row_id, group in portion_vetoes.items():
+        if row_id in matched_rows:
+            continue
+        ambiguous.setdefault(row_id, {}).update(group)
+        portion_mismatch_rows.add(row_id)
+        review_products.update(group)
 
     matched = []
     for candidate in assignments:
@@ -917,6 +1188,7 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         new_price = row["excel_price"]
         row_prices = row.get("excel_prices") or {}
         current_label_prices, price_changes = {}, []
+        outlier_reasons = []
         legacy_labels = []
         for label in sorted(row_prices):
             key = (product["id"], label)
@@ -945,11 +1217,17 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                 continue
             current_label_prices[label] = label_old
             if abs(label_old - row_prices[label]) > 1e-9:
-                price_changes.append({
+                change = {
                     "price_label": label,
                     "current_price": label_old,
                     "excel_price": row_prices[label],
-                })
+                }
+                reason = _outlier_reason(label_old, row_prices[label])
+                if reason:
+                    change["is_outlier"] = True
+                    change["outlier_reason"] = reason
+                    outlier_reasons.append(reason)
+                price_changes.append(change)
         # Compatibilidad heredada SOLO para etiquetas no estándar (ni
         # "default" ni "paquete") en catálogos viejos: nunca entre
         # etiquetas explícitas distintas.
@@ -957,11 +1235,17 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
                 and old_price is not None and new_price is not None \
                 and abs(old_price - new_price) > 1e-9:
             current_label_prices["default"] = old_price
-            price_changes.append({
+            legacy_change = {
                 "price_label": "default",
                 "current_price": old_price,
                 "excel_price": new_price,
-            })
+            }
+            reason = _outlier_reason(old_price, new_price)
+            if reason:
+                legacy_change["is_outlier"] = True
+                legacy_change["outlier_reason"] = reason
+                outlier_reasons.append(reason)
+            price_changes.append(legacy_change)
         item = {
             "product_id": product["id"],
             "display_name": product["display_name"],
@@ -981,6 +1265,10 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
         if candidate["matched_other_channel"]:
             item["matched_other_channel"] = True
             item["other_channel"] = candidate["other_channel"]
+        if outlier_reasons:
+            item["is_outlier"] = True
+            item["outlier_reason"] = outlier_reasons[0]
+            item["needs_confirmation"] = True
         matched.append(item)
     matched.sort(key=lambda m: m["product_id"])
 
@@ -1054,45 +1342,95 @@ def diff_excel_vs_catalog(xlsx_path: str, db_path: str, brand_id: int,
             continue
         options = sorted(group.values(), key=lambda c: (
             -c["score"], c["product_id"]))
+        reason = "portion_mismatch" if (
+            row["row_id"] in portion_mismatch_rows
+            and row["row_id"] not in pre_veto_ambiguous) else "ambiguous_match"
+        excel_portion = _declared_portion(
+            row.get("portion"), row.get("display_name")) or (row.get("portion") or "")
+        candidates = []
+        for cand in options:
+            pid = cand["product_id"]
+            final_price = prices_by_label.get((pid, "default"))
+            if final_price is None:
+                final_price = prices.get(pid)
+            catalog_portion = _declared_portion(
+                cand["product"].get("portion"),
+                cand["product"].get("display_name")) or (
+                    cand["product"].get("portion") or "")
+            candidates.append({
+                "product_id": pid,
+                "display_name": cand["product"]["display_name"],
+                "menu_type": cand["product"]["menu_type"],
+                "score": round(cand["score"], 4),
+                "match_method": cand["method"],
+                "matched_other_channel": cand["matched_other_channel"],
+                "other_channel": cand["other_channel"],
+                "current_price": prices.get(pid),
+                "final_price": final_price,
+                "excel_price": row["excel_price"],
+                "portion": catalog_portion,
+                "section": cand["product"].get("section") or "",
+                "excel_name": row["display_name"],
+                "sheet_name": row["sheet_name"],
+                "row_num": row.get("row_num"),
+                "reason": reason,
+            })
         ambiguous_matches.append({
             "row_id": row["row_id"],
             "sheet_name": row["sheet_name"],
+            "row_num": row.get("row_num"),
             "excel_name": row["display_name"],
             "menu_type": row["menu_type"],
-            "reason": "ambiguous_match",
-            "candidates": [{
-                "product_id": c["product_id"],
-                "display_name": c["product"]["display_name"],
-                "menu_type": c["product"]["menu_type"],
-                "score": round(c["score"], 4),
-                "match_method": c["method"],
-                "matched_other_channel": c["matched_other_channel"],
-                "other_channel": c["other_channel"],
-            } for c in options],
+            "reason": reason,
+            "excel_price": row["excel_price"],
+            "excel_prices": row.get("excel_prices") or {},
+            "current_price": prices.get(options[0]["product_id"]) if options else None,
+            "final_price": candidates[0]["final_price"] if candidates else None,
+            "portion": excel_portion,
+            "section": row.get("section") or "",
+            "candidates": candidates,
         })
     ambiguous_matches.sort(key=lambda item: (item["sheet_name"], item["row_id"]))
 
+    excluded_by_sheet = {
+        s["sheet_name"]: s.get("excluded_no_price_count", 0)
+        for s in inspection.get("sheets", [])}
+    excluded_total = sum(
+        excluded_by_sheet.get(sel.get("sheet_name"), 0) for sel in selected)
+    probe_unavailable = any(
+        w.get("reason") == "formula_probe_unavailable" for w in formula_warnings)
+    summary = {
+        "excel_count": len(excel_rows),
+        "catalog_count": len(catalog),
+        "to_remove_count": len(to_remove),
+        "to_add_count": len(to_add),
+        "matched_count": len(matched),
+        "price_diffs_count": sum(1 for m in matched if m["price_differs"]),
+    }
+    # Contadores nuevos solo cuando aplican (>0): el contrato histórico del
+    # summary (igualdad exacta en tests/pantalla) no cambia en corridas limpias.
+    if ambiguous_matches:
+        summary["ambiguous_count"] = len(ambiguous_matches)
+    if excluded_total:
+        summary["excluded_no_price_count"] = excluded_total
     return {
         "ok": True,
         "file_path": str(xlsx_path),
         "file_name": os.path.basename(xlsx_path),
         "sheets": inspection["sheets"],
+        "sheet_meta": inspection.get("sheet_meta", {}),
         "available_pages": available_pages,
         "to_remove_candidates": to_remove,
         "to_add_candidates": to_add,
         "matched": matched,
         "ambiguous_matches": ambiguous_matches,
+        "ambiguous_count": len(ambiguous_matches),
+        "excluded_no_price_count": excluded_total,
         "formula_warnings": formula_warnings,
+        "formula_probe_unavailable": probe_unavailable,
         "has_uncached_formulas": bool(formula_warnings),
         "incomplete_channels": incomplete_channels,
-        "summary": {
-            "excel_count": len(excel_rows),
-            "catalog_count": len(catalog),
-            "to_remove_count": len(to_remove),
-            "to_add_count": len(to_add),
-            "matched_count": len(matched),
-            "price_diffs_count": sum(1 for m in matched if m["price_differs"]),
-        },
+        "summary": summary,
     }
 
 
@@ -1450,8 +1788,16 @@ def _update_targets(update):
     return [(str(update.get("price_label") or "default"), value)]
 
 
-def _apply_price_updates(conn, brand_id, variant_id, updates):
+def _apply_price_updates(conn, brand_id, variant_id, updates,
+                         confirm_outliers=None):
+    """Aplica precios; devuelve ``(aplicados, rechazados_outlier)``.
+
+    Sin confirmación explícita (``confirm_outlier=True`` por actualización o
+    ``confirm_outliers`` global/por producto) ningún precio extremo pisa la
+    BD: queda en la lista de rechazados para reportarlo (E1).
+    """
     applied = []
+    rejected = []
     now = _now()
     for update in updates or []:
         if not isinstance(update, dict):
@@ -1493,6 +1839,24 @@ def _apply_price_updates(conn, brand_id, variant_id, updates):
             if effective is not None and int(price_row["active_in_variant"] or 0) == 1 \
                     and abs(effective - _to_float(new_price)) <= 1e-9:
                 continue
+            confirmed = confirm_outliers is True \
+                or update.get("confirm_outlier") is True \
+                or (isinstance(confirm_outliers, (set, frozenset, list, tuple))
+                    and product_id in confirm_outliers)
+            reason = _outlier_reason(effective, _to_float(new_price)) \
+                if effective is not None else None
+            if reason and not confirmed:
+                rejected.append({
+                    "product_id": product_id,
+                    "price_label": price_label,
+                    "current_price": effective,
+                    "excel_price": _to_float(new_price),
+                    "new_price": _to_float(new_price),
+                    "is_outlier": True,
+                    "outlier_reason": reason,
+                    "reason": reason,
+                })
+                continue
             # current_price (precio original) se conserva; cambian
             # final_price y raw_excel_price con el precio del Excel.
             conn.execute(
@@ -1503,7 +1867,7 @@ def _apply_price_updates(conn, brand_id, variant_id, updates):
                 "SELECT * FROM product_prices WHERE id=?", (price_row["id"],)).fetchone())
             applied.append((price_row["id"], before, after, "excel_sync"))
     if not applied:
-        return 0
+        return 0, rejected
     cur = conn.execute(
         "INSERT INTO change_batches (source_type, description, metadata_json,"
         " created_at) VALUES ('excel_sync','Excel sync price updates',?,?)",
@@ -1524,7 +1888,7 @@ def _apply_price_updates(conn, brand_id, variant_id, updates):
              after["raw_excel_price"], change_type,
              json.dumps(before, sort_keys=True) if before else None,
              json.dumps(after, sort_keys=True), now))
-    return len(applied)
+    return len(applied), rejected
 
 
 def _plan_additions_in_art(conn, additions):
@@ -1569,6 +1933,84 @@ def _plan_additions_in_art(conn, additions):
     return text_fixes, planned_in_art, catalog_only
 
 
+def _confirmed_outlier_ids(decisions):
+    """``True`` (todos) o conjunto de ``product_id`` confirmados como outlier."""
+    raw = None
+    if isinstance(decisions, dict):
+        for key in ("confirmed_outliers", "confirm_outliers", "confirm_outlier"):
+            if decisions.get(key) is not None:
+                raw = decisions.get(key)
+                break
+    if raw is True:
+        return True
+    ids = set()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        for item in raw:
+            if isinstance(item, dict):
+                pid = item.get("product_id")
+                if pid is not None:
+                    ids.add(pid)
+            elif item is not None:
+                ids.add(item)
+    return ids
+
+
+def _ambiguous_resolution_updates(decisions):
+    """Convierte ``ambiguous_resolutions`` en actualizaciones de precio (E3).
+
+    Valida asignación única: un producto no puede recibir dos filas y una
+    fila no puede ir a dos productos; lo duplicado se rechaza y se reporta.
+    Devuelve ``(updates, rechazadas)``.
+    """
+    raw = decisions.get("ambiguous_resolutions") if isinstance(decisions, dict) else None
+    updates, rejected = [], []
+    seen_products, seen_rows = {}, {}
+    for resolution in raw or []:
+        if not isinstance(resolution, dict):
+            rejected.append({"reason": "invalid_resolution", "resolution": resolution})
+            continue
+        product_id = resolution.get("product_id")
+        price = resolution.get("excel_price")
+        if price is None:
+            price = resolution.get("new_price")
+        if price is None:
+            price = resolution.get("price")
+        has_multi = isinstance(resolution.get("excel_prices"), dict) \
+            or isinstance(resolution.get("new_prices"), dict) \
+            or isinstance(resolution.get("price_changes"), list)
+        row_id = resolution.get("row_id")
+        if product_id is None or (price is None and not has_multi):
+            rejected.append({
+                "product_id": product_id, "row_id": row_id,
+                "reason": "invalid_resolution",
+            })
+            continue
+        if product_id in seen_products:
+            rejected.append({
+                "product_id": product_id, "row_id": row_id,
+                "reason": "duplicate_product_assignment",
+            })
+            continue
+        if row_id is not None and row_id in seen_rows \
+                and seen_rows[row_id] != product_id:
+            rejected.append({
+                "product_id": product_id, "row_id": row_id,
+                "reason": "duplicate_row_assignment",
+            })
+            continue
+        seen_products[product_id] = row_id
+        if row_id is not None:
+            seen_rows[row_id] = product_id
+        update = dict(resolution)
+        update["product_id"] = product_id
+        if price is not None and update.get("excel_price") is None \
+                and update.get("new_price") is None \
+                and not isinstance(update.get("excel_prices"), dict):
+            update["excel_price"] = price
+        updates.append(update)
+    return updates, rejected
+
+
 def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
                                decisions: dict) -> dict:
     """Aplica quitar/agregar/precio en una sola transacción y planea el arte."""
@@ -1583,8 +2025,13 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
             conn, brand_id, variant_id, decisions.get("removals"))
         inserted = _apply_additions(
             conn, brand_id, variant_id, decisions.get("additions"))
-        prices_updated = _apply_price_updates(
-            conn, brand_id, variant_id, decisions.get("price_updates"))
+        resolution_updates, rejected_resolutions = \
+            _ambiguous_resolution_updates(decisions)
+        _all_updates = list(decisions.get("price_updates") or []) \
+            + resolution_updates
+        prices_updated, rejected_outliers = _apply_price_updates(
+            conn, brand_id, variant_id, _all_updates,
+            _confirmed_outlier_ids(decisions))
         # A2: las operaciones de arte se planean y se encolan duraderas en
         # la MISMA transacción que el catálogo (atómico: o todo o nada).
         text_fixes, added_in_art, added_catalog_only = _plan_additions_in_art(
@@ -1642,6 +2089,9 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
             "added_catalog_only": added_catalog_only,
             "prices_updated": prices_updated,
         },
+        "rejected_outliers": rejected_outliers,
+        "outliers_rejected_count": len(rejected_outliers),
+        "rejected_ambiguous_resolutions": rejected_resolutions,
         "dish_removals": dish_removals,
         "text_fixes": text_fixes,
         # Alias que espera el frontend (misma lista, sin duplicar trabajo).

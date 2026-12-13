@@ -48,6 +48,7 @@ METRIC_DIRECTIONS: dict[str, str] = {
     "errors": "exact",
     "failures": "exact",
     "critical_failures": "exact",
+    "skipped_count": "exact",
     "score": "higher_is_better",
     "duration_s": "lower_is_better",
     "startup_import_ms_median": "lower_is_better",
@@ -111,10 +112,22 @@ def rel_path(path: Path | str, base: Path | None = None) -> str:
 
 def _dim_score(entry) -> float | None:
     value = None
+    metrics = None
     if isinstance(entry, Mapping):
         value = entry.get("score")
+        metrics = entry.get("metrics")
     elif entry is not None:
         value = getattr(entry, "score", None)
+        metrics = getattr(entry, "metrics", None)
+    # Dimension con 0 casos evaluados: sin evidencia pesa 0, jamas su puntaje.
+    if isinstance(metrics, Mapping):
+        evaluated = metrics.get("evaluated_count", metrics.get("cases_evaluated"))
+        if evaluated is not None and not isinstance(evaluated, bool):
+            try:
+                if float(evaluated) == 0:
+                    return 0.0
+            except (TypeError, ValueError):
+                pass
     if isinstance(value, bool) or value is None:
         return None
     try:
@@ -156,6 +169,31 @@ def validate_run_payload(data: dict) -> list[str]:
         errors.append("dims debe ser un objeto")
     if "scores" in data and not isinstance(data.get("scores"), Mapping):
         errors.append("scores debe ser un objeto")
+    dims = data.get("dims")
+    if isinstance(dims, Mapping):
+        # Nada de ocultar huecos tras un total: en una corrida completa
+        # (tier full) toda dimension obligatoria debe venir con puntaje;
+        # en tier fast el usuario elige el subconjunto a proposito.
+        # Y ninguna dimension presente puede venir con 0 casos evaluados.
+        if str(data.get("tier") or "").casefold() == "full":
+            for name in DIM_WEIGHTS:
+                if _dim_score(dims.get(name)) is None:
+                    errors.append("falta dimension obligatoria con puntaje: %s" % name)
+        for name, entry in dims.items():
+            if not isinstance(entry, Mapping):
+                continue
+            metrics = entry.get("metrics")
+            if not isinstance(metrics, Mapping):
+                continue
+            evaluated = metrics.get("evaluated_count", metrics.get("cases_evaluated"))
+            if evaluated is not None and not isinstance(evaluated, bool):
+                try:
+                    sin_evaluar = float(evaluated) == 0
+                except (TypeError, ValueError):
+                    sin_evaluar = False
+                if sin_evaluar:
+                    errors.append(
+                        "dimension %s sin casos evaluados (omitida): no puede aprobar" % name)
     return errors
 
 
