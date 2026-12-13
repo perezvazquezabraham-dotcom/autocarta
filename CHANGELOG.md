@@ -9,6 +9,15 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.24.2 — 2026-12-12 · Entregas atómicas sin colisión y estado persistente (Ola 2 auditoría: destinos únicos multi-plantilla, publicación reversible, cola de arte en SQLite y snapshots completos con `config.json`)
+
+- **Publicación y entregas (`exporter/publish_plan.py`, `webview_bridge.py`):**
+  - **A0 (unicidad de destinos):** lotes multi-plantilla con nombre personalizado conservan identificador estable por plantilla (`<base>_<slug>_...`) y validan unicidad canónica insensible a mayúsculas antes de tocar la carpeta destino.
+  - **A1 (publicación reversible y contrato previo):** `missing_formats`, tamaños >0 y fallo de XLSX solicitado se validan en staging antes de mover; cada destino reemplazado se respalda y revierte íntegro si falla cualquier movimiento; nunca se borran `*_export_report.json` ajenos; `Entrega_Resumen.txt/.csv` solo se genera en entregas sanas y sin rutas duplicadas.
+- **Consistencia de catálogo, cola de arte y versiones (`db/art_ops.py`, `db/schema.py`, `excel_sync.py`, `webview_bridge.py`, `webview_app/app.js`):**
+  - **A2 (cola duradera en SQLite):** las correcciones de texto y bajas aprobadas se guardan en `pending_art_ops` dentro de la misma transacción que los precios/catálogo, sobreviven reinicios y al exportar solo una plantilla en Photoshop se marcan aplicadas únicamente las `op_id` de esa plantilla (sin borrar las pendientes de otras).
+  - **A3 (snapshots y descarte completos):** guardar/restaurar versiones y descartar sesión ahora respaldan y reemplazan también el estado de proyecto en `config.json` (`global_text_edits`, `linked_complements`) preservando intactas las preferencias de máquina y UI.
+
 ## 1.24.1 — 2026-12-12 · Blindaje de sincronización Excel (Ola 1 auditoría: etiquetas paquete sin pisar base, altas con sección y 2 precios, protección ante fórmulas sin calcular y reimportación idempotente con vuelta al precio base)
 
 - **Sincronización Excel (`excel_sync.py`, `webview_app/app.js`):**

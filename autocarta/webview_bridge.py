@@ -31,6 +31,12 @@ from autocarta.pricing import DEFAULT_RULE, RULES, round_price, to_decimal
 logger = logging.getLogger("autocarta.bridge")
 _LINKS_HISTORY_LIMIT = 50
 
+# Claves de ``config.json`` que son estado DEL PROYECTO (no de la máquina):
+# viajan con snapshots/checkpoint de sesión y se restauran reemplazando.
+# Todo lo demás (photoshop_exe, masters_root, ui_state, licencia...) es
+# preferencia de esta PC y NUNCA se toca al restaurar una versión.
+PROJECT_STATE_CONFIG_KEYS = ("global_text_edits", "linked_complements")
+
 
 class _LazyModule:
     __slots__ = ("_module_name", "_global_name")
@@ -818,6 +824,88 @@ class AutoCartaBridge:
     def _get_window(self):
         return self._window if self._window is not None else self.__dict__.get("window")
 
+    def _mark_dirty(self, reason: str = "") -> None:
+        """Marca la sesión con cambios sin guardar (para descartar/guardar)."""
+        self._session_dirty = True
+
+    def _project_state_companion_path(self, sqlite_path: str) -> str:
+        return "%s.project_state.json" % sqlite_path
+
+    def _save_project_state_companion(self, sqlite_path: str) -> bool:
+        """Guarda las claves de proyecto de config.json junto a un respaldo SQLite."""
+        path = self._project_state_companion_path(sqlite_path)
+        try:
+            settings = self._settings()
+            payload = {key: deepcopy(settings[key])
+                       for key in PROJECT_STATE_CONFIG_KEYS if key in settings}
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+            return True
+        except Exception:
+            logger.debug("No se pudo guardar el estado de proyecto", exc_info=True)
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:
+                pass
+            return False
+
+    def _restore_project_state_companion(self, sqlite_path: str) -> bool:
+        """Restaura SOLO las claves de proyecto; las de máquina quedan intactas.
+
+        Reemplazo completo (no el merge de ``_save_settings``): si una clave
+        de la lista blanca no estaba en la versión, se elimina de config.json.
+        Sin archivo compañero (snapshots viejos) no toca nada y no falla.
+        """
+        path = self._project_state_companion_path(sqlite_path)
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if not isinstance(payload, dict):
+                return False
+        except (OSError, ValueError):
+            logger.debug("Compañero de proyecto ilegible: %s", path)
+            return False
+        data = self._settings()
+        for key in PROJECT_STATE_CONFIG_KEYS:
+            if key in payload:
+                data[key] = deepcopy(payload[key])
+            else:
+                data.pop(key, None)
+        try:
+            os.makedirs(self.workspace_dir, exist_ok=True)
+            cfg_path = os.path.join(self.workspace_dir, "config.json")
+            tmp = cfg_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, cfg_path)
+            return True
+        except OSError:
+            logger.debug("No se pudo restaurar el estado de proyecto", exc_info=True)
+            return False
+
+    def _pending_art_ops_rows(self, brand_id=None, template_ids=None,
+                              status: str = "pending") -> list:
+        """Filas de la cola duradera desde una conexión nueva (solo lectura)."""
+        from autocarta.db import art_ops
+
+        if self.db_path != ":memory:" and not os.path.isfile(self.db_path):
+            return []
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return art_ops.list_pending_art_ops(
+                conn, brand_id=brand_id, template_ids=template_ids, status=status)
+        finally:
+            conn.close()
+
     def _snapshot_session_start(self) -> None:
         """Respaldo rápido y silencioso del estado inicial de la sesión."""
         path = os.path.join(self.workspace_dir, "backups", "_session_start.sqlite")
@@ -835,6 +923,7 @@ class AutoCartaBridge:
                 dst.close()
                 src.close()
             os.replace(tmp, path)
+            self._save_project_state_companion(path)
         except Exception:
             pass
 
@@ -854,6 +943,7 @@ class AutoCartaBridge:
                     os.remove(side)
                 except OSError:
                     pass
+        self._restore_project_state_companion(src_path)
 
     def _repo(self) -> CatalogRepository:
         from autocarta.db.repository import CatalogRepository
@@ -1986,6 +2076,7 @@ class AutoCartaBridge:
         from autocarta import __version__ as app_version
 
         archive_open = self.consume_initial_archive()
+        pending_art_ops: list = []
         repo = self._repo()
         try:
             brands = [dict(r) for r in repo.conn.execute("SELECT * FROM brands ORDER BY id")]
@@ -2093,6 +2184,12 @@ class AutoCartaBridge:
                 item["shared_prices_from"] = meta.get("shared_prices_from")
                 item.pop("metadata_json", None)
                 templates.append(item)
+            try:
+                from autocarta.db import art_ops as _art_ops
+
+                pending_art_ops = _art_ops.list_pending_art_ops(repo.conn)
+            except Exception:
+                pending_art_ops = []
         finally:
             repo.close()
 
@@ -2143,6 +2240,7 @@ class AutoCartaBridge:
             "total_brands": recents.get("total_brands", len(brands)),
             "doctor": doctor_summary,
             "license": self.get_license_status(),
+            "pending_art_ops": pending_art_ops,
             "settings": settings,
             "ui_state": settings.get("ui_state") or {},
             "workspace": self.workspace_dir,
@@ -4770,6 +4868,86 @@ class AutoCartaBridge:
         finally:
             repo.close()
 
+        # A2: cola duradera fusionada con el payload (compatibilidad). La BD
+        # manda: lo ya aplicado jamás se re-aplica y lo de otras plantillas
+        # no participa en esta exportación.
+        from autocarta.db import art_ops as _art_ops
+
+        _pending_by_tid: dict | None = {}
+        _merged_text_payloads: list = []
+        _merged_removal_payloads: list = []
+        _pending_snapshot_rows: list = []
+        _template_id_set = {int(t) for t in template_ids}
+        _brand_by_tid = {int(r["id"]): int(r["brand_id"]) for r in tpl_rows}
+        try:
+            _conn = sqlite3.connect(self.db_path)
+            _conn.row_factory = sqlite3.Row
+            try:
+                _art_ops.ensure_pending_art_ops_table(_conn)
+                _pending_rows = _art_ops.list_pending_art_ops(
+                    _conn, template_ids=template_ids, status="pending")
+                _applied_dedupes = {
+                    r["dedupe_key"] for r in _art_ops.list_pending_art_ops(
+                        _conn, template_ids=template_ids, status="applied")}
+                _seen_dedupes = {r["dedupe_key"] for r in _pending_rows}
+                _new_ops = []
+                for _op_type, _items in (("text_fix", raw_text_fixes),
+                                         ("dish_removal", raw_dish_removals)):
+                    for _item in _items or []:
+                        if not isinstance(_item, dict):
+                            continue
+                        _raw_tid = _item.get("template_id")
+                        if _raw_tid is None:
+                            # Sin plantilla: solo se atribuye si se exporta una.
+                            if len(template_ids) != 1:
+                                continue
+                            _tid_res = int(template_ids[0])
+                        else:
+                            try:
+                                _tid_res = int(_raw_tid)
+                            except (TypeError, ValueError):
+                                continue
+                            if _tid_res not in _template_id_set:
+                                continue
+                        _dedupe = _art_ops.make_dedupe_key(
+                            _op_type, _item, _tid_res)
+                        if (_dedupe in _applied_dedupes
+                                or _dedupe in _seen_dedupes):
+                            continue
+                        _seen_dedupes.add(_dedupe)
+                        _new_ops.append({
+                            "op_type": _op_type,
+                            "payload": {**_item, "template_id": _tid_res},
+                            "brand_id": _brand_by_tid.get(_tid_res),
+                            "variant_id": (int(tpl_variants[_tid_res]["id"])
+                                           if _tid_res in tpl_variants else None),
+                        })
+                if _new_ops:
+                    _art_ops.enqueue_pending_art_ops(_conn, _new_ops)
+                    _conn.commit()
+                    _pending_rows = _art_ops.list_pending_art_ops(
+                        _conn, template_ids=template_ids, status="pending")
+            finally:
+                _conn.close()
+            _pending_snapshot_rows = list(_pending_rows)
+            for _row in _pending_rows:
+                _t = _row.get("template_id")
+                if _t is None and len(template_ids) == 1:
+                    _t = int(template_ids[0])
+                if _t is None or int(_t) not in _template_id_set:
+                    continue
+                _payload = dict(_row.get("payload") or {})
+                _payload["op_id"] = _row["op_id"]
+                _pending_by_tid.setdefault(int(_t), []).append(_row)
+                if _row["op_type"] == "text_fix":
+                    _merged_text_payloads.append(_payload)
+                elif _row["op_type"] == "dish_removal":
+                    _merged_removal_payloads.append(_payload)
+        except Exception:
+            logger.debug("No se pudo cargar la cola de arte para exportar",
+                         exc_info=True)
+            _pending_by_tid = None
+
         warnings = []
         if demo_watermark:
             warnings.append(
@@ -4955,16 +5133,24 @@ class AutoCartaBridge:
             warnings.append(
                 "Photoshop está abierto: se exportó el editable sin cerrar tu sesión (keep_open)."
             )
-        if not use_photoshop_editable and (raw_text_fixes or raw_dish_removals):
-            export_tids = {str(int(r["id"])) for r in tpl_rows}
+        _warn_fixes = (_merged_text_payloads if _pending_by_tid is not None
+                       else raw_text_fixes)
+        _warn_removals = (_merged_removal_payloads if _pending_by_tid is not None
+                          else raw_dish_removals)
+        if not use_photoshop_editable and (_warn_fixes or _warn_removals):
+            if _pending_by_tid is None:
+                export_tids = {str(int(r["id"])) for r in tpl_rows}
 
-            def _targets_export(items):
-                return [it for it in items if isinstance(it, dict)
-                        and (it.get("template_id") is None
-                             or str(it.get("template_id")) in export_tids)]
+                def _targets_export(items):
+                    return [it for it in items if isinstance(it, dict)
+                            and (it.get("template_id") is None
+                                 or str(it.get("template_id")) in export_tids)]
 
-            n_text = len(_targets_export(raw_text_fixes))
-            n_rem = len(_targets_export(raw_dish_removals))
+                n_text = len(_targets_export(raw_text_fixes))
+                n_rem = len(_targets_export(raw_dish_removals))
+            else:
+                n_text = len(_warn_fixes)
+                n_rem = len(_warn_removals)
             if n_text or n_rem:
                 partes = []
                 if n_text:
@@ -5166,6 +5352,7 @@ class AutoCartaBridge:
 
         text_fixes_applied_total: list[dict] = []
         dish_removals_applied_total = 0
+        _applied_candidate_ids: list[str] = []
         ps_total = 0
         ps_seen = 0
         was_ps_open = False
@@ -5189,9 +5376,20 @@ class AutoCartaBridge:
                     "Carta %d de %d · %s…" % (idx + 1, total_tpls, trow["name"]),
                     idx + 1, total_tpls)
                 tid = int(trow["id"])
-                tpl_fixes = [f for f in raw_text_fixes
-                             if isinstance(f, dict)
-                             and f.get("template_id") in (None, tid, str(tid))]
+                if _pending_by_tid is not None:
+                    tpl_fixes = []
+                    tpl_removals = []
+                    for _prow in _pending_by_tid.get(tid, []):
+                        _ppayload = dict(_prow.get("payload") or {})
+                        _ppayload["op_id"] = _prow["op_id"]
+                        if _prow["op_type"] == "text_fix":
+                            tpl_fixes.append(_ppayload)
+                        elif _prow["op_type"] == "dish_removal":
+                            tpl_removals.append(_ppayload)
+                else:
+                    tpl_fixes = [f for f in raw_text_fixes
+                                 if isinstance(f, dict)
+                                 and f.get("template_id") in (None, tid, str(tid))]
                 try:
                     seen = {(f.get("layer_index"), f.get("start"), f.get("end"),
                              f.get("old"), f.get("new")) for f in tpl_fixes}
@@ -5210,9 +5408,10 @@ class AutoCartaBridge:
                             tpl_fixes.append(fix)
                 except Exception:
                     pass
-                tpl_removals = [r for r in raw_dish_removals
-                                if isinstance(r, dict)
-                                and r.get("template_id") in (None, tid, str(tid))]
+                if _pending_by_tid is None:
+                    tpl_removals = [r for r in raw_dish_removals
+                                    if isinstance(r, dict)
+                                    and r.get("template_id") in (None, tid, str(tid))]
                 base_out = (os.path.join(staging, _menu_folder_label(trow["menu_type"]))
                             if organize_by_menu else staging)
                 os.makedirs(base_out, exist_ok=True)
@@ -5260,6 +5459,14 @@ class AutoCartaBridge:
                             dish_removals=tpl_removals or None,
                             **ps_kwargs)
                         reports.append(("photoshop", trow, report))
+                        # Candidatas a applied: solo se marcan si ok_final.
+                        _pend_rows = (_pending_by_tid or {}).get(tid, [])
+                        _applied_candidate_ids.extend(
+                            r["op_id"] for r in _pend_rows)
+                        if not _pend_rows:
+                            _applied_candidate_ids.extend(
+                                str(f["op_id"]) for f in tpl_fixes + tpl_removals
+                                if isinstance(f, dict) and f.get("op_id"))
                         warnings.extend(report.get("warnings") or [])
                         engines_used.append("photoshop")
                         engines_by_template[str(tid)] = "photoshop"
@@ -5667,8 +5874,8 @@ class AutoCartaBridge:
             except Exception as exc:
                 logger.debug("No se pudo generar el resumen de cambios en Excel: %s", exc)
                 warnings.append(
-                    "No se pudo generar el resumen de cambios en Excel. "
-                    "La exportación principal no se vio afectada.")
+                    "No se pudo generar el resumen de cambios en Excel; "
+                    "la exportación se detendrá antes de publicar.")
 
         # Ultimo checkpoint: si cancelaron aqui, no se mueve ni se sobrescribe
         # ningun archivo final; todo quedo solo en `staging`.
@@ -5676,60 +5883,121 @@ class AutoCartaBridge:
             return _export_cancelled_result(total_tpls)
         self._set_export_progress(True, 95, "Guardando archivos finales…",
                                   total_tpls, total_tpls)
-        moved_dirs = set()
-        if no_timestamp:
-            staging_abs = os.path.abspath(staging)
-            custom_raw = os.path.basename(str(custom_filename or "")).strip()
-            custom_stem = ""
-            if custom_raw:
-                custom_stem = _sanitize_filename(os.path.splitext(custom_raw)[0]
-                                                 or custom_raw, "carta")
-            planned_moves = []
-            for item in files:
-                src = os.path.abspath(str(item["path"]))
-                rel = os.path.relpath(src, staging_abs)
-                rel_dir = os.path.dirname(rel)
-                ext = os.path.splitext(rel)[1]
-                if custom_stem:
-                    if len(files) == 1:
-                        new_name = _sanitize_filename(custom_raw, "carta")
-                        stem, given_ext = os.path.splitext(new_name)
-                        if given_ext.lower() != ext.lower():
-                            new_name = (stem or custom_stem) + ext
-                    else:
-                        base = os.path.basename(rel)
-                        match = re.search(r"(_Pag_.*|_imprenta_.*|_export_report\.json)$",
-                                          base, re.I)
-                        new_name = custom_stem + (match.group(1) if match
-                                                  else "_" + base)
-                else:
-                    new_name = os.path.basename(rel)
-                target = os.path.join(export_parent, rel_dir, new_name)
-                try:
-                    safety.assert_not_master_file(target, protected_masters)
-                except safety.SafetyViolationError as sexc:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    msg = str(sexc)
-                    return {
-                        "ok": False, "blocked": True, "error": msg, "errors": [msg],
-                        "warnings": warnings, "out_dir": None, "files": [],
-                        "qa_ok": False, "elapsed_s": round(time.perf_counter() - t0, 3),
-                        "doctor": doc, **_engine_summary(),
-                    }
-                planned_moves.append((item, src, target))
-            for item, src, target in planned_moves:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                os.replace(src, target)
-                item["path"] = target
-                moved_dirs.add(os.path.dirname(target))
+        # Guarda de contrato ANTES de publicar (Incidencia A + A1): formato
+        # pedido sin archivo real en staging (incluido el XLSX de cambios)
+        # aborta sin tocar el destino ni escribir la Hoja de Entrega.
+        from autocarta.exporter.publish_plan import (
+            PublishPlanError, build_publish_plan, publish_plan_reversible,
+            validate_staging_contract)
+        _requested_types = []
+        if want_jpg:
+            _requested_types.append(("jpg", "review_jpg"))
+        if want_pdf:
+            _requested_types.append(("pdf_cmyk", "print_pdf"))
+        if want_editable:
+            _requested_types.append(("tif_editable", "editable_tiff"))
+        if want_changes_xlsx and not demo_watermark:
+            _requested_types.append(("include_changes_xlsx", "changes_xlsx"))
+        _present_types = set()
+        for _f in files:
+            _fp = str(_f.get("path") or "")
+            if _fp and os.path.isfile(_fp) and os.path.getsize(_fp) > 0:
+                _present_types.add(_f.get("type"))
+        missing_formats = [fmt for fmt, ftype in _requested_types
+                           if ftype not in _present_types]
+
+        def _publish_abort(msg: str, blocked: bool = False) -> dict:
             shutil.rmtree(staging, ignore_errors=True)
-            for folder in {export_parent} | moved_dirs:
+            if msg not in errors:
+                errors.append(msg)
+            return {"ok": False, "blocked": blocked,
+                    "error": "; ".join(errors), "out_dir": None,
+                    "files": [], "qa_ok": False,
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                    "errors": errors, "warnings": warnings,
+                    "missing_formats": missing_formats,
+                    "print_readiness": None, "delivery_sheet": None,
+                    "brand_codes": brand_codes, "missing_fonts": list(missing_fonts),
+                    "title_missing_fonts": list(title_missing_fonts),
+                    "font_fallback_forced": font_fallback_forced,
+                    "doctor": doc, **_engine_summary()}
+
+        # Plantilla de cada archivo: reportes (standalone/PS/nativo) y, como
+        # respaldo, el prefijo del nombre contra los slugs de las plantillas.
+        _file_tpl = {}
+        for _entry in reports:
+            _trow_e = _entry[1]
+            _rep = _entry[2]
+            _slug_rep = (_rep.get("slug") if isinstance(_rep, dict)
+                         else getattr(_rep, "slug", ""))
+            _rfiles = ((_rep.get("files") if isinstance(_rep, dict)
+                        else getattr(_rep, "files", [])) or [])
+            for _rf in _rfiles:
+                if isinstance(_rf, dict) and _rf.get("path"):
+                    _k = os.path.normcase(os.path.abspath(str(_rf["path"])))
+                    _file_tpl[_k] = (int(_trow_e["id"]), str(_slug_rep or ""))
+            if isinstance(_rep, dict) and _rep.get("editable_tiff"):
+                _k = os.path.normcase(os.path.abspath(str(_rep["editable_tiff"])))
+                _file_tpl.setdefault(_k, (int(_trow_e["id"]), ""))
+        _slug_to_tid: dict[str, set] = {}
+        for _trow_e in tpl_rows:
+            _cands = {_slug(_trow_e["name"])}
+            try:
+                _mp, _mm = self._find_manifest(int(_trow_e["id"]))
+                if _mm and _mm.get("slug"):
+                    _cands.add(_slug(str(_mm["slug"])))
+            except Exception:
+                pass
+            for _c in _cands:
+                _slug_to_tid.setdefault(_c.casefold(), set()).add(int(_trow_e["id"]))
+
+        def _enriched(item):
+            enriched = dict(item)
+            src = str(item.get("path") or "")
+            key = os.path.normcase(os.path.abspath(src)) if src else ""
+            if key in _file_tpl:
+                enriched["template_id"], enriched["template_slug"] = _file_tpl[key]
+            if not enriched.get("template_slug"):
+                stem = os.path.splitext(os.path.basename(src))[0]
+                derived = re.sub(r"(_Pag_.*|_imprenta_.*|_export_report)$", "",
+                                 stem, flags=re.I)
+                enriched["template_slug"] = derived
+                if enriched.get("template_id") is None:
+                    _match = _slug_to_tid.get(_slug(derived).casefold())
+                    if _match and len(_match) == 1:
+                        enriched["template_id"] = next(iter(_match))
+            return enriched
+
+        custom_raw = os.path.basename(str(custom_filename or "")).strip()
+        custom_stem = ""
+        if custom_raw:
+            custom_stem = _sanitize_filename(
+                os.path.splitext(custom_raw)[0] or custom_raw, "carta")
+        _dest_root = export_parent if no_timestamp else out_dir
+        try:
+            publish_plan = build_publish_plan(
+                [_enriched(f) for f in files], staging, _dest_root,
+                custom_stem=custom_stem if no_timestamp else "",
+                custom_filename=custom_raw if no_timestamp else "")
+        except PublishPlanError as exc:
+            return _publish_abort(str(exc))
+        _contract = validate_staging_contract(
+            publish_plan, staging_dir=staging,
+            missing_formats=missing_formats)
+        if not _contract["ok"]:
+            return _publish_abort("; ".join(_contract["errors"]))
+        if no_timestamp:
+            for _move in publish_plan:
                 try:
-                    for name in os.listdir(folder):
-                        if name.lower().endswith("_export_report.json"):
-                            os.remove(os.path.join(folder, name))
-                except OSError:
-                    pass
+                    safety.assert_not_master_file(_move.dst_path, protected_masters)
+                except safety.SafetyViolationError as sexc:
+                    return _publish_abort(str(sexc), blocked=True)
+            try:
+                publish_plan_reversible(publish_plan, staging_dir=staging)
+            except PublishPlanError as exc:
+                return _publish_abort(str(exc))
+            for _item, _move in zip(files, publish_plan):
+                _item["path"] = _move.dst_path
             file_list = []
             for item in files:
                 path = os.path.abspath(str(item["path"]))
@@ -5756,32 +6024,17 @@ class AutoCartaBridge:
                         if name.lower().endswith((".jpg", ".jpeg", ".pdf", ".tif", ".tiff")):
                             file_list.append({"type": "file", "path": full,
                                               "size": os.path.getsize(full), "exists": True})
+        # Sin rutas duplicadas como archivos distintos (conteo y Hoja limpios).
+        _seen_paths, _unique_files = set(), []
+        for _f in file_list:
+            _k = os.path.normcase(os.path.abspath(str(_f.get("path") or "")))
+            if _k and _k not in _seen_paths:
+                _seen_paths.add(_k)
+                _unique_files.append(_f)
+        file_list = _unique_files
         if not file_list or any(not f["exists"] or not f["size"] for f in file_list):
             qa_ok = False
             errors.append("archivos de salida faltantes o vacios")
-
-        # Guarda de contrato (Incidencia A): formato pedido sin archivo real
-        # nunca es ok=True silencioso; el faltante se nombra en errors.
-        _requested_types = []
-        if want_jpg:
-            _requested_types.append(("jpg", "review_jpg"))
-        if want_pdf:
-            _requested_types.append(("pdf_cmyk", "print_pdf"))
-        if want_editable:
-            _requested_types.append(("tif_editable", "editable_tiff"))
-        if want_changes_xlsx and not demo_watermark:
-            _requested_types.append(("include_changes_xlsx", "changes_xlsx"))
-        _present_types = {f["type"] for f in file_list
-                          if f.get("exists") and f.get("size")}
-        missing_formats = [fmt for fmt, ftype in _requested_types
-                           if ftype not in _present_types]
-        for _fmt, _ftype in _requested_types:
-            if _ftype not in _present_types:
-                qa_ok = False
-                errors.append(
-                    "Formato solicitado no generado: %s (%s); "
-                    "revisa el motor de exportacion y vuelve a intentarlo."
-                    % (_fmt, _ftype))
 
         font_resolutions = []
         for entry in reports:
@@ -5864,7 +6117,10 @@ class AutoCartaBridge:
                     for _issue in _failing_issues:
                         if _issue not in warnings:
                             warnings.append(_issue)
-                if file_list and out_dir and os.path.isdir(out_dir):
+                # La Hoja solo se escribe con la entrega ya publicada y sana:
+                # si qa_ok falla o falta un formato, no hay resumen que entregar.
+                if (file_list and out_dir and os.path.isdir(out_dir)
+                        and qa_ok and not errors and not missing_formats):
                     try:
                         from autocarta import __version__ as _app_version
                     except Exception:
@@ -5934,6 +6190,34 @@ class AutoCartaBridge:
                 pass
         if ok_final and want_open_folder:
             opened_folder = bool(self._open_dir_in_os(out_dir))
+        # A2: solo con la entrega ya publicada se marcan aplicadas las ops
+        # de las plantillas exportadas que Photoshop aplicó en esta corrida.
+        applied_art_op_ids: list[str] = []
+        if ok_final and _applied_candidate_ids:
+            try:
+                _conn = sqlite3.connect(self.db_path)
+                _conn.row_factory = sqlite3.Row
+                try:
+                    _still_pending = {
+                        r["op_id"] for r in _art_ops.list_pending_art_ops(
+                            _conn, status="pending")}
+                    _want_applied = [i for i in _applied_candidate_ids
+                                     if i in _still_pending]
+                    _art_ops.mark_art_ops_applied(_conn, _want_applied)
+                    _conn.commit()
+                    applied_art_op_ids = _want_applied
+                finally:
+                    _conn.close()
+            except Exception:
+                logger.debug("No se pudo marcar aplicadas las ops de arte",
+                             exc_info=True)
+                applied_art_op_ids = []
+        try:
+            _remaining_art_ops = self._pending_art_ops_rows()
+        except Exception:
+            _remaining_art_ops = [
+                r for r in _pending_snapshot_rows
+                if r["op_id"] not in set(applied_art_op_ids)]
         if ok_final:
             self._session_dirty = False
             self._snapshot_session_start()
@@ -5957,6 +6241,9 @@ class AutoCartaBridge:
                 "font_resolutions": font_resolutions,
                 "text_fixes_applied": text_fixes_applied_total,
                 "dish_removals_applied": dish_removals_applied_total,
+                "applied_art_op_ids": applied_art_op_ids,
+                "remaining_art_ops": _remaining_art_ops,
+                "pending_art_ops": _remaining_art_ops,
                 "print_readiness": print_readiness,
                 "delivery_sheet": delivery_sheet,
                 **engine_summary,
@@ -6548,6 +6835,7 @@ class AutoCartaBridge:
             dst.close()
             src.close()
         os.replace(tmp, dest)
+        self._save_project_state_companion(dest)
         entry = {
             "id": snap_id,
             "name": clean_name,
@@ -6618,7 +6906,9 @@ class AutoCartaBridge:
         finally:
             dst.close()
             src.close()
-        return {"ok": True, "restored": match, "backup_path": backup_path}
+        project_state_restored = self._restore_project_state_companion(src_path)
+        return {"ok": True, "restored": match, "backup_path": backup_path,
+                "project_state_restored": project_state_restored}
 
     @_guard
     @_require_license
@@ -6637,6 +6927,12 @@ class AutoCartaBridge:
         fpath = os.path.join(self._snapshots_dir(), removed.get("file") or "")
         if os.path.isfile(fpath):
             os.remove(fpath)
+        companion = self._project_state_companion_path(fpath)
+        if os.path.isfile(companion):
+            try:
+                os.remove(companion)
+            except OSError:
+                pass
         self._save_snapshots_index(kept)
         return {"ok": True, "deleted_id": sid}
 
@@ -7466,12 +7762,103 @@ class AutoCartaBridge:
         payload = decisions if isinstance(decisions, dict) else {}
         res = excel_sync.apply_excel_sync_decisions(
             self.db_path, brand_id, vid, payload) or {}
+        if res.get("ok"):
+            _summary = res.get("summary") or {}
+            if (_summary.get("removed") or _summary.get("added")
+                    or _summary.get("prices_updated")
+                    or res.get("pending_art_ops")):
+                self._mark_dirty("excel_sync")
         return {
             "ok": bool(res.get("ok")),
             "error": res.get("error"),
             "summary": res.get("summary") or {},
             "dish_removals": res.get("dish_removals") or [],
             "text_fixes": res.get("text_fixes") or [],
+            "art_dish_removals": res.get("art_dish_removals")
+            or res.get("dish_removals") or [],
+            "art_text_fixes": res.get("art_text_fixes")
+            or res.get("text_fixes") or [],
+            "pending_art_ops": res.get("pending_art_ops") or [],
+        }
+
+    @_guard
+    def get_pending_art_ops(self, brand_code: str | None = None,
+                            template_ids=None) -> dict:
+        """Cola duradera de arte pendiente (fuente de verdad para el Revisor)."""
+        brand_id = None
+        if brand_code:
+            repo = self._repo()
+            try:
+                brand = self._brand(repo, brand_code)
+                brand_id = int(brand["id"]) if brand else None
+            finally:
+                repo.close()
+        tids = None
+        if template_ids:
+            tids = [int(t) for t in template_ids if str(t).strip() != ""]
+        rows = self._pending_art_ops_rows(brand_id=brand_id, template_ids=tids)
+        return {
+            "ok": True,
+            "ops": rows,
+            "pending_art_ops": rows,
+            "text_fixes": [r["payload"] for r in rows
+                           if r["op_type"] == "text_fix"],
+            "dish_removals": [r["payload"] for r in rows
+                              if r["op_type"] == "dish_removal"],
+        }
+
+    @_guard
+    def replace_pending_art_ops(self, text_fixes=None, dish_removals=None,
+                                brand_code: str | None = None) -> dict:
+        """Persiste la aprobación manual del Revisor como cola duradera."""
+        from autocarta.db import art_ops
+
+        repo = self._repo()
+        try:
+            conn = repo.conn
+            tpl_meta = {}
+            for r in conn.execute(
+                    "SELECT id, brand_id, variant_id FROM templates"):
+                tpl_meta[int(r["id"])] = (r["brand_id"], r["variant_id"])
+            brand_id = None
+            if brand_code:
+                brand = self._brand(repo, brand_code)
+                brand_id = int(brand["id"]) if brand else None
+            ops = []
+            for op_type, items in (("text_fix", text_fixes),
+                                   ("dish_removal", dish_removals)):
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        tid = int(item.get("template_id"))
+                    except (TypeError, ValueError):
+                        tid = None
+                    meta = tpl_meta.get(tid) if tid is not None else None
+                    ops.append({
+                        "op_type": op_type, "payload": dict(item),
+                        "template_id": tid,
+                        "brand_id": brand_id or (meta[0] if meta else None),
+                        "variant_id": meta[1] if meta else None,
+                    })
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = art_ops.replace_pending_art_ops(conn, ops)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        finally:
+            repo.close()
+        self._mark_dirty("replace_pending_art_ops")
+        return {
+            "ok": True,
+            "ops": rows,
+            "pending_art_ops": rows,
+            "text_fixes": [r["payload"] for r in rows
+                           if r["op_type"] == "text_fix"],
+            "dish_removals": [r["payload"] for r in rows
+                              if r["op_type"] == "dish_removal"],
         }
 
     @_guard

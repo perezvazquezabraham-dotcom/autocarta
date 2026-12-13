@@ -49,6 +49,11 @@ from .excel.importer import (
     clean_text,
 )
 from .inspector.tiff_psd_inspector import inspect_file
+from .db.art_ops import (
+    enqueue_pending_art_ops,
+    ensure_pending_art_ops_table,
+    make_dedupe_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1570,6 +1575,7 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
     decisions = decisions or {}
     conn = sqlite3.connect(db_path, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    pending_rows: list = []
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
@@ -1579,6 +1585,23 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
             conn, brand_id, variant_id, decisions.get("additions"))
         prices_updated = _apply_price_updates(
             conn, brand_id, variant_id, decisions.get("price_updates"))
+        # A2: las operaciones de arte se planean y se encolan duraderas en
+        # la MISMA transacción que el catálogo (atómico: o todo o nada).
+        text_fixes, added_in_art, added_catalog_only = _plan_additions_in_art(
+            conn, inserted)
+        ensure_pending_art_ops_table(conn)
+        _ops = []
+        for _payload in dish_removals or []:
+            if isinstance(_payload, dict):
+                _ops.append({"op_type": "dish_removal", "payload": dict(_payload),
+                             "brand_id": brand_id, "variant_id": variant_id,
+                             "template_id": _payload.get("template_id")})
+        for _fix in text_fixes or []:
+            if isinstance(_fix, dict):
+                _ops.append({"op_type": "text_fix", "payload": dict(_fix),
+                             "brand_id": brand_id, "variant_id": variant_id,
+                             "template_id": _fix.get("template_id")})
+        pending_rows = enqueue_pending_art_ops(conn, _ops) if _ops else []
         conn.execute("COMMIT")
     except Exception as exc:  # noqa: BLE001 - se reporta, nunca se deja a medias
         try:
@@ -1597,11 +1620,19 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
             "No se pudieron aplicar los cambios y no quedó nada guardado. "
             "Vuelve a comparar el Excel e inténtalo de nuevo.")}
 
-    try:
-        text_fixes, added_in_art, added_catalog_only = _plan_additions_in_art(
-            conn, inserted)
-    finally:
-        conn.close()
+    conn.close()
+    # Cada payload devuelto lleva su op_id de la cola (compatibilidad JS).
+    dish_removals = [dict(p) if isinstance(p, dict) else p
+                     for p in (dish_removals or [])]
+    _op_id_by_dedupe = {r["dedupe_key"]: r["op_id"] for r in pending_rows}
+    for _fix in text_fixes or []:
+        if isinstance(_fix, dict):
+            _fix["op_id"] = _op_id_by_dedupe.get(
+                make_dedupe_key("text_fix", _fix), _fix.get("op_id", ""))
+    for _payload in dish_removals:
+        if isinstance(_payload, dict):
+            _payload["op_id"] = _op_id_by_dedupe.get(
+                make_dedupe_key("dish_removal", _payload), _payload.get("op_id", ""))
     return {
         "ok": True,
         "summary": {
@@ -1613,4 +1644,8 @@ def apply_excel_sync_decisions(db_path: str, brand_id: int, variant_id: int,
         },
         "dish_removals": dish_removals,
         "text_fixes": text_fixes,
+        # Alias que espera el frontend (misma lista, sin duplicar trabajo).
+        "art_dish_removals": dish_removals,
+        "art_text_fixes": text_fixes,
+        "pending_art_ops": pending_rows,
     }

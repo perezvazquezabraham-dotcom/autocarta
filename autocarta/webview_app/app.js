@@ -1234,6 +1234,11 @@
     state.menus = res.menus && res.menus.length ? res.menus : ["desayunos", "comidas", "bebidas"];
     state.recentProjects = Array.isArray(res.recent_projects) ? res.recent_projects : [];
     state.totalBrands = res.total_brands ?? state.brands.length;
+    if (Array.isArray(res.pending_art_ops)) {
+      syncPendingArtOpsFromBootstrap(res.pending_art_ops);
+      syncExportTextFixesNote();
+      renderAuditBadges();
+    }
 
     renderDoctorBadge(res.doctor);
     if (res.render_engine) syncRenderEngineUi(res.render_engine);
@@ -9880,11 +9885,84 @@
     renderAuditBadges();
   }
 
+  function artOpIdOf(item) {
+    return String((item && (item.op_id || item.pending_op_id)) || "");
+  }
+
+  function rebuildApprovedArtOps(ops) {
+    const byId = new Map();
+    [...state.approvedTextFixes, ...state.approvedDishRemovals].forEach((item) => {
+      const id = artOpIdOf(item);
+      if (id) byId.set(id, item);
+    });
+    const fixes = [];
+    const removals = [];
+    (Array.isArray(ops) ? ops : []).forEach((op) => {
+      if (!op || typeof op !== "object") return;
+      const payload = op.payload && typeof op.payload === "object"
+        ? { ...op.payload } : { ...op };
+      payload.op_id = String(op.op_id || payload.op_id || "");
+      if (op.op_type === "dish_removal") {
+        const prev = byId.get(payload.op_id);
+        removals.push({
+          ...payload,
+          reflow: payload.reflow !== undefined
+            ? payload.reflow
+            : (prev ? prev.reflow : state.dishRemovalReflow),
+        });
+      } else {
+        fixes.push(payload);
+      }
+    });
+    state.approvedTextFixes = fixes;
+    state.approvedDishRemovals = removals;
+  }
+
+  function syncPendingArtOpsFromBootstrap(ops) {
+    if (Array.isArray(ops)) rebuildApprovedArtOps(ops);
+  }
+
+  function removeAppliedArtOps(res, templateIds) {
+    if (!res || typeof res !== "object") return;
+    if (Array.isArray(res.remaining_art_ops)) {
+      rebuildApprovedArtOps(res.remaining_art_ops);
+      return;
+    }
+    const applied = new Set(
+      (Array.isArray(res.applied_art_op_ids) ? res.applied_art_op_ids : [])
+        .map((value) => String(value)));
+    if (applied.size) {
+      state.approvedTextFixes = state.approvedTextFixes.filter(
+        (fix) => !applied.has(artOpIdOf(fix)));
+      state.approvedDishRemovals = state.approvedDishRemovals.filter(
+        (item) => !applied.has(artOpIdOf(item)));
+    }
+  }
+
+  async function loadPendingArtOps() {
+    try {
+      const res = await api("get_pending_art_ops");
+      if (res && res.ok !== false) {
+        syncPendingArtOpsFromBootstrap(res.ops || res.pending_art_ops || []);
+      }
+    } catch (_e) {
+      // Sin cola en el backend, la lista local se conserva.
+    }
+    syncExportTextFixesNote();
+    renderAuditBadges();
+  }
+
   function mergeExcelSyncResults(res) {
+    const seenOpIds = new Set(
+      [...state.approvedTextFixes, ...state.approvedDishRemovals]
+        .map((item) => artOpIdOf(item)).filter(Boolean));
     const dishRemovals = Array.isArray(res.dish_removals) ? res.dish_removals : [];
     const seen = new Set(state.approvedDishRemovals.map((item, idx) => dishKey(item, idx)));
     dishRemovals.forEach((payload) => {
       if (!payload || typeof payload !== "object") return;
+      const opId = artOpIdOf(payload);
+      if (opId && seenOpIds.has(opId)) return;
+      if (opId) seenOpIds.add(opId);
       const key = dishKey(payload, state.approvedDishRemovals.length);
       if (seen.has(key)) return;
       seen.add(key);
@@ -9893,6 +9971,9 @@
     const fixIds = new Set(state.approvedTextFixes.map((f) => String((f && f.id) || "")));
     (Array.isArray(res.text_fixes) ? res.text_fixes : []).forEach((fix) => {
       if (!fix || typeof fix !== "object") return;
+      const opId = artOpIdOf(fix);
+      if (opId && seenOpIds.has(opId)) return;
+      if (opId) seenOpIds.add(opId);
       const id = String(fix.id || "");
       if (id && fixIds.has(id)) return;
       if (id) fixIds.add(id);
@@ -10788,7 +10869,7 @@
     });
   }
 
-  function saveAuditFixes() {
+  async function saveAuditFixes() {
     if (auditTab === "excel_sync") {
       toast("En esta pestaña usa el botón 'Aplicar mis decisiones'.");
       return;
@@ -10815,6 +10896,16 @@
     state.approvedDishRemovals = pickedDishes;
     syncExportTextFixesNote();
     renderAuditBadges();
+    try {
+      const brandCode = state.activeBrand ? state.activeBrand.code : null;
+      await api(
+        "replace_pending_art_ops",
+        state.approvedTextFixes.map((fix) => ({ ...fix })),
+        state.approvedDishRemovals.map((item) => ({ ...item })),
+        brandCode);
+    } catch (_e) {
+      // La lista local sigue visible; se reintenta al guardar de nuevo.
+    }
     closeModal("auditModal");
     const parts = [];
     if (picked.length) parts.push(`${picked.length} ${picked.length === 1 ? "corrección de texto" : "correcciones de texto"}`);
@@ -11036,12 +11127,19 @@
           openBtn.addEventListener("click", () => api("open_folder", res.out_dir));
         }
         toast(res.opened_folder ? "Exportación lista · Carpeta abierta" : "Exportación completada");
-        // Un JPG/PDF rápido no aplica los arreglos del Revisor: no los borres sin confirmar.
-        if (Array.isArray(res.text_fixes_applied) && res.text_fixes_applied.length > 0) {
-          state.approvedTextFixes = [];
-        }
-        if (Number(res.dish_removals_applied) > 0) {
-          state.approvedDishRemovals = [];
+        // Solo se retiran las ops aplicadas en ESTA exportación (por op_id
+        // o sincronizando con remaining_art_ops): las de otras plantillas
+        // siguen pendientes. El respaldo clásico queda solo si el backend
+        // no reporta la cola nueva.
+        removeAppliedArtOps(res, templateIds);
+        if (!Array.isArray(res.applied_art_op_ids)
+            && !Array.isArray(res.remaining_art_ops)) {
+          if (Array.isArray(res.text_fixes_applied) && res.text_fixes_applied.length > 0) {
+            state.approvedTextFixes = [];
+          }
+          if (Number(res.dish_removals_applied) > 0) {
+            state.approvedDishRemovals = [];
+          }
         }
         syncExportTextFixesNote();
         renderAuditBadges();
@@ -11183,6 +11281,8 @@
         }
         toast(`Versión restaurada: ${snap.name || snap.id}`, false, "snap_restore");
         await loadBootstrap();
+        await loadPendingArtOps();
+        await loadGlobalTexts();
         await loadSnapshotsList();
       });
       const delBtn = row.querySelector("[data-snap-del]");

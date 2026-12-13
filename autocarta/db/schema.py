@@ -178,7 +178,30 @@ CREATE TABLE IF NOT EXISTS blueprint_slots (
 CREATE INDEX IF NOT EXISTS idx_bp_slots_template ON blueprint_slots(template_id);
 CREATE INDEX IF NOT EXISTS idx_bp_slots_status ON blueprint_slots(status);
 CREATE INDEX IF NOT EXISTS idx_bp_slots_product ON blueprint_slots(product_id);
+
+-- Cola duradera de operaciones de arte aprobadas (patrón outbox, A2).
+CREATE TABLE IF NOT EXISTS pending_art_ops (
+    op_id        TEXT PRIMARY KEY,
+    dedupe_key   TEXT UNIQUE NOT NULL,
+    brand_id     INTEGER,
+    variant_id   INTEGER,
+    template_id  INTEGER,
+    op_type      TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    created_at   TEXT NOT NULL,
+    applied_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pending_art_status ON pending_art_ops(status);
+CREATE INDEX IF NOT EXISTS idx_pending_art_template ON pending_art_ops(template_id, status);
 """
+
+
+def ensure_pending_art_ops_table(conn) -> None:
+    """Migración aditiva idempotente: tabla ``pending_art_ops`` (A2)."""
+    from .art_ops import ensure_pending_art_ops_table as _ensure
+
+    _ensure(conn)
 
 
 def ensure_visual_order_column(conn) -> bool:
@@ -220,6 +243,7 @@ def init_db(conn) -> None:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA_SQL)
         ensure_visual_order_column(conn)
+        ensure_pending_art_ops_table(conn)
         conn.commit()
         migrate(conn)
         if identity is not None:

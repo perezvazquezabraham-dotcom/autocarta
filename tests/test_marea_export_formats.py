@@ -211,8 +211,14 @@ def test_contract_guard_missing_formats_are_explicit(tmp_path, monkeypatch):
     assert set(res.get("missing_formats") or []) == {"jpg", "pdf_cmyk"}, res
     joined = " ".join(res.get("errors") or []) + " " + str(res.get("error") or "")
     assert "jpg" in joined and "pdf_cmyk" in joined, joined
+    # Parte 2A (A1): el contrato se valida ANTES de publicar; si falta un
+    # formato no se mueve nada al destino ni se escribe la Hoja de Entrega.
     present = {f["type"] for f in res["files"]}
-    assert present == {"editable_tiff", "changes_xlsx"}, res["files"]
+    assert present == set(), res["files"]
+    out_guard = tmp_path / "out_guard"
+    assert not list(out_guard.glob("*.tif"))
+    assert not list(out_guard.glob("*.xlsx"))
+    assert not (out_guard / "Entrega_Resumen.txt").exists()
 
 
 # --------------------------------------------------------------------------- #
