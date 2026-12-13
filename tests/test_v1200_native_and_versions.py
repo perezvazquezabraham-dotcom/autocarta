@@ -159,7 +159,7 @@ def test_verify_failure_leaves_dst_untouched_and_no_tmp(tmp_path, monkeypatch):
     dst.write_bytes(b"SENTINEL-ORIGINAL")
 
     def fake_inspect(path):
-        if str(path).endswith(".tmp"):
+        if ".tmp." in str(path):
             return {"errors": ["boom"], "layers": [], "layer_count": 0,
                     "text_layer_count": 0}
         return {"errors": [], "layers": [], "width": 2, "height": 2,
@@ -169,7 +169,7 @@ def test_verify_failure_leaves_dst_untouched_and_no_tmp(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Verificacion post-parche fallo"):
         NEW.patch_editable_file(str(src), str(dst), {}, verify=True)
     assert dst.read_bytes() == b"SENTINEL-ORIGINAL"
-    assert not Path(str(dst) + ".tmp").exists()
+    assert not Path(str(dst)[:-4] + ".tmp.psd").exists()
 
 
 # ---------------------------------------------------------------------------

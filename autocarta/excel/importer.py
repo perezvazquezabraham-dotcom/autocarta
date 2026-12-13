@@ -86,7 +86,9 @@ def canonical_name(value) -> str:
 
 
 _STR_PRICE_RE = re.compile(
-    r"^(?:(?:IND[ \t]+)?(?:(?:\+[ \t]*)?(?:(?:MXN|USD|M\.?N\.?)[ \t]*)?[$€]|(?:MXN|USD|M\.?N\.?)[ \t]+)[ \t]*)?"
+    # BH-001: el dedo repite el signo ("$$165.00", "$ $165"); se acepta 1+ signos
+    # con espacios entre ellos, sin abrir la puerta a basura ("abc" sigue fuera).
+    r"^(?:(?:IND[ \t]+)?(?:(?:\+[ \t]*)?(?:(?:MXN|USD|M\.?N\.?)[ \t]*)?[$€](?:[ \t]*[$€])*|(?:MXN|USD|M\.?N\.?)[ \t]+)[ \t]*)?"
     r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d+(?:[.,]\d{1,2})?|\d+\.\d+)"
     r"(?:[ \t]*(?:[$€]|MXN|USD|M\.?N\.?|IND\b))?$",
     re.IGNORECASE,

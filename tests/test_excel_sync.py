@@ -1084,3 +1084,21 @@ def test_readd_reactivates_inactive_product_without_unique_crash(tmp_path):
     finally:
         check.close()
     assert section == "POSTRES", "la sección viene del Excel, no del nombre de página"
+
+
+def test_double_dollar_price_parsed_exact_bh001():
+    """BH-001: "$$165.00" (signo repetido por dedo) no debe perderse como precio."""
+    from decimal import Decimal
+
+    from autocarta.excel.importer import _as_price
+
+    assert _as_price("$$165.00") == Decimal("165.00")
+    assert _as_price("$$ 165") == Decimal("165")
+    assert _as_price("$ $99.50") == Decimal("99.50")
+    assert _as_price("MXN $$120") == Decimal("120")
+    assert _as_price("$$abc") is None
+    assert _as_price("abc") is None
+    # Los helpers de excel_sync (diff/aplicacion) tambien toleran el doble signo.
+    assert excel_sync._to_float("$$165.00") == 165.0
+    assert excel_sync._price_text("$$165.00") == "165"
+    assert excel_sync._to_float("abc") is None

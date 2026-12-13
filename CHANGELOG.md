@@ -9,6 +9,10 @@ usarse como referencia: `Autocarta.zip`, `AutoCarta_Limpio_Desde0.zip` y
 
 ---
 
+## 1.23.5 — 2026-12-12 · Orden visual único por columnas, secciones en español, letra fija sin encoger (`shrink_to_fit=False`), fixes Marea (export 4 formatos + sync Vista Previa), fix Excel `$$`/ortografía `rr` y laboratorios dev (`empirical_eval` y `bug_hunter`)
+
+- **Regla del dueño (`standalone_exporter.py`, `preview_engine.py`):** el ajuste automático por falta de ancho (`fit_ratio`) queda apagado por defecto (`shrink_to_fit=False` en `ExportOptions`, `render_layer`, `_price_layer_geometry` y `render_page_preview`); un precio que crece de 2 a 3 dígitos se dibuja a su tamaño original y la caja de dibujo se expande según la alineación, con dirty-rects y máscara de paridad ampliados. Antes, `$63→$126` se encogía para caber en la caja vieja mientras `$47→$94` quedaba al 100 % (Pag 13 de Hospitales).
+
 ## 1.23.4 — 2026-12-08 · Blindaje pre-empaquetado (diminutivos estrictos, mínimo en columna Platillo, aviso de bloqueo SQLite en Excel y singular en exportación)
 
 - **Corrector ortográfico (`spellcheck.py`):** restringida la regla de diminutivos con recorte de vocal a `-ito/-ita/-itos/-itas` (sin `-cito/-cita` ni raíces terminadas en `c`/`g`), conservando `cebollitas`/`jarochita`/`tortillitas` limpios mientras vuelve a atrapar typos reales como `Tortcita`, `Tortcitas` y `Amargitas`.

@@ -560,62 +560,16 @@ def _slot_visual_xy(record):
 
 
 def _order_page_slots(slots):
-    """Ordena los slots de una pagina agrupando secciones sin intercalar columnas.
+    """Orden espacial unico de una pagina: columna izquierda arriba->abajo
+    y luego columna derecha (``blueprint.spatial_order``).
 
-    Si la pagina tiene 2+ secciones (ej. dos columnas lado a lado: SPECIAL BURGER
-    a la izquierda, SPECIAL DRINKS a la derecha y SPECIAL DESERTS abajo), cada
-    seccion se mantiene junta y se ordena por banda vertical (arriba -> abajo) y
-    dentro de cada banda de izquierda a derecha.  Con una sola seccion conserva
-    exactamente el orden top-to-bottom por ``_slot_visual_y``.
+    Reemplaza el orden solo por ``line_y`` (que intercalaba columnas) y la
+    agrupacion por secciones/bandas: las columnas se detectan por huecos
+    en x, nunca con corte ciego en ``ancho / 2``.
     """
-    def slot_key(slot):
-        line = slot.get("line_index")
-        return (_slot_visual_y(slot),
-                float(line) if line is not None else float("inf"),
-                int(slot["slot_id"]))
+    from autocarta.blueprint.spatial_order import compute_page_visual_order
 
-    grouped = {}
-    for slot in slots:
-        sec_clean = _display_section(slot.get("section"), slot.get("page_name"))
-        sec_key = _norm(sec_clean)
-        grouped.setdefault(sec_key, []).append(slot)
-
-    if len(grouped) < 2:
-        return sorted(slots, key=slot_key)
-
-    sec_blocks = []
-    for sec_key, members in grouped.items():
-        ordered_members = sorted(members, key=slot_key)
-        coords = [_slot_visual_xy(m) for m in ordered_members]
-        min_x = min(c[0] for c in coords)
-        min_top_y = min(c[1] for c in coords)
-        first_slot_id = int(ordered_members[0]["slot_id"])
-        sec_blocks.append({
-            "sec_key": sec_key,
-            "min_x": min_x,
-            "min_top_y": min_top_y,
-            "first_slot_id": first_slot_id,
-            "members": ordered_members,
-        })
-
-    sec_blocks.sort(key=lambda b: (b["min_top_y"], b["min_x"], b["first_slot_id"]))
-
-    # Agrupa bloques que inician en la misma franja horizontal (ej. columnas
-    # paralelas) para leerlos izquierda -> derecha antes de bajar a la siguiente.
-    band_tol = 120.0
-    bands = []
-    for block in sec_blocks:
-        if bands and (block["min_top_y"] - bands[-1]["anchor_y"]) <= band_tol:
-            bands[-1]["blocks"].append(block)
-        else:
-            bands.append({"anchor_y": block["min_top_y"], "blocks": [block]})
-
-    result = []
-    for band in bands:
-        band["blocks"].sort(key=lambda b: (b["min_x"], b["min_top_y"], b["first_slot_id"]))
-        for block in band["blocks"]:
-            result.extend(block["members"])
-    return result
+    return compute_page_visual_order(list(slots))
 
 
 def _median(values):
@@ -1875,13 +1829,17 @@ class AutoCartaBridge:
     def _page_map(self, repo, brand_id, menu=None, variant_id: int | None = None):
         """product_id -> pagina + posicion visual real (arriba -> abajo).
 
-        ``blueprint_slots.line_index`` y el ``line_y`` de la calibracion guardan
-        el orden fisico del menu; el ORDER BY de la hoja es alfabetico y no
-        debe confundirse con el orden visual de la carta.
+        Usa el ``visual_order`` guardado (calculado con
+        ``blueprint.spatial_order`` al guardar/rellenar); si la BD aun no
+        lo tiene, lo calcula en vivo con el mismo algoritmo por columnas.
+        Nunca ordena solo por ``line_y`` (intercalaba columnas).
         """
+        bp_cols = {r[1] for r in repo.conn.execute(
+            "PRAGMA table_info(blueprint_slots)")}
+        vo_expr = "bs.visual_order" if "visual_order" in bp_cols else "NULL"
         sql = ("SELECT t.id AS template_id, t.menu_type, bs.product_id, bs.price_label,"
                " bs.page_name, bs.id AS slot_id, bs.slot_key, bs.line_index,"
-               " bs.layer_index, bs.bbox_json, p.section"
+               " bs.layer_index, bs.bbox_json, " + vo_expr + " AS visual_order, p.section"
                " FROM blueprint_slots bs JOIN templates t ON t.id=bs.template_id"
                " LEFT JOIN products p ON p.id=bs.product_id"
                " WHERE bs.product_id IS NOT NULL AND (t.brand_id=? OR t.brand_id IS NULL)")
@@ -1902,8 +1860,12 @@ class AutoCartaBridge:
             per_page.setdefault((row["template_id"], row["page_name"]), []).append(row)
         rank = {}
         for slots in per_page.values():
-            for order, slot in enumerate(_order_page_slots(slots), start=1):
-                rank[int(slot["slot_id"])] = order
+            if slots and all(s.get("visual_order") is not None for s in slots):
+                for slot in slots:
+                    rank[int(slot["slot_id"])] = int(slot["visual_order"])
+            else:
+                for order, slot in enumerate(_order_page_slots(slots), start=1):
+                    rank[int(slot["slot_id"])] = order
 
         mapping = {}
         for row in rows:
@@ -2600,10 +2562,13 @@ class AutoCartaBridge:
                     if needle not in hay:
                         continue
                 items.append(item)
+            # Pagina en orden natural (1, 2, ..., 10, 11, 13; nunca alfabetico
+            # Pag 1, Pag 11, Pag 3) y dentro de la pagina el orden espacial.
+            from autocarta.blueprint.spatial_order import natural_page_sort_key
+
             items.sort(key=lambda item: (
                 str(item.get("menu_type") or "").lower(),
-                0 if item["page_number"] is not None else 1,
-                item["page_number"] if item["page_number"] is not None else 999999,
+                natural_page_sort_key(str(item.get("page_name") or "")),
                 item["visual_order"] if item["visual_order"] is not None else 999999,
                 str(item.get("display_name") or "").lower(),
                 item.get("price_label") or "",
@@ -5103,6 +5068,7 @@ class AutoCartaBridge:
 
         t0 = time.perf_counter()
         files, errors, reports = [], [], []
+        ps_produced_by_tid: dict[int, dict] = {}
         prepared = []
         fullres_dirs = []
 
@@ -5175,7 +5141,14 @@ class AutoCartaBridge:
                     data, self.db_path, out_path, opts, **_export_kwargs)
                 reports.append(("standalone", trow, report, data))
                 engines_used.append("standalone")
-                files.extend(report.files)
+                _ps_prod = ps_produced_by_tid.get(int(trow["id"])) or {}
+                _skip_types = set()
+                if _ps_prod.get("jpg"):
+                    _skip_types.add("review_jpg")
+                if _ps_prod.get("pdf"):
+                    _skip_types.add("print_pdf")
+                files.extend(f for f in report.files
+                             if f.get("type") not in _skip_types)
                 warnings.extend(getattr(report, "warnings", []) or [])
             except FileNotFoundError as fexc:
                 raw_msg = str(fexc)
@@ -5279,8 +5252,8 @@ class AutoCartaBridge:
                             actions={"compile_backgrounds": need_compile_bg,
                                      "save_editable_tiff": True,
                                      "clean_legacy_groups": True,
-                                     "export_review_jpg": want_jpg,
-                                     "export_print_pdf": want_pdf,
+                                     "export_review_jpg": want_jpg and not wanted_set,
+                                     "export_print_pdf": want_pdf and not wanted_set,
                                       "apply_edits": True,
                                       "export_originals": False},
                             text_fixes=tpl_fixes or None,
@@ -5300,6 +5273,7 @@ class AutoCartaBridge:
                         if report.get("editable_tiff"):
                             files.append({"type": "editable_tiff",
                                           "path": report["editable_tiff"]})
+                        _ps_jpg = _ps_pdf = False
                         if want_jpg:
                             jpg_dir = os.path.join(editable_out, "jpg")
                             if os.path.isdir(jpg_dir):
@@ -5314,6 +5288,7 @@ class AutoCartaBridge:
                                             and os.path.isfile(full) and norm_full not in known_j):
                                         known_j.add(norm_full)
                                         files.append({"type": "review_jpg", "path": full})
+                                        _ps_jpg = True
                         if want_pdf:
                             pdf_dir = os.path.join(editable_out, "pdf")
                             if os.path.isdir(pdf_dir):
@@ -5328,7 +5303,17 @@ class AutoCartaBridge:
                                             and os.path.isfile(full) and norm_full not in known_p):
                                         known_p.add(norm_full)
                                         files.append({"type": "print_pdf", "path": full})
-                        continue
+                                        _ps_pdf = True
+                        ps_produced_by_tid[tid] = {"jpg": _ps_jpg, "pdf": _ps_pdf}
+                        if not (want_jpg or want_pdf) or path is None:
+                            continue
+                        if ((not want_jpg or _ps_jpg)
+                                and (not want_pdf or _ps_pdf)):
+                            continue
+                        # Photoshop no produjo algun formato pedido (p. ej.
+                        # pagina plana sin grupos: el JSX no genera reviews):
+                        # cae al standalone de abajo; _run_export deduplica
+                        # por tipo si PS si produjo el otro formato.
                     else:
                         # Motor nativo: parcheo quirúrgico de capas de texto TySh
                         from autocarta.blueprint import validator as _val
@@ -5775,6 +5760,29 @@ class AutoCartaBridge:
             qa_ok = False
             errors.append("archivos de salida faltantes o vacios")
 
+        # Guarda de contrato (Incidencia A): formato pedido sin archivo real
+        # nunca es ok=True silencioso; el faltante se nombra en errors.
+        _requested_types = []
+        if want_jpg:
+            _requested_types.append(("jpg", "review_jpg"))
+        if want_pdf:
+            _requested_types.append(("pdf_cmyk", "print_pdf"))
+        if want_editable:
+            _requested_types.append(("tif_editable", "editable_tiff"))
+        if want_changes_xlsx and not demo_watermark:
+            _requested_types.append(("include_changes_xlsx", "changes_xlsx"))
+        _present_types = {f["type"] for f in file_list
+                          if f.get("exists") and f.get("size")}
+        missing_formats = [fmt for fmt, ftype in _requested_types
+                           if ftype not in _present_types]
+        for _fmt, _ftype in _requested_types:
+            if _ftype not in _present_types:
+                qa_ok = False
+                errors.append(
+                    "Formato solicitado no generado: %s (%s); "
+                    "revisa el motor de exportacion y vuelve a intentarlo."
+                    % (_fmt, _ftype))
+
         font_resolutions = []
         for entry in reports:
             report = entry[2]
@@ -5832,6 +5840,7 @@ class AutoCartaBridge:
                 "error": None if ok_final else "; ".join(errors),
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "errors": errors, "warnings": warnings,
+                "missing_formats": missing_formats,
                 "brand_codes": brand_codes,
                 "missing_fonts": list(missing_fonts),
                 "title_missing_fonts": list(title_missing_fonts),

@@ -666,14 +666,19 @@ def patch_editable_file(
     src_path = os.path.abspath(src_path)
     dst_path = os.path.abspath(dst_path)
     from autocarta import safety
+    ext = os.path.splitext(src_path)[1].lower()
+    # El temporal conserva la extension real: la verificacion post-parche
+    # inspecciona por extension y rechazaba la terminacion ".tmp" a secas.
+    _dst_ext = os.path.splitext(dst_path)[1]
+    _real_ext = _dst_ext if _dst_ext.lower() in (".tif", ".tiff", ".psd", ".psb") else ext
+    tmp_path = (dst_path[: -len(_dst_ext)] + ".tmp" + _real_ext
+                if _dst_ext else dst_path + ".tmp" + _real_ext)
     if (
         safety.is_same_file_or_path(src_path, dst_path)
-        or safety.is_same_file_or_path(src_path, dst_path + ".tmp")
+        or safety.is_same_file_or_path(src_path, tmp_path)
     ):
         raise ValueError("Por seguridad nunca se sobreescribe el archivo original")
     os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-    ext = os.path.splitext(src_path)[1].lower()
-    tmp_path = dst_path + ".tmp"
 
     insp_src = INSP.inspect_file(src_path)
     layer_metas = {int(L["index"]): L for L in (insp_src.get("layers") or [])}

@@ -71,7 +71,9 @@ def _to_float(value):
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(Decimal(str(value).replace(",", "")))
+        # BH-001: tolera "$$165.00"/"$ $165" (signo repetido por dedo) sin
+        # aceptar basura: el resto debe seguir siendo un Decimal limpio.
+        return float(Decimal(str(value).strip().lstrip("$€ ").replace(",", "")))
     except (InvalidOperation, ValueError, TypeError):
         return None
 
@@ -80,7 +82,7 @@ def _price_text(value):
     if value is None or isinstance(value, bool):
         return None
     try:
-        d = Decimal(str(value).replace(",", ""))
+        d = Decimal(str(value).strip().lstrip("$€ ").replace(",", ""))
     except (InvalidOperation, ValueError, TypeError):
         return None
     if d == d.to_integral_value():

@@ -532,6 +532,27 @@ def _check_cached(text: str, extra: frozenset,
             typo_count += 1
             continue
 
+        # BH-001: en español ninguna palabra empieza con "rr" (dedo doble al
+        # escribir rancheros/rojos/rellenos); las "rr" válidas van en medio
+        # (arroz, arrachera, churros, chicharrón). Solo se marca si al colapsar
+        # la "rr" inicial queda una palabra conocida: cero falsos positivos en
+        # marcas y en vocabulario legítimo.
+        if base.startswith("rr"):
+            collapsed = "r" + base.lstrip("r")
+            if collapsed in _ACCEPTED or collapsed in _CORE or collapsed in extra or collapsed in catalog:
+                display = _CANON.get(collapsed) or _CORE.get(collapsed) or collapsed
+                suggestion = _match_case(word, display)
+                if suggestion.lower() != word.lower():
+                    flags.append({
+                        "word": word,
+                        "start": match.start(),
+                        "end": match.end(),
+                        "severity": "typo",
+                        "suggestions": [suggestion],
+                    })
+                    typo_count += 1
+                    continue
+
         max_dist = 1 if len(base) < 6 else 2
         candidates = _suggest_candidates(base, max_dist)
         if not candidates:

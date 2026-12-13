@@ -323,3 +323,25 @@ def test_mvc_catalog_flags_only_real_typos_and_speed():
     ]
     assert unexpected == []
     assert elapsed < 0.05, f"batch of {len(names)} rows took {elapsed:.4f}s"
+
+
+def test_initial_double_r_typo_flagged_bh001():
+    """BH-001: "rrancheros" se marca; las "rr" en medio legitimas NO."""
+    result = check_dish_batch([{"display_name": "Huevos rrancheros"}])
+    assert result["flagged_count"] == 1
+    flags = _typo_flags(result["by_index"][0])
+    assert flags, result["by_index"][0]
+    assert flags[0]["word"] == "rrancheros"
+    assert _plain(flags[0]["suggestions"][0]) == "rancheros"
+
+    # Mismo dedo doble en otras palabras frecuentes de carta.
+    for bad, expected in [("Salsa rroja", "roja"), ("Tacos rrellenos", "rellenos")]:
+        typos = _typo_flags(check_dish_name(bad))
+        assert typos, (bad, check_dish_name(bad))
+        assert _plain(typos[0]["suggestions"][0]) == expected, (bad, typos)
+
+    # "rr" en medio es valida en espanol: jamas debe dar typo.
+    for clean in ["Arrachera", "Arroz", "Churros", "Parrillada"]:
+        assert _typo_flags(check_dish_name(clean)) == [], clean
+    assert _typo_flags(check_dish_name("Chicharrón")) == []
+    assert _typo_flags(check_dish_name("Huevos rancheros")) == []

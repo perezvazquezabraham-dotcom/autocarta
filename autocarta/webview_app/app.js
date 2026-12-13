@@ -49,6 +49,7 @@
 
     // Data loaded for current brand + menu
     previewRows: [],
+    previewRowsDirty: false, // la hoja editó precios y previewRows puede ir viejo (Incidencia B - Marea)
     globals: [],
     globalsTab: "prices",
     globalTexts: [],
@@ -920,6 +921,9 @@
       await loadMultiCategorySheet();
       scheduleSheetProof(140);
     } else {
+      // Incidencia B: si la hoja editó precios, la lista lateral puede ir
+      // vieja; se recarga desde el backend ANTES de pintarla.
+      if (typeof reloadPreviewRowsIfDirty === "function") await reloadPreviewRowsIfDirty();
       renderPreviewTable();
       await renderLiveProof();
     }
@@ -1917,6 +1921,7 @@
     if (seq !== contextSeq) return;
 
     state.previewRows = loadedRows.ok ? (loadedRows.rows || []) : [];
+    state.previewRowsDirty = false;
 
     if (globalsRes.ok && Array.isArray(globalsRes.groups)) {
       state.globals = globalsRes.groups;
@@ -4149,6 +4154,46 @@
     });
   }
 
+  // Incidencia B (Marea): la Hoja (sheetRows) y la lista de Vista Previa
+  // (previewRows) son copias distintas cargadas por separado. Editar la hoja
+  // solo tocaba su copia; al volver a Vista Previa la lista se pintaba con
+  // los precios viejos mientras el diseño (render_preview) ya traía los
+  // nuevos. Cada edición de la hoja sincroniza aquí la fila lateral por
+  // product_price_id y marca previewRows sucio; switchView('preview')
+  // recarga desde el backend si quedó sucio, antes de pintar la lista.
+  function noteSheetPriceEdited(productPriceId, value) {
+    const ppid = Number(productPriceId || 0);
+    if (ppid && Array.isArray(state.previewRows)) {
+      const row = state.previewRows.find((entry) => Number(entry.product_price_id) === ppid);
+      if (row) row.active_price = value;
+    }
+    state.previewRowsDirty = true;
+  }
+
+  async function reloadPreviewRowsIfDirty() {
+    if (!state.previewRowsDirty) return false;
+    if (!state.activeBrand || !state.activeCategory) {
+      state.previewRowsDirty = false;
+      return false;
+    }
+    const brandCode = state.activeBrand.code;
+    const catCode = state.activeCategory.code;
+    const menu = state.activeMenu;
+    const seq = contextSeq;
+    const res = await api("list_sheet_rows", brandCode, catCode, menu, null, null);
+    const sameContext = seq === contextSeq
+      && !!state.activeBrand && state.activeBrand.code === brandCode
+      && !!state.activeCategory && state.activeCategory.code === catCode
+      && state.activeMenu === menu;
+    if (!sameContext) return false;
+    if (res && res.ok && Array.isArray(res.rows)) {
+      state.previewRows = res.rows;
+      state.previewRowsDirty = false;
+      return true;
+    }
+    return false;
+  }
+
   function renderPreviewTable() {
     const tbody = $("previewTableBody");
     tbody.innerHTML = "";
@@ -6337,6 +6382,7 @@
     const { row, entry, ppid } = resolveSheetCell(td, r, c);
     if (!entry) return;
     entry.active_price = value;
+    if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(ppid || entry.product_price_id, value);
     const cell = liveSheetCell(td, ppid);
     if (!cell) return;
     cell.textContent = formatMoney(value);
@@ -6479,6 +6525,7 @@
       const cell = byId.get(Number(item.product_price_id));
       if (cell && item.new_price !== undefined && item.new_price !== null) {
         cell.entry.active_price = item.new_price;
+        if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(cell.product_price_id, item.new_price);
         applied += 1;
       }
     }
@@ -6753,6 +6800,7 @@
           || items[cellIndex];
         const fallback = planned.get(cell.product_price_id);
         cell.entry.active_price = item ? priceFromResponse(item, fallback) : fallback;
+        if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(cell.product_price_id, cell.entry.active_price);
       });
       if (typeof patchSheetCellsInPlace === "function") patchSheetCellsInPlace(cells);
       $("formulaPreviewBadge").hidden = true;
@@ -6789,6 +6837,7 @@
       const res = await api("edit_cell", cell.product_price_id, expr, state.roundingRule, false, isRelative);
       if (res.ok) {
         cell.entry.active_price = res.new_price;
+        if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(cell.product_price_id, res.new_price);
         okCount += 1;
       } else {
         lastError = res.error || lastError;
@@ -6825,6 +6874,7 @@
       jobs.push(api("edit_cell", cell.product_price_id, String(base), "none").then((res) => {
         if (res.ok) {
           cell.entry.active_price = res.new_price;
+          if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(cell.product_price_id, res.new_price);
           return 1;
         }
         return 0;
@@ -6917,7 +6967,11 @@
       let okCount = 0;
       for (const cell of targetCells) {
         const res = await api("edit_cell", cell.product_price_id, sourceExpr, state.roundingRule);
-        if (res.ok) { cell.entry.active_price = res.new_price; okCount += 1; }
+        if (res.ok) {
+          cell.entry.active_price = res.new_price;
+          if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(cell.product_price_id, res.new_price);
+          okCount += 1;
+        }
       }
       if (okCount) finish(okCount);
       else toast("No se pudo rellenar hacia abajo", true);
@@ -13809,6 +13863,7 @@
             const res = await api("edit_cell", cell.product_price_id, String(cur), "psychological_mvc");
             if (res.ok && String(res.new_price) !== String(cell.entry.active_price)) {
               cell.entry.active_price = res.new_price;
+              if (typeof noteSheetPriceEdited === "function") noteSheetPriceEdited(cell.product_price_id, res.new_price);
               changed += 1;
             }
           }
