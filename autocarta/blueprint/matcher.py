@@ -92,11 +92,53 @@ _SECTION_TEXT_RE = re.compile(
     r"regular servings|lovely desserts|kids? meals?|cook on the grill|"
     r"soft drinks|kids specials|burgers?|chicken|combos our best deals|"
     r"bbq chicken|burgers combo set|desserts?|breads?|soups?|"
-    r"special (?:burgers?|deserts?|desserts?|drinks?))$",
+    r"special (?:burgers?|deserts?|desserts?|drinks?)|"
+    # Espanol (normalizado sin acentos): secciones de restaurantes
+    # mexicanos/cafeterias/hospitales. Incluye fragmentos de titulos
+    # partidos en dos capas (``calientes``, ``fruta``, ``de la``, ``casa``).
+    r"bebidas? calientes?|bebidas? fr[ií]as?|bebidas?|calientes?|fr[ií]as?|"
+    r"caf[eé]|cafeter[ií]a|jugos?(?: de fruta)?|frutas?|licuados?|smoothies?|"
+    r"frapp[eé]s?|brisas|desayunos?(?: para empezar)?|para empezar|"
+    r"de la granja|saludables?|antojos?(?: de la sierra)?|de la casa|"
+    r"sopas?|cremas?|caldos?|ensaladas?|entradas?|platos? fuertes?|"
+    r"especialidades|especialidad|carnes?|aves|pescados?|mariscos|"
+    r"tacos?|enchiladas?|chilaquiles|s[aá]ndwiches|s[aá]ndwich|tortas?|"
+    r"hamburguesas?|pizzas?|pastas?|postres?|panader[ií]a|guarniciones?|"
+    r"extras?|adicionales|infantil|ni[nñ]os?|paquetes?|combos?|"
+    r"c[oó]cteles?|cervezas?|vinos?|destilados?|mezcal|tequila|"
+    r"casa|sierra|granja|de la|del chef|chef)$",
     re.IGNORECASE,
 )
+# Palabras/frases que en una carta solo son encabezado de seccion (nunca
+# nombre de platillo). Las demas palabras del vocabulario (``tacos``,
+# ``cafe``...) tambien pueden ser platillo: para ser heading necesitan
+# evidencia fuerte (ratio >= 1.18, grupo de titulo o tamano grande).
+_PURE_SECTION_WORDS = frozenset({
+    "bebida", "bebidas", "calientes", "caliente", "frias", "fria",
+    "postre", "postres", "jugo", "jugos", "antojo", "antojos",
+    "sopa", "sopas", "desayuno", "desayunos", "entrada", "entradas",
+    "especialidad", "especialidades", "guarnicion", "guarniciones",
+    "saludable", "saludables", "brisas", "extra", "extras",
+    "adicional", "adicionales", "paquete", "paquetes", "combo", "combos",
+    "fruta", "frutas", "casa", "sierra", "granja",
+    "appetizers", "salads",
+})
+_PURE_SECTION_PHRASES = frozenset({
+    "bebidas calientes", "bebida caliente", "bebidas frias", "bebida fria",
+    "jugos de fruta", "jugo de fruta", "desayunos para empezar",
+    "desayuno para empezar", "para empezar", "de la granja",
+    "de la casa", "antojos de la sierra", "antojo de la sierra",
+    "platos fuertes", "plato fuerte", "de la", "del chef",
+})
+
+
+def _is_pure_section_norm(norm: str) -> bool:
+    return norm in _PURE_SECTION_WORDS or norm in _PURE_SECTION_PHRASES
+
+
 _TITLE_GROUP_RE = re.compile(
-    r"^(?:title|sub\s*title|title[\s-]*name)(?:\s*\d+)?$", re.IGNORECASE)
+    r"^(?:title|sub\s*title|title[\s-]*name|t[ií�]tulos?|subt[ií�]tulos?|"
+    r"secci[oó�]n|encabezados?|categor[ií�]a)(?:\s*\d+)?$", re.IGNORECASE)
 _NON_SECTION_GROUP_RE = re.compile(
     r"^(?:\d+|menu\s*\d+|contact(?:\s*\d+|\s*text)?|main text|text|texto|"
     r"logo|branding|front side|back side|in[\s-]*side|out[\s-]*side)$",
@@ -180,6 +222,151 @@ def is_section_heading_text(text: str, path: str = "", *,
 
 def _clean_text(text: str) -> str:
     return " ".join(str(text or "").replace("\xa0", " ").split())
+
+
+_HEADING_CONTINUATIONS = frozenset({
+    "calientes", "caliente", "frias", "fria", "fruta", "frutas", "casa",
+    "sierra", "granja", "para empezar", "del chef", "chef", "de fruta",
+})
+_HEADING_STARTERS = frozenset({
+    "bebidas", "bebida", "jugos", "jugo", "antojos", "antojo", "desayunos",
+    "desayuno", "de la", "de", "del", "para", "platos fuertes", "de la casa",
+})
+
+
+def _combined_heading_text(first: str, second: str) -> str | None:
+    """Texto combinado si ``first+second`` es seccion conocida (con conector opcional)."""
+    for cand in (f"{first} {second}", f"{first} de {second}",
+                 f"{first} del {second}", f"{first} la {second}"):
+        if _SECTION_TEXT_RE.fullmatch(normalize_name(cand)):
+            return _clean_text(cand)
+    return None
+
+
+def _bbox_union(a: dict, b: dict) -> dict:
+    return {"top": min(float(a.get("top", 0) or 0), float(b.get("top", 0) or 0)),
+            "left": min(float(a.get("left", 0) or 0), float(b.get("left", 0) or 0)),
+            "bottom": max(float(a.get("bottom", 0) or 0), float(b.get("bottom", 0) or 0)),
+            "right": max(float(a.get("right", 0) or 0), float(b.get("right", 0) or 0))}
+
+
+def _heading_fragments_merge(prev: dict, nxt: dict) -> str | None:
+    """Texto combinado si dos fragmentos de heading son un solo titulo partido."""
+    if prev.get("page") and nxt.get("page") and prev["page"] != nxt["page"]:
+        return None
+    pa, pb = prev.get("bbox") or {}, nxt.get("bbox") or {}
+    try:
+        pa_top, pa_bot = float(pa.get("top", 0) or 0), float(pa.get("bottom", 0) or 0)
+        pb_top, pb_bot = float(pb.get("top", 0) or 0), float(pb.get("bottom", 0) or 0)
+        pa_left, pa_right = float(pa.get("left", 0) or 0), float(pa.get("right", 0) or 0)
+        pb_left, pb_right = float(pb.get("left", 0) or 0), float(pb.get("right", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    ha, hb = max(1.0, pa_bot - pa_top), max(1.0, pb_bot - pb_top)
+    wa, wb = max(1.0, pa_right - pa_left), max(1.0, pb_right - pb_left)
+    sa = float(prev.get("size") or 0)
+    sb = float(nxt.get("size") or 0)
+    if sa > 0 and sb > 0 and abs(sa - sb) > max(3.0, 0.2 * max(sa, sb)):
+        return None
+    combined = _combined_heading_text(prev.get("text") or "", nxt.get("text") or "")
+    min_h, min_w = min(ha, hb), min(wa, wb)
+    # Vertical: ``bebidas`` + ``calientes``, ``DE LA`` + ``caSA`` ...
+    vgap = pb_top - pa_bot
+    overlap_x = max(0.0, min(pa_right, pb_right) - max(pa_left, pb_left))
+    if (-0.25 * min_h <= vgap <= max(80.0, 0.6 * min_h)
+            and overlap_x > 0.2 * min_w):
+        if combined:
+            return combined
+        pnorm, nnorm = normalize_name(prev.get("text") or ""), normalize_name(nxt.get("text") or "")
+        if pnorm in _HEADING_STARTERS and nnorm in _HEADING_CONTINUATIONS:
+            return _clean_text(f"{prev.get('text') or ''} {nxt.get('text') or ''}")
+        if _ends_with_hanging_connector(prev.get("text") or "") \
+                or pnorm in ("de", "del", "de la", "la", "para"):
+            return _clean_text(f"{prev.get('text') or ''} {nxt.get('text') or ''}")
+        return None
+    # Horizontal en la misma linea: ``Jugos`` ... ``fruta``.
+    overlap_y = max(0.0, min(pa_bot, pb_bot) - max(pa_top, pb_top))
+    hgap = pb_left - pa_right
+    if combined and overlap_y > 0.5 * min_h and abs(pb_top - pa_top) <= 0.3 * min_h \
+            and 0.0 <= hgap <= max(700.0, 1.5 * min_w):
+        return combined
+    return None
+
+
+def _merge_heading_entries(entries: list) -> list:
+    """Combina fragmentos de un titulo partido en 2+ capas en un solo heading.
+
+    Cada entrada trae ``text``/``bbox`` y opcionalmente ``page``/``size``.
+    Los duplicados solapados con el mismo texto se conservan una sola vez.
+    """
+    def _key(e: dict):
+        bb = e.get("bbox") or {}
+        try:
+            return (str(e.get("page") or ""), float(bb.get("top", 0) or 0),
+                    float(bb.get("left", 0) or 0))
+        except (TypeError, ValueError):
+            return (str(e.get("page") or ""), 0.0, 0.0)
+
+    out: list[dict] = []
+    for entry in sorted(entries, key=_key):
+        item = dict(entry)
+        infos = list(item.get("_infos") or [])
+        if item.get("_info") is not None and item["_info"] not in infos:
+            infos.append(item["_info"])
+        item["_infos"] = infos
+        if out:
+            combined = _heading_fragments_merge(out[-1], item)
+            if combined:
+                prev = out[-1]
+                prev["text"] = combined
+                prev["bbox"] = _bbox_union(prev.get("bbox") or {}, item.get("bbox") or {})
+                prev["_infos"] = list(prev.get("_infos") or []) + list(item.get("_infos") or [])
+                continue
+        out.append(item)
+    # Duplicados solapados (misma capa copiada): conservar el primero.
+    kept: list[dict] = []
+    for item in out:
+        bb = item.get("bbox") or {}
+        dup = False
+        for prev in kept:
+            if prev.get("page") and item.get("page") and prev["page"] != item["page"]:
+                continue
+            if normalize_name(prev.get("text") or "") != normalize_name(item.get("text") or ""):
+                continue
+            pb = prev.get("bbox") or {}
+            try:
+                ox = max(0.0, min(float(bb.get("right", 0) or 0), float(pb.get("right", 0) or 0))
+                          - max(float(bb.get("left", 0) or 0), float(pb.get("left", 0) or 0)))
+                oy = max(0.0, min(float(bb.get("bottom", 0) or 0), float(pb.get("bottom", 0) or 0))
+                          - max(float(bb.get("top", 0) or 0), float(pb.get("top", 0) or 0)))
+                area = max(1.0, (float(bb.get("right", 0) or 0) - float(bb.get("left", 0) or 0))
+                           * (float(bb.get("bottom", 0) or 0) - float(bb.get("top", 0) or 0)))
+            except (TypeError, ValueError):
+                continue
+            if ox * oy > 0.5 * area:
+                dup = True
+                break
+        if not dup:
+            kept.append(item)
+    return kept
+
+
+def _merge_split_heading_infos(page: str, heading_layers: list) -> list:
+    """Combina capas de heading partido (``bebidas``+``calientes``) en _build_page."""
+    if len(heading_layers) < 2:
+        return heading_layers
+    entries = []
+    for hv in heading_layers:
+        layer = hv["layer"]
+        sizes = [float(r.get("size") or 0) for r in (hv.get("recs") or [])
+                 if r.get("text") and r["text"].strip()]
+        entries.append({"text": " ".join(hv.get("headings") or []),
+                        "bbox": layer.get("bbox") or {}, "page": page,
+                        "size": max(sizes) if sizes else 0, "_info": hv})
+    for merged in _merge_heading_entries(entries):
+        for hv in merged.get("_infos") or []:
+            hv["headings"] = [merged["text"]]
+    return heading_layers
 
 
 # --------------------------------------------------------------------------- #
@@ -621,6 +808,7 @@ def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
     box = layer.get("bbox") or {}
     near_price = False
     paired_price_right = False
+    close_price = False
     if price_boxes is not None:
         for pb in price_boxes:
             gap = max(float(pb.get("left", 0)) - float(box.get("right", 0)),
@@ -633,20 +821,44 @@ def _is_heading_layer(layer: dict, recs: list, body_size: float | None = None,
                 if -40.0 <= right_gap <= 900.0:
                     paired_price_right = True
                     break
-    if group_header and not near_price:
-        return True
-    if title_group and section_text:
-        return True
-    if body_size:
-        ratio = max_size / body_size
-        if section_text and (ratio >= 1.18 or not near_price):
-            return True
-        if not paired_price_right and styled and ratio >= 1.80 and len(text.split()) <= 8:
-            return True
-        if not paired_price_right and ratio >= 3.0 and len(text.split()) <= 2:
-            return True
+                continue
+            # Vecindad inmediata: precio en el renglón contiguo (tarjeta
+            # nombre arriba / precio abajo). Evita que un platillo cuyo
+            # nombre coincide con su grupo (``Lechero``) sea heading.
+            vgap = max(float(pb.get("top", 0)) - float(box.get("bottom", 0)),
+                       float(box.get("top", 0)) - float(pb.get("bottom", 0)), 0.0)
+            if vgap <= max(100.0, 1.2 * max_size) and gap <= 3000.0:
+                close_price = True
+    # Un platillo con su precio a la derecha en la misma fila nunca es
+    # encabezado, aunque este en un grupo Titulo o su texto sea vocabulario
+    # de seccion (``Cafe``, ``Tacos``...).
     if paired_price_right:
         return False
+    if group_header and not near_price and not close_price:
+        return True
+    norm_text = normalize_name(text)
+    vocab_section = bool(_SECTION_TEXT_RE.fullmatch(norm_text))
+    # Frases de vocabulario (``special burger``, ``bebidas calientes``...)
+    # tambien son secciones puras; las palabras sueltas que pueden ser
+    # platillo (``tacos``, ``cafe``) no: necesitan ratio >= 1.18.
+    pure_section = _is_pure_section_norm(norm_text) or (
+        vocab_section and " " in norm_text)
+    ratio = (max_size / body_size) if body_size else None
+    # Titulo real cercano al cuerpo: Hospitales usa 43.7 pt frente a cuerpo
+    # 62.5 (ratio ~0.70). Aplica a secciones puras (``bebidas calientes``,
+    # ``sopas``...) y a cualquier texto dentro de un grupo de titulo.
+    if (pure_section or title_group) and (
+            max_size >= 40.0 or (ratio is not None and ratio >= 0.70)):
+        return True
+    if body_size:
+        assert ratio is not None
+        if section_text and ratio >= 1.18 and (
+                vocab_section or title_group or not close_price):
+            return True
+        if styled and ratio >= 1.80 and len(text.split()) <= 8:
+            return True
+        if ratio >= 3.0 and len(text.split()) <= 2:
+            return True
     return all(r["bold"] and r["size"] >= 80 for r in nonempty)
 
 
@@ -1010,7 +1222,8 @@ def _build_page(page: str, layers: list, catalog: dict, menu_type: str,
         titles = info[l["index"]]["titles"]
         info[l["index"]]["placeholder"] = bool(titles) and all(
             is_placeholder_text(t["text"]) for t in titles)
-    heading_layers = [v for v in info.values() if v["headings"]]
+    heading_layers = _merge_split_heading_infos(
+        page, [v for v in info.values() if v["headings"]])
     name_layers = [v for v in info.values() if v["titles"]]
     price_layers = [v for v in info.values() if v["tokens"]]
 

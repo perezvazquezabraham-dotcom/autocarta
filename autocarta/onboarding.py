@@ -72,7 +72,10 @@ _GENERIC_GROUP_RE = re.compile(
 )
 _SECTION_PATH_SKIP_RE = re.compile(
     r"^(?:\d+|menu\s*\d+|contact(?:\s*\d+|\s*text)?|title|"
-    r"sub\s*title(?:\s*\d+)?|main\s+text|text|front\s+side|back\s+side|"
+    r"sub\s*title(?:\s*\d+)?|t[ií�]tulos?(?:\s*\d+)?|"
+    r"subt[ií�]tulos?(?:\s*\d+)?|secci[oó�]n(?:\s*\d+)?|"
+    r"encabezados?(?:\s*\d+)?|categor[ií�]as?(?:\s*\d+)?|"
+    r"main\s+text|text|front\s+side|back\s+side|"
     r"in[\s-]*side|out[\s-]*side)$",
     re.IGNORECASE,
 )
@@ -162,6 +165,10 @@ def _is_junk_text(text: str, *, for_heading: bool = False) -> bool:
 
 _SECTION_ONLY_RE = re.compile(
     r"^(?:bebidas?|calientes?|fr[ií]as?|postres?|jugos?|antojos?|sopas?|"
+    r"desayunos?|para\s+empezar|bebidas?\s+(?:calientes?|fr[ií]as?)|"
+    r"jugos?\s+de\s+fruta|de\s+la\s+casa|de\s+la\s+granja|"
+    r"antojos?\s+de\s+la\s+sierra|de\s+la|fruta|casa|entradas?|"
+    r"especialidades|guarniciones?|platos?\s+fuertes?|saludables|"
     r"take|away|para\s+llevar|"
     r"\d{1,2}\s*(?:am|pm)\s*[-–—]\s*\d{1,2}\s*(?:am|pm))$",
     re.IGNORECASE,
@@ -883,11 +890,22 @@ def _heading_info(layers: list) -> list:
         if not _matcher._is_heading_layer(l, recs, body_size, price_boxes):
             continue
         txt = _clean(" ".join(r.get("text") for r in recs if r.get("text")))
+        # Sin group_match: un platillo cuyo nombre coincide con su grupo
+        # (``Lechero``) no es seccion; solo vocabulario o grupo de titulo.
         if txt and not _is_junk_text(txt, for_heading=True) \
                 and _matcher.is_section_heading_text(
-                    txt, l.get("path") or "", allow_group_match=True):
-            out.append({"text": txt, "bbox": l.get("bbox") or {}})
-    return out
+                    txt, l.get("path") or "", allow_group_match=False):
+            path = l.get("path") or ""
+            page_key = _matcher.page_of(path) or _clean(path.split(" / ")[0])
+            sizes = [float(r.get("size") or 0) for r in recs
+                     if str(r.get("text") or "").strip()]
+            out.append({"text": txt, "bbox": l.get("bbox") or {},
+                        "page": page_key,
+                        "size": max(sizes) if sizes else 0})
+    # Titulos partidos en dos capas (``bebidas``+``calientes``,
+    # ``DE LA``+``caSA``, ``Jugos``+``fruta``) quedan como un solo heading.
+    merged = _matcher._merge_heading_entries(out)
+    return [{"text": h["text"], "bbox": h.get("bbox") or {}} for h in merged]
 
 
 def _section_for(path: str, bbox: dict, headings: list, page_name: str) -> str:
@@ -908,9 +926,9 @@ def _section_for(path: str, bbox: dict, headings: list, page_name: str) -> str:
                       - max(float(hb.get("left", 0)), float(box.get("left", 0))))
         gap = max(float(hb.get("left", 0)) - float(box.get("right", 0)),
                   float(box.get("left", 0)) - float(hb.get("right", 0)), 0.0)
-        width = max(1.0, float(hb.get("right", 0)) - float(hb.get("left", 0)))
-        if overlap <= 0 and gap > max(120.0, width):
-            continue
+        # Sin rechazo por hueco horizontal: un titulo a todo ancho de pagina
+        # tambien aplica a la columna derecha (Hospitales Pag 9/11). El
+        # desempate de abajo prefiere el heading con solape de columna.
         candidates.append((bottom, overlap, gap, h))
     if candidates:
         nearest = max(item[0] for item in candidates)
@@ -4783,6 +4801,12 @@ def _extract_detections(inspected: dict, pages: list, menu_type: str,
                 continue
             if _matcher._is_heading_layer(l, recs, page_body_size, page_price_boxes):
                 continue
+            # Fragmento de titulo de seccion en su propia capa (aunque el
+            # tamano no baste para _is_heading_layer): nunca es platillo.
+            _whole = _clean(" ".join(r["text"] for r in recs if r["text"].strip()))
+            if _whole and _matcher._is_pure_section_norm(
+                    _matcher.normalize_name(_whole)):
+                continue
             nonempty = [r for r in recs if r["text"].strip()]
             if nonempty and _looks_like_note_line(nonempty[0]["text"]):
                 continue
@@ -5655,9 +5679,57 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
     db_path = str(db_path)
     if not os.path.isfile(db_path):
         return {"ok": False, "path": str(out_xlsx_path), "sheets": [],
-                "rows_written": 0, "error": "base de datos no existe"}
+                "rows_written": 0, "error": "base de datos no existe",
+                "excluded_no_price_count": 0, "excluded_no_price_names": [],
+                "excluded_no_price": []}
+    # Orden visual/natural compartido (otro modulo en paralelo): si aun no
+    # existe, fallback local equivalente para no bloquear la exportacion.
+    try:
+        from autocarta.blueprint.spatial_order import (
+            compute_page_visual_order, natural_page_sort_key)
+    except Exception:  # pragma: no cover - modulo aun no creado
+        def natural_page_sort_key(label):  # type: ignore[no-redef]
+            text = str(label or "")
+            m = re.search(r"(\d+)", text)
+            if m and re.search(r"pag|p[aá]gina", text, re.IGNORECASE):
+                return (0, int(m.group(1)), text.casefold())
+            return (1, 0, text.casefold())
+
+        def compute_page_visual_order(items, page_width=None):  # type: ignore[no-redef]
+            def _yx(it):
+                bj = it.get("bbox_json") or {}
+                if isinstance(bj, str):
+                    try:
+                        bj = json.loads(bj or "{}")
+                    except (TypeError, ValueError):
+                        bj = {}
+                lb = (bj.get("layer_bbox") or bj.get("bbox") or {}) \
+                    if isinstance(bj, dict) else {}
+                y = bj.get("line_y") if isinstance(bj, dict) else None
+                if y is None:
+                    y = lb.get("top", it.get("top", 0))
+                x = lb.get("left", it.get("left", 0))
+                try:
+                    return (float(y or 0), float(x or 0))
+                except (TypeError, ValueError):
+                    return (0.0, 0.0)
+            return sorted(items, key=_yx)
+
+    def _own_visual_order(items):
+        def _yx(it):
+            bj = it.get("bbox_json") or {}
+            lb = bj.get("layer_bbox") or bj.get("bbox") or {}
+            y = bj.get("line_y", lb.get("top", it.get("top", 0)))
+            x = lb.get("left", it.get("left", 0))
+            try:
+                return (float(y or 0), float(x or 0))
+            except (TypeError, ValueError):
+                return (0.0, 0.0)
+        return sorted(items, key=_yx)
+
     conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
     conn.row_factory = sqlite3.Row
+    slot_rows, excluded_no_price_names, _slot_has_visual = [], [], False
     try:
         variants = [str(r[0]) for r in conn.execute(
             "SELECT v.code FROM variants v JOIN brands b ON b.id=v.brand_id "
@@ -5667,13 +5739,58 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
             variants = [v for v in variants if v in wanted]
 
         rows = conn.execute(
-            "SELECT p.menu_type, p.section, p.display_name, p.canonical_name, p.portion, "
+            "SELECT p.id AS product_id, p.menu_type, p.section, p.display_name, "
+            "p.canonical_name, p.portion, "
             "v.code AS variant, pp.price_label, pp.current_price, pp.final_price "
             "FROM products p JOIN product_prices pp ON pp.product_id=p.id "
             "JOIN variants v ON v.id=pp.variant_id JOIN brands b ON b.id=p.brand_id "
             "WHERE b.code=? AND pp.active_in_variant=1 "
             "ORDER BY p.menu_type, p.section, p.canonical_name, v.id, pp.id",
             (brand_code,)).fetchall()
+
+        # Slots para el orden visual real (si la BD los tiene).
+        try:
+            _slot_cols = [str(r[1]) for r in conn.execute(
+                "PRAGMA table_info(blueprint_slots)")]
+            _slot_has_visual = "visual_order" in _slot_cols
+            _vo_sel = ", bs.visual_order" if _slot_has_visual else ""
+            slot_rows = conn.execute(
+                "SELECT bs.id, bs.product_id, bs.template_id, bs.page_name, "
+                "bs.bbox_json" + _vo_sel + " "
+                "FROM blueprint_slots bs JOIN templates t ON t.id=bs.template_id "
+                "JOIN brands b ON b.id=t.brand_id "
+                "WHERE b.code=? AND bs.product_id IS NOT NULL",
+                (brand_code,)).fetchall()
+        except sqlite3.Error:
+            slot_rows, _slot_has_visual = [], False
+
+        # Activos sin ningun precio activo en el alcance: se excluyen del
+        # Excel, pero se reportan (nunca desaparecen en silencio).
+        try:
+            if variants:
+                _ph = ",".join("?" * len(variants))
+                _q = ("SELECT p.display_name, p.menu_type FROM products p "
+                      "JOIN brands b ON b.id=p.brand_id WHERE b.code=? "
+                      "AND p.is_active=1 AND NOT EXISTS (SELECT 1 FROM "
+                      "product_prices pp JOIN variants v ON v.id=pp.variant_id "
+                      "WHERE pp.product_id=p.id AND pp.active_in_variant=1 "
+                      "AND v.code IN (" + _ph + ")) "
+                      "ORDER BY p.menu_type, p.display_name COLLATE NOCASE")
+                _params = [brand_code] + list(variants)
+            else:
+                _q = ("SELECT p.display_name, p.menu_type FROM products p "
+                      "JOIN brands b ON b.id=p.brand_id WHERE b.code=? "
+                      "AND p.is_active=1 AND NOT EXISTS (SELECT 1 FROM "
+                      "product_prices pp WHERE pp.product_id=p.id "
+                      "AND pp.active_in_variant=1) "
+                      "ORDER BY p.menu_type, p.display_name COLLATE NOCASE")
+                _params = [brand_code]
+            for _r in conn.execute(_q, _params):
+                if menu_type and _r["menu_type"] != menu_type:
+                    continue
+                excluded_no_price_names.append(_r["display_name"])
+        except sqlite3.Error:
+            excluded_no_price_names = []
     finally:
         conn.close()
 
@@ -5688,7 +5805,8 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
         s = m.setdefault(r["section"] or "", OrderedDict())
         key = r["canonical_name"]
         entry = s.setdefault(key, {"name": r["display_name"], "portion": r["portion"],
-                                   "actual": None, "prices": {}, "labels": {}})
+                                   "actual": None, "prices": {}, "labels": {},
+                                   "product_id": r["product_id"], "_visual": None})
         label = _clean(r["price_label"]) or "default"
         if label in ("default", "individual"):
             if entry["actual"] is None:
@@ -5703,6 +5821,89 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
             if val is None:
                 val = _price_value(r["current_price"])
             entry["labels"].setdefault(label, {})[variant] = val
+
+    # Orden visual por producto desde sus slots: pagina natural + rango
+    # visual dentro de la pagina (columna visual_order si existe, si no
+    # compute_page_visual_order sobre bbox_json). Sin slot: sin marca.
+    if slot_rows:
+        _groups = {}
+        for _idx, _sr in enumerate(slot_rows):
+            _bj = {}
+            try:
+                _bj = json.loads(_sr["bbox_json"] or "{}")
+            except (TypeError, ValueError):
+                _bj = {}
+            if not isinstance(_bj, dict):
+                _bj = {}
+            _lb = _bj.get("layer_bbox") or _bj.get("bbox") or {}
+            _item = {"_uid": _idx, "slot_id": _sr["id"], "id": _sr["id"],
+                     "product_id": _sr["product_id"],
+                     "template_id": _sr["template_id"],
+                     "page_name": _sr["page_name"] or "",
+                     "bbox_json": _bj, "bbox": _lb,
+                     "top": _lb.get("top"), "left": _lb.get("left"),
+                     "bottom": _lb.get("bottom"), "right": _lb.get("right"),
+                     "line_y": _bj.get("line_y")}
+            if _slot_has_visual:
+                try:
+                    _item["visual_order"] = _sr["visual_order"]
+                except (IndexError, KeyError):
+                    _item["visual_order"] = None
+            _groups.setdefault((_sr["template_id"], _sr["page_name"] or ""),
+                               []).append(_item)
+        _rank_by_uid = {}
+        for _items in _groups.values():
+            _ordered = None
+            if _slot_has_visual and all(
+                    it.get("visual_order") is not None for it in _items):
+                _ordered = sorted(_items, key=lambda it: float(it["visual_order"]))
+            else:
+                try:
+                    _cand = compute_page_visual_order(list(_items))
+                except Exception:
+                    _cand = None
+                if isinstance(_cand, list) and len(_cand) == len(_items) \
+                        and all(isinstance(x, dict) and "_uid" in x for x in _cand):
+                    _ordered = _cand
+                else:
+                    _ordered = _own_visual_order(list(_items))
+            for _rank, _it in enumerate(_ordered):
+                _rank_by_uid[_it["_uid"]] = (
+                    natural_page_sort_key(_it.get("page_name") or ""), _rank,
+                    _it.get("slot_id") or 0)
+        _best_visual = {}
+        for _items in _groups.values():
+            for _it in _items:
+                _vis = _rank_by_uid.get(_it["_uid"])
+                if _vis is None:
+                    continue
+                _pid = _it.get("product_id")
+                if _pid not in _best_visual or _vis < _best_visual[_pid]:
+                    _best_visual[_pid] = _vis
+        for _menu_secs in data.values():
+            for _sec_prods in _menu_secs.values():
+                for _entry in _sec_prods.values():
+                    _vis = _best_visual.get(_entry.get("product_id"))
+                    if _vis is not None:
+                        _entry["_visual"] = (_vis[0], _vis[1])
+
+    def _product_order(_kv):
+        _k, _p = _kv
+        _vis = _p.get("_visual")
+        if _vis is not None:
+            return (0, _vis[0], _vis[1], str(_p["name"]).casefold(), _k)
+        return (1, (1, 0, ""), 0, str(_p["name"]).casefold(), _k)
+
+    def _section_order(_section, _products):
+        _vis_list = [_p["_visual"] for _p in _products.values()
+                     if _p.get("_visual") is not None]
+        _vis_min = min(_vis_list) if _vis_list else None
+        if _vis_min is not None:
+            # Con slots manda la pagina visual real (Pag 9 queda entre Pag 7
+            # y Pag 11, no salta al frente por llamarse "Pag").
+            return (_vis_min[0], _vis_min[1], str(_section or "").casefold())
+        return (natural_page_sort_key(_section or ""), 0,
+                str(_section or "").casefold())
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -5735,15 +5936,15 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
         ws.row_dimensions[1].height = 20
         ws.freeze_panes = "A2"
 
-        for section in sorted(data[menu]):
+        for section in sorted(data[menu],
+                               key=lambda s: _section_order(s, data[menu][s])):
             products = data[menu][section]
             if section:
                 ws.append([escape_excel_cell_text(section)] + [None] * (len(headers) - 1))
                 sc = ws.cell(row=ws.max_row, column=1)
                 sc.fill = _SEC_FILL
                 sc.font = _SEC_FONT
-            for key in sorted(products):
-                p = products[key]
+            for key, p in sorted(products.items(), key=_product_order):
                 values = [escape_excel_cell_text(p["name"]),
                           escape_excel_cell_text(p["portion"]),
                           float(p["actual"]) if p["actual"] is not None else None]
@@ -5778,7 +5979,11 @@ def export_excel_from_catalog(db_path, brand_code, out_xlsx_path,
         if os.path.exists(tmp):
             os.remove(tmp)
     return {"ok": True, "path": out_path, "sheets": sheet_names,
-            "rows_written": rows_written}
+            "rows_written": rows_written,
+            "excluded_no_price_count": len(excluded_no_price_names),
+            "excluded_no_price_names": list(excluded_no_price_names),
+            "excluded_no_price": list(excluded_no_price_names),
+            "excluded_no_price_sample": list(excluded_no_price_names[:20])}
 
 
 def _fmt_page_label(value) -> str:

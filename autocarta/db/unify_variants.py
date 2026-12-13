@@ -386,16 +386,22 @@ def _prepare_products(products: list[dict], prices: dict[int, list[dict]],
             "_lex_keys": lex_keys,
         })
         prepared.append(geometry)
+    # Orden espacial unico: columna detectada por huecos en x (nunca corte
+    # ciego en 0.5); dentro de la columna, arriba -> abajo.
+    from autocarta.blueprint.spatial_order import (
+        compute_page_visual_order, detect_column_assignments)
+
     pages: dict[tuple, list[dict]] = {}
     for item in prepared:
         pages.setdefault(item["_page_key"], []).append(item)
     for group in pages.values():
-        group.sort(key=lambda item: (
-            item["_y"] is None, item["_y"] if item["_y"] is not None else 0,
-            item["_x"] is None, item["_x"] if item["_x"] is not None else 0,
-            item["product_id"],
-        ))
-        for order, item in enumerate(group, 1):
+        finite = [item for item in group if item.get("_x") is not None]
+        for item, col in zip(finite, detect_column_assignments(
+                [item["_x"] for item in finite])):
+            item["_col"] = col
+        for item in group:
+            item.setdefault("_col", None)
+        for order, item in enumerate(compute_page_visual_order(group), 1):
             item["_visual_order"] = order
     return prepared
 
@@ -415,8 +421,7 @@ def _score_pair(source: dict, target: dict) -> tuple[int, list[str]] | None:
             reasons.append("Misma posición")
         elif position:
             reasons.append("Posición cercana")
-    if source["_x"] is not None and target["_x"] is not None and (
-            (source["_x"] < 0.5) == (target["_x"] < 0.5)):
+    if source.get("_col") is not None and source.get("_col") == target.get("_col"):
         score += 8
         reasons.append("Misma columna")
     if source["portion"] and source["portion"] == target["portion"]:
@@ -448,6 +453,7 @@ def _score_pair(source: dict, target: dict) -> tuple[int, list[str]] | None:
 
 def _item_sort_key(item: dict):
     return (item["page_num"] is None, item["page_num"] or 0,
+            item.get("_col") is None, item.get("_col") or 0,
             item["_y"] is None, item["_y"] if item["_y"] is not None else 0,
             item["_x"] is None, item["_x"] if item["_x"] is not None else 0,
             item["product_id"])

@@ -11,7 +11,8 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 
-from ..db.schema import init_db
+from ..db.schema import ensure_visual_order_column, init_db
+from .spatial_order import assign_visual_orders
 
 _SLOT_FIELDS = (
     "slot_key", "page_name", "layer_index", "layer_path", "layer_name",
@@ -27,6 +28,33 @@ _BOOL_FIELDS = {"layer_visible", "is_inline"}
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _page_width(metadata) -> float | None:
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(metadata, dict):
+        return None
+    for key in ("width", "source_width", "page_width"):
+        try:
+            value = float(metadata.get(key))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _slot_identity(slot: dict):
+    # Mismo criterio que spatial_order.assign_visual_orders.
+    for key in ("id", "slot_id", "slot_key"):
+        value = slot.get(key)
+        if value is not None:
+            return value
+    return ("__obj__", id(slot))
 
 
 class BlueprintStore:
@@ -67,6 +95,8 @@ class BlueprintStore:
         rows = c.execute("SELECT id, slot_key FROM blueprint_slots WHERE template_id=?",
                          (tid,)).fetchall()
         existing = {r["slot_key"]: r["id"] for r in rows}
+        ranks = assign_visual_orders(
+            slots, page_width=_page_width(template.get("metadata_json")))
         used = set()
         for s in slots:
             vals = []
@@ -79,17 +109,20 @@ class BlueprintStore:
                 vals.append(v)
             key = s.get("slot_key") or ""
             sid = existing.get(key) if key else None
+            rank = ranks.get(_slot_identity(s))
             if sid is not None:
                 used.add(sid)
                 c.execute(
                     "UPDATE blueprint_slots SET " +
                     ",".join(f + "=?" for f in _SLOT_FIELDS) +
-                    ",updated_at=? WHERE id=?", vals + [_now(), sid])
+                    ",visual_order=?,updated_at=? WHERE id=?",
+                    vals + [rank, _now(), sid])
             else:
                 c.execute(
                     "INSERT INTO blueprint_slots(template_id," + ",".join(_SLOT_FIELDS) +
-                    ",updated_at) VALUES(?," + ",".join("?" * len(_SLOT_FIELDS)) + ",?)",
-                    [tid] + vals + [_now()])
+                    ",visual_order,updated_at) VALUES(?," +
+                    ",".join("?" * len(_SLOT_FIELDS)) + ",?,?)",
+                    [tid] + vals + [rank, _now()])
         stale = [r["id"] for r in rows if r["id"] not in used]
         if stale:
             c.execute("DELETE FROM blueprint_slots WHERE id IN (%s)"
@@ -156,3 +189,40 @@ class BlueprintStore:
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
         return out_path
+
+
+def _dict_rows(cursor) -> list[dict]:
+    cols = [d[0] for d in cursor.description]
+    return [dict(zip(cols, row)) for row in cursor.fetchall()]
+
+
+def backfill_visual_order(conn, template_id=None) -> int:
+    """Calcula y guarda ``visual_order`` en BDs ya existentes (idempotente).
+
+    Agrega la columna si falta, ordena cada plantilla con
+    ``spatial_order`` (paginas naturales + columnas izquierda->derecha) y
+    actualiza las filas. Devuelve cuantos slots actualizo.
+    """
+    ensure_visual_order_column(conn)
+    query = "SELECT id, metadata_json FROM templates"
+    params: tuple = ()
+    if template_id is not None:
+        query += " WHERE id=?"
+        params = (int(template_id),)
+    updated = 0
+    for template in _dict_rows(conn.execute(query, params)):
+        slots = _dict_rows(conn.execute(
+            "SELECT id, slot_key, page_name, token_start, bbox_json"
+            " FROM blueprint_slots WHERE template_id=? ORDER BY id",
+            (template["id"],)))
+        if not slots:
+            continue
+        ranks = assign_visual_orders(
+            slots, page_width=_page_width(template.get("metadata_json")))
+        for slot in slots:
+            conn.execute(
+                "UPDATE blueprint_slots SET visual_order=? WHERE id=?",
+                (ranks.get(_slot_identity(slot)), slot["id"]))
+            updated += 1
+    conn.commit()
+    return updated

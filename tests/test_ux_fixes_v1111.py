@@ -90,17 +90,20 @@ def test_order_page_slots_groups_sections_without_interleaving():
     ]
     ordered = _order_page_slots(slots)
 
+    # Orden espacial por columnas: columna izquierda (x=950) arriba->abajo
+    # (SPECIAL BURGER, luego SPECIAL DESERTS) y despues columna derecha (x=3310)
+    # arriba->abajo (SPECIAL DRINKS), sin intercalar columnas ni secciones.
     assert [slot["slot_id"] for slot in ordered] == [
         11, 12, 13, 14, 15,
-        21, 22, 23, 24, 25,
         31, 32, 33, 34, 35,
+        21, 22, 23, 24, 25,
     ]
     assert [slot["section"] for slot in ordered] == (
         ["SPECIAL BURGER"] * 5
-        + ["SPECIAL DRINKS"] * 5
         + ["SPECIAL DESERTS"] * 5
+        + ["SPECIAL DRINKS"] * 5
     )
-    assert ordered[5]["display_name"] == "WATER"
+    assert ordered[10]["display_name"] == "WATER"
 
     single_section = [
         _page_slot(30, "SPECIAL BURGER", 950, 1521, line_y=300, line_index=0),

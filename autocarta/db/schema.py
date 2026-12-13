@@ -171,6 +171,7 @@ CREATE TABLE IF NOT EXISTS blueprint_slots (
     status               TEXT NOT NULL DEFAULT 'unmatched',
     candidates_json      TEXT NOT NULL DEFAULT '[]',
     bbox_json            TEXT NOT NULL DEFAULT '{}',
+    visual_order         INTEGER,
     updated_at           TEXT NOT NULL,
     UNIQUE (template_id, slot_key)
 );
@@ -178,6 +179,24 @@ CREATE INDEX IF NOT EXISTS idx_bp_slots_template ON blueprint_slots(template_id)
 CREATE INDEX IF NOT EXISTS idx_bp_slots_status ON blueprint_slots(status);
 CREATE INDEX IF NOT EXISTS idx_bp_slots_product ON blueprint_slots(product_id);
 """
+
+
+def ensure_visual_order_column(conn) -> bool:
+    """Migracion aditiva idempotente: ``blueprint_slots.visual_order``.
+
+    Las BD viejas no reciben la columna via ``CREATE TABLE IF NOT EXISTS``;
+    aqui se agrega con ``ALTER TABLE`` solo si falta. Devuelve True si la
+    agrego en esta llamada.
+    """
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "blueprint_slots" not in tables:
+        return False
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(blueprint_slots)")}
+    if "visual_order" in cols:
+        return False
+    conn.execute("ALTER TABLE blueprint_slots ADD COLUMN visual_order INTEGER")
+    return True
 
 
 def init_db(conn) -> None:
@@ -200,6 +219,7 @@ def init_db(conn) -> None:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA_SQL)
+        ensure_visual_order_column(conn)
         conn.commit()
         migrate(conn)
         if identity is not None:
