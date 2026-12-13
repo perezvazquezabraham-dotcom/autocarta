@@ -28,6 +28,7 @@ PERSONA_IDS = (
     "agresivo",
     "ui_pantalla_chica",
     "imprenta",
+    "corpus_auditoria",
 )
 
 _SEVERITY_ALIASES = {

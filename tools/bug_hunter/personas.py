@@ -1,4 +1,4 @@
-"""Seis perfiles de diseñador humano reproducibles (dev-only).
+"""Siete perfiles de diseñador humano reproducibles (dev-only).
 
 Cada perfil simula un modo real de trabajar sobre **copias desechables**
 (``tempfile.TemporaryDirectory`` / ``IsolatedWorkspace``): jamás se modifica
@@ -31,6 +31,14 @@ try:
     from tools.bug_hunter.schema import REPO_ROOT, make_bug_finding, rel_path
 except ImportError:  # ejecución como módulo suelto dentro del paquete
     from .schema import REPO_ROOT, make_bug_finding, rel_path  # type: ignore
+
+try:
+    from tools.bug_hunter.synthetic_corpus import CORPUS_CHECKS as _CORPUS_CHECKS
+except Exception:  # pragma: no cover
+    try:
+        from .synthetic_corpus import CORPUS_CHECKS as _CORPUS_CHECKS  # type: ignore
+    except Exception:
+        _CORPUS_CHECKS = {}  # type: ignore
 
 try:
     from tools.empirical_eval.cases import (
@@ -113,6 +121,21 @@ PERSONAS: dict[str, dict] = {
         ),
         "checks": ["export_single_and_batch_consistency"],
     },
+    "corpus_auditoria": {
+        "id": "corpus_auditoria",
+        "label": "Corpus de auditoría (cartas A-D)",
+        "description": (
+            "Cuatro cartas sintéticas deterministas de la Auditoría (A sencilla, "
+            "B tramposa, C dos sucursales y D imprenta/recuperación) en temporales "
+            "desechables, con resultado esperado exacto y reproducer re-ejecutable."
+        ),
+        "checks": [
+            "check_carta_a_sencilla",
+            "check_carta_b_tramposa",
+            "check_carta_c_dos_sucursales",
+            "check_carta_d_imprenta_y_recuperacion",
+        ],
+    },
 }
 
 _AREAS = {
@@ -126,6 +149,10 @@ _AREAS = {
     "four_digit_jump": "exportacion",
     "edge_laptop_1280x720": "ui",
     "export_single_and_batch_consistency": "exportacion",
+    "check_carta_a_sencilla": "cartas",
+    "check_carta_b_tramposa": "cartas",
+    "check_carta_c_dos_sucursales": "excel",
+    "check_carta_d_imprenta_y_recuperacion": "exportacion",
 }
 
 _DRIVE_RE = re.compile(r"[A-Za-z]:\\[^\s\"']+|\\\\[^\s\"']+")
@@ -1663,6 +1690,7 @@ _CHECKS = {
     "four_digit_jump": _check_four_digit_jump,
     "edge_laptop_1280x720": _check_edge_laptop_1280x720,
     "export_single_and_batch_consistency": _check_export_single_and_batch,
+    **dict(_CORPUS_CHECKS),
 }
 
 
