@@ -558,8 +558,8 @@ def detect_catalog_overflows(
                 price_severity = "error" if price_blocking else "warning"
                 price_reason = (
                     f"{old_token} → {new_token}: {new_px:.0f} px superan "
-                    f"la caja de {box_w:.0f} px; ajuste automático "
-                    f"{price_fit_ratio * 100:.0f}%"
+                    f"la caja de {box_w:.0f} px; la caja se expandirá sin "
+                    f"cambiar el tamaño de letra"
                 )
                 if price_blocking:
                     price_reason += " y quedaría ilegible"

@@ -491,7 +491,18 @@ def _edited_bboxes_by_page(info):
             continue
         new = _match_layer(old, by_parent)
         if new is None or _layer_text(old) != _layer_text(new):
-            edited.setdefault(_page_for_layer(old), []).append(old["bbox"])
+            bbox = old["bbox"]
+            new_bbox = (new or {}).get("bbox")
+            if new_bbox and isinstance(bbox, dict):
+                # Caja expandida sin encoger (regla del dueño): la máscara de
+                # paridad debe cubrir también el ancho nuevo de la capa.
+                bbox = {
+                    "top": min(bbox.get("top") or 0, new_bbox.get("top") or 0),
+                    "left": min(bbox.get("left") or 0, new_bbox.get("left") or 0),
+                    "bottom": max(bbox.get("bottom") or 0, new_bbox.get("bottom") or 0),
+                    "right": max(bbox.get("right") or 0, new_bbox.get("right") or 0),
+                }
+            edited.setdefault(_page_for_layer(old), []).append(bbox)
     for flip in info.get("flips") or []:
         if flip.get("bbox"):
             edited.setdefault(_page_for_layer(flip), []).append(flip["bbox"])

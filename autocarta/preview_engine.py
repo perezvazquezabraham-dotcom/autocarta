@@ -1204,7 +1204,8 @@ def _apply_saved_link_calibration(manifest: dict, page: dict, db_path: str,
     return manifest, page
 
 
-def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
+def _geom_cache_key(pl: dict, base_ratio: float,
+                    shrink_to_fit: bool = False) -> tuple:
     cal = pl.get("calibration") or {}
     bbox = pl.get("bbox") or {}
     box_bounds = pl.get("box_bounds")
@@ -1218,6 +1219,7 @@ def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
         tuple(float(v) for v in box_bounds) if isinstance(box_bounds, (list, tuple)) else None,
         pl.get("size_ratio"),
         tuple((r.get("start"), r.get("end"), r.get("new")) for r in reps if isinstance(r, dict)),
+        bool(shrink_to_fit),
         round(float(base_ratio), 6),
         tuple(float(v) for v in (pl.get("transform") or ())),
         (bbox.get("top"), bbox.get("bottom"), bbox.get("left"), bbox.get("right")),
@@ -1238,21 +1240,24 @@ def _geom_cache_key(pl: dict, base_ratio: float) -> tuple:
     )
 
 
-def price_layer_geometry(pl: dict, base_ratio: float = 1.0) -> dict | None:
+def price_layer_geometry(pl: dict, base_ratio: float = 1.0,
+                         shrink_to_fit: bool = False) -> dict | None:
     """Geometria compartida con el exportador para que Ligas y preview no diverjan."""
     try:
-        gkey = _geom_cache_key(pl, base_ratio)
+        gkey = _geom_cache_key(pl, base_ratio, shrink_to_fit)
         with _CACHE._lock:
             cached = _CACHE._geometries.get(gkey)
         if cached is not None:
             return cached
-        res = SE._price_layer_geometry(pl, base_ratio)
+        res = SE._price_layer_geometry(
+            pl, base_ratio, shrink_to_fit=shrink_to_fit)
         if res is None:
             # Fuente no instalada en Windows: la geometria de overlays NO puede
             # vaciarse (selection rects desfasados). El respaldo se limita a esta
             # llamada; el export estricto de imprenta sigue intacto.
             res = SE._price_layer_geometry(
-                pl, base_ratio, allow_font_fallback=True)
+                pl, base_ratio, allow_font_fallback=True,
+                shrink_to_fit=shrink_to_fit)
         if res is not None:
             with _CACHE._lock:
                 _CACHE._geometries[gkey] = res
@@ -2053,7 +2058,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                          prewarm: bool = True,
                          show_original: bool = False,
                          template_id_override: int | None = None,
-                         db_conn: sqlite3.Connection | None = None) -> dict:
+                         db_conn: sqlite3.Connection | None = None,
+                         shrink_to_fit: bool = False) -> dict:
     """Renderiza una pagina real con los precios actualizados, como JPEG sRGB.
 
     Con ``icc_profile`` se aplica soft-proofing CMYK real: la imagen CMYK se
@@ -2103,7 +2109,7 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
         compiled_dir = os.path.realpath(os.path.dirname(os.path.abspath(manifest_path)))
         fonts_sig = fonts_check.fast_fonts_signature()
         render_key = (compiled_dir, template_id, page_key, int(variant_id), icc_key,
-                      bool(show_original),
+                      bool(show_original), bool(shrink_to_fit),
                       int(max_height), bool(highlight_changes), page_hash, fonts_sig)
         cached_render = _CACHE.get_render(render_key)
         if cached_render is not None:
@@ -2259,10 +2265,12 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                         old_text = cached_canvas.get("texts", {}).get(idx) or ""
                         extra = abs(len(current_texts[idx]) - len(old_text)) * \
                             max(1.0, float(bbox.get("bottom") or 0) - float(bbox.get("top") or 0)) * f
+                        # Sin encoger (regla del dueño) el texto crece fuera del
+                        # bbox viejo: el rect rápido se expande a ambos lados.
                         frect = (previous_rect[0] - 24 - extra,
                                  previous_rect[1] + 24 + extra,
-                                 int(float(bbox.get("left") or 0) * f) - 24,
-                                 int(float(bbox.get("right") or 0) * f) + 24)
+                                 int(float(bbox.get("left") or 0) * f) - 24 - extra,
+                                 int(float(bbox.get("right") or 0) * f) + 24 + extra)
                     rects.append(frect)
                     fast_layer_rect_map[idx] = frect
                 fast_rects = _merge_dirty_rects(rects, canvas.shape[0], canvas.shape[1], pad=0)
@@ -2295,15 +2303,18 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                 for pl in render_layers:
                     layer_index = int(pl.get("layer_index"))
                     if not fast_path:
-                        price_layer_geometry(pl, base_ratio)
+                        price_layer_geometry(pl, base_ratio,
+                                             shrink_to_fit=shrink_to_fit)
                     layer_start = len(dirty_rects)
                     delta = overrides.get(layer_index)
                     if delta:
                         orig_pl = next(
                             (p for p in orig_page.get("price_layers") or []
                              if int(p.get("layer_index")) == int(pl.get("layer_index"))), pl)
-                        geom0 = price_layer_geometry(orig_pl, base_ratio)
-                        geom1 = price_layer_geometry(pl, base_ratio)
+                        geom0 = price_layer_geometry(
+                            orig_pl, base_ratio, shrink_to_fit=shrink_to_fit)
+                        geom1 = price_layer_geometry(
+                            pl, base_ratio, shrink_to_fit=shrink_to_fit)
                         if geom0 and geom1:
                             keys = [k for k in sorted(set(geom0["baselines"])
                                                       | set(geom1["baselines"]))
@@ -2402,11 +2413,20 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                             bb = patch_layer["bbox"]
                             st0, st1 = max(0, bb["top"] - m), min(arr.shape[0], bb["bottom"] + m)
                             sl0, sl1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
+                            if not shrink_to_fit:
+                                # Caja expandida (sin encoger): la sombra fuera
+                                # del bbox viejo también es zona sucia.
+                                _h_px = max(1.0, float(bb["bottom"]) - float(bb["top"]))
+                                _grow = int(abs(len(patch_layer.get("new_text") or "")
+                                                - len(patch_layer.get("original_text") or ""))
+                                            * _h_px) + m
+                                sl0, sl1 = max(0, sl0 - _grow), min(arr.shape[1], sl1 + _grow)
                             if st1 > st0 and sl1 > sl0:
                                 dirty_rects.append((st0, st1, sl0, sl1))
                         try:
                             regions.extend(SE.render_layer(
-                                arr, patch_layer, patch_layer["size_ratio"]))
+                                arr, patch_layer, patch_layer["size_ratio"],
+                                shrink_to_fit=shrink_to_fit))
                         except FileNotFoundError:
                             fb_font = _preview_fallback_font_name()
                             if not fb_font:
@@ -2418,7 +2438,8 @@ def render_page_preview(manifest_path: str, db_path: str, variant_id: int,
                                 if msg not in font_warnings:
                                     font_warnings.append(msg)
                             regions.extend(SE.render_layer(
-                                arr, fb_layer, fb_layer["size_ratio"]))
+                                arr, fb_layer, fb_layer["size_ratio"],
+                                shrink_to_fit=shrink_to_fit))
                     new_rect = _rect_union(dirty_rects[layer_start:])
                     layer_rects[layer_index] = new_rect
                     if fast_path and layer_index in changed_layers:

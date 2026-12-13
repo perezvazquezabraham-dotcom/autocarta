@@ -112,7 +112,7 @@ def test_geometry_y0_does_not_shift_when_line0_shrinks_to_4_digits():
     edited = dict(layer, new_text=text.replace("$59", "$1050", 1))
 
     geom0 = SE._price_layer_geometry(layer, 1.0)
-    geom1 = SE._price_layer_geometry(edited, 1.0)
+    geom1 = SE._price_layer_geometry(edited, 1.0, shrink_to_fit=True)
     assert geom0 is not None and geom1 is not None
     assert geom1["fit_ratio"] < 1.0, "el caso de prueba debe encoger la linea 0"
     for key in sorted(set(geom0["baselines"]) & set(geom1["baselines"])):
@@ -129,7 +129,7 @@ def test_geometry_middle_line_shrink_keeps_all_baselines():
     edited = dict(layer, new_text=text.replace("$107", "$1299", 1))
 
     geom0 = SE._price_layer_geometry(layer, 1.0)
-    geom1 = SE._price_layer_geometry(edited, 1.0)
+    geom1 = SE._price_layer_geometry(edited, 1.0, shrink_to_fit=True)
     assert geom0 is not None and geom1 is not None
     assert geom1["fit_ratio"] < 1.0
     assert geom1["baselines"] == pytest.approx(geom0["baselines"])
@@ -151,7 +151,7 @@ def test_4digit_price_fits_inside_bbox_clip_width(old, new):
     edited = dict(layer, new_text=text.replace(old, new, 1))
 
     arr = np.full((300, 500, 4), 255, dtype=np.uint8)
-    SE.render_layer(arr, edited, 1.0)
+    SE.render_layer(arr, edited, 1.0, shrink_to_fit=True)
 
     ink = (arr < 250).any(axis=2)
     cols = np.nonzero(ink.any(axis=0))[0]
@@ -172,7 +172,8 @@ def test_4digit_price_mask_is_not_clipped():
     lines, offsets = ["$1050", ""], [0, 6]
     fit, vlines = SE._fit_layer_visual_lines(
         lines, offsets, edited["style_runs"], edited["paragraph_runs"], 1.0, 1.0,
-        260.0, wrap=True, edited=True, original_text=text, clip_w=100.0)
+        260.0, wrap=True, edited=True, original_text=text, clip_w=100.0,
+        shrink_to_fit=True)
     assert fit < 1.0
     chars, _adv, max_size, _just = SE._line_layout(
         "$1050", 0, edited["style_runs"], edited["paragraph_runs"], 1.0, fit)
@@ -225,7 +226,8 @@ def test_multi_price_line_shrinks_on_one_line_instead_of_wrapping():
 
     fit, fitted = SE._fit_layer_visual_lines(
         [new_line + "\r"], [0], [run], pr, 1.0, 1.0, box_w, wrap=True,
-        edited=True, original_text=old_line + "\r", clip_w=box_w)
+        edited=True, original_text=old_line + "\r", clip_w=box_w,
+        shrink_to_fit=True)
     assert len(fitted) == 1
     assert fitted[0]["fit"] < 1.0
     assert fit < 1.0

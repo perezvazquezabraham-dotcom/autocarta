@@ -49,7 +49,8 @@ def test_geom_cache_key_invalidates_on_new_text_box_bounds_and_shape_type():
 def test_price_layer_geometry_recomputes_when_new_text_changes(monkeypatch):
     calls = []
 
-    def fake_geom(pl, base_ratio=1.0, allow_font_fallback=False):
+    def fake_geom(pl, base_ratio=1.0, allow_font_fallback=False,
+                  shrink_to_fit=False):
         calls.append((pl.get("new_text"), tuple(pl.get("box_bounds") or ())))
         return {"baselines": {0: 140.0}, "tag": pl.get("new_text")}
 

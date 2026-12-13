@@ -185,6 +185,7 @@ def test_only_the_overflowing_edited_line_is_shrunk():
     fit_ratio, vlines = SE._fit_layer_visual_lines(
         lines, offsets, [run], pr, 1.0, 1.0, box_w=200.0,
         wrap=True, edited=True, original_text=original,
+        shrink_to_fit=True,
     )
 
     assert fit_ratio < 1.0

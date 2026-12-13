@@ -1079,13 +1079,17 @@ def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
                             scale: float, size_ratio: float, box_w: float,
                             wrap: bool, edited: bool, rendered_lines=None,
                             original_text: str | None = None,
-                            clip_w: float = 0.0):
+                            clip_w: float = 0.0,
+                            shrink_to_fit: bool = False):
+    # Regla del dueño: NUNCA cambiar el tamaño de letra por falta de ancho de
+    # caja salvo petición explícita (shrink_to_fit=True). Por defecto el fit
+    # queda en 1.0 y la caja de dibujo se expande siguiendo la alineación.
     try:
         cache_key = (
             tuple(lines), tuple(offsets), _layout_runs_key(sr, pr),
             round(float(scale), 6), round(float(size_ratio), 6),
             round(float(box_w), 6), bool(wrap), bool(edited), rendered_lines,
-            original_text, round(float(clip_w), 6),
+            original_text, round(float(clip_w), 6), bool(shrink_to_fit),
         )
     except (TypeError, ValueError):
         cache_key = None
@@ -1096,7 +1100,9 @@ def _fit_layer_visual_lines(lines: list, offsets: list, sr: list, pr: list,
             return cached
     vlines = _visual_lines(lines, offsets, sr, pr, scale, size_ratio, box_w, wrap)
     vlines = _limit_rendered_hard_lines(vlines, rendered_lines)
-    if not edited or box_w <= 0 or not vlines:
+    if not shrink_to_fit or not edited or box_w <= 0 or not vlines:
+        for v in vlines:
+            v["fit"] = 1.0
         result = (1.0, vlines)
     else:
         orig_lines = original_text.split("\r") if original_text is not None else None
@@ -1388,7 +1394,8 @@ def _contain_fitted_ink(rendered: list, bb: dict) -> None:
 
 
 def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
-                  ascii_arrow: bool = False) -> list:
+                  ascii_arrow: bool = False,
+                  shrink_to_fit: bool = False) -> list:
     """Pinta una capa de precio (columna o inline) sobre arr CMYK uint8.
 
     Devuelve las regiones de cambio [{box, label, slot_key}] para el
@@ -1426,6 +1433,7 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
         rendered_lines=rendered_lines,
         original_text=layer["original_text"],
         clip_w=clip_w,
+        shrink_to_fit=shrink_to_fit,
     )
     effective_size_ratio = size_ratio * fit_ratio
     if not vlines:
@@ -1582,6 +1590,17 @@ def render_layer(arr: np.ndarray, layer: dict, size_ratio: float = 1.0,
             m = max(m, int(np.ceil(st["size_px"])) + 4)
         t0, t1 = max(0, bb["top"] - m), min(arr.shape[0], bb["bottom"] + m)
         l0, l1 = max(0, bb["left"] - m), min(arr.shape[1], bb["right"] + m)
+        if rendered and fit_ratio == 1.0:
+            # Sin encoger, la tinta puede salir del bbox viejo: la región de
+            # sombra/trazo (y su dirty-rect) debe cubrir la caja expandida.
+            ix0 = min(int(round(r["x_pen"])) - r["pad_x"] for r in rendered)
+            ix1 = max(int(round(r["x_pen"])) - r["pad_x"] + r["mask"].shape[1]
+                      for r in rendered)
+            iy0 = min(int(round(r["y"])) - r["baseline_y"] for r in rendered)
+            iy1 = max(int(round(r["y"])) - r["baseline_y"] + r["mask"].shape[0]
+                      for r in rendered)
+            l0, l1 = min(l0, max(0, ix0 - m)), max(l1, min(arr.shape[1], ix1 + m))
+            t0, t1 = min(t0, max(0, iy0 - m)), max(t1, min(arr.shape[0], iy1 + m))
         if t1 > t0 and l1 > l0:
             alpha = np.zeros((t1 - t0, l1 - l0), dtype=np.float64)
             for r in rendered:
@@ -2150,6 +2169,9 @@ class ExportOptions:
     write_report_json: bool = True
     pdf_options: dict | None = None
     demo_watermark: bool = False
+    # Regla del dueño: el tamaño de letra jamás se reduce por falta de ancho
+    # de caja (la caja se expande); solo con shrink_to_fit=True explícito.
+    shrink_to_fit: bool = False
 
 
 @dataclass
@@ -2515,7 +2537,9 @@ def _export_manifest_impl(manifest: dict | str, out_dir: str,
                                 if inp_box is not None:
                                     dirty_rects.append(inp_box)
                         lr = float(L.get("size_ratio") or ratio)
-                        regions.extend(render_layer(arr, L, lr, ascii_arrow=opts.ascii_arrow))
+                        regions.extend(render_layer(
+                            arr, L, lr, ascii_arrow=opts.ascii_arrow,
+                            shrink_to_fit=opts.shrink_to_fit))
                         changed += len(L.get("replacements") or [])
                 finally:
                     _RENDER_DIRTY_TLS.target_arr = prev_target
@@ -2861,7 +2885,8 @@ def _scale_manifest_calibration(cal: dict, transform) -> dict:
 
 def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
                           cal_override: dict | None = None,
-                          allow_font_fallback: bool = False) -> dict | None:
+                          allow_font_fallback: bool = False,
+                          shrink_to_fit: bool = False) -> dict | None:
     """Baselines exactas (px pagina 300 DPI) y tamano de fuente de una capa de precio.
 
     ``allow_font_fallback`` lo usa SOLO la vista previa (overlays/ligas): la
@@ -2899,6 +2924,7 @@ def _price_layer_geometry(pl: dict, base_ratio: float = 1.0,
             rendered_lines=rendered_lines,
             original_text=layer["original_text"],
             clip_w=clip_w,
+            shrink_to_fit=shrink_to_fit,
         )
         if not vlines:
             return None

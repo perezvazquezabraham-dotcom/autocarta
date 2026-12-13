@@ -56,9 +56,9 @@ def _layer(original: str, new: str, box_w: float = 20.0,
     }
 
 
-def _render(layer: dict) -> tuple[np.ndarray, np.ndarray]:
+def _render(layer: dict, shrink_to_fit: bool = False) -> tuple[np.ndarray, np.ndarray]:
     arr = np.full((180, 260, 4), 255, dtype=np.uint8)
-    SE.render_layer(arr, layer, 1.0)
+    SE.render_layer(arr, layer, 1.0, shrink_to_fit=shrink_to_fit)
     return arr, np.any(arr != 255, axis=2)
 
 
@@ -73,12 +73,12 @@ def test_extreme_price_has_zero_ink_outside_bbox_and_shared_fit_ratio():
     layer = _layer(original, new, box_w=20.0, font_size=60.0)
     expected_ratio = 20.0 * 0.96 / _advance(new, 60.0)
 
-    geom = SE._price_layer_geometry(layer, 1.0)
+    geom = SE._price_layer_geometry(layer, 1.0, shrink_to_fit=True)
     assert geom is not None
     assert geom["fit_ratio"] == pytest.approx(expected_ratio)
     assert geom["font_px"] == pytest.approx(60.0 * expected_ratio)
 
-    _arr, ink = _render(layer)
+    _arr, ink = _render(layer, shrink_to_fit=True)
     cols = np.flatnonzero(ink.any(axis=0))
     assert cols.size > 0
     assert int(cols.min()) >= 100
@@ -90,11 +90,11 @@ def test_extreme_price_has_zero_ink_outside_bbox_and_shared_fit_ratio():
 
 def test_growing_price_fits_inside_tight_box():
     layer = _layer("15$", "99$", box_w=60.0, font_size=60.0)
-    geom = SE._price_layer_geometry(layer, 1.0)
+    geom = SE._price_layer_geometry(layer, 1.0, shrink_to_fit=True)
     assert geom is not None
     assert 0.0 < geom["fit_ratio"] < 1.0
 
-    _arr, ink = _render(layer)
+    _arr, ink = _render(layer, shrink_to_fit=True)
     cols = np.flatnonzero(ink.any(axis=0))
     assert cols.size > 0
     assert int(cols.min()) >= 100
@@ -116,6 +116,39 @@ def test_unchanged_calibrated_price_keeps_exact_size_and_pixels():
     original_layer.pop("new_text")
     original_arr, _ = _render(original_layer)
     assert np.array_equal(edited_arr, original_arr)
+
+
+@pytest.mark.parametrize("old,new", [("$63", "$126"), ("$47", "$94")])
+def test_default_never_shrinks_font_size_and_expands_box(old, new):
+    """Regla del dueño (Pag 13 Hospitales): por defecto el tamaño de letra se
+    mantiene intacto y la caja se expande; $126 no debe verse más chico que $94."""
+    box_w = _advance(old, 60.0) * 1.15  # caja vieja pensada para 2 dígitos
+    layer = _layer(old, new, box_w=box_w, font_size=60.0)
+    unchanged = _layer(old, old, box_w=box_w, font_size=60.0)
+
+    geom_new = SE._price_layer_geometry(layer, 1.0)
+    geom_old = SE._price_layer_geometry(unchanged, 1.0)
+    assert geom_new is not None and geom_old is not None
+    assert geom_new["fit_ratio"] == 1.0
+    assert geom_new["font_px"] == pytest.approx(geom_old["font_px"])
+    assert geom_new["font_px"] == pytest.approx(60.0)
+
+    def _ink_span(lay):
+        arr = np.full((260, 700, 4), 255, dtype=np.uint8)
+        SE.render_layer(arr, lay, 1.0)
+        ink = np.any(arr != 255, axis=2)
+        cols = np.flatnonzero(ink.any(axis=0))
+        assert cols.size > 0
+        return int(cols.min()), int(cols.max())
+
+    left, right = _ink_span(layer)
+    wide = _layer(old, new, box_w=500.0, font_size=60.0)
+    w_left, w_right = _ink_span(wide)
+    # Sin recorte: el ancho de tinta en la caja vieja es el mismo que en una ancha.
+    assert (right - left) == pytest.approx(w_right - w_left, abs=2)
+    if old == "$63":
+        # La caja de dibujo creció a la derecha de la caja vieja (sin cortar dígitos).
+        assert right >= 100 + box_w
 
 
 def test_short_edited_price_is_not_shrunk():
