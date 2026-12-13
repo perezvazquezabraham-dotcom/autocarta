@@ -448,11 +448,31 @@ class TestQaHarnessExcludedFromDistribution(unittest.TestCase):
             (PKG_ROOT / "qa_harness").exists(),
             "tools/qa_harness no debe existir dentro del paquete autocarta/",
         )
+        self.assertFalse(
+            (PKG_ROOT / "empirical_eval").exists(),
+            "tools/empirical_eval no debe existir dentro del paquete autocarta/",
+        )
+        self.assertFalse(
+            (PKG_ROOT / "bug_hunter").exists(),
+            "tools/bug_hunter no debe existir dentro del paquete autocarta/",
+        )
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         includes = pyproject.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find", {}).get("include", [])
         for entry in includes:
             self.assertNotIn("tools", entry.lower())
             self.assertNotIn("qa_harness", entry.lower())
+            self.assertNotIn("empirical_eval", entry.lower())
+            self.assertNotIn("bug_hunter", entry.lower())
+        self.assertNotIn(
+            "empirical_eval",
+            (ROOT / "pyproject.toml").read_text(encoding="utf-8").lower(),
+            "pyproject.toml no debe referenciar tools/empirical_eval",
+        )
+        self.assertNotIn(
+            "bug_hunter",
+            (ROOT / "pyproject.toml").read_text(encoding="utf-8").lower(),
+            "pyproject.toml no debe referenciar tools/bug_hunter",
+        )
 
         for script_name in ("build_portable_psf.py", "update_local_app.py", "build_patch_update.py"):
             text = (PKG_ROOT / "scripts" / script_name).read_text(encoding="utf-8")
@@ -460,6 +480,16 @@ class TestQaHarnessExcludedFromDistribution(unittest.TestCase):
                 text,
                 r"qa_harness|tools[\\/]qa_harness",
                 f"{script_name} no debe referenciar ni empaquetar tools/qa_harness",
+            )
+            self.assertNotRegex(
+                text,
+                r"empirical_eval|tools[\\/]empirical_eval",
+                f"{script_name} no debe referenciar ni empaquetar tools/empirical_eval",
+            )
+            self.assertNotRegex(
+                text,
+                r"bug_hunter|tools[\\/]bug_hunter",
+                f"{script_name} no debe referenciar ni empaquetar tools/bug_hunter",
             )
 
 
