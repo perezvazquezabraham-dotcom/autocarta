@@ -113,9 +113,31 @@ PIP_CROSS = ["--python-version", "3.12", "--implementation", "cp",
 PURE_PYTHON_PACKAGES = ("openpyxl", "pypdf", "et_xmlfile")
 PURE_PYTHON_LIBS_ZIP = "python312_libs.zip"
 SITE_PACKAGES_BLOAT_DIRS = frozenset(
-    {"tests", "test", "testing", "docs", "examples", "__pycache__"})
-SITE_PACKAGES_BLOAT_SUFFIXES = (".pyc", ".pyi", ".c", ".h", ".hpp", ".pxd",
-                                ".pyx", ".typed")
+    {"tests", "test", "testing", "docs", "examples", "benchmarks", "benchmark",
+     "__pycache__"})
+SITE_PACKAGES_BLOAT_SUFFIXES = (".pyc", ".pyi", ".c", ".cpp", ".h", ".hpp",
+                                ".pxd", ".pyx", ".pdb", ".lib", ".a", ".typed")
+SITE_PACKAGES_BLOAT_PATHS = frozenset({
+    "numpy/f2py",
+    "numpy/distutils",
+    "numpy/doc",
+    "numpy/_core/include",
+    "numpy/_core/lib",
+    "pymupdf/mupdf-devel",
+    "cv2/data",  # cascadas Haar (rostros/ojos): AutoCarta no detecta caras
+})
+SITE_PACKAGES_BLOAT_FILE_PREFIXES = (
+    # cv2: AutoCarta nunca abre video (0 usos de VideoCapture/VideoWriter) y el
+    # DLL de ffmpeg (39 MB) solo se carga bajo demanda para eso.
+    ("cv2", "opencv_videoio_ffmpeg"),
+    # Pillow: codec AVIF (7.5 MB); exportamos TIFF/PSD/JPG/PNG/PDF y el plugin
+    # registra AVIF con try/except ImportError.
+    ("pil", "_avif"),
+)
+SITE_PACKAGES_DEV_PACKAGES = frozenset({
+    "pip", "setuptools", "wheel", "pytest", "_pytest", "playwright", "mypy", "ruff",
+})
+ZIP_COMPRESS_LEVEL = 9
 
 LEEME_TEXT = """================================================================================
   AUTOCARTA PORTABLE PSF — GUIA PARA LA PC DE LA OFICINA (DISENO2)
@@ -632,18 +654,31 @@ def strip_site_packages_bloat(runtime_dir) -> int:
     if not os.path.isdir(site_dir):
         return 0
     removed = 0
+    for name in sorted(os.listdir(site_dir)):
+        low = name.lower()
+        if (low == "bin" or low in SITE_PACKAGES_DEV_PACKAGES
+                or any(low.startswith(pkg + "-") for pkg in SITE_PACKAGES_DEV_PACKAGES)):
+            path = os.path.join(site_dir, name)
+            removed += (sum(len(found) for _root, _subdirs, found in os.walk(path))
+                        if os.path.isdir(path) else 1)
+            _remove_path(path)
     for base, dirs, files in os.walk(site_dir, topdown=True):
-        for name in [d for d in dirs if d.lower() in SITE_PACKAGES_BLOAT_DIRS]:
+        rel_base = os.path.relpath(base, site_dir).replace(os.sep, "/").lower()
+        for name in list(dirs):
+            rel = rel_base + "/" + name.lower() if rel_base != "." else name.lower()
+            if (name.lower() not in SITE_PACKAGES_BLOAT_DIRS
+                    and rel not in SITE_PACKAGES_BLOAT_PATHS):
+                continue
             path = os.path.join(base, name)
             removed += sum(len(found) for _root, _subdirs, found in os.walk(path))
-            shutil.rmtree(path)
+            _remove_path(path)
             dirs.remove(name)
         dirs.sort()
         if os.path.basename(base).lower().endswith(".dist-info"):
             for name in dirs:
                 path = os.path.join(base, name)
                 removed += sum(len(found) for _root, _subdirs, found in os.walk(path))
-                shutil.rmtree(path)
+                _remove_path(path)
             dirs[:] = []
             for name in files:
                 if name.lower() not in ("metadata", "entry_points.txt"):
@@ -651,13 +686,27 @@ def strip_site_packages_bloat(runtime_dir) -> int:
                     removed += 1
             continue
         for name in files:
-            if name.lower().endswith(SITE_PACKAGES_BLOAT_SUFFIXES):
+            low = name.lower()
+            rel = rel_base + "/" + low if rel_base != "." else low
+            if (low.endswith(SITE_PACKAGES_BLOAT_SUFFIXES)
+                    or any(rel.startswith("/".join((folder, prefix)))
+                           for folder, prefix in SITE_PACKAGES_BLOAT_FILE_PREFIXES)):
                 os.remove(os.path.join(base, name))
                 removed += 1
     for base, _dirs, _files in os.walk(site_dir, topdown=False):
         if os.path.abspath(base) != os.path.abspath(site_dir) and not os.listdir(base):
             os.rmdir(base)
     return removed
+
+
+def strip_duplicate_icc(target_dir) -> int:
+    """Retira la copia ICC de ``app/`` (queda la unica en ``<raiz>/assets/icc``)."""
+    path = os.path.join(target_dir, "app", "autocarta", "assets", "icc")
+    if not os.path.isdir(path):
+        return 0
+    files = sum(len(found) for _base, _dirs, found in os.walk(path))
+    _remove_path(path)
+    return files
 
 
 def pack_pure_python_libs(runtime_dir) -> int:
@@ -1006,6 +1055,8 @@ def _zip_info(name, is_dir):
     info = zipfile.ZipInfo(name, date_time=ZIP_TIMESTAMP)
     info.create_system = 3
     info.compress_type = zipfile.ZIP_STORED if is_dir else zipfile.ZIP_DEFLATED
+    # ZipFile.open(ZipInfo) no hereda compresslevel del contenedor.
+    info._compresslevel = ZIP_COMPRESS_LEVEL
     permissions = stat.S_IFDIR | 0o755 if is_dir else stat.S_IFREG | 0o644
     info.external_attr = permissions << 16
     if is_dir:
@@ -1237,6 +1288,9 @@ def build_portable(target_dir=TARGET_DIR, output_dir=DEFAULT_OUTPUT_DIR,
                 py_exe=os.path.join(runtime, "python.exe"))
             print("Bytecode-only aplicado: %d archivos .py compilados a .pyc y retirados"
                   % removed_pyc, flush=True)
+        # ICC una sola vez: <raiz>/assets/icc (icc_profiles busca ahi en el
+        # portable). La copia en app/autocarta/assets/ duplicaba ~7 MB en el ZIP.
+        strip_duplicate_icc(staging)
         db_report = _write_distribution_data(staging, clean_day0)
         print("BD sanitizada: %s" % db_report, flush=True)
         if not clean_day0 and os.path.isdir(SRC_COMPILED):

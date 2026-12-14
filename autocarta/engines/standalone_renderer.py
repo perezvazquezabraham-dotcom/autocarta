@@ -309,9 +309,13 @@ def _resolve_fogra_source(poc_dir=None) -> str:
         "Desayunos", master_name)
     if os.path.isfile(candidate):
         return candidate
-    icc_cached = os.path.join(ROOT, "autocarta", "assets", "icc", "Coated_FOGRA39.icc")
-    if os.path.isfile(icc_cached):
-        return icc_cached
+    # Cache del repo (dev) y copia unica del paquete portable (<raiz>/assets/icc).
+    for icc_cached in (
+            os.path.join(ROOT, "autocarta", "assets", "icc", "Coated_FOGRA39.icc"),
+            os.path.join(os.path.dirname(ROOT), "assets", "icc",
+                         "Coated_FOGRA39.icc")):
+        if os.path.isfile(icc_cached):
+            return icc_cached
     raise FileNotFoundError(
         "No se encontro la fuente Coated FOGRA39. Define AUTOCARTA_FOGRA_SOURCE, "
         "config.json/fogra_source o coloca el maestro en 02_CARTAS/01_ACTUALIZADO.")

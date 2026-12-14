@@ -357,6 +357,118 @@ class TestPortablePathCoverage(unittest.TestCase):
             self.assertIn("../escape.txt", text)
 
 
+class TestPortableLocalVsDistribution(unittest.TestCase):
+    def _abs_db(self, root):
+        conn = sqlite3.connect(os.path.join(root, "data", "autocarta.sqlite"))
+        conn.execute("CREATE TABLE templates (id INTEGER, file_path TEXT, rel_path TEXT)")
+        conn.execute("INSERT INTO templates VALUES (1, ?, ?)",
+                     (r"F:\Descargas\Carta.tif", "Carta.tif"))
+        conn.commit()
+        conn.close()
+
+    def _local_marker(self, root):
+        with open(os.path.join(root, "VERSION.txt"), "w", encoding="utf-8") as f:
+            f.write("AutoCarta_v1.25.1_2026-12-13 (local)\n")
+
+    def _cache_pyc(self, root):
+        cache = os.path.join(root, "app", "__pycache__")
+        os.makedirs(cache)
+        source = os.path.join(root, "boot.py")
+        with open(source, "w", encoding="utf-8") as f:
+            f.write("VALUE = 1\n")
+        py_compile.compile(source, cfile=os.path.join(cache, "boot.cpython-312.pyc"),
+                           dfile=os.path.join(root, "app", "boot.py"), doraise=True)
+
+    def test_distribution_package_still_fails_without_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _minimal_portable(tmp)
+            with open(os.path.join(tmp, "VERSION.txt"), "w", encoding="utf-8") as f:
+                f.write("AutoCarta_v1.26.0_2026-12-13\n")
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"ui_state": {"last_export_dir": r"F:\entregas"}}, f)
+            self._abs_db(tmp)
+            res = CD.check_portable_no_local_paths(tmp, strict=False)
+            self.assertFalse(res["ok"])
+            text = "\n".join(res["failures"])
+            self.assertIn("last_export_dir", text)
+            self.assertIn("autocarta.sqlite", text)
+
+    def test_local_install_preferences_are_notes_and_strict_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _minimal_portable(tmp)
+            self._local_marker(tmp)
+            with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"ui_state": {"last_export_dir": r"F:\entregas"}}, f)
+            self._abs_db(tmp)
+            self._cache_pyc(tmp)
+            res = CD.check_portable_no_local_paths(tmp, strict=False)
+            self.assertTrue(res["ok"], res["failures"])
+            text = "\n".join(res["details"])
+            self.assertIn("last_export_dir", text)
+            self.assertIn("rel_path", text)
+            self.assertIn("__pycache__", text)
+            self.assertFalse(CD.check_portable_no_local_paths(tmp)["ok"])
+
+    def test_local_install_still_fails_on_compiled_manifest_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _minimal_portable(tmp)
+            self._local_marker(tmp)
+            man_dir = os.path.join(tmp, "compiled", "bebidas")
+            os.makedirs(man_dir)
+            with open(os.path.join(man_dir, "bg.tif"), "wb") as f:
+                f.write(b"x")
+            with open(os.path.join(man_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump({"pages": [{"name": "Pag 1", "background": "bg.tif",
+                                      "source": "F:/out/pag1.tif"}]}, f)
+            res = CD.check_portable_no_local_paths(tmp, strict=False)
+            self.assertFalse(res["ok"])
+            self.assertIn("manifest.json", "\n".join(res["failures"]))
+
+
+class TestPdfCmykScope(unittest.TestCase):
+    def _text_pdf(self, path):
+        import fitz
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), "Notas de entrega MVC")
+        doc.save(path)
+        doc.close()
+
+    def _rgb_pdf(self, path):
+        import fitz
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=600)
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 300, 300), 0)
+        pix.set_rect(pix.irect, (255, 0, 0))
+        page.insert_image(fitz.Rect(0, 0, 600, 600), pixmap=pix)
+        doc.save(path)
+        doc.close()
+
+    def _run(self, tmp):
+        with mock.patch.object(CD, "_load_master_index", return_value={}):
+            return CD.check_typography_and_cmyk(delivery_dir=tmp)
+
+    def test_notes_pdf_is_not_judged_as_carta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._text_pdf(os.path.join(tmp, "Casos_Especiales_y_Notas_MVC_2027.pdf"))
+            res = self._run(tmp)
+            self.assertTrue(res["ok"], res["failures"])
+            self.assertIn("administrativos", "\n".join(res["details"]))
+
+    def test_carta_pdf_without_cmyk_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._rgb_pdf(os.path.join(tmp, "Carta Comidas 2027.pdf"))
+            res = self._run(tmp)
+            self.assertFalse(res["ok"])
+            self.assertIn("ICCBased /N 3", "\n".join(res["failures"]))
+
+    def test_notes_name_with_image_is_still_judged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._rgb_pdf(os.path.join(tmp, "Hoja_de_Entrega_MVC.pdf"))
+            res = self._run(tmp)
+            self.assertFalse(res["ok"])
+            self.assertIn("ICCBased /N 3", "\n".join(res["failures"]))
+
+
 class TestBaselineAndVisualWiring(unittest.TestCase):
     def test_baseline_has_nine_existing_relative_originals(self):
         with open(CD.BASELINE, encoding="utf-8") as f:
@@ -396,6 +508,7 @@ class TestBaselineAndVisualWiring(unittest.TestCase):
 
     def test_visual_parity_reports_missing_revision_without_crashing(self):
         with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "JPG_Revision"))
             editable = os.path.join(tmp, "Carta_2027_Puebla_editable.tif")
             master = {"filename": "Carta.tif", "file": os.path.join(tmp, "Carta.tif"),
                       "layers": []}
@@ -406,6 +519,19 @@ class TestBaselineAndVisualWiring(unittest.TestCase):
                 res = CD.check_visual_parity_delivery(tmp, flips_by_file=flips)
             self.assertFalse(res["ok"])
             self.assertIn("faltan artefactos", "\n".join(res["failures"]))
+
+    def test_legacy_delivery_without_review_render_is_informative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            editable = os.path.join(tmp, "Carta_2027_Puebla_editable.tif")
+            master = {"filename": "Carta.tif", "file": os.path.join(tmp, "Carta.tif"),
+                      "layers": []}
+            flips = {editable: {"master": master, "editable": {"layers": []}, "flips": []}}
+            manifest = {"pages": [{"name": "Pag 1", "background": "bg.tif"}]}
+            with mock.patch.object(CD, "_manifest_index",
+                                   return_value={"Carta.tif": (manifest, tmp)}):
+                res = CD.check_visual_parity_delivery(tmp, flips_by_file=flips)
+            self.assertTrue(res["ok"], res["failures"])
+            self.assertIn("alcance legado", "\n".join(res["details"]))
 
 
 if __name__ == "__main__":

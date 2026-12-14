@@ -52,8 +52,10 @@ CURATED_PROFILES = (
 def _icc_search_dirs() -> list[str]:
     """Devuelve las carpetas donde puede vivir assets/icc (dev y portable)."""
     dirs = [PROJECT_ICC_DIR]
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    # Portable PSF: una sola copia en <raiz>/assets/icc, junto a runtime/.
+    dirs.append(os.path.join(os.path.dirname(exe_dir), "assets", "icc"))
     if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
         dirs.append(os.path.join(exe_dir, "assets", "icc"))
         dirs.append(os.path.join(exe_dir, "_internal", "autocarta", "assets", "icc"))
         meipass = getattr(sys, "_MEIPASS", None)

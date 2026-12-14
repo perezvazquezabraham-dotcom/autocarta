@@ -64,6 +64,11 @@ _SKIP_PORTABLE_TOP_DIRS = frozenset({"runtime", "logs", "_respaldos", "backups"}
 LEGACY_GROUPS = {"viejo", "antiguos", "antiguo", "old", "baja"}
 PAGE_ROOT_RE = re.compile(r"^pag\s*\d+", re.IGNORECASE)
 EDITABLE_RE = re.compile(r"_(puebla|teziutlan)_editable\.tif$", re.IGNORECASE)
+# PDFs administrativos (notas, hoja de entrega): no son cartas impresas y solo
+# se excluyen del juicio CMYK si no traen imagenes (ver _pdf_is_text_only).
+ADMIN_PDF_RE = re.compile(
+    r"^(?:casos_especiales_y_notas|hoja_de_entrega|notas_de_entrega|resumen_de_entrega)",
+    re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------- #
@@ -325,13 +330,37 @@ def _dir_pdfs(delivery_dir):
     return sorted(found)
 
 
+def _pdf_is_text_only(path):
+    """True solo si ninguna pagina trae XObject de imagen.
+
+    Una carta impresa siempre sale de TIFF planos, asi que un PDF con imagenes
+    jamas se exime; una nota de texto no es una carta y no se juzga CMYK.
+    Ante cualquier duda se devuelve False (se valida con rigor total).
+    """
+    try:
+        import fitz
+        with fitz.open(path) as doc:
+            for page in doc:
+                kind, value = doc.xref_get_key(page.xref, "Resources/XObject")
+                if kind != "null" and str(value).strip() not in ("", "<<>>"):
+                    return False
+    except Exception:
+        return False
+    return True
+
+
 def check_typography_and_cmyk(delivery_dir=DEFAULT_DELIVERY, **_):
     failures = []
     pdfs = _dir_pdfs(delivery_dir)
     if not pdfs:
         failures.append("CMYK: no hay PDFs en %s." % delivery_dir)
     checked_pdf = 0
+    admin_pdfs = []
     for pdf in pdfs:
+        if (ADMIN_PDF_RE.search(os.path.splitext(os.path.basename(pdf))[0])
+                and _pdf_is_text_only(pdf)):
+            admin_pdfs.append(os.path.basename(pdf))
+            continue
         folder = os.path.dirname(pdf)
         jpgs = glob.glob(os.path.join(folder, "JPG_Revision", "Pag_*.jpg"))
         expected_pages = len(jpgs) if jpgs else None
@@ -385,9 +414,13 @@ def check_typography_and_cmyk(delivery_dir=DEFAULT_DELIVERY, **_):
                 "TIPOGRAFIA %s: la capa '%s' cayo a MyriadPro-Regular (el maestro usa %s). "
                 "Arreglo: resuelve la fuente PostScript original (p.ej. Futura-75Bold) antes de guardar."
                 % (tif, old["path"], sorted(_run_fonts(old)) or "otra fuente"))
-    return _result("typography_and_cmyk", failures,
-                   ["%d PDFs CMYK/FOGRA39, %d TIFF sin caidas nuevas a Myriad"
-                    % (checked_pdf, checked_tif)])
+    details = ["%d PDFs CMYK/FOGRA39, %d TIFF sin caidas nuevas a Myriad"
+               % (checked_pdf, checked_tif)]
+    if admin_pdfs:
+        details.append("%d PDFs administrativos sin imagenes (no son carta imprimible, "
+                       "no se juzgan CMYK): %s"
+                       % (len(admin_pdfs), ", ".join(admin_pdfs)))
+    return _result("typography_and_cmyk", failures, details)
 
 
 def _run_fonts(layer):
@@ -519,10 +552,22 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
     if flips_by_file is None:
         _r, flips_by_file = check_visibility_parity(delivery_dir=delivery_dir)
     manifests = _manifest_index(delivery_dir)
+    legacy = 0
     for tif, info in flips_by_file.items():
         flips = info.get("flips") or []
         master = info.get("master") or {}
         master_name = master.get("filename") or ""
+        folder = os.path.dirname(tif)
+        if not os.path.isdir(os.path.join(folder, "JPG_Revision")):
+            # Entrega histórica previa al render de revisión (el formato
+            # JPG_Revision no existía en v1.6.0): no hay píxeles que comparar,
+            # así que se reporta el alcance real en vez de inventar 62 fallos.
+            legacy += 1
+            details.append(
+                "PARIDAD VISUAL %s: entrega histórica sin JPG_Revision; %d precios "
+                "verificados por visibilidad y 0 páginas comparadas en píxeles."
+                % (os.path.basename(tif), len(flips)))
+            continue
         entry = manifests.get(master_name)
         if entry is None:
             failures.append(
@@ -535,7 +580,6 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
             failures.append("PARIDAD VISUAL %s: el manifest no tiene paginas." % tif)
             continue
         edited_by_page = _edited_bboxes_by_page(info)
-        folder = os.path.dirname(tif)
         for idx, page in enumerate(pages, 1):
             page_name = page.get("name") or ("Pag %d" % idx)
             page_flips = [item for item in flips if _page_for_layer(item) == page_name]
@@ -601,6 +645,9 @@ def check_visual_parity_delivery(delivery_dir=DEFAULT_DELIVERY, flips_by_file=No
             except Exception as exc:
                 failures.append("PARIDAD VISUAL %s pag %s: comparacion de pagina no disponible (%r)."
                                 % (tif, page_name, exc))
+    if legacy:
+        details.append("%d archivos en alcance legado (sin JPG_Revision): visibilidad y "
+                       "tipografia verificadas, pixeles no comparables en ese formato." % legacy)
     return _result("visual_parity_check", failures, details)
 
 
@@ -631,10 +678,12 @@ def _sqlite_text_hits(db_path):
             cols = [r[1] for r in conn.execute("PRAGMA table_info(%s)" % quoted)]
             if not cols:
                 continue
+            rel_idx = cols.index("rel_path") if "rel_path" in cols else None
             for row in conn.execute("SELECT * FROM %s" % quoted):
                 for col, val in zip(cols, row):
                     if isinstance(val, str) and DRIVE_PATH_RE.search(val):
-                        hits.append((table, col, val))
+                        rel_path = row[rel_idx] if rel_idx is not None else None
+                        hits.append((table, col, val, rel_path))
     finally:
         conn.close()
     return hits
@@ -784,7 +833,25 @@ def check_zip_no_local_paths(zip_path):
     return _result("portable_no_local_paths", failures, details)
 
 
-def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
+def _is_local_install(portable_dir):
+    """Instalacion viva del dueno: update_local_app marca VERSION.txt con '(local)'."""
+    try:
+        version = Path(portable_dir, "VERSION.txt").read_text(encoding="utf-8-sig",
+                                                              errors="ignore")
+    except OSError:
+        return False
+    return "(local)" in version.lower()
+
+
+def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, strict=True, **_):
+    """Cero rutas de maquina en el paquete distribuible.
+
+    ``strict=True`` (default, usado por build_portable_psf y los tests) no
+    perdona nada. En la instalacion viva del dueno (``strict=False`` +
+    VERSION.txt con '(local)') solo se reportan como nota las preferencias
+    locales (``last_export_dir``, ``templates.file_path`` con ``rel_path``) y
+    el bytecode regenerable de ``__pycache__``; el resto sigue en rojo.
+    """
     portable_dir = os.fspath(portable_dir)
     if os.path.isfile(portable_dir) and portable_dir.lower().endswith(".zip"):
         return check_zip_no_local_paths(portable_dir)
@@ -792,11 +859,22 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
         return _result("portable_no_local_paths",
                        ["PAQUETE PORTABLE: no existe la carpeta %s." % portable_dir])
     failures, details = [], []
+    local_install = (not strict) and _is_local_install(portable_dir)
+    if local_install:
+        details.append("instalacion local en uso (VERSION.txt '(local)'): preferencias del "
+                       "usuario y bytecode regenerable van como nota; el paquete distribuible "
+                       "se valida estricto en staging")
 
     db_path = os.path.join(portable_dir, "data", "autocarta.sqlite")
     if os.path.exists(db_path):
         try:
-            for table, col, val in _sqlite_text_hits(db_path):
+            for table, col, val, rel_path in _sqlite_text_hits(db_path):
+                if local_install and table.lower() == "templates" and col == "file_path" and rel_path:
+                    details.append(
+                        "NOTA LOCAL data/autocarta.sqlite tabla '%s' columna '%s': %r "
+                        "(la app resuelve la plantilla por rel_path '%s'; el paquete "
+                        "distribuible no lleva esta ruta)." % (table, col, val[:160], rel_path))
+                    continue
                 failures.append(
                     "RUTA LOCAL en data/autocarta.sqlite tabla '%s' columna '%s': %r. "
                     "Arreglo: guarda rutas relativas al workspace portable y resuelvelas contra config.json."
@@ -818,6 +896,19 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
                 raise ValueError("config.json debe contener un objeto JSON")
         except Exception as exc:
             failures.append("CONFIG config.json: ilegible (%r)." % exc)
+        else:
+            for key, val in _walk_strings(config):
+                if not DRIVE_PATH_RE.search(val):
+                    continue
+                if local_install and key.rsplit(".", 1)[-1] == "last_export_dir":
+                    details.append(
+                        "NOTA LOCAL config.json clave '%s': %r (ultima carpeta usada en el "
+                        "dialogo de exportar; preferencia de la instalacion, no del paquete)."
+                        % (key, val[:160]))
+                    continue
+                failures.append(
+                    "RUTA LOCAL en config.json clave '%s': %r. "
+                    "Arreglo: usa rutas relativas al paquete." % (key, val[:160]))
 
     manifests = sorted(glob.glob(os.path.join(portable_dir, "compiled", "**", "manifest.json"),
                                  recursive=True))
@@ -858,6 +949,8 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
             rel = os.path.relpath(path, portable_dir)
             if os.path.abspath(path) == os.path.abspath(db_path):
                 continue
+            if rel.lower() == "config.json":
+                continue  # auditado por clave arriba
             if fn.lower().endswith(".pyc"):
                 hits = _pyc_path_hits(rel, Path(path).read_bytes())
             elif _is_text_name(fn):
@@ -867,6 +960,13 @@ def check_portable_no_local_paths(portable_dir=DEFAULT_PORTABLE, **_):
             else:
                 continue
             scanned += 1
+            if local_install and fn.lower().endswith(".pyc") and "__pycache__" in rel.lower():
+                if hits:
+                    details.append(
+                        "NOTA LOCAL bytecode regenerable %s: conserva rutas de build (%d "
+                        "coincidencias). Python lo reescribe al arrancar y el empaquetador "
+                        "no distribuye __pycache__." % (rel, len(hits)))
+                continue
             for key, value in hits:
                 failures.append(
                     "RUTA LOCAL en %s (%s): %r. Arreglo: elimina la ruta de la maquina."
@@ -1091,7 +1191,7 @@ def run_scope(scope, delivery_dir, portable_dir, run_pytest):
         checks.append(check_typography_and_cmyk(delivery_dir=delivery_dir))
         checks.append(check_visual_parity_delivery(delivery_dir=delivery_dir, flips_by_file=flips))
     if scope in ("portable", "all"):
-        checks.append(check_portable_no_local_paths(portable_dir=portable_dir))
+        checks.append(check_portable_no_local_paths(portable_dir=portable_dir, strict=False))
         checks.append(check_portable_no_pyinstaller_no_ports(portable_dir=portable_dir))
     if scope in ("codebase", "all"):
         checks.append(check_codebase_hygiene(run_pytest=run_pytest))
